@@ -24219,6 +24219,7 @@ async fn probe_child<O: Orchestrate>(orch: &O) {
         .record_target_probe(&htui_core::model::TargetProbe {
             target,
             at,
+            by: ids::BOX,
             outcome: htui_core::model::TargetProbeOutcome::Probed {
                 child: htui_core::model::BoxProbe {
                     box_id: child,
@@ -24239,7 +24240,7 @@ async fn probe_child<O: Orchestrate>(orch: &O) {
                 },
                 os_family: htui_core::model::OsFamily::Linux,
                 arch: "riscv64".to_owned(),
-                image_digest: format!("sha256:{}", "b".repeat(64)),
+                image_digest: Some(format!("sha256:{}", "b".repeat(64))),
             },
         })
         .await

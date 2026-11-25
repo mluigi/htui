@@ -426,7 +426,7 @@ async fn a_probe_issues_the_pinned_sequence_and_answers_the_report() {
     assert_eq!(
         probe,
         ChildProbe {
-            image_digest: DIGEST.to_owned(),
+            image_digest: Some(DIGEST.to_owned()),
             report: want,
         }
     );
@@ -564,7 +564,7 @@ async fn an_absent_image_is_pulled_and_inspected_again() {
         .await
         .expect("the probe succeeds");
 
-    assert_eq!(probe.image_digest, DIGEST);
+    assert_eq!(probe.image_digest.as_deref(), Some(DIGEST));
     let calls: Vec<_> = fake.calls().iter().map(|c| untokened(c)).collect();
     assert_eq!(calls, the_sequence(&rig, bound.target(), true));
 }
@@ -763,18 +763,19 @@ async fn record_probe_writes_the_rows_then_the_target() {
             .expect("the agent is registered");
     }
     let outcome = Ok(ChildProbe {
-        image_digest: DIGEST.to_owned(),
+        image_digest: Some(DIGEST.to_owned()),
         report,
     });
     let at = now();
 
+    let host = rig.host();
     let summary = record_probe(
         &bound.store,
-        &rig.host(),
+        host.box_id(),
         &bound.binding,
-        &agents,
         &outcome,
         at,
+        |rows| login_hints(&host, &bound.binding, rows, &agents),
     )
     .await
     .expect("recorded");
@@ -868,13 +869,14 @@ async fn record_probe_of_a_failure_sets_the_error_and_writes_no_row() {
     let bound = Bound::new().await;
     let outcome = Err(image_lacks_git(IMAGE));
 
+    let host = rig.host();
     let summary = record_probe(
         &bound.store,
-        &rig.host(),
+        host.box_id(),
         &bound.binding,
-        &[],
         &outcome,
         now(),
+        |rows| login_hints(&host, &bound.binding, rows, &[]),
     )
     .await
     .expect("recorded");

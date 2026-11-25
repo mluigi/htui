@@ -1724,6 +1724,7 @@ where
                     locator: Value::Object(serde_json::Map::new()),
                     box_id: Some(machine),
                     probed_at: None,
+                    probed_by: None,
                     probe_error: None,
                     image_digest: None,
                     retired_at: None,

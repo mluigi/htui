@@ -13,8 +13,10 @@
 //! Nothing here reads the clock or mints an id.
 
 use htui_agent::box_probe::spec;
-use htui_core::model::{BoxId, BoxRecord};
-use htui_core::store::{CasOutcome, Result, StoreError, StoredSetting, WorkerLogStore, WriteStore};
+use htui_core::model::{BoxId, BoxRecord, TargetKind};
+use htui_core::store::{
+    CasOutcome, ReadStore, Result, StoreError, StoredSetting, WorkerLogStore, WriteStore,
+};
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 
 use crate::store_worker::{StoreReply, StoreRequest};
@@ -30,6 +32,9 @@ pub struct BoxesSnapshot {
     pub boxes: Vec<BoxRecord>,
     /// The spec the next probe would run under.
     pub spec: SpecView,
+    /// Each remote box (MOD-131 P12: a machine box an ssh target is bound to, where no htui runs)
+    /// with that target's name, `(retired)` after a retired one's, by target name.
+    pub remote: Vec<(BoxId, String)>,
 }
 
 /// The effective probe spec as the section shows it (D45, D51); computed here, never on the
@@ -63,7 +68,8 @@ pub fn spec_view(stored: Option<StoredSetting>) -> SpecView {
 }
 
 /// One read (D45): `backend.box_info()` for this box, `writer.boxes()`, and
-/// `writer.box_probe_spec()`: the view and its token from one read (MOD-51 D5).
+/// `writer.box_probe_spec()`: the view and its token from one read (MOD-51 D5); and the ssh
+/// targets, which name the remote boxes (MOD-131 P12).
 ///
 /// # Errors
 /// Whatever the store reports.
@@ -71,10 +77,24 @@ pub async fn snapshot(backend: &Backend, writer: &Writer) -> Result<BoxesSnapsho
     let this_box = backend.box_info().await?.map(|info| info.box_id);
     let boxes = tree_order(writer.boxes().await?);
     let stored = writer.box_probe_spec().await?;
+    let remote = ReadStore::targets(writer)
+        .await?
+        .into_iter()
+        .filter(|target| target.kind == TargetKind::Ssh)
+        .filter_map(|target| {
+            let name = if target.retired_at.is_some() {
+                format!("{} (retired)", target.name)
+            } else {
+                target.name
+            };
+            Some((target.box_id?, name))
+        })
+        .collect();
     Ok(BoxesSnapshot {
         this_box,
         boxes,
         spec: spec_view(stored),
+        remote,
     })
 }
 

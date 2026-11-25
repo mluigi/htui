@@ -5,6 +5,9 @@
 //! [`ChildProbeReport`]; [`record_probe`] writes what it found. The probe container is removed on
 //! every path, a cancelled probe included.
 //!
+//! The request, the answer, the login hint and [`record_probe`] serve both target kinds: the ssh
+//! twin of [`probe_target`] is [`crate::ssh::probe::probe_target`] (MOD-131 plan P8).
+//!
 //! Each probe names its container apart ([`probe_container`]: a random suffix after
 //! [`probe_name`]), so two processes probing one target never remove each other's container
 //! (MOD-44 R1 S-M2). No sweep removes a probe container: one left by a killed process carries
@@ -15,7 +18,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    Agent, AgentBox, AgentId, BoxId, OsFamily, Target, TargetBinding, TargetId, TargetProbe,
+    Agent, AgentBox, AgentId, BoxId, Target, TargetBinding, TargetId, TargetProbe,
     TargetProbeOutcome, image_digest_well_formed, target_not_bound,
 };
 use htui_core::store::{StoreError, WriteStore};
@@ -28,11 +31,11 @@ use super::container::{
 };
 use super::{
     HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_ROLE, LABEL_TARGET, ROLE_PROBE, docker_failed,
-    escape_controls, helper_cannot_run, home_volume, image_lacks_git, not_linux, probe_name,
+    escape_controls, helper_cannot_run, home_volume, not_linux, probe_name,
     probe_output_unreadable,
 };
 use crate::box_probe::child::{
-    CHILD_PROBE_PROTOCOL, ChildAgentOutcome, ChildProbeInput, ChildProbeReport,
+    CHILD_PROBE_PROTOCOL, ChildAgentOutcome, ChildProbeInput, ChildProbeReport, check_report,
 };
 use crate::probe::ProbeStatus;
 use crate::target_channel::{
@@ -48,44 +51,45 @@ pub const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The most bytes `htui child-probe` may print (plan P13).
 pub const PROBE_OUTPUT_CAP: u64 = 4 * 1024 * 1024;
 
-/// The tool every run's prepare needs in the image (plan P13 step 7).
-const GIT: &str = "git";
-
-/// What one probe of a docker target needs.
+/// What one probe of a docker or ssh target needs.
 #[derive(Debug, Clone)]
 pub struct ProbeRequest<'a> {
-    /// The target, bound to its container box.
+    /// The target, bound to its box: a docker target's container box, an ssh target's remote
+    /// box.
     pub binding: &'a TargetBinding,
     /// The stored `box_probe_spec` overlay, if any.
     pub spec_overlay: Option<serde_json::Value>,
     /// The enabled registry rows.
     pub agents: Vec<Agent>,
-    /// The container box's existing `agent_box` rows.
+    /// The target's box's existing `agent_box` rows.
     pub existing: Vec<AgentBox>,
-    /// A directory on this box for the child's input and output files; created when absent.
+    /// A directory on this box for the child's input and output files (and an ssh probe's
+    /// forwarding check); created when absent.
     pub scratch: PathBuf,
     /// What the child stamps every row and the box probe with.
     pub now: DateTime<Utc>,
 }
 
-/// A probe that answered: the image it ran in and the child's report.
+/// A probe that answered: the image it ran in, if any, and the child's report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildProbe {
-    /// The image ID the probe ran in: `sha256:` and 64 hex (plan P4).
-    pub image_digest: String,
+    /// The image ID a docker probe ran in: `sha256:` and 64 hex (plan P4); `None` for an ssh
+    /// target, which runs in no image (MOD-131 plan P8).
+    pub image_digest: Option<String>,
     /// What `htui child-probe` printed.
     pub report: ChildProbeReport,
 }
 
-/// An agent the probe found installed in the image but not logged in, and how a person logs it
-/// in (plan P14).
+/// An agent the probe found installed on the target but not logged in, and how a person logs it
+/// in (plan P14; MOD-131 plan P11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginHint {
     /// The agent.
     pub agent: AgentId,
     /// Its registry name, quoted to a person.
     pub agent_name: String,
-    /// The command that opens a shell in the image over the target's home volume.
+    /// The command that opens a shell where the agent runs: in the image over the target's home
+    /// volume, or on an ssh target's remote.
     pub command: String,
 }
 
@@ -94,7 +98,7 @@ pub struct LoginHint {
 pub struct TargetProbeSummary {
     /// The target as written.
     pub target: Target,
-    /// How many `agent_box` rows were written on the container box.
+    /// How many `agent_box` rows were written on the target's box.
     pub agents_written: usize,
     /// The agents to log in, from the rows written.
     pub login: Vec<LoginHint>,
@@ -122,9 +126,9 @@ pub async fn probe_target(host: &DockerHost, req: &ProbeRequest<'_>) -> Result<C
 ///
 /// # Errors
 /// [`target_not_bound`] or [`no_image`](super::no_image) before any docker call;
-/// [`helper_cannot_run`], [`image_lacks_git`], [`probe_output_unreadable`],
-/// [`not_linux`] for a report of another OS, docker's own failures and the channel's, as
-/// sentences.
+/// [`helper_cannot_run`], [`image_lacks_git`](super::image_lacks_git),
+/// [`probe_output_unreadable`], [`not_linux`] for a report of another OS, docker's own failures
+/// and the channel's, as sentences.
 pub async fn probe_target_within(
     host: &DockerHost,
     req: &ProbeRequest<'_>,
@@ -187,11 +191,28 @@ async fn probe_in(
     }
 
     let channel = DockerChannel::new(host.cli().clone(), name.to_owned(), HOME_DIR.to_owned());
-    helper_runs(&channel, image).await?;
-    let report = child_probe(&channel, req, child, timeout).await?;
-    check_report(&report, child, image)?;
+    helper_runs(&channel, HELPER_PATH, DOCKER_TIMEOUT, &|line| {
+        helper_cannot_run(image, line)
+    })
+    .await?;
+    let report = child_probe(
+        &channel,
+        HELPER_PATH,
+        req,
+        child,
+        timeout,
+        &probe_output_unreadable,
+    )
+    .await?;
+    check_report(
+        &report,
+        child,
+        &format!("image {image}"),
+        &not_linux(),
+        &probe_output_unreadable,
+    )?;
     Ok(ChildProbe {
-        image_digest: digest,
+        image_digest: Some(digest),
         report,
     })
 }
@@ -254,31 +275,40 @@ async fn remove_container(cli: &DockerCli, name: &str) -> Result<(), String> {
     }
 }
 
-/// Step 5: `htui --version` inside the container. A helper the image's loader cannot start
-/// (another libc) fails here with its own last line.
-async fn helper_runs(channel: &DockerChannel, image: &str) -> Result<(), String> {
+/// `<helper> --version` through `channel` under `timeout`, both kinds' check that the helper
+/// runs there. A helper the target's loader cannot start (another libc) fails here with its own
+/// last line, worded by `cannot_run`.
+pub(crate) async fn helper_runs<C: TargetChannel + ?Sized>(
+    channel: &C,
+    helper: &str,
+    timeout: Duration,
+    cannot_run: &(dyn Fn(&str) -> String + Sync),
+) -> Result<(), String> {
     let spec = ExecSpec {
         verb: "htui --version",
-        argv: vec![HELPER_PATH.to_owned(), "--version".to_owned()],
+        argv: vec![helper.to_owned(), "--version".to_owned()],
         stdin: StdinFrom::Null,
         stdout: StdoutTo::Tail,
-        timeout: DOCKER_TIMEOUT,
+        timeout,
     };
     match channel.exec(&spec).await {
         Ok(out) if out.ok() => Ok(()),
-        Ok(out) => Err(helper_cannot_run(image, &last_line(&out))),
-        Err(ChannelError::Spawn(said)) => Err(helper_cannot_run(image, &said)),
+        Ok(out) => Err(cannot_run(&last_line(&out))),
+        Err(ChannelError::Spawn(said)) => Err(cannot_run(&said)),
         Err(err) => Err(err.to_string()),
     }
 }
 
-/// Step 6: `htui child-probe` with its input from a scratch file and its report to another,
-/// both removed after.
-async fn child_probe(
-    channel: &DockerChannel,
+/// `<helper> child-probe` through `channel`, both kinds' step: its input from a scratch file
+/// and its report to another, both removed after. A report that cannot be read is worded by
+/// `unreadable`.
+pub(crate) async fn child_probe<C: TargetChannel + ?Sized>(
+    channel: &C,
+    helper: &str,
     req: &ProbeRequest<'_>,
     child: BoxId,
     timeout: Duration,
+    unreadable: &(dyn Fn(&str) -> String + Sync),
 ) -> Result<ChildProbeReport, String> {
     let input = ChildProbeInput {
         protocol: CHILD_PROBE_PROTOCOL,
@@ -306,7 +336,7 @@ async fn child_probe(
 
     let spec = ExecSpec {
         verb: "htui child-probe",
-        argv: vec![HELPER_PATH.to_owned(), "child-probe".to_owned()],
+        argv: vec![helper.to_owned(), "child-probe".to_owned()],
         stdin: StdinFrom::File {
             path: input_path.clone(),
             offset: 0,
@@ -319,68 +349,50 @@ async fn child_probe(
     };
     let out = channel.exec(&spec).await.map_err(|err| err.to_string())?;
     if !out.ok() {
-        return Err(probe_output_unreadable(&format!(
+        return Err(unreadable(&format!(
             "htui child-probe ended with {}",
             last_line(&out)
         )));
     }
-    let bytes = std::fs::read(output_path).map_err(|err| {
-        probe_output_unreadable(&format!("its output file cannot be read: {err}"))
-    })?;
-    parse_report(&bytes)
+    let bytes = std::fs::read(output_path)
+        .map_err(|err| unreadable(&format!("its output file cannot be read: {err}")))?;
+    parse_report(&bytes, unreadable)
 }
 
 /// The child's stdout as its report.
-fn parse_report(bytes: &[u8]) -> Result<ChildProbeReport, String> {
+fn parse_report(
+    bytes: &[u8],
+    unreadable: &(dyn Fn(&str) -> String + Sync),
+) -> Result<ChildProbeReport, String> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Err(probe_output_unreadable("it printed nothing"));
+        return Err(unreadable("it printed nothing"));
     }
-    serde_json::from_slice(bytes)
-        .map_err(|err| probe_output_unreadable(&escape_controls(&err.to_string())))
+    serde_json::from_slice(bytes).map_err(|err| unreadable(&escape_controls(&err.to_string())))
 }
 
-/// Refuses a report of another protocol, another OS (MOD-44 D3), another box, or one whose tools
-/// lack `git` (plan P13 step 7).
-fn check_report(report: &ChildProbeReport, child: BoxId, image: &str) -> Result<(), String> {
-    if report.protocol != CHILD_PROBE_PROTOCOL {
-        return Err(probe_output_unreadable(&format!(
-            "it speaks protocol {}, and this build protocol {CHILD_PROBE_PROTOCOL}",
-            report.protocol
-        )));
-    }
-    if report.os_family != OsFamily::Linux {
-        return Err(format!(
-            "{} (the probe in image {image} reports {})",
-            not_linux(),
-            report.os_family
-        ));
-    }
-    if report.probe.box_id != child {
-        return Err(probe_output_unreadable(&format!(
-            "it reports box {}, and the target's box is {child}",
-            report.probe.box_id
-        )));
-    }
-    if !report.probe.tools.iter().any(|tool| tool.name == GIT) {
-        return Err(image_lacks_git(image));
-    }
-    Ok(())
-}
-
-/// Writes one probe of `binding`'s target (plan P13): every `Row` of a good probe with
-/// `upsert_agent_box` first, then [`WriteStore::record_target_probe`], so a target that reads
-/// ready already has its agent rows. A failure writes `Failed` with its sentence and no row.
+/// Writes one probe of `binding`'s target, docker or ssh (plan P13; MOD-131 plan P8): every
+/// `Row` of a good probe with `upsert_agent_box` first, then [`WriteStore::record_target_probe`]
+/// with the probe's image digest (`None` for ssh), so a target that reads ready already has its
+/// agent rows. A failure writes `Failed` with its sentence and no row. Either way `by`, the box
+/// that ran the probe, is the target's `probed_by` (MOD-131 M1, P9).
+///
+/// `login` makes the hints from the rows written: docker passes [`login_hints`] over its host,
+/// ssh [`crate::ssh::probe::login_hints_for`].
 ///
 /// # Errors
 /// The store's, from the first write that fails.
-pub async fn record_probe<S: WriteStore + ?Sized>(
+pub async fn record_probe<S, F>(
     store: &S,
-    host: &DockerHost,
+    by: BoxId,
     binding: &TargetBinding,
-    agents: &[Agent],
     outcome: &Result<ChildProbe, String>,
     at: DateTime<Utc>,
-) -> Result<TargetProbeSummary, StoreError> {
+    login: F,
+) -> Result<TargetProbeSummary, StoreError>
+where
+    S: WriteStore + ?Sized,
+    F: FnOnce(&[AgentBox]) -> Vec<LoginHint>,
+{
     let target = &binding.target;
     let probe = match outcome {
         Ok(probe) => probe,
@@ -389,6 +401,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
                 .record_target_probe(&TargetProbe {
                     target: target.id,
                     at,
+                    by,
                     outcome: TargetProbeOutcome::Failed {
                         error: error.clone(),
                     },
@@ -407,7 +420,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
         tracing::warn!(
             target = %target.name,
             error = %escape_controls(error),
-            "the probe inside the container refused the stored spec overlay and used the seed"
+            "the target's probe refused the stored spec overlay and used the seed"
         );
     }
     let mut rows = Vec::new();
@@ -421,13 +434,13 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
                 target = %target.name,
                 agent = %row.agent_id,
                 box_id = %row.box_id,
-                "the probe inside the container reported a row of another box; it is not written"
+                "the target's probe reported a row of another box; it is not written"
             ),
             ChildAgentOutcome::Kept { agent, reason } => tracing::info!(
                 target = %target.name,
                 %agent,
                 reason = %escape_controls(reason),
-                "the probe inside the container left a row alone"
+                "the target's probe left a row alone"
             ),
         }
     }
@@ -435,6 +448,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
         .record_target_probe(&TargetProbe {
             target: target.id,
             at,
+            by,
             outcome: TargetProbeOutcome::Probed {
                 child: report.probe.clone(),
                 os_family: report.os_family,
@@ -446,7 +460,7 @@ pub async fn record_probe<S: WriteStore + ?Sized>(
     Ok(TargetProbeSummary {
         target: written,
         agents_written: rows.len(),
-        login: login_hints(host, binding, &rows, agents),
+        login: login(&rows),
     })
 }
 
@@ -477,13 +491,19 @@ pub fn login_hints_for(
         return Vec::new();
     };
     let command = login_command(program, user, binding.target.id, &locator.image);
+    hints_for(&command, rows, agents)
+}
+
+/// One [`LoginHint`] with `command` per row of `rows` whose probe says `unauthenticated` and
+/// whose agent is in `agents`: both kinds' filter.
+pub(crate) fn hints_for(command: &str, rows: &[AgentBox], agents: &[Agent]) -> Vec<LoginHint> {
     rows.iter()
         .filter(|row| unauthenticated(row))
         .filter_map(|row| agents.iter().find(|agent| agent.id == row.agent_id))
         .map(|agent| LoginHint {
             agent: agent.id,
             agent_name: agent.name.clone(),
-            command: command.clone(),
+            command: command.to_owned(),
         })
         .collect()
 }
@@ -515,7 +535,7 @@ async fn call(
 }
 
 /// The last non-empty stderr line, escaped; or how the command ended when it said nothing.
-fn last_line(out: &ExecOutput) -> String {
+pub(crate) fn last_line(out: &ExecOutput) -> String {
     match out
         .stderr
         .lines()
@@ -607,7 +627,7 @@ mod tests {
     #[test]
     fn empty_output_is_unreadable() {
         assert_eq!(
-            parse_report(b" \n").expect_err("empty"),
+            parse_report(b" \n", &probe_output_unreadable).expect_err("empty"),
             probe_output_unreadable("it printed nothing")
         );
     }

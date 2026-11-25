@@ -14,7 +14,10 @@ use super::{
 use crate::launch::ToolProbe;
 use crate::probe::ProbeEnv;
 use crate::target_channel::supervise::{Sink, open_stdin, spawn_supervised, supervise};
-use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, OUTPUT_TAIL, StdinFrom, StdoutTo};
+use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo, started};
+
+/// Shared with the ssh channel since MOD-131 (plan P6); re-exported here, where MOD-44 put them.
+pub use crate::target_channel::{STARTED, strip_started};
 
 /// How the docker client says it reached no daemon, after an optional `docker: `.
 const DAEMON_DOWN: [&str; 3] = [
@@ -282,32 +285,6 @@ pub fn classify(code: Option<i32>, stderr: &str, container: &str) -> Option<Chan
         )));
     }
     None
-}
-
-/// The line every exec wrapper writes on stderr once the exec has started and just before the
-/// command runs (MOD-44 R1 A-H1): before it, stderr is docker's (or the wrapper's own `not found`);
-/// after it, the command's.
-pub const STARTED: &str = "htui-exec: started";
-
-/// Whether `stderr`, a wrapped exec's, says the command started: it holds [`STARTED`], or it is
-/// a full tail (`OUTPUT_TAIL` bytes), whose front a command's own output pushed out.
-fn started(stderr: &str) -> bool {
-    stderr.len() >= OUTPUT_TAIL || stderr.lines().any(|line| line.trim_end() == STARTED)
-}
-
-/// `stderr`, a wrapped exec's, without its first [`STARTED`] line, and whether it held one.
-#[must_use]
-pub fn strip_started(stderr: &str) -> (bool, String) {
-    let mut found = false;
-    let kept = stderr
-        .split_inclusive('\n')
-        .filter(|line| {
-            let marker = !found && line.trim_end() == STARTED;
-            found |= marker;
-            !marker
-        })
-        .collect();
-    (found, kept)
 }
 
 /// Docker's own failure in the exit of an exec through a wrapper ([`EXEC_WRAPPER`] or a session's),

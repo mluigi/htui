@@ -1,6 +1,6 @@
 ---
 source: crates/htui/tests/it/target_settings.rs
-assertion_line: 1260
+assertion_line: 1431
 expression: frame
 ---
 ▌dev  docker  ready           kind            docker
@@ -11,11 +11,11 @@ expression: frame
                               container       dev
                               parent          DESKTOP-HTUI (this box)
                               last probe      <time>
+                              probed from     DESKTOP-HTUI (this box)
                               agents          —
                               logins          —
                               collect asks    per project: collect_confirm_paths in Settings ›
                                               Prompt
-
 
 
 

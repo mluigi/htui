@@ -10,6 +10,7 @@ mod landing;
 mod memory_freshness;
 mod review_loop;
 mod run_branch;
+mod ssh_live;
 mod target_bundle;
 mod target_collect;
 mod target_docker;
@@ -19,6 +20,7 @@ mod target_resolve;
 mod target_run;
 mod target_seed;
 mod target_snapshot;
+mod target_ssh;
 mod target_steps;
 #[path = "../../../../tests/rust/write_executable.rs"]
 mod write_executable;

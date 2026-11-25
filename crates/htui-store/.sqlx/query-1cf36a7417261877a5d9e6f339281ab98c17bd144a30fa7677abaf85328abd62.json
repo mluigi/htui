@@ -1,0 +1,163 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE target\n               SET name         = COALESCE($2, name),\n                   locator      = COALESCE($3, locator),\n                   probed_at    = CASE WHEN $4 THEN NULL ELSE probed_at END,\n                   probed_by_box_id = CASE WHEN $4 THEN NULL ELSE probed_by_box_id END,\n                   probe_error  = CASE WHEN $4 THEN NULL ELSE probe_error END,\n                   image_digest = CASE WHEN $4 THEN NULL ELSE image_digest END\n             WHERE id = $1\n            RETURNING id          AS \"id: TargetId\",\n                      name,\n                      kind        AS \"kind: TargetKind\",\n                      locator,\n                      box_id      AS \"box_id: BoxId\",\n                      probed_at,\n                      probed_by_box_id AS \"probed_by: BoxId\",\n                      probe_error,\n                      image_digest,\n                      retired_at,\n                      created_at,\n                      updated_at\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: TargetId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "kind: TargetKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "locator",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "locator"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "box_id: BoxId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "box_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "probed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "probed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "probed_by: BoxId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "probed_by_box_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "probe_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "probe_error"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "image_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "image_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "retired_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "retired_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "1cf36a7417261877a5d9e6f339281ab98c17bd144a30fa7677abaf85328abd62"
+}

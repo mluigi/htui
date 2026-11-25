@@ -312,12 +312,13 @@ pub use stop::{
     WorkspaceStopState,
 };
 pub use target::{
-    AttachedBox, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox, NewTarget, RUNNABLE_KINDS,
-    ResolvedTarget, Target, TargetBinding, TargetEdit, TargetKind, TargetLevels, TargetProbe,
-    TargetProbeOutcome, TargetRefusal, TargetSource, TargetStatus, box_target_names,
-    default_target_in, driver_of, image_digest_refused, image_digest_well_formed, locator_refusal,
-    probe_error_is_blank, probe_of_another_box, resolve_target, run_start_refusal, runs_on,
-    target_name_refusal, target_not_bound, target_takes_no_probe,
+    AttachedBox, DEFAULT_TARGET_KEY, DefaultTarget, NewChildBox, NewRemoteBox, NewTarget,
+    RUNNABLE_KINDS, ResolvedTarget, Target, TargetBinding, TargetEdit, TargetKind, TargetLevels,
+    TargetProbe, TargetProbeOutcome, TargetRefusal, TargetSource, TargetStatus, box_target_names,
+    default_target_in, driver_of, image_digest_refused, image_digest_required,
+    image_digest_well_formed, locator_refusal, probe_digest_refusal, probe_error_is_blank,
+    probe_of_another_box, resolve_target, run_start_refusal, runs_on, target_name_refusal,
+    target_not_bound, target_takes_no_digest, target_takes_no_probe,
 };
 pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};

@@ -199,10 +199,11 @@ fn item_of(row: &SqliteRow) -> Result<Item> {
 
 /// Every `target` column, in [`target_of`]'s names (MOD-130 M1, D15).
 const TARGET_SELECT: &str = "id, name, kind, locator, box_id, probed_at, probe_error, \
-     image_digest, retired_at, created_at, updated_at";
+     image_digest, retired_at, created_at, updated_at, probed_by_box_id";
 
 /// One `target` row, every column of `cache_migrations/0014_execution_targets.sql` (MOD-130 M1,
-/// D15) and `0016_target_image_digest.sql` (MOD-44 M1, P12).
+/// D15), `0016_target_image_digest.sql` (MOD-44 M1, P12) and `0017_target_probed_by.sql`
+/// (MOD-131 M1, P9).
 fn target_of(row: &SqliteRow) -> Result<Target> {
     Ok(Target {
         id: uuid_col("target.id", &text(row, "id")?)?,
@@ -211,6 +212,10 @@ fn target_of(row: &SqliteRow) -> Result<Target> {
         locator: json_col("target.locator", &text(row, "locator")?)?,
         box_id: opt_uuid_col::<BoxId>("target.box_id", opt_text(row, "box_id")?.as_deref())?,
         probed_at: opt_ts_col("target.probed_at", get(row, "probed_at")?)?,
+        probed_by: opt_uuid_col::<BoxId>(
+            "target.probed_by_box_id",
+            opt_text(row, "probed_by_box_id")?.as_deref(),
+        )?,
         probe_error: opt_text(row, "probe_error")?,
         image_digest: opt_text(row, "image_digest")?,
         retired_at: opt_ts_col("target.retired_at", get(row, "retired_at")?)?,

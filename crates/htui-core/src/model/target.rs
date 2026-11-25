@@ -226,7 +226,8 @@ pub enum TargetRefusal {
         owner: &'static str,
     },
     /// The target runs on a box that is neither this box nor a child of it (D10). A `local`
-    /// target bound to another machine is not this case: that machine runs it (MOD-43 M1, P5).
+    /// target bound to another machine is not this case: that machine runs it (MOD-43 M1, P5);
+    /// nor is an `ssh` or `ssh_docker` one, which any box drives (MOD-131 D1).
     #[error("target {name} belongs to box {owner}; start the run there or choose another target")]
     BoundElsewhere {
         /// `target.name`.
@@ -277,8 +278,9 @@ pub enum TargetRefusal {
 /// Why a run on `binding` cannot start on box `here`, or `None` (MOD-130 M2, D1, D10). First
 /// match wins: retired; kind not in `runnable` (owner from [`TargetKind::owner`]); `host` (or
 /// `bound` when it is a machine) is not `here`, except for a `local` target, which that machine
-/// runs (MOD-43 M1, P5); a `local` target on another machine whose [`Executor::of`] is
-/// [`Executor::Other`]; [`Target::status_with`] is not `Ready`.
+/// runs (MOD-43 M1, P5), and an `ssh` or `ssh_docker` one, which any box drives (MOD-131 D1); a
+/// `local` target on another machine whose [`Executor::of`] is [`Executor::Other`];
+/// [`Target::status_with`] is not `Ready`.
 #[must_use]
 pub fn run_start_refusal(
     binding: &TargetBinding,
@@ -296,6 +298,9 @@ pub fn run_start_refusal(
             kind: target.kind,
             owner: target.kind.owner().unwrap_or("a later item"),
         });
+    }
+    if matches!(target.kind, TargetKind::Ssh | TargetKind::SshDocker) {
+        return status_refusal(target, runnable, binding);
     }
     let machine = binding.host.as_ref().or_else(|| {
         binding
@@ -318,10 +323,19 @@ pub fn run_start_refusal(
             });
         }
     }
+    status_refusal(target, runnable, binding)
+}
+
+/// [`run_start_refusal`]'s last step: [`Target::status_with`] is not `Ready`.
+fn status_refusal(
+    target: &Target,
+    runnable: &[TargetKind],
+    binding: &TargetBinding,
+) -> Option<TargetRefusal> {
     match target.status_with(runnable, binding.bound.as_ref(), binding.host.as_ref()) {
         TargetStatus::Ready => None,
         status => Some(TargetRefusal::NotReady {
-            name: name(),
+            name: target.name.clone(),
             status,
         }),
     }
@@ -412,6 +426,9 @@ pub struct Target {
     pub box_id: Option<BoxId>,
     /// `target.probed_at`: the last probe of the bound box through this target.
     pub probed_at: Option<DateTime<Utc>>,
+    /// `target.probed_by_box_id` (MOD-131 M1, P9): the box that ran that probe, good or failed;
+    /// `None` until the first one. Any box may probe an `ssh` target (D1).
+    pub probed_by: Option<BoxId>,
     /// `target.probe_error`: why the last probe failed; `None` after a good one.
     pub probe_error: Option<String>,
     /// `target.image_digest` (MOD-44 M1, P12): the `sha256:<64 hex>` id of the image the last
@@ -434,6 +451,8 @@ pub struct TargetProbe {
     pub target: TargetId,
     /// When the probe ran: `target.probed_at`.
     pub at: DateTime<Utc>,
+    /// The box that ran it: `target.probed_by_box_id` (MOD-131 M1, P9).
+    pub by: BoxId,
     /// What it found.
     pub outcome: TargetProbeOutcome,
 }
@@ -446,7 +465,7 @@ pub struct TargetProbe {
 )]
 pub enum TargetProbeOutcome {
     /// The bound box answered: its box probe, OS family and architecture, and the digest of the
-    /// image it runs.
+    /// image it runs, if it runs one.
     Probed {
         /// The box probe of the bound box; `child.box_id` is the target's `box_id`.
         child: BoxProbe,
@@ -454,8 +473,10 @@ pub enum TargetProbeOutcome {
         os_family: OsFamily,
         /// `box.arch` of the bound box.
         arch: String,
-        /// `target.image_digest`: `sha256:` and 64 lowercase hex.
-        image_digest: String,
+        /// `target.image_digest`: `sha256:` and 64 lowercase hex. A `docker` or `ssh_docker`
+        /// probe always has one and an `ssh` probe never does (MOD-131 M1, P9); an `enrolled`
+        /// one may have either.
+        image_digest: Option<String>,
     },
     /// The probe failed: `target.probe_error`, never blank and with no NUL.
     Failed {
@@ -501,6 +522,37 @@ pub fn image_digest_refused(name: &str, digest: &str) -> String {
     format!(
         "target {name}: the image digest {digest:?} is not sha256: followed by 64 lowercase hex"
     )
+}
+
+/// MOD-131 M1 P9: a `docker` or `ssh_docker` probe names the image its container ran.
+#[must_use]
+pub fn image_digest_required(name: &str) -> String {
+    format!("target {name}: a probe of a container needs the digest of its image")
+}
+
+/// MOD-131 M1 P9: an `ssh` target's bound box is the remote machine itself, with no image.
+#[must_use]
+pub fn target_takes_no_digest(name: &str) -> String {
+    format!("target {name} is ssh; its probe runs on the machine itself and has no image digest")
+}
+
+/// The digest refusal of a `Probed` outcome on `target` (MOD-131 M1, P9), or `None`; both stores
+/// call it, so the order cannot drift. First match wins: a `docker` or `ssh_docker` target with
+/// no digest is [`image_digest_required`], an `ssh` one with a digest [`target_takes_no_digest`]
+/// (`enrolled` takes either), and a digest that is not `sha256:` and 64 lowercase hex
+/// [`image_digest_refused`].
+#[must_use]
+pub fn probe_digest_refusal(target: &Target, digest: Option<&str>) -> Option<String> {
+    match (target.kind, digest) {
+        (TargetKind::Docker | TargetKind::SshDocker, None) => {
+            Some(image_digest_required(&target.name))
+        }
+        (TargetKind::Ssh, Some(_)) => Some(target_takes_no_digest(&target.name)),
+        (_, Some(digest)) if !image_digest_well_formed(digest) => {
+            Some(image_digest_refused(&target.name, digest))
+        }
+        _ => None,
+    }
 }
 
 /// MOD-44 M1 P12: a failed probe names why it failed.
@@ -559,7 +611,9 @@ impl Target {
 }
 
 /// A target to create (MOD-130 M1, P4): never `local`, and never bound to a box here, since only
-/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) binds one in M1. A machine's
+/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) (a `docker` or `ssh_docker`
+/// target's container) and [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) (an
+/// `ssh` target's remote machine, MOD-131 M1) bind one. A machine's
 /// bound `local` row comes from [`box_target`](crate::store::WriteStore::box_target) alone
 /// (MOD-43 M1, P2).
 #[derive(Debug, Clone, PartialEq)]
@@ -598,11 +652,29 @@ pub struct NewChildBox {
     pub target: TargetId,
 }
 
-/// What [`attach_child_box`](crate::store::WriteStore::attach_child_box) answers (MOD-130 M1):
-/// the child box as stored and the target as bound.
+/// A remote machine to register as a box of its own and bind to an `ssh` target (MOD-131 M1,
+/// P9): [`bind_remote_box`](crate::store::WriteStore::bind_remote_box). An existing box is never
+/// reused, so two `ssh` targets on one remote get two boxes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewRemoteBox {
+    /// The remote's `box.id`, minted by the caller.
+    pub id: BoxId,
+    /// The box whose user the remote box is registered under: the one that binds it.
+    pub owner: BoxId,
+    /// The remote's `box.hostname`, as `uname -n` answers it.
+    pub hostname: String,
+    /// The remote's `box.os_family`.
+    pub os_family: OsFamily,
+    /// The `ssh` target the remote box is bound to.
+    pub target: TargetId,
+}
+
+/// What [`attach_child_box`](crate::store::WriteStore::attach_child_box) and
+/// [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) answer (MOD-130 M1): the box
+/// as stored and the target as bound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachedBox {
-    /// The child `box` row.
+    /// The bound `box` row: the container, or the remote machine of an `ssh` target.
     pub child: BoxRow,
     /// The `target` row, its `box_id` the child's.
     pub target: Target,
@@ -725,6 +797,7 @@ mod tests {
             locator: json!({}),
             box_id: None,
             probed_at: None,
+            probed_by: None,
             probe_error: None,
             image_digest: None,
             retired_at: None,
@@ -867,6 +940,54 @@ mod tests {
                 row.status_with(all, Some(&bound), Some(&bare_host)),
                 TargetStatus::Ready,
                 "{kind}"
+            );
+        }
+    }
+
+    /// MOD-131 M1 P9: `docker` and `ssh_docker` need a digest, `ssh` takes none, `enrolled`
+    /// takes either, and a malformed digest is refused on every kind that takes one. No store
+    /// writer binds an `enrolled` target in M1, so its arm is pinned here rather than in the
+    /// conformance suite.
+    #[test]
+    fn probe_digest_refusal_follows_the_kind() {
+        let good = format!("sha256:{}", "a".repeat(64));
+        for kind in [TargetKind::Docker, TargetKind::SshDocker] {
+            let row = target(kind);
+            assert_eq!(
+                probe_digest_refusal(&row, None),
+                Some(image_digest_required(&row.name)),
+                "{kind}: no digest"
+            );
+            assert_eq!(probe_digest_refusal(&row, Some(&good)), None, "{kind}");
+        }
+        let ssh = target(TargetKind::Ssh);
+        assert_eq!(probe_digest_refusal(&ssh, None), None, "ssh: no digest");
+        assert_eq!(
+            probe_digest_refusal(&ssh, Some(&good)),
+            Some(target_takes_no_digest(&ssh.name)),
+            "ssh: a digest"
+        );
+        let enrolled = target(TargetKind::Enrolled);
+        assert_eq!(
+            probe_digest_refusal(&enrolled, None),
+            None,
+            "enrolled: none"
+        );
+        assert_eq!(
+            probe_digest_refusal(&enrolled, Some(&good)),
+            None,
+            "enrolled: a digest"
+        );
+        for kind in [
+            TargetKind::Docker,
+            TargetKind::SshDocker,
+            TargetKind::Enrolled,
+        ] {
+            let row = target(kind);
+            assert_eq!(
+                probe_digest_refusal(&row, Some("sha256:short")),
+                Some(image_digest_refused(&row.name, "sha256:short")),
+                "{kind}: malformed"
             );
         }
     }
@@ -1189,7 +1310,8 @@ mod tests {
                 owner: elsewhere.id
             })
         );
-        // An ssh target bound to a machine that is not here, with no host row read.
+        // MOD-131 D1: any box drives an ssh target, so one bound to a machine that is not here
+        // falls through to its status, with or without the host row read.
         let mut ssh = target(TargetKind::Ssh);
         ssh.box_id = Some(elsewhere.id);
         ssh.probed_at = Some(at());
@@ -1199,10 +1321,7 @@ mod tests {
                 here,
                 all
             ),
-            Some(TargetRefusal::BoundElsewhere {
-                name: ssh.name.clone(),
-                owner: elsewhere.id
-            })
+            None
         );
         assert_eq!(
             run_start_refusal(
@@ -1214,11 +1333,53 @@ mod tests {
                 here,
                 all
             ),
-            Some(TargetRefusal::BoundElsewhere {
-                name: ssh.name.clone(),
-                owner: elsewhere.id
+            None
+        );
+        // Even when that machine's executor is unknown: the executor check is `local`'s alone.
+        let mut unknown = elsewhere.clone();
+        unknown.settings = json!({ "executor": "container" });
+        assert_eq!(
+            run_start_refusal(
+                &binding(ssh.clone(), Some(unknown.clone()), Some(unknown.clone())),
+                here,
+                all
+            ),
+            None,
+            "an ssh target is never UnknownExecutor"
+        );
+        // Unprobed, it is its status that refuses.
+        let mut fresh_ssh = ssh.clone();
+        fresh_ssh.probed_at = None;
+        assert_eq!(
+            run_start_refusal(
+                &binding(fresh_ssh.clone(), Some(elsewhere.clone()), None),
+                here,
+                all
+            ),
+            Some(TargetRefusal::NotReady {
+                name: fresh_ssh.name.clone(),
+                status: TargetStatus::Unprepared
             })
         );
+        // The same for ssh_docker: a container whose machine is another box.
+        let mut ssh_docker = target(TargetKind::SshDocker);
+        ssh_docker.box_id = Some(child_elsewhere.id);
+        ssh_docker.probed_at = Some(at());
+        for host in [elsewhere.clone(), unknown] {
+            assert_eq!(
+                run_start_refusal(
+                    &binding(
+                        ssh_docker.clone(),
+                        Some(child_elsewhere.clone()),
+                        Some(host)
+                    ),
+                    here,
+                    all
+                ),
+                None,
+                "ssh_docker falls through to its status"
+            );
+        }
 
         // A container on a child of here: unprobed is not ready; probed with docker runs.
         let mut child_here = a_box(&[], &[]);

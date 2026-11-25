@@ -58,9 +58,9 @@ use htui_core::model::{
 use htui_core::model::{ArtifactLinkId, DocumentId};
 use htui_core::model::{
     AttachedBox, BoxChoice, BoxChoices, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, LivenessRead,
-    LivenessWindows, NewChildBox, NewTarget, RunEvidence, StepEvidence, Target, TargetEdit,
-    TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetSource, WaitBox, box_target_names,
-    image_digest_refused, image_digest_well_formed, locator_refusal, probe_error_is_blank,
+    LivenessWindows, NewChildBox, NewRemoteBox, NewTarget, RunEvidence, StepEvidence, Target,
+    TargetEdit, TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetSource, WaitBox,
+    box_target_names, locator_refusal, probe_digest_refusal, probe_error_is_blank,
     probe_of_another_box, target_name_refusal, target_not_bound, target_takes_no_probe,
 };
 use htui_core::model::{
@@ -106,9 +106,10 @@ use htui_core::store::traits::{
 };
 use htui_core::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, TARGET_USER_DEFAULT, box_bound_to_other_target,
-    box_hostname_is_blank, box_not_a_child_of, box_target_refused, child_box_needs_a_machine,
-    has_nul, target_bound_elsewhere, target_built_in, target_has_runs, target_in_use,
-    target_name_taken, target_retired, target_takes_no_container, target_user_graph,
+    box_hostname_is_blank, box_not_a_child_of, box_not_a_remote, box_target_is_remote,
+    box_target_refused, child_box_needs_a_machine, has_nul, target_bound_elsewhere,
+    target_built_in, target_has_remote_box, target_has_runs, target_in_use, target_name_taken,
+    target_retired, target_takes_no_container, target_takes_no_machine, target_user_graph,
     target_user_item, target_user_project,
 };
 use htui_core::store::traits::{
@@ -2734,6 +2735,7 @@ async fn lock_target(conn: &mut PgConnection, id: TargetId) -> Result<Target> {
                    locator,
                    box_id      AS "box_id: BoxId",
                    probed_at,
+                   probed_by_box_id AS "probed_by: BoxId",
                    probe_error,
                    image_digest,
                    retired_at,
@@ -2754,6 +2756,42 @@ async fn lock_target(conn: &mut PgConnection, id: TargetId) -> Result<Target> {
     })
 }
 
+/// MOD-131 M1 (P9): the name of the `ssh` target `box_id` is bound to, when it is a remote box.
+async fn remote_target_of(conn: &mut PgConnection, box_id: BoxId) -> Result<Option<String>> {
+    sqlx::query_scalar!(
+        r#"
+        SELECT name FROM target
+         WHERE kind = 'ssh' AND box_id = $1
+         ORDER BY name COLLATE "C"
+         LIMIT 1
+        "#,
+        box_id.as_uuid(),
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)
+}
+
+/// MOD-131 M1 (P9): a target probe's `by` read `FOR KEY SHARE` for the rest of `conn`'s
+/// transaction, or `references_no_row("target.probed_by_box_id")`.
+async fn lock_prober(conn: &mut PgConnection, by: BoxId) -> Result<()> {
+    let known = sqlx::query_scalar!(
+        "SELECT id FROM box WHERE id = $1 FOR KEY SHARE",
+        by.as_uuid(),
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)?;
+    match known {
+        Some(_) => Ok(()),
+        None => Err(StoreError::Constraint(references_no_row(
+            "target.probed_by_box_id",
+            by,
+            "box",
+        ))),
+    }
+}
+
 /// MOD-43 M1 (P2): the `local` target bound to `box_id`, if there is one.
 async fn bound_local_target(conn: &mut PgConnection, box_id: BoxId) -> Result<Option<Target>> {
     sqlx::query_as!(
@@ -2765,6 +2803,7 @@ async fn bound_local_target(conn: &mut PgConnection, box_id: BoxId) -> Result<Op
                    locator,
                    box_id      AS "box_id: BoxId",
                    probed_at,
+                   probed_by_box_id AS "probed_by: BoxId",
                    probe_error,
                    image_digest,
                    retired_at,
@@ -5056,6 +5095,7 @@ impl WriteStore for PgStore {
                       locator,
                       box_id      AS "box_id: BoxId",
                       probed_at,
+                      probed_by_box_id AS "probed_by: BoxId",
                       probe_error,
                       image_digest,
                       retired_at,
@@ -5114,6 +5154,7 @@ impl WriteStore for PgStore {
                SET name         = COALESCE($2, name),
                    locator      = COALESCE($3, locator),
                    probed_at    = CASE WHEN $4 THEN NULL ELSE probed_at END,
+                   probed_by_box_id = CASE WHEN $4 THEN NULL ELSE probed_by_box_id END,
                    probe_error  = CASE WHEN $4 THEN NULL ELSE probe_error END,
                    image_digest = CASE WHEN $4 THEN NULL ELSE image_digest END
              WHERE id = $1
@@ -5123,6 +5164,7 @@ impl WriteStore for PgStore {
                       locator,
                       box_id      AS "box_id: BoxId",
                       probed_at,
+                      probed_by_box_id AS "probed_by: BoxId",
                       probe_error,
                       image_digest,
                       retired_at,
@@ -5344,6 +5386,7 @@ impl WriteStore for PgStore {
                       locator,
                       box_id      AS "box_id: BoxId",
                       probed_at,
+                      probed_by_box_id AS "probed_by: BoxId",
                       probe_error,
                       image_digest,
                       retired_at,
@@ -5360,8 +5403,9 @@ impl WriteStore for PgStore {
     }
 
     /// MOD-130 M1 T4 (D14, P8, blueprint B7): `retire_target`'s lock and refusals, then run
-    /// history ([`target_has_runs`]), then the delete, all in one transaction; no `23503` or
-    /// `23001` ever reaches the caller.
+    /// history ([`target_has_runs`]), then a bound `ssh` target's remote box (MOD-131 M1:
+    /// [`target_has_remote_box`], read from the locked row), then the delete, all in one
+    /// transaction; no `23503` or `23001` ever reaches the caller.
     async fn delete_target(&self, id: TargetId) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let current = lock_free_target(&mut tx, id).await?;
@@ -5377,6 +5421,9 @@ impl WriteStore for PgStore {
                 &current.name,
                 u64::try_from(runs).unwrap_or_default(),
             )));
+        }
+        if current.kind == TargetKind::Ssh && current.box_id.is_some() {
+            return Err(StoreError::Constraint(target_has_remote_box(&current.name)));
         }
         sqlx::query!("DELETE FROM target WHERE id = $1", id.as_uuid())
             .execute(&mut *tx)
@@ -5415,6 +5462,12 @@ impl WriteStore for PgStore {
         if machine.kind == BoxKind::Container {
             return Err(StoreError::Constraint(box_target_refused(
                 &machine.hostname,
+            )));
+        }
+        if let Some(ssh) = remote_target_of(&mut tx, box_id).await? {
+            return Err(StoreError::Constraint(box_target_is_remote(
+                &machine.hostname,
+                &ssh,
             )));
         }
         if let Some(bound) = bound_local_target(&mut tx, box_id).await? {
@@ -5481,6 +5534,7 @@ impl WriteStore for PgStore {
                           ORDER BY 1) AS "missing!"
               FROM box b CROSS JOIN item i
              WHERE i.id = $1 AND b.user_id = $2 AND b.kind = 'machine'
+               AND NOT EXISTS (SELECT 1 FROM target t WHERE t.box_id = b.id AND t.kind = 'ssh')
              ORDER BY b.hostname COLLATE "C", b.id
             "#,
             item.as_uuid(),
@@ -5771,6 +5825,7 @@ impl WriteStore for PgStore {
                           locator,
                           box_id      AS "box_id: BoxId",
                           probed_at,
+                          probed_by_box_id AS "probed_by: BoxId",
                           probe_error,
                           image_digest,
                           retired_at,
@@ -5788,11 +5843,120 @@ impl WriteStore for PgStore {
         Ok(AttachedBox { child, target })
     }
 
+    /// MOD-131 M1 T1 (P9): `attach_child_box`'s twin, one transaction. The target row is locked
+    /// `FOR UPDATE` and the owner `FOR KEY SHARE` before their refusals; a stored id is refused
+    /// before the insert, and the insert is `ON CONFLICT DO NOTHING`, so an id a racing writer
+    /// inserted meanwhile is refused the same way. A refusal drops the transaction.
+    async fn bind_remote_box(&self, new: NewRemoteBox) -> Result<AttachedBox> {
+        if new.hostname.trim().is_empty() {
+            return Err(StoreError::Constraint(box_hostname_is_blank()));
+        }
+        if new.hostname.contains('\0') {
+            return Err(StoreError::Constraint(has_nul("box.hostname")));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let target = lock_target(&mut tx, new.target).await?;
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(target_retired(&target.name)));
+        }
+        if target.kind != TargetKind::Ssh {
+            return Err(StoreError::Constraint(target_takes_no_machine(
+                &target.name,
+                target.kind,
+            )));
+        }
+        let user_id = sqlx::query_scalar!(
+            r#"SELECT user_id AS "user_id: UserId" FROM box WHERE id = $1 FOR KEY SHARE"#,
+            new.owner.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(user_id) = user_id else {
+            return Err(StoreError::Constraint(references_no_row(
+                "owner", new.owner, "box",
+            )));
+        };
+        match target.box_id {
+            Some(bound) if bound == new.id => {
+                let child =
+                    lock_box_row(&mut tx, bound)
+                        .await?
+                        .ok_or_else(|| StoreError::NotFound {
+                            entity: "box",
+                            id: bound.to_string(),
+                        })?;
+                tx.commit().await.map_err(map_sqlx)?;
+                return Ok(AttachedBox { child, target });
+            }
+            Some(other) => {
+                return Err(StoreError::Constraint(target_bound_elsewhere(
+                    &target.name,
+                    other,
+                )));
+            }
+            None => {}
+        }
+        if lock_box_row(&mut tx, new.id).await?.is_some() {
+            return Err(StoreError::Constraint(box_not_a_remote(new.id)));
+        }
+        let inserted = sqlx::query!(
+            r#"
+            INSERT INTO box (id, user_id, hostname, os_family, os_version, arch, htui_version,
+                             kind, parent_box_id)
+            VALUES ($1, $2, $3, $4, '', '', '', 'machine', NULL)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+            new.id.as_uuid(),
+            user_id.as_uuid(),
+            new.hostname,
+            new.os_family.as_str(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if inserted.rows_affected() == 0 {
+            return Err(StoreError::Constraint(box_not_a_remote(new.id)));
+        }
+        let child = lock_box_row(&mut tx, new.id)
+            .await?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "box",
+                id: new.id.to_string(),
+            })?;
+        let target = sqlx::query_as!(
+            Target,
+            r#"
+            UPDATE target SET box_id = $2 WHERE id = $1
+            RETURNING id          AS "id: TargetId",
+                      name,
+                      kind        AS "kind: TargetKind",
+                      locator,
+                      box_id      AS "box_id: BoxId",
+                      probed_at,
+                      probed_by_box_id AS "probed_by: BoxId",
+                      probe_error,
+                      image_digest,
+                      retired_at,
+                      created_at,
+                      updated_at
+            "#,
+            target.id.as_uuid(),
+            new.id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(AttachedBox { child, target })
+    }
+
     /// MOD-44 M1 T1 (P12): one transaction. The target row is locked `FOR UPDATE` before its
     /// refusals, which are decided in code before any write; a `Probed` then runs
     /// `write_box_probe`, the body `record_box_probe` shares, and writes `os_family` and `arch`
     /// on the bound box. A refusal, `write_box_probe`'s included, drops the transaction. The
-    /// target's `updated_at` moves through its `BEFORE UPDATE` trigger.
+    /// prober is read `FOR KEY SHARE` after `write_box_probe`, so its refusals come first
+    /// (MOD-131 M1, P9). The target's `updated_at` moves through its `BEFORE UPDATE` trigger.
     async fn record_target_probe(&self, probe: &TargetProbe) -> Result<Target> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let target = lock_target(&mut tx, probe.target).await?;
@@ -5819,16 +5983,14 @@ impl WriteStore for PgStore {
                         bound,
                     )));
                 }
-                if !image_digest_well_formed(image_digest) {
-                    return Err(StoreError::Constraint(image_digest_refused(
-                        &target.name,
-                        image_digest,
-                    )));
+                if let Some(refusal) = probe_digest_refusal(&target, image_digest.as_deref()) {
+                    return Err(StoreError::Constraint(refusal));
                 }
                 if arch.contains('\0') {
                     return Err(StoreError::Constraint(has_nul("box.arch")));
                 }
                 write_box_probe(&mut tx, child).await?;
+                lock_prober(&mut tx, probe.by).await?;
                 sqlx::query!(
                     "UPDATE box SET os_family = $2, arch = $3 WHERE id = $1",
                     bound.as_uuid(),
@@ -5838,7 +6000,7 @@ impl WriteStore for PgStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx)?;
-                (None, Some(image_digest.as_str()))
+                (None, image_digest.as_deref())
             }
             TargetProbeOutcome::Failed { error } => {
                 if error.trim().is_empty() {
@@ -5847,19 +6009,23 @@ impl WriteStore for PgStore {
                 if error.contains('\0') {
                     return Err(StoreError::Constraint(has_nul("target.probe_error")));
                 }
+                lock_prober(&mut tx, probe.by).await?;
                 (Some(error.as_str()), target.image_digest.as_deref())
             }
         };
         let target = sqlx::query_as!(
             Target,
             r#"
-            UPDATE target SET probed_at = $2, probe_error = $3, image_digest = $4 WHERE id = $1
+            UPDATE target
+               SET probed_at = $2, probe_error = $3, image_digest = $4, probed_by_box_id = $5
+             WHERE id = $1
             RETURNING id          AS "id: TargetId",
                       name,
                       kind        AS "kind: TargetKind",
                       locator,
                       box_id      AS "box_id: BoxId",
                       probed_at,
+                      probed_by_box_id AS "probed_by: BoxId",
                       probe_error,
                       image_digest,
                       retired_at,
@@ -5870,6 +6036,7 @@ impl WriteStore for PgStore {
             probe.at,
             error,
             digest,
+            probe.by.as_uuid(),
         )
         .fetch_one(&mut *tx)
         .await

@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE target\n               SET name         = COALESCE($2, name),\n                   locator      = COALESCE($3, locator),\n                   probed_at    = CASE WHEN $4 THEN NULL ELSE probed_at END,\n                   probe_error  = CASE WHEN $4 THEN NULL ELSE probe_error END,\n                   image_digest = CASE WHEN $4 THEN NULL ELSE image_digest END\n             WHERE id = $1\n            RETURNING id          AS \"id: TargetId\",\n                      name,\n                      kind        AS \"kind: TargetKind\",\n                      locator,\n                      box_id      AS \"box_id: BoxId\",\n                      probed_at,\n                      probe_error,\n                      image_digest,\n                      retired_at,\n                      created_at,\n                      updated_at\n            ",
+  "query": "\n            SELECT id          AS \"id: htui_core::model::TargetId\",\n                   name,\n                   kind        AS \"kind: htui_core::model::TargetKind\",\n                   locator,\n                   box_id      AS \"box_id: BoxId\",\n                   probed_at,\n                   probed_by_box_id AS \"probed_by: BoxId\",\n                   probe_error,\n                   image_digest,\n                   retired_at,\n                   created_at,\n                   updated_at\n              FROM target\n             ORDER BY name COLLATE \"C\", id\n            ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id: TargetId",
+        "name": "id: htui_core::model::TargetId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "kind: TargetKind",
+        "name": "kind: htui_core::model::TargetKind",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "probed_by: BoxId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "target",
+            "name": "probed_by_box_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "probe_error",
         "type_info": "Text",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "image_digest",
         "type_info": "Text",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "retired_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -126,12 +137,7 @@
       }
     ],
     "parameters": {
-      "Left": [
-        "Uuid",
-        "Text",
-        "Jsonb",
-        "Bool"
-      ]
+      "Left": []
     },
     "nullable": [
       false,
@@ -143,9 +149,10 @@
       true,
       true,
       true,
+      true,
       false,
       false
     ]
   },
-  "hash": "88733b63278afec7c92b8633df907d4ba80b5701d82dcb3ae5a503149ceefff4"
+  "hash": "9f3e45acbdfa7328d25f56ac5e76cc50ee6433f781969bb454847d08a19abede"
 }

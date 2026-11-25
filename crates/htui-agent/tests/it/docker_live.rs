@@ -180,6 +180,7 @@ impl Rig {
                 locator: json!({ "image": image }),
                 box_id: None,
                 probed_at: Some(now),
+                probed_by: None,
                 probe_error: None,
                 image_digest: Some(digest),
                 retired_at: None,

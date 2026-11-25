@@ -2600,6 +2600,7 @@ mod tests {
             .record_target_probe(&TargetProbe {
                 target: probed.id,
                 at,
+                by: ids::BOX,
                 outcome: TargetProbeOutcome::Probed {
                     child: BoxProbe {
                         box_id: child,
@@ -2616,7 +2617,7 @@ mod tests {
                     },
                     os_family: OsFamily::Linux,
                     arch: "x86_64".to_owned(),
-                    image_digest: format!("sha256:{}", "0123456789abcdef".repeat(4)),
+                    image_digest: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
                 },
             })
             .await

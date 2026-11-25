@@ -1,0 +1,35 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1861
+expression: frame
+---
+Graphics   ¹Settings           0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   F1  keys
+╭─ Targets ─────────────────────────────────────────────────────────────────────────────── Targets ╮
+│new docker target, bound to a container of this box                                               │
+│                                                                                                  │
+│ kind    ‹ docker ›                                                                               │
+│▌name                                                                                             │
+│ image                                                                                            │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│    ╭ Keys ───────────────────────────────────────────────────────────────────────────────────╮   │
+│    │Targets: Tab/Down next field · Shift+Tab/Up previous field                               │   │
+│    │Text field: Enter submit · Esc cancel · Left cursor left · Right cursor right            │   │
+│    │  Home line start · End line end · Backspace delete back · Del delete forward            │   │
+│    │  Up line up · Down line down · PgUp page up · PgDn page down                            │   │
+│    │Choice: Left/h previous option · Right/l next option                                     │   │
+│    │Global: Ctrl+c quit · F1 help · F9 about                                                 │   │
+│    │F1 closes this box                                                                       │   │
+│    ╰─────────────────────────────────────────────────────────────────────────────────────────╯   │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰─Tab/Shift+Tab field · ←/→ choose · Enter add · Esc cancel────────────────────────────────────────╯

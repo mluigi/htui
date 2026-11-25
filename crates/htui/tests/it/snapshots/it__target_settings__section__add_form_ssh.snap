@@ -1,0 +1,12 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+assertion_line: 1431
+expression: frame
+---
+new ssh target, a machine this box reaches by ssh
+
+ kind   ‹ ssh ›
+ name   devbox
+▌host   dev.example
+ user
+ port

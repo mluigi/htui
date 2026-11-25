@@ -11,14 +11,16 @@
 //! (MOD-44 R1 A-M4): a session given its own `TMPDIR` would write it where the kill exec, which
 //! carries no environment of the session's, never looks.
 
-use std::time::Duration;
-
-use super::cli::{DockerCli, classify_exec, strip_started};
+use super::cli::{DockerCli, classify_exec};
 use super::escape_controls;
 use crate::launch::StopSignal;
 use crate::target_channel::{
     ChannelError, ChannelFuture, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel,
+    strip_started,
 };
+
+/// Shared with the ssh channel since MOD-131 (plan P6); re-exported here, where MOD-44 put them.
+pub use crate::target_channel::{KILL_SCRIPT, KILL_TIMEOUT};
 
 /// The `sh -c` script every exec runs under: `$0` is `htui-exec`, `$1` the token, the rest the
 /// command.
@@ -31,17 +33,6 @@ use crate::target_channel::{
 /// through. The process `docker exec` starts leads its own session and group (runc calls `setsid`
 /// for it), so that pid is the group [`KILL_SCRIPT`] kills.
 pub const EXEC_WRAPPER: &str = concat!("t=$1; shift; p=/tmp/htui-exec-$t.pid\n", wrapper_tail!());
-
-/// The `sh -c` script of the kill exec: `$0` is `htui-kill`, `$1` the token. It kills the group
-/// [`EXEC_WRAPPER`] recorded and removes its pid file.
-///
-/// With no pid (none yet, or one that vanished or is still empty: the M1 race) it leaves a
-/// `.killed` mark the wrapper honours before it runs the command (MOD-44 R1 A-L1), reads once
-/// more for a wrapper that recorded meanwhile, and otherwise answers 0: the command already
-/// ended, or never starts.
-pub const KILL_SCRIPT: &str = r#"p=/tmp/htui-exec-$1.pid; g=$(cat "$p" 2>/dev/null)
-if [ -z "$g" ]; then : >"$p.killed"; g=$(cat "$p" 2>/dev/null); [ -n "$g" ] || exit 0; fi
-kill -s KILL -- "-$g"; s=$?; rm -f "$p" "$p.killed"; exit $s"#;
 
 /// The `sh -c` script of the signal exec (MOD-44 P21): `$0` is `htui-signal`, `$1` the token,
 /// `$2` the signal's name (`INT`, `TERM`). It signals the group [`EXEC_WRAPPER`] (or a session's
@@ -87,10 +78,6 @@ pub fn signal_argv(container: &str, token: &str, signal: StopSignal) -> Vec<Stri
     .map(str::to_owned)
     .into()
 }
-
-/// How long the kill exec may take; past it the kill is abandoned with a warning, and removing
-/// the container at the run's end is the backstop.
-pub const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The parts of one `docker exec` argv, from one builder, so every exec (the channel's, the
 /// root `chown`, a session's launch with `-e NAME`) is shaped alike.

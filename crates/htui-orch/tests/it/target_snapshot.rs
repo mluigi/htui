@@ -205,6 +205,7 @@ fn binding() -> TargetBinding {
             locator: serde_json::json!({}),
             box_id: None,
             probed_at: None,
+            probed_by: None,
             probe_error: None,
             image_digest: None,
             retired_at: None,

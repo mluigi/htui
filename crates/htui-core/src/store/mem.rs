@@ -69,10 +69,10 @@ use crate::model::{
 };
 use crate::model::{
     AttachedBox, BoxChoice, BoxChoices, BoxKind, LivenessRead, LivenessWindows, NewChildBox,
-    NewTarget, RunEvidence, StepEvidence, Target, TargetEdit, TargetId, TargetKind, TargetProbe,
-    TargetProbeOutcome, WaitBox, box_target_names, deadline_of, image_digest_refused,
-    image_digest_well_formed, locator_refusal, probe_error_is_blank, probe_of_another_box,
-    target_name_refusal, target_not_bound, target_takes_no_probe,
+    NewRemoteBox, NewTarget, RunEvidence, StepEvidence, Target, TargetEdit, TargetId, TargetKind,
+    TargetProbe, TargetProbeOutcome, WaitBox, box_target_names, deadline_of, locator_refusal,
+    probe_digest_refusal, probe_error_is_blank, probe_of_another_box, target_name_refusal,
+    target_not_bound, target_takes_no_probe,
 };
 use crate::model::{
     BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
@@ -162,9 +162,10 @@ use crate::store::traits::{
     run_memory_held_by_a_person, run_memory_stamps,
 };
 use crate::store::traits::{
-    box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of, box_target_refused,
-    child_box_needs_a_machine, has_nul, target_bound_elsewhere, target_built_in, target_has_runs,
-    target_name_taken, target_retired, target_takes_no_container,
+    box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of, box_not_a_remote,
+    box_target_is_remote, box_target_refused, child_box_needs_a_machine, has_nul,
+    target_bound_elsewhere, target_built_in, target_has_remote_box, target_has_runs,
+    target_name_taken, target_retired, target_takes_no_container, target_takes_no_machine,
 };
 use crate::store::traits::{
     child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
@@ -3449,6 +3450,38 @@ impl State {
     /// `UPDATE .. WHERE id` answers an unknown box before any `CHECK` or key is consulted, so
     /// `NotFound` wins over every `Constraint` here too.
     fn record_box_probe(&mut self, probe: &BoxProbe, now: DateTime<Utc>) -> Result<()> {
+        self.box_probe_refusal(probe)?;
+        let id = probe.box_id;
+        let digest = &probe.spec_digest;
+        let row = self
+            .boxes
+            .get_mut(&id)
+            .expect("the box was looked up above, under the same lock");
+        row.os_version.clone_from(&probe.os_version);
+        row.cpu.clone_from(&probe.cpu);
+        row.ram_mb = probe.ram_mb;
+        row.gpu_present = probe.gpu_present;
+        row.gpu_vendor.clone_from(&probe.gpu_vendor);
+        row.probed_tags.clone_from(&probe.probed_tags);
+        row.htui_version.clone_from(&probe.htui_version);
+        row.last_probed_at = Some(probe.probed_at);
+        row.updated_at = now;
+        self.box_tools.retain(|tool| tool.box_id != id);
+        self.box_tools
+            .extend(probe.tools.iter().map(|tool| BoxTool {
+                box_id: id,
+                name: tool.name.clone(),
+                version: tool.version.clone(),
+                path: tool.path.clone(),
+                probed_at: probe.probed_at,
+            }));
+        self.box_probe_digests.insert(id, digest.clone());
+        Ok(())
+    }
+
+    /// [`State::record_box_probe`]'s refusals, in its order, with no write (MOD-131 M1: shared
+    /// with [`State::record_target_probe`], whose prober check comes after them).
+    fn box_probe_refusal(&self, probe: &BoxProbe) -> Result<()> {
         let id = probe.box_id;
         if !self.boxes.contains_key(&id) {
             return Err(StoreError::NotFound {
@@ -3478,30 +3511,21 @@ impl State {
                 probe.box_id
             )));
         }
-        let row = self
-            .boxes
-            .get_mut(&id)
-            .expect("the box was looked up above, under the same lock");
-        row.os_version.clone_from(&probe.os_version);
-        row.cpu.clone_from(&probe.cpu);
-        row.ram_mb = probe.ram_mb;
-        row.gpu_present = probe.gpu_present;
-        row.gpu_vendor.clone_from(&probe.gpu_vendor);
-        row.probed_tags.clone_from(&probe.probed_tags);
-        row.htui_version.clone_from(&probe.htui_version);
-        row.last_probed_at = Some(probe.probed_at);
-        row.updated_at = now;
-        self.box_tools.retain(|tool| tool.box_id != id);
-        self.box_tools
-            .extend(probe.tools.iter().map(|tool| BoxTool {
-                box_id: id,
-                name: tool.name.clone(),
-                version: tool.version.clone(),
-                path: tool.path.clone(),
-                probed_at: probe.probed_at,
-            }));
-        self.box_probe_digests.insert(id, digest.clone());
         Ok(())
+    }
+
+    /// MOD-131 M1 (P9): a target probe's `by` names a stored box
+    /// (`target.probed_by_box_id`'s foreign key).
+    fn prober_refusal(&self, by: BoxId) -> Result<()> {
+        if self.boxes.contains_key(&by) {
+            Ok(())
+        } else {
+            Err(StoreError::Constraint(references_no_row(
+                "target.probed_by_box_id",
+                by,
+                "box",
+            )))
+        }
     }
 
     /// Every box of `user` with its tools and recorded digest (MOD-7 D10, D18): boxes by id,
@@ -13600,6 +13624,7 @@ impl State {
             locator: new.locator,
             box_id: None,
             probed_at: None,
+            probed_by: None,
             probe_error: None,
             image_digest: None,
             retired_at: None,
@@ -13648,6 +13673,7 @@ impl State {
         if let Some(locator) = edit.locator {
             if locator != row.locator {
                 row.probed_at = None;
+                row.probed_by = None;
                 row.probe_error = None;
                 row.image_digest = None;
             }
@@ -13754,9 +13780,98 @@ impl State {
         Ok(AttachedBox { child, target })
     }
 
+    /// [`WriteStore::bind_remote_box`]'s order (MOD-131 M1, P9), then the insert and the
+    /// binding: a repeat on the target's own box writes nothing.
+    fn bind_remote_box(&mut self, new: NewRemoteBox, now: DateTime<Utc>) -> Result<AttachedBox> {
+        if new.hostname.trim().is_empty() {
+            return Err(StoreError::Constraint(box_hostname_is_blank()));
+        }
+        if new.hostname.contains('\0') {
+            return Err(StoreError::Constraint(has_nul("box.hostname")));
+        }
+        let target = self.target_row(new.target)?;
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(target_retired(&target.name)));
+        }
+        if target.kind != TargetKind::Ssh {
+            return Err(StoreError::Constraint(target_takes_no_machine(
+                &target.name,
+                target.kind,
+            )));
+        }
+        let Some(owner) = self.boxes.get(&new.owner) else {
+            return Err(StoreError::Constraint(references_no_row(
+                "owner", new.owner, "box",
+            )));
+        };
+        let user_id = owner.user_id;
+        match target.box_id {
+            Some(bound) if bound == new.id => {
+                let child = self
+                    .boxes
+                    .get(&bound)
+                    .cloned()
+                    .expect("a bound box is a stored one: target.box_id is a foreign key");
+                return Ok(AttachedBox { child, target });
+            }
+            Some(other) => {
+                return Err(StoreError::Constraint(target_bound_elsewhere(
+                    &target.name,
+                    other,
+                )));
+            }
+            None => {}
+        }
+        if self.boxes.contains_key(&new.id) {
+            return Err(StoreError::Constraint(box_not_a_remote(new.id)));
+        }
+        let child = BoxRow {
+            id: new.id,
+            user_id,
+            hostname: new.hostname,
+            os_family: Some(new.os_family),
+            os_version: String::new(),
+            arch: String::new(),
+            cpu: String::new(),
+            ram_mb: None,
+            gpu_present: false,
+            gpu_vendor: None,
+            htui_version: String::new(),
+            probed_tags: Vec::new(),
+            declared_tags: Vec::new(),
+            quirks: String::new(),
+            settings: Value::Object(serde_json::Map::new()),
+            registered_at: now,
+            last_seen_at: now,
+            last_probed_at: None,
+            updated_at: now,
+            edit_version: 0,
+            kind: BoxKind::Machine,
+            parent_box_id: None,
+        };
+        self.boxes.insert(child.id, child.clone());
+        let row = self
+            .targets
+            .get_mut(&target.id)
+            .expect("an ssh target is a stored one, read under the same lock");
+        row.box_id = Some(new.id);
+        row.updated_at = now;
+        Ok(AttachedBox {
+            child,
+            target: row.clone(),
+        })
+    }
+
+    /// The `ssh` target `box_id` is bound to, when it is a remote box (MOD-131 M1, P9).
+    fn remote_target_of(&self, box_id: BoxId) -> Option<&Target> {
+        self.targets
+            .values()
+            .find(|target| target.kind == TargetKind::Ssh && target.box_id == Some(box_id))
+    }
+
     /// [`WriteStore::record_target_probe`]'s order (MOD-44 M1, P12), then the writes. Every
-    /// refusal but [`State::record_box_probe`]'s is decided before any write, and that one
-    /// decides before it writes, so a refusal leaves the store as it stood.
+    /// refusal is decided before any write ([`State::box_probe_refusal`] stands in for
+    /// [`State::record_box_probe`]'s own), so a refusal leaves the store as it stood.
     fn record_target_probe(&mut self, probe: &TargetProbe, now: DateTime<Utc>) -> Result<Target> {
         let target = self.target_row(probe.target)?;
         if target.kind == TargetKind::Local {
@@ -13782,15 +13897,14 @@ impl State {
                         bound,
                     )));
                 }
-                if !image_digest_well_formed(image_digest) {
-                    return Err(StoreError::Constraint(image_digest_refused(
-                        &target.name,
-                        image_digest,
-                    )));
+                if let Some(refusal) = probe_digest_refusal(&target, image_digest.as_deref()) {
+                    return Err(StoreError::Constraint(refusal));
                 }
                 if arch.contains('\0') {
                     return Err(StoreError::Constraint(has_nul("box.arch")));
                 }
+                self.box_probe_refusal(child)?;
+                self.prober_refusal(probe.by)?;
                 self.record_box_probe(child, now)?;
                 let row = self
                     .boxes
@@ -13803,8 +13917,9 @@ impl State {
                     .get_mut(&target.id)
                     .expect("a bound target is a stored one, read under the same lock");
                 row.probed_at = Some(probe.at);
+                row.probed_by = Some(probe.by);
                 row.probe_error = None;
-                row.image_digest = Some(image_digest.clone());
+                row.image_digest.clone_from(image_digest);
                 row.updated_at = now;
                 Ok(row.clone())
             }
@@ -13815,11 +13930,13 @@ impl State {
                 if error.contains('\0') {
                     return Err(StoreError::Constraint(has_nul("target.probe_error")));
                 }
+                self.prober_refusal(probe.by)?;
                 let row = self
                     .targets
                     .get_mut(&target.id)
                     .expect("a bound target is a stored one, read under the same lock");
                 row.probed_at = Some(probe.at);
+                row.probed_by = Some(probe.by);
                 row.probe_error = Some(error.clone());
                 row.updated_at = now;
                 Ok(row.clone())
@@ -14038,7 +14155,8 @@ impl State {
     }
 
     /// [`WriteStore::delete_target`]: the shared refusals, then run history (MOD-130 M2 P9:
-    /// `target_has_runs`, as `PgStore` answers it), then the delete.
+    /// `target_has_runs`, as `PgStore` answers it), then a bound `ssh` target's remote box
+    /// (MOD-131 M1: `target_has_remote_box`), then the delete.
     fn delete_target(&mut self, id: TargetId) -> Result<()> {
         let current = self.target_free(id)?;
         let runs = self
@@ -14051,6 +14169,9 @@ impl State {
                 &current.name,
                 u64::try_from(runs).unwrap_or_default(),
             )));
+        }
+        if current.kind == TargetKind::Ssh && current.box_id.is_some() {
+            return Err(StoreError::Constraint(target_has_remote_box(&current.name)));
         }
         self.targets.remove(&id);
         Ok(())
@@ -14078,6 +14199,12 @@ impl State {
         if row.kind == BoxKind::Container {
             return Err(StoreError::Constraint(box_target_refused(&row.hostname)));
         }
+        if let Some(ssh) = self.remote_target_of(box_id) {
+            return Err(StoreError::Constraint(box_target_is_remote(
+                &row.hostname,
+                &ssh.name,
+            )));
+        }
         if let Some(bound) = self
             .targets
             .values()
@@ -14101,6 +14228,7 @@ impl State {
             locator: Value::Object(serde_json::Map::new()),
             box_id: Some(box_id),
             probed_at: None,
+            probed_by: None,
             probe_error: None,
             image_digest: None,
             retired_at: None,
@@ -14141,7 +14269,11 @@ impl State {
         let mut machines: Vec<&BoxRow> = self
             .boxes
             .values()
-            .filter(|row| Some(row.user_id) == user && row.kind == BoxKind::Machine)
+            .filter(|row| {
+                Some(row.user_id) == user
+                    && row.kind == BoxKind::Machine
+                    && self.remote_target_of(row.id).is_none()
+            })
             .collect();
         machines.sort_by(|left, right| {
             left.hostname
@@ -16052,6 +16184,11 @@ impl WriteStore for MemStore {
     async fn attach_child_box(&self, new: NewChildBox) -> Result<AttachedBox> {
         let now = self.now();
         self.write(|state| state.attach_child_box(new, now))
+    }
+
+    async fn bind_remote_box(&self, new: NewRemoteBox) -> Result<AttachedBox> {
+        let now = self.now();
+        self.write(|state| state.bind_remote_box(new, now))
     }
 
     async fn record_target_probe(&self, probe: &TargetProbe) -> Result<Target> {

@@ -22,17 +22,34 @@
 use htui_core::model::{RunId, TargetId};
 
 /// The tail every exec wrapper shares ([`channel::EXEC_WRAPPER`],
-/// [`launch::SESSION_WRAPPER`]), once `$p` names the pid file and `$@` is the command: the
-/// program's lookup (127 with `htui-exec: <prog>: not found`), the pid recorded, a kill that came
-/// first honoured (137, the command never runs: MOD-44 R1 A-L1), then [`cli::STARTED`] on stderr
-/// (MOD-44 R1 A-H1), the command, and its exit passed through.
+/// [`launch::SESSION_WRAPPER`], and the ssh channel's
+/// [`SSH_EXEC_WRAPPER`](crate::ssh::channel::SSH_EXEC_WRAPPER)), once `$p` names the pid file and
+/// `$@` is the command: the program's lookup (127 with `htui-exec: <prog>: not found`), the group
+/// recorded, a kill that came first honoured (137, the command never runs: MOD-44 R1 A-L1), then
+/// [`cli::STARTED`] on stderr (MOD-44 R1 A-H1), the command, and its exit passed through.
+///
+/// The arguments are literal shell (MOD-131 P5): the line that records the group in `$p`, and
+/// what runs once the command ended, its status in `$s`, before the wrapper exits with it.
+/// Docker's process is its group's leader, so `()` records `$$` and adds nothing at the end; the
+/// ssh wrapper reads its group from `/proc` and says the command's exit on stderr, since a lost
+/// shared connection makes the client exit 255 without a word.
 macro_rules! wrapper_tail {
     () => {
-        r#"command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&2; exit 127; }
-echo $$ >"$p"; if [ -e "$p.killed" ]; then rm -f "$p" "$p.killed"; exit 137; fi
-echo 'htui-exec: started' >&2; "$@"; s=$?; rm -f "$p"; exit $s"#
+        $crate::docker::wrapper_tail!(r#"echo $$ >"$p""#, "")
+    };
+    ($pid:literal, $end:literal) => {
+        concat!(
+            r#"command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&2; exit 127; }
+"#,
+            $pid,
+            r#"; if [ -e "$p.killed" ]; then rm -f "$p" "$p.killed"; exit 137; fi
+echo 'htui-exec: started' >&2; "$@"; s=$?; rm -f "$p"; "#,
+            $end,
+            "exit $s"
+        )
     };
 }
+pub(crate) use wrapper_tail;
 
 pub mod channel;
 pub mod cli;
@@ -268,6 +285,20 @@ mod tests {
             probe_name(target),
             "htui-probe-00000000-0000-0000-0000-000000000002"
         );
+    }
+
+    /// MOD-131 P5: the pid line and the end became parameters, and docker's wrappers kept every
+    /// byte.
+    #[test]
+    fn dockers_wrappers_are_byte_identical_after_the_pid_line_moved() {
+        let tail = r#"command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&2; exit 127; }
+echo $$ >"$p"; if [ -e "$p.killed" ]; then rm -f "$p" "$p.killed"; exit 137; fi
+echo 'htui-exec: started' >&2; "$@"; s=$?; rm -f "$p"; exit $s"#;
+        assert_eq!(
+            channel::EXEC_WRAPPER,
+            format!("t=$1; shift; p=/tmp/htui-exec-$t.pid\n{tail}")
+        );
+        assert!(launch::SESSION_WRAPPER.ends_with(&format!("p=/tmp/htui-exec-$t.pid\n{tail}")));
     }
 
     #[test]

@@ -66,6 +66,8 @@ mod settings_memory;
 mod shell;
 mod skills;
 mod skills_pg;
+mod ssh_live;
+mod ssh_probe;
 mod state_cli_pg;
 mod stop_cli_pg;
 mod target_settings;

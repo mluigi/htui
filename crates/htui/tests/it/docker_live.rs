@@ -41,7 +41,7 @@ use std::time::Duration;
 use chrono::Utc;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{DockerHost, HostUser, RELAY_SOCKET, SessionMounts};
-use htui_agent::docker::probe::{ProbeRequest, probe_target, record_probe};
+use htui_agent::docker::probe::{ProbeRequest, login_hints, probe_target, record_probe};
 use htui_agent::docker::{
     HELPER_PATH, LABEL_ROLE, LABEL_TARGET, ROLE_PROBE, RUN_ROOT, helper_cannot_run, home_volume,
     run_name,
@@ -302,28 +302,28 @@ async fn a_glibc_image_with_git_probes_to_a_linux_child_box() {
 
     let outcome = probe_target(&host, &rig.request(agents.clone())).await;
     let probe = outcome.as_ref().expect("the probe succeeds");
+    let digest = probe
+        .image_digest
+        .as_deref()
+        .expect("a docker probe names its image");
     assert!(
-        probe.image_digest.starts_with("sha256:") && probe.image_digest.len() == 71,
-        "{}",
-        probe.image_digest
+        digest.starts_with("sha256:") && digest.len() == 71,
+        "{digest}"
     );
     assert_eq!(probe.report.os_family, OsFamily::Linux);
     assert!(probe_containers(&rig.program, rig.target).is_empty());
 
     let summary = record_probe(
         &rig.store,
-        &host,
+        host.box_id(),
         &rig.binding,
-        &agents,
         &outcome,
         Utc::now(),
+        |rows| login_hints(&host, &rig.binding, rows, &agents),
     )
     .await
     .expect("recorded");
-    assert_eq!(
-        summary.target.image_digest.as_deref(),
-        Some(probe.image_digest.as_str())
-    );
+    assert_eq!(summary.target.image_digest.as_deref(), Some(digest));
     assert_eq!(summary.target.probe_error, None);
     let record = rig
         .store
@@ -435,11 +435,11 @@ impl Rig {
         let outcome = probe_target(host, &self.request(agents.clone())).await;
         record_probe(
             &self.store,
-            host,
+            host.box_id(),
             &self.binding,
-            &agents,
             &outcome,
             Utc::now(),
+            |rows| login_hints(host, &self.binding, rows, &agents),
         )
         .await
         .expect("recorded");

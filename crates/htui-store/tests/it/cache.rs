@@ -5247,7 +5247,9 @@ fn applied<T: std::fmt::Debug>(what: &str, outcome: htui_core::store::CasOutcome
 
 /// MOD-130 M1 T5 (D15, P7): a docker target set on a project, an item and a scope row reaches the
 /// mirror, and every offline read equals the Postgres one: `targets()`, `target()`, both
-/// `project()` rows and `item()`. The scope row rides the pass because the pass names it.
+/// `project()` rows and `item()`. The scope row rides the pass because the pass names it. The
+/// target is bound and probed first, so a non-null `probed_by_box_id` round-trips too (MOD-131
+/// M1 F1).
 #[tokio::test]
 async fn a_refresh_mirrors_targets_and_the_level_columns() {
     use htui_core::model::{EditReason, ItemPatch};
@@ -5261,6 +5263,32 @@ async fn a_refresh_mirrors_targets_and_the_level_columns() {
         .create_target(docker_target("mirror docker"))
         .await
         .expect("create the docker target");
+    db.store
+        .attach_child_box(htui_core::model::NewChildBox {
+            id: htui_core::model::BoxId::new(),
+            parent: ids::BOX,
+            hostname: "mirror docker box".to_owned(),
+            target: docker.id,
+        })
+        .await
+        .expect("bind the docker target");
+    let docker = db
+        .store
+        .record_target_probe(&htui_core::model::TargetProbe {
+            target: docker.id,
+            at: Utc::now().trunc_subsecs(6),
+            by: ids::BOX,
+            outcome: htui_core::model::TargetProbeOutcome::Failed {
+                error: "image not pulled".to_owned(),
+            },
+        })
+        .await
+        .expect("record a probe of the docker target");
+    assert_eq!(
+        docker.probed_by,
+        Some(ids::BOX),
+        "the probe names its prober"
+    );
     for project in [ids::PROJECT_AGY, ids::PROJECT_SCOPE_PLATFORM] {
         let row = db
             .store

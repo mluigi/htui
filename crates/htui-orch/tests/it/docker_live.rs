@@ -413,6 +413,7 @@ impl Fixture {
             .record_target_probe(&TargetProbe {
                 target,
                 at,
+                by: ids::BOX,
                 outcome: TargetProbeOutcome::Probed {
                     child: BoxProbe {
                         box_id: child,
@@ -429,7 +430,7 @@ impl Fixture {
                     },
                     os_family: OsFamily::Linux,
                     arch: std::env::consts::ARCH.to_owned(),
-                    image_digest: digest,
+                    image_digest: Some(digest),
                 },
             })
             .await

@@ -8,9 +8,12 @@
 //! attach is refused) and the retire (P41: `retire_target`, a compare-and-set on
 //! `target.updated_at`). The probe is the agent runtime's, not this module's (P39).
 //!
-//! The login commands are derived on every read from the child box's `unauthenticated` rows and
-//! never stored (MOD-44 D4, P40). A read never locates docker: the command names `docker`, the
-//! program a person types.
+//! The login commands are derived on every read from the bound box's `unauthenticated` rows and
+//! never stored (MOD-44 D4, P40). A read never locates docker or ssh: the command names `docker`
+//! or `ssh`, the program a person types.
+//!
+//! MOD-131 M1 (P12) adds the `ssh` kind: its add is `create_target` alone (the remote box is
+//! bound at the first probe), and any box manages it (D1), so it is never [`TargetRow::elsewhere`].
 
 use std::future::Future;
 use std::path::Path;
@@ -20,6 +23,7 @@ use htui_agent::docker::container::{DockerLocator, HostUser};
 use htui_agent::docker::not_linux;
 use htui_agent::docker::probe::{LoginHint, login_hints_for};
 use htui_agent::probe::ProbeStatus;
+use htui_agent::ssh::{SshLocator, ssh_not_linux};
 use htui_core::model::{
     Agent, AgentBox, AttachedBox, BoxId, BoxRow, NewChildBox, NewTarget, Target, TargetBinding,
     TargetId, TargetKind, TargetStatus, target_name_refusal,
@@ -78,18 +82,25 @@ pub struct TargetRow {
     /// One per `agent_box` row of the container box whose probe recorded a status: the agent's
     /// name and that status, by name.
     pub agents: Vec<(String, ProbeStatus)>,
-    /// How a person logs in each `unauthenticated` agent (P40); empty off Linux.
+    /// How a person logs in each `unauthenticated` agent (P40); a docker target's is empty off
+    /// Linux.
     pub login: Vec<LoginHint>,
+    /// The hostname of the box that ran the last probe (MOD-131 P12): `None` before a probe, and
+    /// when that box is not listed or the probe predates `probed_by` (and offline).
+    pub probed_from: Option<String>,
 }
 
 impl TargetRow {
     /// The hostname of the machine this target runs on when that is not `here` (P37): such a
-    /// target is managed on its own machine. `None` for an unbound or local target, and when
-    /// `here` is unknown.
+    /// target is managed on its own machine. `None` for an unbound or local target, for an `ssh`
+    /// or `ssh_docker` one, which any box drives (MOD-131 D1), and when `here` is unknown.
     #[must_use]
     pub fn elsewhere(&self, here: Option<BoxId>) -> Option<&str> {
         let here = here?;
-        if self.target.kind == TargetKind::Local {
+        if matches!(
+            self.target.kind,
+            TargetKind::Local | TargetKind::Ssh | TargetKind::SshDocker
+        ) {
             return None;
         }
         self.host
@@ -106,10 +117,15 @@ impl TargetRow {
     }
 }
 
-/// The three request names, in [`StoreRequest`] order.
+/// The four request names, in [`StoreRequest`] order.
 ///
 /// [`StoreRequest::name`]'s arms and the section's `Failed` match both read from here.
-pub const REQUEST_NAMES: [&str; 3] = ["targets", "add_docker_target", "retire_target"];
+pub const REQUEST_NAMES: [&str; 4] = [
+    "targets",
+    "add_docker_target",
+    "retire_target",
+    "add_ssh_target",
+];
 
 /// The **read**'s name: a refused read leaves the section with no list.
 pub const READ_NAME: &str = REQUEST_NAMES[0];
@@ -218,8 +234,8 @@ fn agent_statuses(rows: &[AgentBox], agents: &[Agent]) -> Vec<(String, ProbeStat
 }
 
 /// One read (P37): `box_info` for this box and `targets()` from the backend, then, online,
-/// `boxes()`, `agents()` and `agent_boxes` of each bound docker target's container box through
-/// the writer. Offline (no writer) the targets come from the mirror with no boxes, and every
+/// `boxes()`, `agents()` and `agent_boxes` of each bound docker target's container box and each
+/// bound ssh target's remote box (MOD-131 P12) through the writer. Offline (no writer) the targets come from the mirror with no boxes, and every
 /// non-local row's why is [`OFFLINE_WHY`].
 ///
 /// # Errors
@@ -250,6 +266,7 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
                     why,
                     agents: Vec::new(),
                     login: Vec::new(),
+                    probed_from: None,
                 }
             })
             .collect();
@@ -281,7 +298,7 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
     for target in live {
         let (bound, host_of) = place(&target, &boxes);
         let child_rows = match &bound {
-            Some(child) if target.kind == TargetKind::Docker => {
+            Some(child) if matches!(target.kind, TargetKind::Docker | TargetKind::Ssh) => {
                 backend.agent_boxes(child.id).await?
             }
             _ => Vec::new(),
@@ -289,14 +306,32 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
         let status = target.status(bound.as_ref(), host_of.as_ref());
         let why = why(&target, bound.as_ref(), host_of.as_ref(), None, now);
         let agents_of = agent_statuses(&child_rows, &agents);
+        let probed_from = target
+            .probed_at
+            .and(target.probed_by)
+            .and_then(|by| find(&boxes, by))
+            .map(|row| row.hostname.clone());
         let binding = TargetBinding {
             target,
             bound,
             host: host_of,
         };
-        let login = user.map_or_else(Vec::new, |user| {
-            login_hints_for(Path::new("docker"), user, &binding, &child_rows, &agents)
-        });
+        let login = match binding.target.kind {
+            TargetKind::Ssh => SshLocator::of(&binding.target).map_or_else(
+                |_| Vec::new(),
+                |locator| {
+                    htui_agent::ssh::probe::login_hints_for(
+                        Path::new("ssh"),
+                        &locator,
+                        &child_rows,
+                        &agents,
+                    )
+                },
+            ),
+            _ => user.map_or_else(Vec::new, |user| {
+                login_hints_for(Path::new("docker"), user, &binding, &child_rows, &agents)
+            }),
+        };
         let TargetBinding {
             target,
             bound,
@@ -310,6 +345,7 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
             why,
             agents: agents_of,
             login,
+            probed_from,
         });
     }
     Ok(TargetsSnapshot {
@@ -449,6 +485,51 @@ pub async fn add_docker_target<S: TargetWrites + ?Sized>(
     }
 }
 
+/// The locator of an ssh add of `name` on `host`, as `user`, on `port`, or why it is refused
+/// (MOD-131 P12): this build drives no ssh target ([`ssh_not_linux`]), then
+/// [`SshLocator::new`]'s refusals over the trimmed host and user (a blank user is none), then
+/// [`target_name_refusal`]. It does not ask whether the kind runs: an ssh target is added and
+/// probed before MOD-131's runs land, and reads `planned` until then.
+///
+/// # Errors
+/// The refusals above, as [`StoreError::Constraint`].
+pub fn check_add_ssh(
+    name: &str,
+    host: &str,
+    user: Option<&str>,
+    port: Option<u16>,
+) -> Result<SshLocator> {
+    if !cfg!(target_os = "linux") {
+        return Err(StoreError::Constraint(ssh_not_linux()));
+    }
+    let user = user.map(str::trim).filter(|user| !user.is_empty());
+    let locator = SshLocator::new(host.trim(), user, port).map_err(StoreError::Constraint)?;
+    if let Some(refusal) = target_name_refusal(name) {
+        return Err(StoreError::Constraint(refusal));
+    }
+    Ok(locator)
+}
+
+/// Adds an ssh target `name` at `locator` (MOD-131 P12): `create_target` alone. The remote box is
+/// bound by the first probe, from whichever box runs it (D1); the add does not probe.
+///
+/// # Errors
+/// The create's refusals (a taken name, the store's locator check).
+pub async fn add_ssh_target<S: TargetWrites + ?Sized>(
+    store: &S,
+    name: &str,
+    locator: &SshLocator,
+) -> Result<Target> {
+    store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: name.to_owned(),
+            kind: TargetKind::Ssh,
+            locator: locator.to_value(),
+        })
+        .await
+}
+
 /// The writer, or the house offline refusal.
 fn writer_of(backend: &Backend) -> Result<Writer> {
     backend
@@ -471,10 +552,11 @@ async fn this_box(backend: &Backend, writer: &Writer) -> Result<BoxRow> {
         .ok_or_else(unregistered)
 }
 
-/// Serves `Targets`, `AddDockerTarget` and `RetireTarget` (P37, P38, P41).
+/// Serves `Targets`, `AddDockerTarget`, `RetireTarget` and `AddSshTarget` (P37, P38, P41;
+/// MOD-131 P12).
 ///
 /// - `Targets` answers [`snapshot`], online or offline.
-/// - `AddDockerTarget` answers `Targets` with the new row in `added`.
+/// - `AddDockerTarget` and `AddSshTarget` answer `Targets` with the new row in `added`.
 /// - `RetireTarget` answers `Targets` on `Applied`, and `TargetsStale` on `Stale` or a target
 ///   gone; a target another machine manages is refused with [`target_elsewhere`] before the
 ///   store is asked.
@@ -482,8 +564,9 @@ async fn this_box(backend: &Backend, writer: &Writer) -> Result<BoxRow> {
 ///
 /// # Errors
 /// `Unreachable(DATABASE_UNREACHABLE)` for a write offline, `NotFound { entity: "box" }` for an
-/// add before registration, the refusals of [`check_add`], whatever the store reports
-/// (`target_in_use` included), and `Backend` for a request that is not one of the three.
+/// add before registration, the refusals of [`check_add`] and [`check_add_ssh`], whatever the
+/// store reports (`target_in_use` included), and `Backend` for a request that is not one of the
+/// four.
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
     match request {
         StoreRequest::Targets => Ok(StoreReply::Targets(Box::new(
@@ -493,6 +576,21 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             let writer = writer_of(backend)?;
             let parent = this_box(backend, &writer).await?;
             let target = add_docker_target(&writer, &parent, name, image).await?;
+            let read = snapshot(backend, Some(target.id)).await;
+            Ok(StoreReply::Targets(Box::new(after_write(
+                read,
+                Some(target.id),
+            ))))
+        }
+        StoreRequest::AddSshTarget {
+            name,
+            host,
+            user,
+            port,
+        } => {
+            let writer = writer_of(backend)?;
+            let locator = check_add_ssh(name, host, user.as_deref(), *port)?;
+            let target = add_ssh_target(&writer, name, &locator).await?;
             let read = snapshot(backend, Some(target.id)).await;
             Ok(StoreReply::Targets(Box::new(after_write(
                 read,
@@ -518,6 +616,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                         why: String::new(),
                         agents: Vec::new(),
                         login: Vec::new(),
+                        probed_from: None,
                     };
                     if let Some(host) = row.elsewhere(here) {
                         return Err(StoreError::Constraint(target_elsewhere(
@@ -549,7 +648,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 StoreReply::TargetsStale(fresh)
             })
         }
-        // `try_serve` routes exactly this module's three variants here; a caller that reached
+        // `try_serve` routes exactly this module's four variants here; a caller that reached
         // this arm anyway is told which request it sent.
         other => Err(StoreError::Backend(format!(
             "not a target settings request: {}",

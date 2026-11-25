@@ -789,10 +789,12 @@ pub const TARGETS_BROWSE: Stack<'static> = Stack::new(&[
     GLOBAL,
 ]);
 
-/// Settings › Targets, the add form (MOD-44 M3 P38): name and image, the house form keys.
+/// Settings › Targets, the add form (MOD-44 M3 P38): the kind (a choice, MOD-131 P12) and the
+/// kind's text fields, `MEMORY_EDIT`'s shape: the house form keys and the choice's moves.
 pub const TARGETS_FORM: Stack<'static> = Stack::new(&[
     Layer::view(Context::SettingsTargets, &[]),
     FIELD,
+    PICK,
     FORM_FIELDS,
     MODAL,
 ]);
@@ -2314,6 +2316,16 @@ mod tests {
             resolve(TARGETS_FORM, "up").first(),
             Some(&Act::FormPrevField)
         );
+        // MOD-131 P12: the kind row is a choice, so the form resolves as the memory form does.
+        for spec in [
+            "left", "right", "h", "l", "enter", "esc", "down", "up", "tab",
+        ] {
+            assert_eq!(
+                resolve(TARGETS_FORM, spec),
+                resolve(MEMORY_EDIT, spec),
+                "{spec}"
+            );
+        }
         assert_eq!(resolve(TARGETS_CONFIRM, "y"), [Act::ConfirmYes]);
         let rebound = crate::keys::load_str(
             "version = 2\n[settings.targets]\nprobe = [\"P\"]\nretire = [\"X\"]\n",
