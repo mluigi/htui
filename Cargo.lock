@@ -3090,6 +3090,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shell-words",
+ "signal-hook",
  "similar 3.2.0",
  "socket2",
  "sqlx",

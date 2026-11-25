@@ -509,6 +509,70 @@ async fn a_stop_signal_before_the_agent_starts_exits_128_plus_it_and_starts_noth
     );
 }
 
+/// A stop signal to the group that lands right after the whole preamble (MOD-131 M2 F3 H-M1
+/// repair): while the helper confines and sets up, just before the spawn, or as the agent
+/// starts. Whenever it lands, the agent never finishes its turn: the helper ends with 143,
+/// removes what it staged and the socket. A signal the helper caught before the agent existed is
+/// one the agent never got, so the helper must answer it itself.
+#[tokio::test]
+async fn a_stop_signal_racing_the_agents_start_never_lets_the_turn_run() {
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    for round in 0..200_u32 {
+        let scratch = scratch();
+        let dir = &session_dir(&scratch);
+        let there = dir.join("cfg").join("sub").join("mcp.json");
+        let socket = dir.join("tok.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("the socket binds");
+        let mut preamble = staging(&there);
+        preamble.link = Some(link(dir, &socket));
+        let marker = scratch.path().join("ran");
+        let script = format!("sleep 0.3; {}", touching(&marker));
+
+        let mut session = Session::spawn(&sh(&script), &[], true, None);
+        let helper = session.pid();
+        let deadline = std::time::Instant::now() + BUDGET;
+        while !catches(helper, 15) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the helper holds SIGTERM in time"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        session.write(&encode(&preamble)).await;
+        // From no delay to half a millisecond: the window between the preamble's read and the
+        // agent's start.
+        let delay = Duration::from_micros(u64::from(round % 10) * 50);
+        let started = std::time::Instant::now();
+        while started.elapsed() < delay {
+            std::hint::spin_loop();
+        }
+        let group = Pid::from_raw(i32::try_from(helper).expect("a pid")).expect("a pid");
+        kill_process_group(group, Signal::TERM).expect("the group is signalled");
+
+        let (status, stdout, stderr) = session.finish().await;
+        assert_eq!(
+            status.code(),
+            Some(128 + 15),
+            "round {round}: {status}; stderr: {stderr}"
+        );
+        assert_eq!(stdout, "", "round {round}");
+        assert!(
+            !marker.exists(),
+            "round {round}: the agent's turn never ran"
+        );
+        assert!(
+            std::fs::symlink_metadata(&socket).is_err(),
+            "round {round}: the socket goes"
+        );
+        assert_eq!(
+            tree(dir),
+            ["cfg/", "sid.addr"],
+            "round {round}: nothing staged is left, nor any temporary name"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_session_that_cannot_be_set_up_removes_what_it_made_and_the_socket() {
     let scratch = scratch();

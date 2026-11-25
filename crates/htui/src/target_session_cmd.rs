@@ -6,8 +6,9 @@
 //! it**, sets the session up, starts the agent with everything after the preamble as the agent's
 //! stdin, waits for it, cleans up and exits with the agent's code:
 //!
-//! 1. `SIGINT` and `SIGTERM` are held by listeners of the helper's own (never ignored, which the
-//!    agent would inherit), so a signal to the group reaches the agent and the helper outlives it;
+//! 1. `SIGINT` and `SIGTERM` are held by a handler of the helper's own that records the signal in
+//!    a flag as it lands (never ignored, which the agent would inherit), so a signal to the group
+//!    reaches the agent and the helper outlives it;
 //! 2. the preamble is read through a duplicate of fd 0 (no buffering); a refusal exits 125. Every
 //!    path it names must be absolute, never climb with `..`, and sit under the run's session
 //!    directory (`.htui`: the relay address's directory, else the one above the staged files);
@@ -21,7 +22,10 @@
 //! 5. a held signal that arrived before this point ends the helper with 128 + it, and the agent
 //!    never starts;
 //! 6. the agent starts with the login's environment minus the preamble's `unset` names and htui's
-//!    own variables (`HTUI_OWN_ENV`), plus the preamble's `env`;
+//!    own variables (`HTUI_OWN_ENV`), plus the preamble's `env`. A held signal that landed after
+//!    step 5 but before the agent existed never reached it, so the helper sends it on as soon as
+//!    the agent is started (one that also reached the agent arrives twice, microseconds after
+//!    its `exec`, before it can have a handler of its own);
 //! 7. once it ends (or when the setup fails, or a signal stopped it before the agent), the
 //!    staged files and the directories made for them below the session directory's own entries
 //!    go, the memfds close and the forward's socket goes. The relay address stays (session ids
@@ -101,11 +105,13 @@ mod unix {
     use std::os::fd::AsFd as _;
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
     use std::path::{Component, Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use futures::FutureExt as _;
     use htui_agent::docker::escape_controls;
     use htui_agent::placement::{RelayLink, StagedFile, StdinPreamble, preamble_refused};
     use htui_agent::ssh::host::SESSION_DIR;
+    use signal_hook::consts::{SIGINT, SIGTERM};
 
     use super::{CANNOT_START, NOT_FOUND, SETUP_FAILED, TargetSessionExit, refuse};
 
@@ -165,16 +171,17 @@ mod unix {
         let Some((program, args)) = argv.split_first() else {
             return Err(refuse(SETUP_FAILED, "no program to run"));
         };
-        let mut held = hold_signals();
+        let stop = hold_signals();
         let preamble = read_preamble()
             .await
             .map_err(|sentence| refuse(SETUP_FAILED, &sentence))?;
         let session = confine(&preamble).map_err(|sentence| refuse(SETUP_FAILED, &sentence))?;
 
-        // Dropped before `held` on every way out, so a stop signal cannot end its cleanup.
+        // Removed on every way out; the held signals stay held until the process ends, so a stop
+        // cannot end its cleanup.
         let mut made = Made::new(session, preamble.link.as_ref());
         set_up(&preamble, &mut made).map_err(|sentence| refuse(SETUP_FAILED, &sentence))?;
-        if let Some(signal) = caught(&mut held) {
+        if let Some(signal) = caught(&stop) {
             // Stopped before the agent started: it never does, and the session ends as one
             // the signal ended.
             return Err(TargetSessionExit(128 + signal));
@@ -190,12 +197,15 @@ mod unix {
         }
         command.envs(&preamble.env);
         let outcome = match command.spawn() {
-            Ok(mut child) => child.wait().await.map_err(|error| {
-                refuse(
-                    CANNOT_START,
-                    &format!("cannot wait for {}: {error}", escape_controls(program)),
-                )
-            }),
+            Ok(mut child) => {
+                pass_on(&stop, &child);
+                child.wait().await.map_err(|error| {
+                    refuse(
+                        CANNOT_START,
+                        &format!("cannot wait for {}: {error}", escape_controls(program)),
+                    )
+                })
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(refuse(
                 NOT_FOUND,
                 &format!("{}: not found", escape_controls(program)),
@@ -207,7 +217,6 @@ mod unix {
         };
 
         drop(made);
-        drop(held);
         let status = outcome?;
         match exit_code(status) {
             0 => Ok(()),
@@ -453,24 +462,47 @@ mod unix {
             })
     }
 
-    /// `SIGINT` and `SIGTERM` held by listeners of this process, each with its number: a
-    /// handler, not `SIG_IGN`, so the agent starts at the default and still gets them. One that
-    /// cannot be registered is skipped: that signal ends the helper as before.
-    fn hold_signals() -> Vec<(u8, tokio::signal::unix::Signal)> {
-        use tokio::signal::unix::{SignalKind, signal};
-        [SignalKind::interrupt(), SignalKind::terminate()]
-            .into_iter()
-            .filter_map(|kind| {
-                let number = u8::try_from(kind.as_raw_value()).ok()?;
-                Some((number, signal(kind).ok()?))
-            })
-            .collect()
+    /// `SIGINT` and `SIGTERM` held by a handler of this process that stores the signal's number
+    /// in the flag it answers the moment the signal lands (MOD-131 M2 F3 H-M1): a handler, not
+    /// `SIG_IGN`, so the agent starts at the default and still gets them, and a flag, not a
+    /// listener woken later by the runtime's driver, so a signal that landed is seen at once. One
+    /// that cannot be registered is skipped: that signal ends the helper as before.
+    fn hold_signals() -> Arc<AtomicUsize> {
+        let stop = Arc::new(AtomicUsize::new(0));
+        for number in [SIGINT, SIGTERM] {
+            if let Ok(value) = usize::try_from(number) {
+                let _ = signal_hook::flag::register_usize(number, Arc::clone(&stop), value);
+            }
+        }
+        stop
     }
 
-    /// The number of a held signal that arrived since the listeners were made, without waiting
-    /// (H-M1): one sent before the agent starts never reaches it, so the helper answers it.
-    fn caught(held: &mut [(u8, tokio::signal::unix::Signal)]) -> Option<u8> {
-        held.iter_mut()
-            .find_map(|(number, signal)| signal.recv().now_or_never().flatten().map(|()| *number))
+    /// The number of the held signal that landed last, if one did.
+    fn caught(stop: &AtomicUsize) -> Option<u8> {
+        u8::try_from(stop.load(Ordering::SeqCst))
+            .ok()
+            .filter(|number| *number != 0)
+    }
+
+    /// Sends the agent a held signal that landed after the check before its spawn (H-M1): one that
+    /// landed before the agent existed never reached it.
+    fn pass_on(stop: &AtomicUsize, child: &tokio::process::Child) {
+        use rustix::process::{Pid, Signal, kill_process};
+
+        let Some(number) = caught(stop) else {
+            return;
+        };
+        let signal = if i32::from(number) == SIGINT {
+            Signal::INT
+        } else {
+            Signal::TERM
+        };
+        let pid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = kill_process(pid, signal);
+        }
     }
 }
