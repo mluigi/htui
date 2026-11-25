@@ -130,8 +130,10 @@ pub(crate) enum Verb {
     SaveEdit,
 }
 
-/// The verb `act` is in a compose stack, or `None` for a size act (see
-/// [`ComposeFrame::on_size_act`]) or an act the kit's stacks do not offer.
+/// The verb `act` is in a compose stack, or `None` when it is not one of [`Verb`]'s: a size act
+/// (see [`ComposeFrame::on_size_act`]), an act the stacks offer that the host's widgets answer
+/// (the text field's `FieldSubmit`, the review list's `ListDown`, the priority acts), or an act
+/// no compose stack offers.
 #[must_use]
 pub(crate) const fn verb(act: Act) -> Option<Verb> {
     Some(match act {
@@ -163,86 +165,142 @@ enum Edge {
     Corner,
 }
 
+/// A border drag (D15), from its press to its release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Drag {
+    /// The border held.
+    edge: Edge,
+    /// The box's size as drawn at the press: the pointer's travel is added to it.
+    from: (u16, u16),
+    /// The pointer at the press.
+    at: (u16, u16),
+    /// Whether the drag resized the box, so its end saves the size.
+    moved: bool,
+}
+
 /// The compose modal's box (D13): its size, resizing and drag, drawn with [`Modal`] at
-/// [`ModalSize::Fixed`] over the tab body.
+/// [`ModalSize::Fixed`] over the tab body. The pending state of a resize (a drag, a release
+/// that never came) is the frame's, so every host gets it.
 #[derive(Debug, Clone)]
 pub(crate) struct ComposeFrame {
-    /// `(width, height)`, before the body clamps it.
+    /// `(width, height)` unmaximised, never under [`MIN_SIZE`]: the size saved under
+    /// [`SIZE_KEY`].
     size: (u16, u16),
-    /// The size before `F11` maximised it; `Some` while maximised.
-    restore: Option<(u16, u16)>,
-    /// The border a drag holds, from its press to its release.
-    drag: Option<Edge>,
+    /// Whether `F11` maximised the box: drawn at the body less a one-cell margin, whatever
+    /// the body's size, and never saved.
+    maximised: bool,
+    /// The drag in progress.
+    drag: Option<Drag>,
+    /// A drag ended without its release (capture went off): its size is saved by the next
+    /// call that has a `Ctx`.
+    unsaved: bool,
     /// The box drawn last, for the border hit.
     last_box: Cell<Rect>,
-    /// The body it was centred over, for the drag's arithmetic.
+    /// The body it was centred over, for the drag's ceiling.
     last_body: Cell<Rect>,
 }
 
 impl ComposeFrame {
-    /// A frame at the saved size, else [`DEFAULT_SIZE`].
+    /// A frame at the saved size, else [`DEFAULT_SIZE`], raised to [`MIN_SIZE`] per dimension
+    /// (a hand-edited state file cannot open an invisible modal).
     #[must_use]
     pub(crate) fn open(ctx: &Ctx<'_>) -> Self {
         Self {
-            size: ctx.modal_size(SIZE_KEY).unwrap_or(DEFAULT_SIZE),
-            restore: None,
+            size: floored(ctx.modal_size(SIZE_KEY).unwrap_or(DEFAULT_SIZE)),
+            maximised: false,
             drag: None,
+            unsaved: false,
             last_box: Cell::new(Rect::default()),
             last_body: Cell::new(Rect::default()),
         }
     }
 
-    /// The size, `(width, height)`, before the body clamps it.
+    /// The unmaximised size, `(width, height)`, before the body clamps it: the saved one.
     #[must_use]
     pub(crate) const fn size(&self) -> (u16, u16) {
         self.size
     }
 
-    /// The five size acts (`ctrl` arrows step by 4 columns or 2 rows, clamped to
-    /// [`MIN_SIZE`] and `body`; `F11` toggles between `body` less a one-cell margin and the
-    /// last unmaximised size); `true` when `act` is one of them. Emits `Action::SaveModalSize`
-    /// on every change.
+    /// The size the box is drawn at over `body`: maximised, the body less a one-cell margin;
+    /// else [`size`](Self::size) clamped to that, so maximising never shrinks the box.
+    fn drawn(&self, body: Rect) -> (u16, u16) {
+        if self.maximised {
+            ceiling(body)
+        } else {
+            within(self.size, body)
+        }
+    }
+
+    /// The five size acts (`ctrl` arrows step the drawn box by 4 columns or 2 rows, within
+    /// [`MIN_SIZE`] and `body` less a one-cell margin; `F11` toggles maximised); `true` when
+    /// `act` is one of them. A step changes only its own dimension and only when the drawn box
+    /// changes, and leaves maximised from the maximised size. Emits `Action::SaveModalSize` for
+    /// every new size and for the size `F11` restores; a maximised size is never saved. A
+    /// drag's lost release is saved first.
     pub(crate) fn on_size_act(&mut self, act: Act, body: Rect, ctx: &mut Ctx<'_>) -> bool {
-        let (w, h) = self.size;
-        let size = match act {
-            Act::ComposeGrowWidth => (w.saturating_add(WIDTH_STEP), h),
-            Act::ComposeShrinkWidth => (w.saturating_sub(WIDTH_STEP), h),
-            Act::ComposeGrowHeight => (w, h.saturating_add(HEIGHT_STEP)),
-            Act::ComposeShrinkHeight => (w, h.saturating_sub(HEIGHT_STEP)),
+        let (by_w, by_h) = match act {
+            Act::ComposeGrowWidth => (i32::from(WIDTH_STEP), 0),
+            Act::ComposeShrinkWidth => (-i32::from(WIDTH_STEP), 0),
+            Act::ComposeGrowHeight => (0, i32::from(HEIGHT_STEP)),
+            Act::ComposeShrinkHeight => (0, -i32::from(HEIGHT_STEP)),
             Act::ComposeMaximise => {
-                let size = match self.restore.take() {
-                    Some(restore) => restore,
-                    None => {
-                        self.restore = Some(self.size);
-                        (body.width.saturating_sub(2), body.height.saturating_sub(2))
-                    }
-                };
-                self.resize(size, ctx);
+                self.flush(ctx);
+                self.maximised = !self.maximised;
+                if !self.maximised {
+                    save(self.size, ctx);
+                }
                 return true;
             }
             _ => return false,
         };
-        self.restore = None;
-        self.resize(clamped(size, body), ctx);
+        self.flush(ctx);
+        let drawn = self.drawn(body);
+        let (top_w, top_h) = ceiling(body);
+        let (min_w, min_h) = MIN_SIZE;
+        let (mut w, mut h) = if self.maximised {
+            floored(drawn)
+        } else {
+            self.size
+        };
+        if by_w != 0 {
+            w = fit(drawn.0, by_w, top_w, min_w);
+        }
+        if by_h != 0 {
+            h = fit(drawn.1, by_h, top_h, min_h);
+        }
+        if !self.maximised && within((w, h), body) == drawn {
+            return true;
+        }
+        self.maximised = false;
+        if (w, h) != self.size {
+            self.size = (w, h);
+            save(self.size, ctx);
+        }
         true
     }
 
-    /// Takes `size`, saving it when it changed.
-    fn resize(&mut self, size: (u16, u16), ctx: &Ctx<'_>) {
-        if size != self.size {
-            self.size = size;
-            save(size, ctx);
-        }
-    }
-
     /// The border drag (D15): a left press on the box's right or bottom border (or their corner)
-    /// starts it, a drag resizes, the release ends it and saves the size. `Consumed` for every
-    /// step of a drag; `Pass` for anything else.
+    /// starts it; a drag moves the size by twice the pointer's travel from the press (the box
+    /// stays centred), within [`MIN_SIZE`] and the body less a one-cell margin, and leaves
+    /// maximised; the release ends it and saves the size. A press that finds a drag still held
+    /// (its release lost) saves that drag's size first, as does any event after
+    /// [`on_mouse_lost`](Self::on_mouse_lost). `Consumed` for every step of a drag; `Pass` for
+    /// anything else.
     pub(crate) fn on_mouse(&mut self, mouse: MouseEvent, ctx: &mut Ctx<'_>) -> Handled {
+        self.flush(ctx);
         let (x, y) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.drag = edge(self.last_box.get(), x, y);
+                if self.drag.take().is_some_and(|drag| drag.moved) {
+                    save(self.size, ctx);
+                }
+                let shown = self.last_box.get();
+                self.drag = edge(shown, x, y).map(|edge| Drag {
+                    edge,
+                    from: (shown.width, shown.height),
+                    at: (x, y),
+                    moved: false,
+                });
                 if self.drag.is_some() {
                     Handled::Consumed
                 } else {
@@ -250,36 +308,58 @@ impl ComposeFrame {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(edge) = self.drag else {
+                let Some(mut drag) = self.drag else {
                     return Handled::Pass;
                 };
-                let body = self.last_body.get();
-                let (mut w, mut h) = self.size;
-                if matches!(edge, Edge::Right | Edge::Corner) {
-                    w = span_to(x, body.x, body.width);
+                let (top_w, top_h) = ceiling(self.last_body.get());
+                let (min_w, min_h) = MIN_SIZE;
+                let (mut w, mut h) = if self.maximised {
+                    floored(drag.from)
+                } else {
+                    self.size
+                };
+                if matches!(drag.edge, Edge::Right | Edge::Corner) {
+                    let travel = 2 * (i32::from(x) - i32::from(drag.at.0));
+                    w = fit(drag.from.0, travel, top_w, min_w);
                 }
-                if matches!(edge, Edge::Bottom | Edge::Corner) {
-                    h = span_to(y, body.y, body.height);
+                if matches!(drag.edge, Edge::Bottom | Edge::Corner) {
+                    let travel = 2 * (i32::from(y) - i32::from(drag.at.1));
+                    h = fit(drag.from.1, travel, top_h, min_h);
                 }
-                self.restore = None;
-                self.size = clamped((w, h), body);
+                self.maximised = false;
+                self.size = (w, h);
+                drag.moved = true;
+                self.drag = Some(drag);
                 Handled::Consumed
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if self.drag.take().is_none() {
+                let Some(drag) = self.drag.take() else {
                     return Handled::Pass;
+                };
+                if drag.moved {
+                    save(self.size, ctx);
                 }
-                save(self.size, ctx);
                 Handled::Consumed
             }
             _ => Handled::Pass,
         }
     }
 
-    /// Ends a drag whose release will never come (capture went off): the size it left is
-    /// saved. Nothing without a drag.
-    pub(crate) fn on_mouse_lost(&mut self, ctx: &Ctx<'_>) {
-        if self.drag.take().is_some() {
+    /// Ends a drag whose release will never come (capture went off; the shell's
+    /// `Tab::on_mouse_lost` carries no `Ctx`): the size it left is saved by the next
+    /// [`on_mouse`](Self::on_mouse), [`on_size_act`](Self::on_size_act) or
+    /// [`flush`](Self::flush). Nothing without a drag that moved.
+    pub(crate) const fn on_mouse_lost(&mut self) {
+        if let Some(Drag { moved: true, .. }) = self.drag.take() {
+            self.unsaved = true;
+        }
+    }
+
+    /// Saves the size a drag left when its release was lost (see
+    /// [`on_mouse_lost`](Self::on_mouse_lost)), once. A host calls it with any `Ctx` it has
+    /// (a key, a refresh tick, the modal's close); nothing when nothing is pending.
+    pub(crate) fn flush(&mut self, ctx: &Ctx<'_>) {
+        if core::mem::take(&mut self.unsaved) {
             save(self.size, ctx);
         }
     }
@@ -296,7 +376,7 @@ impl ComposeFrame {
         hint: &str,
         theme: &Theme,
     ) -> Rect {
-        let (w, h) = self.size;
+        let (w, h) = self.drawn(body);
         self.last_body.set(body);
         self.last_box.set(centered(body, w, h));
         let content = Modal::new(title)
@@ -342,14 +422,27 @@ fn save(size: (u16, u16), ctx: &Ctx<'_>) {
     });
 }
 
-/// `size` within [`MIN_SIZE`] and `body` (the floor wins over a body smaller than it; the
-/// modal kit then clamps the box to the body).
-fn clamped((w, h): (u16, u16), body: Rect) -> (u16, u16) {
-    let (min_w, min_h) = MIN_SIZE;
-    (
-        w.clamp(min_w, body.width.max(min_w)),
-        h.clamp(min_h, body.height.max(min_h)),
-    )
+/// `size` raised to [`MIN_SIZE`] per dimension.
+fn floored((w, h): (u16, u16)) -> (u16, u16) {
+    (w.max(MIN_SIZE.0), h.max(MIN_SIZE.1))
+}
+
+/// The maximised size over `body`: the body less a one-cell margin on each side.
+const fn ceiling(body: Rect) -> (u16, u16) {
+    (body.width.saturating_sub(2), body.height.saturating_sub(2))
+}
+
+/// `size` as drawn unmaximised over `body`: clamped to the [`ceiling`].
+fn within((w, h): (u16, u16), body: Rect) -> (u16, u16) {
+    let (top_w, top_h) = ceiling(body);
+    (w.min(top_w), h.min(top_h))
+}
+
+/// `from` moved `by` cells, at most `top` and at least `floor` (the floor wins over a body
+/// smaller than it; the box is drawn clamped to the body).
+fn fit(from: u16, by: i32, top: u16, floor: u16) -> u16 {
+    let moved = u16::try_from((i32::from(from) + by).max(0)).unwrap_or(u16::MAX);
+    moved.min(top).max(floor)
 }
 
 /// The border of `area` under `(x, y)`: its right column, its bottom row or their corner.
@@ -366,13 +459,6 @@ fn edge(area: Rect, x: u16, y: u16) -> Option<Edge> {
         (false, true) => Some(Edge::Bottom),
         (false, false) => None,
     }
-}
-
-/// The length of a box centred on a span of `len` cells from `start` whose far border falls on
-/// `at`: twice the distance from the span's start to `at` (inclusive), less the span.
-fn span_to(at: u16, start: u16, len: u16) -> u16 {
-    let half = at.saturating_sub(start).saturating_add(1);
-    half.saturating_mul(2).saturating_sub(len)
 }
 
 /// What one frame or tick did to a [`RewriteTurn`].
@@ -530,6 +616,18 @@ impl RewriteTurn {
     pub(crate) const fn is_running(&self) -> bool {
         matches!(self.phase, Phase::Starting | Phase::Streaming)
     }
+
+    /// Whether the turn was cancelled before its acceptance and the acceptance has not come
+    /// yet: the acceptance sends its `ChatCancel`, so a host keeps such a turn (and feeds it
+    /// replies) after the modal closes. [`is_running`](Self::is_running) is `false` for it.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "MOD-118 M3 R3 keeps such a turn on the host")
+    )]
+    pub(crate) const fn awaits_cancel(&self) -> bool {
+        matches!(self.phase, Phase::CancelOnAccept)
+    }
 }
 
 #[cfg(test)]
@@ -625,17 +723,20 @@ mod tests {
     }
 
     fn draw(frame: &ComposeFrame, stage: Stage, bench: &Bench) -> (Buffer, Rect) {
-        let mut term = Terminal::new(TestBackend::new(120, 41)).expect("a test terminal");
+        draw_at(frame, body(120, 40), stage, bench)
+    }
+
+    /// Draws `frame` over `area` at the describe stage.
+    fn draw_in(frame: &ComposeFrame, area: Rect, bench: &Bench) -> (Buffer, Rect) {
+        draw_at(frame, area, Stage::Describe, bench)
+    }
+
+    fn draw_at(frame: &ComposeFrame, area: Rect, stage: Stage, bench: &Bench) -> (Buffer, Rect) {
+        let backend = TestBackend::new(area.right(), area.bottom());
+        let mut term = Terminal::new(backend).expect("a test terminal");
         let mut content = Rect::default();
         term.draw(|f| {
-            content = frame.render(
-                f,
-                body(120, 40),
-                "New requirement",
-                stage,
-                "esc close",
-                &bench.theme,
-            );
+            content = frame.render(f, area, "New requirement", stage, "esc close", &bench.theme);
         })
         .expect("draws");
         (term.backend().buffer().clone(), content)
@@ -710,11 +811,25 @@ mod tests {
         assert_eq!(ComposeFrame::open(&bench.ctx()).size(), DEFAULT_SIZE);
     }
 
+    /// C-M2: a saved size under the floor (a hand-edited state file) opens at the floor, per
+    /// dimension, so the box is never too small to see.
+    #[test]
+    fn a_saved_size_under_the_floor_opens_at_the_floor() {
+        let mut bench = Bench::new();
+        bench.modals.insert(SIZE_KEY.to_owned(), (0, 0));
+        assert_eq!(ComposeFrame::open(&bench.ctx()).size(), MIN_SIZE);
+        bench.modals.insert(SIZE_KEY.to_owned(), (10, 30));
+        assert_eq!(ComposeFrame::open(&bench.ctx()).size(), (60, 30));
+        bench.modals.insert(SIZE_KEY.to_owned(), (110, 3));
+        assert_eq!(ComposeFrame::open(&bench.ctx()).size(), (110, 16));
+    }
+
     #[test]
     fn ctrl_arrows_step_and_clamp_to_the_floor_and_the_body() {
         let bench = Bench::new();
         let mut frame = ComposeFrame::open(&bench.ctx());
-        let area = body(100, 30);
+        // The ceiling is the body less a one-cell margin, (100, 30).
+        let area = body(102, 32);
         assert!(size_act(&mut frame, Act::ComposeGrowWidth, area, &bench));
         assert_eq!(frame.size(), (100, 28));
         assert!(size_act(&mut frame, Act::ComposeGrowWidth, area, &bench));
@@ -732,7 +847,7 @@ mod tests {
         assert_eq!(frame.size(), MIN_SIZE, "the floor");
         assert!(size_act(&mut frame, Act::ComposeShrinkWidth, area, &bench));
         assert_eq!(frame.size(), MIN_SIZE);
-        // A body under the floor: the floor wins (the modal kit clamps the box when drawn).
+        // A body under the floor: the floor stays (the box is drawn clamped to the body).
         assert!(size_act(
             &mut frame,
             Act::ComposeGrowWidth,
@@ -753,22 +868,30 @@ mod tests {
         assert!(size_act(&mut frame, Act::ComposeShrinkWidth, area, &bench));
         assert_eq!(frame.size(), (92, 28));
         assert!(size_act(&mut frame, Act::ComposeMaximise, area, &bench));
-        assert_eq!(frame.size(), (138, 42), "the body less a one-cell margin");
+        assert_eq!(
+            frame.drawn(area),
+            (138, 42),
+            "the body less a one-cell margin"
+        );
+        assert_eq!(frame.size(), (92, 28), "the unmaximised size is kept");
+        // C-L4: maximised follows the body when the terminal is resized.
+        assert_eq!(frame.drawn(body(100, 30)), (98, 28));
         assert!(size_act(&mut frame, Act::ComposeMaximise, area, &bench));
-        assert_eq!(frame.size(), (92, 28), "the last unmaximised size");
+        assert_eq!(frame.drawn(area), (92, 28), "the last unmaximised size");
         // A step while maximised steps from the maximised size and leaves maximise.
         assert!(size_act(&mut frame, Act::ComposeMaximise, area, &bench));
         assert!(size_act(&mut frame, Act::ComposeShrinkHeight, area, &bench));
         assert_eq!(frame.size(), (138, 40));
+        assert_eq!(frame.drawn(area), (138, 40));
         assert!(size_act(&mut frame, Act::ComposeMaximise, area, &bench));
-        assert_eq!(frame.size(), (138, 42), "maximised again");
+        assert_eq!(frame.drawn(area), (138, 42), "maximised again");
     }
 
     #[test]
     fn every_size_change_asks_to_save_it() {
         let bench = Bench::new();
         let mut frame = ComposeFrame::open(&bench.ctx());
-        let area = body(100, 30);
+        let area = body(102, 32);
         size_act(&mut frame, Act::ComposeGrowWidth, area, &bench);
         assert_eq!(bench.saved(), [(100, 28)]);
         size_act(&mut frame, Act::ComposeGrowWidth, area, &bench);
@@ -776,9 +899,93 @@ mod tests {
         size_act(&mut frame, Act::ComposeShrinkHeight, area, &bench);
         assert_eq!(bench.saved(), [(100, 26)]);
         size_act(&mut frame, Act::ComposeMaximise, area, &bench);
-        assert_eq!(bench.saved(), [(98, 28)]);
+        assert_eq!(bench.saved(), [], "a maximised size is never saved");
         size_act(&mut frame, Act::ComposeMaximise, area, &bench);
-        assert_eq!(bench.saved(), [(100, 26)]);
+        assert_eq!(bench.saved(), [(100, 26)], "the restored size");
+    }
+
+    /// C-M1: after a restart the modal opens at the unmaximised size, so `F11` still maximises.
+    #[test]
+    fn a_maximised_size_is_never_saved() {
+        let mut bench = Bench::new();
+        let area = body(140, 44);
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        size_act(&mut frame, Act::ComposeShrinkWidth, area, &bench);
+        assert_eq!(bench.saved(), [(92, 28)]);
+        size_act(&mut frame, Act::ComposeMaximise, area, &bench);
+        assert_eq!(frame.drawn(area), (138, 42));
+        assert_eq!(bench.saved(), []);
+        // A restart: a fresh modal over what was saved.
+        bench.modals.insert(SIZE_KEY.to_owned(), (92, 28));
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        assert_eq!(frame.drawn(area), (92, 28), "opens unmaximised");
+        assert!(size_act(&mut frame, Act::ComposeMaximise, area, &bench));
+        assert_eq!(frame.drawn(area), (138, 42), "and F11 maximises");
+        assert_eq!(bench.saved(), []);
+    }
+
+    /// C-M2: no size under the floor is saved, not by `F11` on a tiny body, not by a step.
+    #[test]
+    fn nothing_under_the_floor_is_saved() {
+        let bench = Bench::new();
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        let tiny = body(40, 12);
+        assert!(size_act(&mut frame, Act::ComposeMaximise, tiny, &bench));
+        assert_eq!(frame.drawn(tiny), (38, 10));
+        assert_eq!(bench.saved(), []);
+        assert!(size_act(&mut frame, Act::ComposeMaximise, tiny, &bench));
+        assert_eq!(bench.saved(), [DEFAULT_SIZE]);
+        for act in [
+            Act::ComposeShrinkWidth,
+            Act::ComposeShrinkHeight,
+            Act::ComposeGrowWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeMaximise,
+            Act::ComposeShrinkWidth,
+            Act::ComposeShrinkHeight,
+        ] {
+            assert!(size_act(&mut frame, act, tiny, &bench));
+            let (w, h) = frame.size();
+            assert!(w >= MIN_SIZE.0 && h >= MIN_SIZE.1, "{act:?}: {w}x{h}");
+        }
+        for (w, h) in bench.saved() {
+            assert!(w >= MIN_SIZE.0 && h >= MIN_SIZE.1, "saved {w}x{h}");
+        }
+    }
+
+    /// C-L3: a step changes only its own dimension, and only when the drawn box changes.
+    #[test]
+    fn a_grow_key_keeps_a_size_saved_on_a_bigger_terminal() {
+        let mut bench = Bench::new();
+        bench.modals.insert(SIZE_KEY.to_owned(), (140, 40));
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        let area = body(100, 30);
+        assert_eq!(frame.drawn(area), (98, 28));
+        assert!(size_act(&mut frame, Act::ComposeGrowWidth, area, &bench));
+        assert!(size_act(&mut frame, Act::ComposeGrowHeight, area, &bench));
+        assert_eq!(frame.size(), (140, 40), "the drawn box did not change");
+        assert_eq!(bench.saved(), []);
+        assert!(size_act(&mut frame, Act::ComposeShrinkWidth, area, &bench));
+        assert_eq!(
+            frame.size(),
+            (94, 40),
+            "the width steps from the drawn one, the height keeps its saved value"
+        );
+        assert_eq!(bench.saved(), [(94, 40)]);
+    }
+
+    /// D-x: the drawn box is clamped to the maximised one, so `F11` never shrinks it.
+    #[test]
+    fn f11_never_shrinks_the_box() {
+        let bench = Bench::new();
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        let area = body(80, 23);
+        let _ = draw_in(&frame, area, &bench);
+        let shown = frame.last_box.get();
+        assert_eq!((shown.width, shown.height), (78, 21));
+        assert!(size_act(&mut frame, Act::ComposeMaximise, area, &bench));
+        let _ = draw_in(&frame, area, &bench);
+        assert_eq!(frame.last_box.get(), shown);
     }
 
     #[test]
@@ -864,12 +1071,182 @@ mod tests {
             mouse(MouseEventKind::Drag(MouseButton::Left), 200, 200),
             &mut bench.ctx(),
         );
-        assert_eq!(frame.size(), (120, 40), "clamped to the body");
-        // A lost release still saves what the drag left.
-        frame.on_mouse_lost(&bench.ctx());
-        assert_eq!(bench.saved(), [(120, 40)]);
-        frame.on_mouse_lost(&bench.ctx());
+        assert_eq!(
+            frame.size(),
+            (118, 38),
+            "clamped to the body less its margin"
+        );
+        // A lost release: what the drag left is saved on the next call with a `Ctx`, once.
+        frame.on_mouse_lost();
+        assert_eq!(bench.saved(), []);
+        frame.flush(&bench.ctx());
+        assert_eq!(bench.saved(), [(118, 38)]);
+        frame.flush(&bench.ctx());
+        frame.on_mouse_lost();
+        frame.flush(&bench.ctx());
         assert_eq!(bench.saved(), [], "once");
+        // A press and release without a move saves nothing.
+        let _ = draw(&frame, Stage::Describe, &bench);
+        let shown = frame.last_box.get();
+        let (right, y) = (shown.right() - 1, shown.y + 3);
+        frame.on_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), right, y),
+            &mut bench.ctx(),
+        );
+        frame.on_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), right, y),
+            &mut bench.ctx(),
+        );
+        assert_eq!(bench.saved(), []);
+    }
+
+    /// C-L1: a drag whose release never came is saved by the next press inside the box, whether
+    /// the host heard capture go off or not, and by a size key.
+    #[test]
+    fn a_lost_release_is_saved_by_the_next_press() {
+        let bench = Bench::new();
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        let press = |frame: &mut ComposeFrame, x: u16, y: u16| {
+            frame.on_mouse(
+                mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+                &mut bench.ctx(),
+            )
+        };
+        let pull = |frame: &mut ComposeFrame, x: u16, y: u16| {
+            frame.on_mouse(
+                mouse(MouseEventKind::Drag(MouseButton::Left), x, y),
+                &mut bench.ctx(),
+            )
+        };
+        let _ = draw(&frame, Stage::Describe, &bench);
+        let shown = frame.last_box.get();
+        let (right, y) = (shown.right() - 1, shown.y + 3);
+        press(&mut frame, right, y);
+        pull(&mut frame, right + 2, y);
+        assert_eq!(frame.size(), (100, 28));
+        frame.on_mouse_lost();
+        let _ = draw(&frame, Stage::Describe, &bench);
+        let shown = frame.last_box.get();
+        assert_eq!(press(&mut frame, shown.x + 3, shown.y + 3), Handled::Pass);
+        assert_eq!(bench.saved(), [(100, 28)], "the dragged size is saved");
+        // The host never heard the release was lost: the press still ends the drag first.
+        let (right, y) = (shown.right() - 1, shown.y + 3);
+        press(&mut frame, right, y);
+        pull(&mut frame, right + 2, y);
+        assert_eq!(frame.size(), (104, 28));
+        assert_eq!(press(&mut frame, shown.x + 3, shown.y + 3), Handled::Pass);
+        assert_eq!(bench.saved(), [(104, 28)]);
+        // A size key saves a lost drag before its own step.
+        let _ = draw(&frame, Stage::Describe, &bench);
+        let shown = frame.last_box.get();
+        let (right, y) = (shown.right() - 1, shown.y + 3);
+        press(&mut frame, right, y);
+        pull(&mut frame, right - 2, y);
+        frame.on_mouse_lost();
+        assert!(size_act(
+            &mut frame,
+            Act::ComposeGrowHeight,
+            body(120, 40),
+            &bench
+        ));
+        assert_eq!(bench.saved(), [(100, 28), (100, 30)]);
+    }
+
+    /// C-L2: the drag moves the size by the pointer's travel, so a box of the other parity than
+    /// the body does not snap a cell when the pointer moves only along the border.
+    #[test]
+    fn a_drag_on_an_odd_body_does_not_snap() {
+        let bench = Bench::new();
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        let area = body(121, 41);
+        let _ = draw_in(&frame, area, &bench);
+        let shown = frame.last_box.get();
+        assert_eq!((shown.width, shown.height), DEFAULT_SIZE);
+        let (right, bottom) = (shown.right() - 1, shown.bottom() - 1);
+        let at = |kind, x, y, frame: &mut ComposeFrame| {
+            frame.on_mouse(mouse(kind, x, y), &mut bench.ctx())
+        };
+        at(
+            MouseEventKind::Down(MouseButton::Left),
+            right,
+            shown.y + 3,
+            &mut frame,
+        );
+        for row in [shown.y + 4, shown.y + 9, shown.y + 1] {
+            at(
+                MouseEventKind::Drag(MouseButton::Left),
+                right,
+                row,
+                &mut frame,
+            );
+            assert_eq!(frame.size(), DEFAULT_SIZE, "row {row}");
+        }
+        at(
+            MouseEventKind::Drag(MouseButton::Left),
+            right + 3,
+            shown.y + 1,
+            &mut frame,
+        );
+        assert_eq!(frame.size(), (102, 28));
+        at(
+            MouseEventKind::Up(MouseButton::Left),
+            right + 3,
+            shown.y + 1,
+            &mut frame,
+        );
+        assert_eq!(bench.saved(), [(102, 28)]);
+        // The bottom border, the pointer moving only along it.
+        let _ = draw_in(&frame, area, &bench);
+        let shown = frame.last_box.get();
+        at(
+            MouseEventKind::Down(MouseButton::Left),
+            shown.x + 5,
+            bottom,
+            &mut frame,
+        );
+        for column in [shown.x + 6, shown.x + 20] {
+            at(
+                MouseEventKind::Drag(MouseButton::Left),
+                column,
+                bottom,
+                &mut frame,
+            );
+            assert_eq!(frame.size(), (102, 28), "column {column}");
+        }
+    }
+
+    /// A drag from the maximised box starts at the drawn size and leaves maximise.
+    #[test]
+    fn a_drag_from_maximised_starts_at_the_drawn_size() {
+        let bench = Bench::new();
+        let mut frame = ComposeFrame::open(&bench.ctx());
+        assert!(size_act(
+            &mut frame,
+            Act::ComposeMaximise,
+            body(120, 40),
+            &bench
+        ));
+        let _ = draw(&frame, Stage::Describe, &bench);
+        let shown = frame.last_box.get();
+        assert_eq!((shown.width, shown.height), (118, 38));
+        let (right, y) = (shown.right() - 1, shown.y + 3);
+        for (kind, x) in [
+            (MouseEventKind::Down(MouseButton::Left), right),
+            (MouseEventKind::Drag(MouseButton::Left), right - 4),
+            (MouseEventKind::Up(MouseButton::Left), right - 4),
+        ] {
+            frame.on_mouse(mouse(kind, x, y), &mut bench.ctx());
+        }
+        assert_eq!(frame.size(), (110, 38));
+        assert_eq!(bench.saved(), [(110, 38)]);
+        assert!(size_act(
+            &mut frame,
+            Act::ComposeMaximise,
+            body(120, 40),
+            &bench
+        ));
+        assert_eq!(frame.drawn(body(120, 40)), (118, 38), "maximises again");
+        assert_eq!(bench.saved(), []);
     }
 
     #[test]
@@ -995,6 +1372,36 @@ mod tests {
         assert!(
             matches!(bench.sent().as_slice(), [StoreRequest::ChatCancel { step_id }] if *step_id == step)
         );
+    }
+
+    /// A turn cancelled before its acceptance awaits it (to send its `ChatCancel`), so the host
+    /// keeps it after the modal closes; it no longer runs.
+    #[test]
+    fn a_turn_cancelled_before_acceptance_awaits_it() {
+        let bench = Bench::new();
+        let mut turn = started(&bench);
+        assert!(!turn.awaits_cancel());
+        turn.cancel(&mut bench.ctx());
+        assert!(turn.awaits_cancel());
+        assert!(!turn.is_running());
+        turn.on_reply(&accepted(StepId::new()), &mut bench.ctx());
+        assert!(!turn.awaits_cancel(), "its cancel is sent");
+        let _ = bench.sent();
+        // An accepted turn's cancel goes at once: nothing to await.
+        let mut turn = started(&bench);
+        turn.on_reply(&accepted(StepId::new()), &mut bench.ctx());
+        turn.cancel(&mut bench.ctx());
+        assert!(!turn.awaits_cancel());
+        let _ = bench.sent();
+        // A start refused while awaiting ends it.
+        let mut turn = started(&bench);
+        turn.cancel(&mut bench.ctx());
+        let refused = StoreReply::Failed {
+            request: REWRITE,
+            message: "no".to_owned(),
+        };
+        turn.on_reply(&refused, &mut bench.ctx());
+        assert!(!turn.awaits_cancel());
     }
 
     /// MOD-55 A-2, `agent_help.rs`'s `esc_before_acceptance_cancels_on_acceptance`.

@@ -1278,7 +1278,8 @@ impl NewRequirementModal {
     /// Ends a drag whose release capture took away (`ComposeFrame::on_mouse_lost`).
     fn end_lost_drag(&mut self, ctx: &Ctx<'_>) {
         if core::mem::take(&mut self.mouse_lost) {
-            self.frame.on_mouse_lost(ctx);
+            self.frame.on_mouse_lost();
+            self.frame.flush(ctx);
         }
     }
 
