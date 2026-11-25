@@ -45,7 +45,7 @@
 use htui_core::model::item_spec::{self, NOTHING_TO_SAVE, SpecContext};
 use htui_core::model::{
     AcceptDraft, Draft, DraftId, DraftStatus, Item, ItemId, ItemKind, ItemRevision, ProjectId,
-    Repo, RunSummary, SpecError, StatusRequest, StatusRequestId, StepGraph, StepId,
+    Repo, SpecError, StatusRequest, StatusRequestId, StepGraph,
 };
 use htui_core::store::draft::status_request_decided;
 use htui_core::store::{
@@ -423,7 +423,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             let step_label = match request.step_id {
                 Some(step_id) => {
                     let runs = writer.runs(request.item_id).await?;
-                    format_step_label(&runs, step_id)
+                    htui_orch::closeout::step_label(&runs, step_id)
                 }
                 None => None,
             };
@@ -528,31 +528,6 @@ async fn pending_status_request(writer: &Writer, id: StatusRequestId) -> Result<
         return Err(StoreError::Constraint(status_request_decided(req.status)));
     }
     Ok(req)
-}
-
-/// MOD-154 D8: formats `step_id` against `summaries` (`phase position.attempt`, with `/i` or `/j`
-/// when fanned, or `phase` alone if unnumbered).
-fn format_step_label(summaries: &[RunSummary], step_id: StepId) -> Option<String> {
-    for summary in summaries {
-        let Some(step) = summary.steps.iter().find(|step| step.id == step_id) else {
-            continue;
-        };
-        if step.position < 0 {
-            return Some(step.phase_name.clone());
-        }
-        let fanned = summary.steps.iter().any(|sibling| {
-            sibling.position == step.position
-                && sibling.attempt == step.attempt
-                && sibling.fanout_index != 0
-        });
-        let at = format!("{} {}.{}", step.phase_name, step.position, step.attempt);
-        return Some(match (fanned, step.fanout_index) {
-            (false, _) => at,
-            (true, -1) => format!("{at}/j"),
-            (true, index) => format!("{at}/{index}"),
-        });
-    }
-    None
 }
 
 /// One project's catalogue, with no item: kinds, the non-override graphs it may use (A3, MOD-138

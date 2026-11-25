@@ -91,7 +91,7 @@ impl fmt::Debug for ProposedStatus {
 /// MOD-154 D6: formats `step_id` against `summaries` in the Runs pane / waiting list label format
 /// (`phase position.attempt`, with `/i` or `/j` when fanned, or `phase` alone if unnumbered).
 #[must_use]
-pub(crate) fn step_label(summaries: &[RunSummary], step_id: StepId) -> Option<String> {
+pub fn step_label(summaries: &[RunSummary], step_id: StepId) -> Option<String> {
     for summary in summaries {
         let Some(step) = summary.steps.iter().find(|step| step.id == step_id) else {
             continue;
