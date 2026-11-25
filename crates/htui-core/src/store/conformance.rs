@@ -51739,8 +51739,9 @@ fn new_target(name: &str, kind: TargetKind, locator: Value) -> NewTarget {
 /// MOD-130 M1 T2 (D1, P4, P10, blueprint B2): a target of each kind but `local` is created
 /// unbound, with both stamps equal, and reads back as written; `targets()` lists it among the
 /// rest in name byte order (an upper-case name first), and every one of them is `planned` in this
-/// build but the unbound `docker` one, which is `unprepared` on Linux (MOD-44 P34). A taken id,
-/// the local target's included, is `already_exists` and writes nothing.
+/// build but the unbound `docker` and `ssh` ones, which are `unprepared` on Linux (MOD-44 P34,
+/// MOD-131 M2 P30). A taken id, the local target's included, is `already_exists` and writes
+/// nothing.
 async fn create_target_round_trips_every_kind_but_local<S: WriteStore>(store: &S) {
     const CASE: &str = "create_target_round_trips_every_kind_but_local";
     let news = [
@@ -51784,8 +51785,11 @@ async fn create_target_round_trips_every_kind_but_local<S: WriteStore>(store: &S
             row,
             "{CASE}: target() reads the row create_target answered"
         );
-        // MOD-44 P34: docker runs on Linux, and an unbound target is unprepared there.
-        let want = if row.kind == TargetKind::Docker && cfg!(target_os = "linux") {
+        // MOD-44 P34, MOD-131 M2 P30: docker and ssh run on Linux, and an unbound target is
+        // unprepared there.
+        let want = if matches!(row.kind, TargetKind::Docker | TargetKind::Ssh)
+            && cfg!(target_os = "linux")
+        {
             TargetStatus::Unprepared
         } else {
             TargetStatus::Planned

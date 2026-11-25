@@ -55,6 +55,7 @@ pub mod state_cmd;
 pub mod stop_cmd;
 pub mod stop_report;
 pub mod store_worker;
+pub mod target_session_cmd;
 pub mod target_settings;
 pub mod templates;
 pub mod terminal;
@@ -125,6 +126,13 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
         // MOD-44 P13: beside `mcp`, before any subscriber, for the same reason: stdout is the
         // report. It writes no log file and touches no keyring, store or cache.
         return child_probe_cmd::run().await.map_err(anyhow::Error::from);
+    }
+    if let Some(cli::Command::TargetSession { argv }) = args.command.clone() {
+        // MOD-131 P26: beside `child-probe`, before any subscriber, keyring, store or cache:
+        // stdout and stdin are the agent's, and the helper writes nothing but its own stderr line.
+        return target_session_cmd::run(argv)
+            .await
+            .map_err(anyhow::Error::from);
     }
     if let Some(cli::Command::Worker(worker)) = args.command.clone() {
         // The worker installs its own subscriber (stderr without `--log`), MOD-41 plan D14.

@@ -11,7 +11,9 @@ use std::time::Duration;
 /// refusals (MOD-45 D292), `htui mcp` without its environment, a key file htui refuses (MOD-67),
 /// a state verb's refusal (MOD-92), an `htui claude emit` refusal (MOD-93), an
 /// `htui child-probe` input it refuses (MOD-44) and clap's usage errors; 3 for an `htui mcp` the host refused
-/// (MOD-11 D6) and for a state verb whose store or index did not answer (MOD-92); 1 for every other
+/// (MOD-11 D6) and for a state verb whose store or index did not answer (MOD-92); for
+/// `htui target-session` (MOD-131), the agent's own code, 128 + the signal that ended it, or 125,
+/// 126 or 127 for the helper's own failures, with nothing printed by `main`; 1 for every other
 /// failure (MOD-41 plan D14). The error is printed after [`run`](htui::run) has restored the
 /// terminal, so a failure is readable instead of being drawn over the last frame.
 ///
@@ -33,9 +35,14 @@ fn main() -> ExitCode {
 /// [`htui::SHUTDOWN`], except for `htui mcp` (MOD-11 D6), which gets none: its stdin is read by a
 /// blocking read on fd 0 that nothing can cancel, so when the host ends the session first the
 /// teardown would wait out the whole grace with the agent's stdout still open. Nothing of the
-/// relay is left to finish by then: it returns only after flushing stdout.
+/// relay is left to finish by then: it returns only after flushing stdout. `htui target-session`
+/// (MOD-131 P26) gets none either: it returns once its agent ended and its cleanup is done, and
+/// its exit is the session's.
 fn teardown_grace(args: &htui::cli::Args) -> Duration {
-    if matches!(args.command, Some(htui::cli::Command::Mcp)) {
+    if matches!(
+        args.command,
+        Some(htui::cli::Command::Mcp | htui::cli::Command::TargetSession { .. })
+    ) {
         Duration::ZERO
     } else {
         htui::SHUTDOWN
@@ -61,11 +68,16 @@ fn run_bounded<T>(
 }
 
 /// Sentry options for `args`, or `None` when the command must never touch Sentry or the network:
-/// `htui child-probe` runs inside a target container and `htui mcp` is a child stdio relay.
+/// `htui child-probe` runs inside a target container, `htui mcp` is a child stdio relay and
+/// `htui target-session` runs an agent session on an ssh target.
 fn sentry_options(args: &htui::cli::Args) -> Option<sentry::ClientOptions> {
     if matches!(
         args.command,
-        Some(htui::cli::Command::ChildProbe | htui::cli::Command::Mcp)
+        Some(
+            htui::cli::Command::ChildProbe
+                | htui::cli::Command::Mcp
+                | htui::cli::Command::TargetSession { .. }
+        )
     ) {
         return None;
     }
@@ -95,6 +107,12 @@ async fn body(args: htui::cli::Args) -> ExitCode {
     match htui::run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(exit) = error.downcast_ref::<htui::target_session_cmd::TargetSessionExit>()
+            {
+                // MOD-131 P26: the agent's own stderr, or the helper's `htui-exec:` line, already
+                // said why; the code is the session's.
+                return ExitCode::from(exit.code());
+            }
             // MOD-41 plan D14: `htui worker` exits 2 on a startup refusal, 1 on a failure, and
             // `htui provision` (MOD-45 D292) likewise; every other error is 1 as before. Never
             // `process::exit`: the `_sentry` guard must flush.
@@ -113,7 +131,9 @@ async fn body(args: htui::cli::Args) -> ExitCode {
 /// own code (MOD-11 B-13: 2, 3 or 1), a [`KeysError`](htui::keys::KeysError)'s (MOD-67 M2 D9:
 /// 2), a [`StateExit`](htui::state_cmd::StateExit)'s (MOD-92: 3, 2 or 1), an
 /// [`EmitExit`](htui::claude_emit::EmitExit)'s (MOD-93: 2 or 1), a
-/// [`ChildProbeExit`](htui::child_probe_cmd::ChildProbeExit)'s (MOD-44: 2 or 1), else 1.
+/// [`ChildProbeExit`](htui::child_probe_cmd::ChildProbeExit)'s (MOD-44: 2 or 1), a
+/// [`TargetSessionExit`](htui::target_session_cmd::TargetSessionExit)'s (MOD-131: the session's),
+/// else 1.
 fn exit_code(error: &anyhow::Error) -> u8 {
     error
         .downcast_ref::<htui::worker_cmd::WorkerExit>()
@@ -148,6 +168,11 @@ fn exit_code(error: &anyhow::Error) -> u8 {
                 .downcast_ref::<htui::child_probe_cmd::ChildProbeExit>()
                 .map(htui::child_probe_cmd::ChildProbeExit::code)
         })
+        .or_else(|| {
+            error
+                .downcast_ref::<htui::target_session_cmd::TargetSessionExit>()
+                .map(htui::target_session_cmd::TargetSessionExit::code)
+        })
         .unwrap_or(1)
 }
 
@@ -163,6 +188,7 @@ fn exit_code(error: &anyhow::Error) -> u8 {
 /// (1) is still reported. MOD-93: no `htui claude emit` end, whatever its code: its sentences carry
 /// home paths. MOD-44 P13: no `htui child-probe` end either, whatever its code: it runs inside a
 /// container for the box that asked, which reports the failure as that target's probe state.
+/// MOD-131 P26: no `htui target-session` end either: its code is an agent session's.
 fn reports_to_sentry(error: &anyhow::Error, code: u8) -> bool {
     code != 2
         && error
@@ -180,6 +206,9 @@ fn reports_to_sentry(error: &anyhow::Error, code: u8) -> bool {
         && error
             .downcast_ref::<htui::child_probe_cmd::ChildProbeExit>()
             .is_none()
+        && error
+            .downcast_ref::<htui::target_session_cmd::TargetSessionExit>()
+            .is_none()
 }
 
 #[cfg(test)]
@@ -195,6 +224,7 @@ mod tests {
     use htui::mcp_cmd::McpExit;
     use htui::provision::ProvisionExit;
     use htui::state_cmd::StateExit;
+    use htui::target_session_cmd::TargetSessionExit;
     use htui::worker_cmd::WorkerExit;
 
     /// MOD-45 review finding 1: no `htui provision` end reaches Sentry, whatever its code; a
@@ -279,21 +309,26 @@ mod tests {
     }
 
     /// MOD-11 D6: `htui mcp` tears its runtime down at once (its stdin read cannot be
-    /// cancelled); every other command keeps the bounded grace.
+    /// cancelled), and so does `htui target-session` (MOD-131 P26); every other command keeps
+    /// the bounded grace.
     #[test]
-    fn only_mcp_skips_the_teardown_grace() {
+    fn only_mcp_and_target_session_skip_the_teardown_grace() {
         use clap::Parser;
         let grace = |argv: &[&str]| {
             teardown_grace(&htui::cli::Args::try_parse_from(argv).expect("the arguments parse"))
         };
         assert_eq!(grace(&["htui", "mcp"]), Duration::ZERO);
+        assert_eq!(
+            grace(&["htui", "target-session", "--", "true"]),
+            Duration::ZERO
+        );
         assert_eq!(grace(&["htui"]), htui::SHUTDOWN);
         assert_eq!(grace(&["htui", "--clear-dsn"]), htui::SHUTDOWN);
         assert_eq!(grace(&["htui", "status"]), htui::SHUTDOWN);
     }
 
     #[test]
-    fn child_probe_and_mcp_skip_sentry() {
+    fn child_probe_mcp_and_target_session_skip_sentry() {
         use clap::Parser;
         let has_sentry = |argv: &[&str]| {
             super::sentry_options(
@@ -303,6 +338,14 @@ mod tests {
         };
         assert!(!has_sentry(&["htui", "child-probe"]));
         assert!(!has_sentry(&["htui", "mcp"]));
+        assert!(!has_sentry(&[
+            "htui",
+            "target-session",
+            "--",
+            "sh",
+            "-c",
+            "true"
+        ]));
         assert!(has_sentry(&["htui"]));
         assert!(has_sentry(&["htui", "worker"]));
         assert!(has_sentry(&["htui", "status"]));
@@ -373,6 +416,44 @@ mod tests {
             let wrapped = error.context("while probing");
             assert_eq!(super::exit_code(&wrapped), expected, "{wrapped:#}");
             assert!(!reports_to_sentry(&wrapped, expected), "{wrapped:#}");
+        }
+    }
+
+    /// MOD-131 P26: `htui target-session -- <argv…>` takes every word after `--`, hyphens
+    /// included; it exits with the session's code, wrapped or not, and never reaches Sentry.
+    #[test]
+    fn target_session_takes_its_argv_and_exits_with_the_sessions_code() {
+        use clap::Parser;
+        let args = htui::cli::Args::try_parse_from([
+            "htui",
+            "target-session",
+            "--",
+            "agent",
+            "--flag",
+            "-x",
+            "--",
+            "y",
+        ])
+        .expect("the arguments parse");
+        assert_eq!(
+            args.command,
+            Some(htui::cli::Command::TargetSession {
+                argv: ["agent", "--flag", "-x", "--", "y"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            })
+        );
+        assert!(
+            htui::cli::Args::try_parse_from(["htui", "target-session"]).is_err(),
+            "the argv is required"
+        );
+        for code in [3, 125, 127, 143] {
+            let error = anyhow::Error::from(TargetSessionExit(code));
+            assert_eq!(super::exit_code(&error), code, "{error}");
+            assert!(!reports_to_sentry(&error, code), "{error}");
+            let wrapped = error.context("while running the session");
+            assert_eq!(super::exit_code(&wrapped), code, "{wrapped:#}");
+            assert!(!reports_to_sentry(&wrapped, code), "{wrapped:#}");
         }
     }
 

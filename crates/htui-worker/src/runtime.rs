@@ -18,9 +18,10 @@ use htui_agent::error::DriverError;
 use htui_agent::probe::ProbeEnv;
 use htui_agent::record::{Control, Signal};
 use htui_agent::registry::DriverFactory;
+use htui_agent::ssh::cli::SshCli;
 use htui_core::freshness::MEMORY_SWEEP_EVERY;
 use htui_core::model::{
-    AgentId, AgentSummary, BatchId, BatchStop, BoxId, BoxProfile, CancelRequest, CapError,
+    AgentId, AgentSummary, BatchId, BatchStop, BoxId, BoxInfo, BoxProfile, CancelRequest, CapError,
     CollectConsent, Executor, ItemId, ProjectCaps, ProjectId, RepoId, Run, RunCommandId,
     RunCommandStatus, RunId, RunKind, RunStatus, SnapshotCandidate, StopMode, UserId, WorkspaceId,
     admission_limit, admission_order, batch_budget, free_slots, min_budget_micros,
@@ -36,7 +37,9 @@ use htui_orch::freshness::{
 use htui_orch::isolate::git::Cli;
 use htui_orch::kill_point::{KillPoint, Site};
 use htui_orch::target::docker::{DockerProgram, ProductionTargets, production_targets};
+use htui_orch::target::kinds::KindTargets;
 use htui_orch::target::ops::TargetOps;
+use htui_orch::target::ssh::{SshProductionHost, SshProductionTargets, SshProgram};
 use htui_orch::tools::ToolHost;
 use htui_orch::{
     Adopted, Clock, Command, CommandOutcome, DeadWalks, DriverFor, Engine, EngineError,
@@ -178,15 +181,26 @@ fn backs_off(err: &EngineError) -> bool {
 /// The `copy_max_total_bytes` a box with no `app_setting` for it copies up to: 20 GiB.
 const DEFAULT_COPY_MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
-/// MOD-44 P32: the directory under `identity::config_root()` the production docker targets keep
-/// their scratch in (bundles, quarantines, snapshots, each run's own directory).
+/// MOD-44 P32: the directory under `identity::config_root()` the production targets keep their
+/// scratch in (bundles, quarantines, snapshots, each run's own directory).
 const TARGETS_DIR: &str = "targets";
+
+/// This process's environment, where the production targets look for their CLIs.
+fn this_env() -> ProbeEnv {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    ProbeEnv::host(cwd).without_versions()
+}
 
 /// MOD-44 P32: `docker` on this process's `PATH`, the production docker targets' CLI unless
 /// [`RunRuntime::with_docker_cli`] gave one.
 fn on_path() -> DockerProgram {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-    DockerProgram::OnPath(ProbeEnv::host(cwd).without_versions())
+    DockerProgram::OnPath(this_env())
+}
+
+/// MOD-131 P29: `ssh` on this process's `PATH`, the production ssh targets' client unless
+/// [`RunRuntime::with_ssh_cli`] gave one.
+fn ssh_on_path() -> SshProgram {
+    SshProgram::OnPath(this_env())
 }
 
 /// The isolator and verifier every engine of this process borrows (D156): injected, or built at
@@ -227,9 +241,14 @@ struct Built {
     repos: Option<BTreeMap<RepoId, RepoCheckout>>,
     isolator: Option<Arc<dyn Isolator>>,
     verifier: Option<Arc<dyn Verifier>>,
-    /// MOD-44 P32: this box's docker targets, built beside [`Self::isolator`] from the same repos
-    /// and box ([`production_targets`]); `None` while an injected [`Shared::targets`] stands.
+    /// MOD-44 P32, MOD-131 P29: this box's targets, built beside [`Self::isolator`] from the same
+    /// repos and box: [`KindTargets`] over the docker side ([`production_targets`]) and the ssh
+    /// side ([`Self::ssh`]'s); `None` while an injected [`Shared::targets`] stands.
     targets: Option<Arc<dyn TargetOps>>,
+    /// MOD-131 review O-M1, O-M2: this server's ssh side, built at the first build of the parts
+    /// and kept across repo-map rebuilds, so the runs its host opened or found survive them and
+    /// its helper is read once; a server switch, which resets [`Built`], drops it.
+    ssh: Option<SshProductionHost>,
     /// MOD-76 D4 (R-55): the stored `command_limits` [`Self::verifier`] was built from (`None`
     /// inside: no key).
     limits: Option<Box<StoredLimits>>,
@@ -238,7 +257,7 @@ struct Built {
 /// The raw `command_limits` layers: the box row's value, then the app setting's.
 type StoredLimits = (Option<Value>, Option<Value>);
 
-/// What [`Shared::singletons`] answers: the isolator, the verifier, and the production docker
+/// What [`Shared::singletons`] answers: the isolator, the verifier, and the production
 /// targets ([`Built::targets`]; `None` for injected parts, or while injected targets stand).
 type Singletons = (
     Arc<dyn Isolator>,
@@ -262,7 +281,7 @@ struct Shared<P: ReplySink> {
     tools: Option<Arc<dyn ToolHost>>,
     /// MOD-132 M2 P3: the target operations every engine of this runtime prepares and collects a
     /// driven run through, injected ([`RunRuntime::with_targets`]); `None`, the production value,
-    /// uses the docker targets the production parts build (MOD-44 P32, [`Built::targets`]).
+    /// uses the targets the production parts build (MOD-44 P32, MOD-131 P29, [`Built::targets`]).
     targets: Option<Arc<dyn TargetOps>>,
     /// MOD-117 M3 D9: how every engine of this runtime brings a run's components up
     /// ([`RunRuntime::with_components`]); `None` refuses a run that has some.
@@ -270,6 +289,12 @@ struct Shared<P: ReplySink> {
     /// MOD-44 P32: where the production docker targets find the docker CLI;
     /// `None`, the production value, looks for `docker` on this process's `PATH`.
     docker: Option<DockerProgram>,
+    /// MOD-131 P29: where the production ssh targets find the ssh client; `None`, the production
+    /// value, looks for `ssh` on this process's `PATH`.
+    ssh: Option<SshProgram>,
+    /// MOD-131 P29: the helper the production ssh targets upload to each target; `None`, the
+    /// production value, is this process's own executable.
+    ssh_helper: Option<PathBuf>,
     /// MOD-10 D15: the process's secret source, handed to every `Kit`'s `RunSecrets`; `None`
     /// refuses provider projects (`secrets_refused`) and leaves the rest untouched.
     secrets: Option<Arc<dyn SecretSource>>,
@@ -597,11 +622,16 @@ impl<P: ReplySink> Shared<P> {
     /// verifier stays and nothing is refused (MOD-76 D4, R-55). A repo-map rebuild reads
     /// `copy_max_total_bytes` afresh.
     ///
-    /// MOD-44 P32: a repo-map rebuild also builds this box's docker targets from the same repos
-    /// and box ([`production_targets`]), unless [`RunRuntime::with_targets`] injected some. Their
-    /// scratch is `identity::config_root()/targets`, or `targets` beside the scratch root
-    /// [`RunRuntime::with_scratch_root`] gave. A box that cannot run docker targets gets ones
-    /// that answer why ([`UnreachableTargets`](htui_orch::target::docker::UnreachableTargets)).
+    /// MOD-44 P32, MOD-131 P29: a repo-map rebuild also builds this box's targets from the same
+    /// repos and box, unless [`RunRuntime::with_targets`] injected some: [`KindTargets`] over the
+    /// docker targets ([`production_targets`]) and the ssh targets, the
+    /// [`targets`](SshProductionHost::targets) of this server's [`SshProductionHost`] (this box's
+    /// hostname naming it when a target cannot be reached from it). That host is built once per
+    /// server and kept across rebuilds (review O-M2), and reads its helper only at the first open
+    /// of an ssh run (O-M1), never under this lock. Their scratch is
+    /// `identity::config_root()/targets`, or `targets` beside the scratch root
+    /// [`RunRuntime::with_scratch_root`] gave. A box that cannot run one kind gets, for that kind,
+    /// targets that answer why ([`UnreachableTargets`](htui_orch::target::docker::UnreachableTargets)).
     async fn singletons<H: htui_core::store::WorkerHost>(
         &self,
         host: &H,
@@ -635,7 +665,10 @@ impl<P: ReplySink> Shared<P> {
                 built.targets.clone(),
             ));
         }
-        let box_id = registered_box(host).await.map_err(|err| err.to_string())?;
+        let this_box = registered_box_info(host)
+            .await
+            .map_err(|err| err.to_string())?;
+        let box_id = this_box.box_id;
         let repos = repo_map(host, writer, box_id)
             .await
             .map_err(|err| err.to_string())?;
@@ -655,7 +688,7 @@ impl<P: ReplySink> Shared<P> {
                     (config.join("trees"), config.join(TARGETS_DIR))
                 }
             };
-            let checkouts = repos
+            let checkouts: BTreeMap<RepoId, PathBuf> = repos
                 .iter()
                 .map(|(id, repo)| (*id, repo.local_path.clone()))
                 .collect();
@@ -677,23 +710,46 @@ impl<P: ReplySink> Shared<P> {
                 .await
                 .map_err(|err| format!("the isolator could not be built: {err}"))?
                 .map_err(|err| err.to_string())?;
-            // MOD-44 P32: before anything is assigned too, for the same reason.
+            // MOD-44 P32, MOD-131 P29: before anything is assigned too, for the same reason.
             let targets = match &self.targets {
                 Some(_) => None,
-                None => Some(
-                    production_targets(ProductionTargets {
+                None => {
+                    let docker = production_targets(ProductionTargets {
                         box_id,
                         server_id: server_id.to_owned(),
-                        checkouts,
-                        scratch: targets_scratch,
+                        checkouts: checkouts.clone(),
+                        scratch: targets_scratch.clone(),
                         tools: self.tools.clone(),
                         docker: self.docker.clone().unwrap_or_else(on_path),
                     })
-                    .await,
-                ),
+                    .await;
+                    let side = match &built.ssh {
+                        Some(side) => side.clone(),
+                        None => {
+                            SshProductionHost::on_this_box(SshProductionTargets {
+                                box_id,
+                                server_id: server_id.to_owned(),
+                                driver: this_box.hostname,
+                                scratch: targets_scratch,
+                                tools: self.tools.clone(),
+                                ssh: self.ssh.clone().unwrap_or_else(ssh_on_path),
+                                helper: self.ssh_helper.clone(),
+                            })
+                            .await
+                        }
+                    };
+                    let ssh = side.targets(checkouts);
+                    Some((
+                        Arc::new(KindTargets::new(docker, ssh)) as Arc<dyn TargetOps>,
+                        side,
+                    ))
+                }
             };
             built.isolator = Some(Arc::new(isolator));
-            built.targets = targets;
+            if let Some((_, side)) = &targets {
+                built.ssh = Some(side.clone());
+            }
+            built.targets = targets.map(|(targets, _)| targets);
             built.repos = Some(repos);
             // MOD-41 review R-1: the verifier is rebuilt at the same point, from the
             // `command_limits` read below (MOD-76 D4).
@@ -730,7 +786,7 @@ impl<P: ReplySink> Shared<P> {
     }
 
     /// MOD-44 P33: the target operations the run-host sweep lists: the injected ones, else the
-    /// production docker targets this server's parts already built. Builds nothing: a process
+    /// production targets this server's parts already built. Builds nothing: a process
     /// whose parts are not built yet holds no run's place from them.
     async fn swept_targets(&self, server_id: &str) -> Option<Arc<dyn TargetOps>> {
         if let Some(targets) = &self.targets {
@@ -1188,14 +1244,16 @@ impl Walks {
 
 /// This box's id, or the refusal that says it has never been registered.
 async fn registered_box<H: htui_core::store::WorkerHost>(host: &H) -> StoreResult<BoxId> {
-    Ok(host
-        .box_info()
-        .await?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "box",
-            id: "this box is not registered".to_owned(),
-        })?
-        .box_id)
+    Ok(registered_box_info(host).await?.box_id)
+}
+
+/// This box's row (MOD-131 P29: its `hostname` names it to an ssh target's sentences), or the
+/// refusal that says it has never been registered.
+async fn registered_box_info<H: htui_core::store::WorkerHost>(host: &H) -> StoreResult<BoxInfo> {
+    host.box_info().await?.ok_or_else(|| StoreError::NotFound {
+        entity: "box",
+        id: "this box is not registered".to_owned(),
+    })
 }
 
 /// Blueprint D202: every repo of every project of every workspace, joined on this box's checkout
@@ -1633,6 +1691,8 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 targets: None,
                 components: None,
                 docker: None,
+                ssh: None,
+                ssh_helper: None,
                 secrets: None,
                 owner: Uuid::now_v7(),
                 dead_walks: Arc::new(DeadWalks::new()),
@@ -1915,6 +1975,39 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
         self
     }
 
+    /// MOD-131 P29: a runtime whose production ssh targets run `cli` (a test's fake, or an ssh
+    /// that is not on the `PATH`) instead of looking for `ssh` on the `PATH`.
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_ssh_cli(self, cli: SshCli) -> Self {
+        self.with_ssh_program(SshProgram::At(cli))
+    }
+
+    /// MOD-131 P29: a runtime whose production ssh targets find the ssh client as `program`
+    /// says: [`with_ssh_cli`](Self::with_ssh_cli)'s, or a lookup on another environment's `PATH`
+    /// (a test's box with no ssh).
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_ssh_program(mut self, program: SshProgram) -> Self {
+        self.configure().ssh = Some(program);
+        self
+    }
+
+    /// MOD-131 P29: a runtime whose production ssh targets upload `helper` to each target (a
+    /// test's fake helper) instead of this process's own executable.
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_ssh_helper(mut self, helper: PathBuf) -> Self {
+        self.configure().ssh_helper = Some(helper);
+        self
+    }
+
     /// MOD-10 D15: a runtime whose walks resolve provider projects' secrets through `source`
     /// (`htui`'s `KeyringInfisical`, one per process, shared with the agent runtime).
     ///
@@ -1980,6 +2073,21 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
     #[must_use]
     pub fn isolator_builds(&self) -> usize {
         self.shared.isolator_builds.load(Ordering::SeqCst)
+    }
+
+    /// How many times the production ssh side of this server read and hashed its helper (MOD-131
+    /// review O-M1's test hook): 0 until the first open of a run on an ssh target, then 1, across
+    /// repo-map rebuilds.
+    pub async fn ssh_helper_hashes(&self) -> usize {
+        let Parts::Production { built, .. } = &self.shared.parts else {
+            return 0;
+        };
+        built
+            .lock()
+            .await
+            .ssh
+            .as_ref()
+            .map_or(0, SshProductionHost::helper_hashes)
     }
 
     /// How many verifiers this process has built (MOD-76 review L-2's test hook): one per build

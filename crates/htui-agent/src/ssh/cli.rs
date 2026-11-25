@@ -33,7 +33,7 @@ const BASE_OPTIONS: [&str; 11] = [
 ];
 
 /// The longest path a Unix socket binds: `sun_path`'s 108 bytes on Linux, less the closing NUL.
-const SOCKET_PATH_MAX: usize = 107;
+pub(crate) const SOCKET_PATH_MAX: usize = 107;
 
 /// The length of `%C`, the hash ssh names a control socket by.
 const CONTROL_HASH_LEN: usize = 40;
@@ -121,6 +121,38 @@ impl SshCli {
     pub fn exec_argv(&self, dest: &SshDest, forwards: &[Forward], command: &str) -> Vec<String> {
         let mut argv: Vec<String> = BASE_OPTIONS.map(str::to_owned).into();
         argv.extend(self.control_options());
+        Self::finish_argv(argv, dest, forwards, command)
+    }
+
+    /// The arguments of one launch to `dest` (MOD-131 plan P22), without the program: the base
+    /// options, then `-o ControlMaster=no -o ControlPath=none` for a session (`stdin`), whose
+    /// forward then lives and dies with a connection of its own, or the control options and `-n`
+    /// for a command, then what [`exec_argv`](Self::exec_argv) adds after its control options.
+    #[must_use]
+    pub fn session_argv(
+        &self,
+        dest: &SshDest,
+        forwards: &[Forward],
+        command: &str,
+        stdin: bool,
+    ) -> Vec<String> {
+        let mut argv: Vec<String> = BASE_OPTIONS.map(str::to_owned).into();
+        if stdin {
+            argv.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(str::to_owned));
+        } else {
+            argv.extend(self.control_options());
+            argv.push("-n".to_owned());
+        }
+        Self::finish_argv(argv, dest, forwards, command)
+    }
+
+    /// `argv` with the port, user and forward options, `--`, the host and `command`.
+    fn finish_argv(
+        mut argv: Vec<String>,
+        dest: &SshDest,
+        forwards: &[Forward],
+        command: &str,
+    ) -> Vec<String> {
         if let Some(port) = dest.port {
             argv.extend(["-p".to_owned(), port.to_string()]);
         }

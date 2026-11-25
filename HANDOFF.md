@@ -366,6 +366,21 @@ items it follows are done.
   probe skips the bind and never rewrites `hostname`); Settings › Boxes still edits a remote box's executor, as for
   container boxes. Owed on the host: the live ssh set against the system OpenSSH, a real fish/zsh login shell for the
   canary, the gate on the merged tree.
+  **Phase 2 landed (hr/MOD-131, 2026-11-25, `e9df4674..718b6288`):** M2 (`.claude/plans/mod-131-m2-agents-run-over-ssh.plan.md`,
+  P20-P34): agent sessions run on an ssh target. `placement::StdinPreamble` (env, unset names, staged files, relay link)
+  is encoded before the spawn and written to the client's stdin (`spawn_wrapped`, 20 s deadline);
+  `htui_agent::ssh::launch::{SshLauncher, SshRemote, LiveTokens}` gives each session its own connection
+  (`ControlMaster=no`) with a per-session `-R <run>/.htui/<tok>.sock`, the token and secrets never in argv; the hidden
+  helper verb `htui target-session` (uploaded `htui`) reads the preamble, stages the CLI `--mcp-config` in a memfd
+  behind a `/proc/<pid>/fd/<n>` link (maintainer OQ-1: memfd, 0600 file in the run's 0700 `.htui` as fallback), holds
+  SIGINT/SIGTERM and passes a stop to the agent; the live-token rule replaces "kill failed tokens" (every open sweeps
+  dead groups behind a per-sweep mark; ssh pid files carry a start-time/boot-id proof, `SSH_KILL_SCRIPT`). `SshHost`
+  opens/sweeps/releases runs and is wired into production through `htui_orch::target::kinds::KindTargets` (docker | ssh,
+  per-side warn-once), one host per server kept across rebuilds, the helper read once per process from
+  `/proc/self/exe`; D1 refusal `target_unreachable_from`. `RUNNABLE_KINDS` gains `ssh` (Linux); `ssh_docker` stays
+  planned (M3). Review: 5 medium + 18 low fixed (F1-F3). Agent forwarding opt-in deferred (MOD-108). Owed on the host:
+  the live ssh set against the system OpenSSH, a real `claude` CLI reading its config through the `/proc` link (else the
+  file fallback becomes the default), a CLI and an ACP agent end to end from the TUI, the gate on the merged tree.
 - [ ] **MOD-134 - Forge adapter and push/forge credentials** (from ANA-34, `docs/ANA-34.md` §7.4,
   §7.5). `R-ORCH-14`, `R-BOX-4`, `R-STO-1`, `R-SEC-2`, `R-SEC-3`, `R-SEC-4`. A forge adapter with four
   verbs (push a branch, open or update a PR, set auto-merge, read PR state); OneDev REST first

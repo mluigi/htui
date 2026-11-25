@@ -31,7 +31,9 @@ use htui_agent::docker::{
 use htui_agent::driver::{
     AgentDriver, AgentSession, DriverCaps, DriverFuture, McpServerSpec, SessionSpec,
 };
+use htui_agent::error::DriverError;
 use htui_agent::launch::ResolvedLaunch;
+use htui_agent::placement::relay_not_mounted;
 use htui_agent::probe::ProbeEnv;
 use htui_core::fixtures::ids;
 use htui_core::model::{
@@ -1621,4 +1623,34 @@ async fn target_docker_the_argv_of_one_whole_run_is_pinned() {
     }
     assert_eq!(calls.len(), want.len(), "{calls:#?}");
     assert_eq!(fix.containers(), Vec::<String>::new());
+}
+
+/// MOD-131 M2 P21, pinned before the engine asks the decorator for its sentence: a docker place
+/// whose relay source answers no relay refuses the first session that would carry htui's server
+/// with exactly `relay_not_mounted("container htui-run-<run>")`, and no session starts.
+#[tokio::test]
+async fn target_docker_a_place_without_a_relay_refuses_the_session_with_its_sentence() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::with_sessions(&git).await;
+    let tools = fix.tools.as_ref().expect("sessions");
+    *tools.current.lock().unwrap_or_else(PoisonError::into_inner) =
+        Arc::new(FakeToolHost::default());
+
+    let run = fix
+        .orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    let err =
+        with_engine!(&fix, |engine| engine.claim(run).await).expect_err("the session is refused");
+    let EngineError::Driver(DriverError::Spawn(sentence)) = err else {
+        panic!("a spawn refusal, not {err:?}");
+    };
+    assert_eq!(
+        sentence,
+        relay_not_mounted(&format!("container {}", run_name(run)))
+    );
+    assert!(fix.seen().is_empty(), "{:?}", fix.seen());
 }

@@ -11,6 +11,8 @@
 //!   whole process group on the remote, in the login directory.
 //! - [`host::SshHost`] is the ssh side of a box's ssh targets: each run's directory on the
 //!   remote and the helper uploaded there.
+//! - [`launch::SshLauncher`] carries a session's launch (or a command's) to the remote as one
+//!   `ssh` call of its own, its environment on stdin, and stops it there.
 //! - [`probe`] checks the remote's platform and probes the target through the uploaded helper.
 //! - `testkit` (feature `test-support`, Unix) is a fake ssh CLI for tests without an sshd.
 
@@ -24,6 +26,7 @@ use crate::docker::escape_controls;
 pub mod channel;
 pub mod cli;
 pub mod host;
+pub mod launch;
 pub mod probe;
 #[cfg(all(feature = "test-support", unix))]
 pub mod testkit;
@@ -369,4 +372,84 @@ pub fn ssh_helper_cannot_run(dest: &SshDest, line: &str) -> String {
 #[must_use]
 pub fn ssh_probe_output_unreadable(dest: &SshDest, why: &str) -> String {
     format!("the probe on {dest} answered no readable report: {why}")
+}
+
+/// The variable `name` cannot be passed to an agent on an ssh target: a name is not empty and
+/// holds no `=` or NUL. `name` is escaped.
+#[must_use]
+pub fn ssh_env_name_refused(name: &str) -> String {
+    format!(
+        "the variable name \"{}\" cannot be passed to an ssh target: a name is not empty and \
+         holds no `=` or NUL",
+        escape_controls(name)
+    )
+}
+
+/// The value of the variable `name` holds a NUL byte, which no environment carries. The value is
+/// never named; `name` is escaped.
+#[must_use]
+pub fn ssh_env_value_refused(name: &str) -> String {
+    format!(
+        "the value of the variable {} holds a NUL byte, which no process environment carries, so \
+         it cannot be passed to an ssh target",
+        escape_controls(name)
+    )
+}
+
+/// A command on `dest` was given variables: htui passes them to an ssh target on a session's
+/// stdin only (MOD-131 plan P22).
+#[must_use]
+pub fn ssh_env_needs_stdin(dest: &SshDest) -> String {
+    format!(
+        "a command on {dest} cannot be given variables: htui passes them to an ssh target on a \
+         session's stdin only, never as an argument"
+    )
+}
+
+/// The file `path` a CLI session names cannot be staged on the ssh target; `why` says why.
+/// `path` is escaped.
+#[must_use]
+pub fn ssh_staged_file_refused(path: &str, why: &str) -> String {
+    format!(
+        "the file {} cannot be staged on the ssh target: {why}",
+        escape_controls(path)
+    )
+}
+
+/// This box's MCP relay is not open, so the agent on `dest` cannot reach htui's tools.
+#[must_use]
+pub fn ssh_relay_not_open(dest: &SshDest) -> String {
+    format!(
+        "htui's MCP relay is not open on this box, so the agent on {dest} cannot reach htui's \
+         tools: check this box's log for why the relay did not start, then run the step again"
+    )
+}
+
+/// The login directory `home` on `dest` is too long for a run's sockets there: a home of at most
+/// `max` bytes leaves room for them (MOD-131 plan P23). `home` is escaped.
+#[must_use]
+pub fn ssh_run_path_too_long(dest: &SshDest, home: &str, max: usize) -> String {
+    format!(
+        "the login directory {} on {dest} is too long: a run's sockets live under it, and a \
+         socket's path leaves room for a login directory of {max} bytes at most",
+        escape_controls(home)
+    )
+}
+
+/// The login directory `home` on `dest` holds `:` or whitespace, which a socket forward cannot
+/// name (MOD-131 plan P23). `home` is escaped.
+#[must_use]
+pub fn ssh_home_refused(dest: &SshDest, home: &str) -> String {
+    format!(
+        "the login directory {} on {dest} holds `:` or whitespace, which a socket forward cannot \
+         name: htui needs a login directory without them there",
+        escape_controls(home)
+    )
+}
+
+/// The target cannot be reached from the box `driver` (MOD-131 D1); `why` is the channel's
+/// sentence. `driver` is escaped.
+#[must_use]
+pub fn target_unreachable_from(driver: &str, why: &str) -> String {
+    format!("unreachable from {}: {why}", escape_controls(driver))
 }

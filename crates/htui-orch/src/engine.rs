@@ -637,8 +637,8 @@ where
     walks: WalkScopes,
     /// MOD-130 M3 P7: the target kinds `enqueue` lets a run start on,
     /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production (`local`, and `docker`
-    /// on Linux, MOD-44 P34). Engine tests widen it through `with_runnable_kinds` to start a run
-    /// on a target of a kind this build does not run yet.
+    /// and `ssh` on Linux, MOD-44 P34 and MOD-131 M2 P30). Engine tests widen it through
+    /// `with_runnable_kinds` to start a run on a target of a kind this build does not run yet.
     runnable: &'static [htui_core::model::TargetKind],
     /// MOD-44 P28: each run's place as [`Engine::place_of`] read it, `None` for a run worked on
     /// this box; dropped when the run's place is released. A `std` lock, never held across an
@@ -11747,13 +11747,14 @@ where
         env = layered;
         env_plan.apply(&mut env);
         // MOD-44 P24: htui's own server as an agent on the target reaches it, through the relay
-        // the run's place mounts; a place without one cannot serve htui's tools there.
+        // the run's place mounts; a place without one cannot serve htui's tools there, and its
+        // decorator says why in its own words (MOD-131 P21).
         let own = match (&lease, &target_session, &self.parts.tools) {
             (Some(lease), Some(there), Some(host)) => match &there.relay {
                 Some(relay) => Some(host.relayed(&lease.spec, &relay.binary, &relay.address)),
                 None => {
                     return Err(EngineError::Driver(DriverError::Spawn(
-                        htui_agent::placement::relay_not_mounted(&there.decorator.describe()),
+                        there.decorator.relay_missing(),
                     )));
                 }
             },
@@ -22422,27 +22423,27 @@ mod tests {
     }
 
     /// MOD-130 M3 P2: the target refusal precedes the tag check and rung 4. An item that lacks a
-    /// tag and has no candidate, at an ssh target this build cannot run (`docker` runs on Linux since
-    /// MOD-44 P34), is refused for the
-    /// target, with the target's sentence as its one note.
+    /// tag and has no candidate, at an enrolled target this build cannot run (`docker` and `ssh`
+    /// run on Linux since MOD-44 P34 and MOD-131 M2 P30), is refused for the target, with the
+    /// target's sentence as its one note.
     #[tokio::test]
     async fn a_target_refusal_comes_before_the_tags_and_rung_four() {
         let harness = Harness::new().await;
         harness.free_feat_3().await;
         harness.orch.without_candidates("prd");
         require_tags(&harness, ids::HTUI_FEAT_3, &["vulkan"]).await;
-        let ssh = harness
+        let enrolled = harness
             .orch
             .store
             .create_target(htui_core::model::NewTarget {
                 id: htui_core::model::TargetId::new(),
-                name: "dev ssh".to_owned(),
-                kind: htui_core::model::TargetKind::Ssh,
-                locator: serde_json::json!({"host": "build"}),
+                name: "dev enrolled".to_owned(),
+                kind: htui_core::model::TargetKind::Enrolled,
+                locator: serde_json::json!({}),
             })
             .await
             .expect("the target is created");
-        set_project_target(&harness, ids::PROJECT_HTUI, Some(ssh.id)).await;
+        set_project_target(&harness, ids::PROJECT_HTUI, Some(enrolled.id)).await;
         let notes_before = harness
             .orch
             .store
@@ -22455,13 +22456,13 @@ mod tests {
         let refused = engine
             .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
             .await
-            .expect_err("this build does not run ssh");
+            .expect_err("this build does not run enrolled");
         assert!(
             matches!(
                 &refused,
                 EngineError::TargetRefused {
                     item,
-                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-131", .. },
+                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-47", .. },
                     ..
                 } if *item == ids::HTUI_FEAT_3
             ),
@@ -22480,30 +22481,30 @@ mod tests {
         assert_eq!(
             added,
             vec![
-                "target dev ssh is ssh, which this build cannot run yet; MOD-131 brings it; \
-                 chosen by its project"
+                "target dev enrolled is enrolled, which this build cannot run yet; MOD-47 \
+                 brings it; chosen by its project"
             ]
         );
     }
 
-    /// MOD-130 M2 D1, P10: an ssh target at the project level resolves, but the run cannot
+    /// MOD-130 M2 D1, P10: an enrolled target at the project level resolves, but the run cannot
     /// start on it. No run row is written; the item is `blocked` with the refusal's sentence.
     #[tokio::test]
     async fn enqueue_refuses_a_target_this_build_cannot_run() {
         let harness = Harness::new().await;
         harness.free_feat_3().await;
-        let ssh = harness
+        let enrolled = harness
             .orch
             .store
             .create_target(htui_core::model::NewTarget {
                 id: htui_core::model::TargetId::new(),
-                name: "dev ssh".to_owned(),
-                kind: htui_core::model::TargetKind::Ssh,
-                locator: serde_json::json!({"host": "build"}),
+                name: "dev enrolled".to_owned(),
+                kind: htui_core::model::TargetKind::Enrolled,
+                locator: serde_json::json!({}),
             })
             .await
             .expect("the target is created");
-        set_project_target(&harness, ids::PROJECT_HTUI, Some(ssh.id)).await;
+        set_project_target(&harness, ids::PROJECT_HTUI, Some(enrolled.id)).await;
         let runs_before = harness
             .orch
             .store
@@ -22523,16 +22524,16 @@ mod tests {
         let refused = engine
             .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
             .await
-            .expect_err("this build does not run ssh");
+            .expect_err("this build does not run enrolled");
         // R1 F1: the note names the level that chose the target.
-        let sentence = "target dev ssh is ssh, which this build cannot run yet; MOD-131 \
-                        brings it; chosen by its project";
+        let sentence = "target dev enrolled is enrolled, which this build cannot run yet; \
+                        MOD-47 brings it; chosen by its project";
         assert!(
             matches!(
                 &refused,
                 EngineError::TargetRefused {
                     item,
-                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-131", .. },
+                    refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-47", .. },
                     level: htui_core::model::TargetSource::Project,
                 } if *item == ids::HTUI_FEAT_3
             ),

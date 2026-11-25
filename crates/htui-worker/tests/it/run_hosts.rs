@@ -8,8 +8,13 @@
 //! A box with no docker gets `UnreachableTargets`: a driven run fails at prepare with its
 //! sentence, and nothing warns.
 //!
+//! MOD-131 P29: the production targets are `KindTargets`, the docker targets beside the ssh
+//! targets: a driven run on an ssh target goes to the ssh client and helper the runtime was given,
+//! one on a docker target still to the docker CLI, and a box with neither refuses each run with
+//! its own kind's sentence.
+//!
 //! No docker daemon is needed: the docker CLI is `htui_agent`'s `FakeDocker`, whose state a case
-//! writes directly. The ticker is one hour, so every sweep a case sees is an explicit
+//! writes directly; no sshd either: the ssh client is `FakeSsh`, its helper `FAKE_HELPER`. The ticker is one hour, so every sweep a case sees is an explicit
 //! `sweep_with`. A case that builds the production isolator passes on a box without a usable
 //! `git`.
 
@@ -26,12 +31,18 @@ use htui_agent::docker::{
 };
 use htui_agent::probe::ProbeEnv;
 use htui_agent::registry::DriverFactory;
+use htui_agent::ssh::cli::SshCli;
+use htui_agent::ssh::host::RUN_MARKER;
+use htui_agent::ssh::no_ssh_cli;
+use htui_agent::ssh::testkit::{FAKE_HELPER, FakeSsh, write_fake_helper};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    BoxEdit, Executor, NewRepo, RepoBoxPath, RepoId, RunId, RunStatus, TargetBinding,
+    BoxEdit, BoxId, Executor, NewRemoteBox, NewRepo, NewTarget, OsFamily, RepoBoxPath, RepoId,
+    RunId, RunStatus, TargetBinding, TargetId, TargetKind,
 };
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
 use htui_orch::Isolator;
+use htui_orch::engine::enqueue_fake;
 use htui_orch::engine::target::prepare_refused;
 use htui_orch::fake::{FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier};
 use htui_orch::isolate::Clock as _;
@@ -40,6 +51,7 @@ use htui_orch::target::collect::{CollectOutcome, CollectRefusal};
 use htui_orch::target::docker::DockerProgram;
 use htui_orch::target::ops::{CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, TargetOps};
 use htui_orch::target::seed::{PrepareRefusal, Seeded};
+use htui_orch::target::ssh::SshProgram;
 use htui_store::Backend;
 use htui_worker::{ReplySink, Role, RunReply, RunRuntime};
 use tokio::sync::Semaphore;
@@ -174,19 +186,42 @@ fn held_on(fake: &FakeDocker, server_id: Option<&str>, run: RunId) {
 
 /// One explicit sweep of `runtime`, settled.
 async fn sweep(runtime: &mut RunRuntime<Backend, TestSink>, store: &MemStore) {
+    sweep_within(runtime, store, PATIENCE).await;
+}
+
+/// MOD-131 P29: the bound on a sweep that prepares a run over the fake ssh, past which the case
+/// fails as hung. It is not how long one takes: its some thirty calls, each a few shells, end
+/// within a second on an idle box and within ten under a loaded gate.
+const SSH_PATIENCE: Duration = Duration::from_secs(90);
+
+/// One explicit sweep of `runtime`, settled within `patience`.
+async fn sweep_within(
+    runtime: &mut RunRuntime<Backend, TestSink>,
+    store: &MemStore,
+    patience: Duration,
+) {
     runtime.sweep_with(&Backend::memory(store.clone()), &TestSink::default());
     assert!(
-        runtime.settle(PATIENCE).await.is_empty(),
+        runtime.settle(patience).await.is_empty(),
         "no task is stuck"
     );
 }
 
 /// A production runtime of `role`: its isolator's scratch under `scratch`, its ticker an hour.
+/// Its ssh client is looked for on a `PATH` of one missing directory (MOD-131 review O-L5), so a
+/// case never reaches this box's `ssh`; a case that drives ssh targets gives its fake.
 fn production(role: Role, scratch: &Path) -> RunRuntime<Backend, TestSink> {
+    let mut env = ProbeEnv::host(scratch.to_path_buf());
+    env.vars.retain(|name, _| !name.starts_with("HTUI_TOOL_"));
+    env.vars.insert(
+        "PATH".to_owned(),
+        scratch.join("no-ssh").to_string_lossy().into_owned(),
+    );
     RunRuntime::new(DriverFactory::new())
         .with_role(role)
         .with_sweep_every(Duration::from_secs(3600))
         .with_scratch_root(scratch.join("trees"))
+        .with_ssh_program(SshProgram::OnPath(env))
 }
 
 /// Whether `calls` lists this box's and `server_id`'s run containers (`held`'s first verb).
@@ -718,5 +753,354 @@ async fn failing_held_warn_streak_case() {
         logs.lines_at(" WARN ").len(),
         2,
         "a new outage warns once again"
+    );
+}
+
+/// MOD-131 P29: the ssh target's name.
+const SSH_TARGET: &str = "driven ssh";
+
+/// MOD-131 P29: the fake remote's host; one letter, so its home stays short (plan P33).
+const SSH_HOST: &str = "h";
+
+/// MOD-131 P33: a directory directly under `/tmp` with a one-letter prefix, so the fake remote's
+/// home under it stays within the 36 bytes a run's sockets leave (plan P23).
+fn short_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("w")
+        .tempdir_in("/tmp")
+        .expect("a temporary directory")
+}
+
+/// The demo under a `FakeOrchestrator` with its queued `RUN_2` cancelled, a primary repo `htui`
+/// whose checkout on this box is a real repository under `root`, and its box a worker's.
+async fn driven_demo(root: &Path) -> FakeOrchestrator {
+    let orch = FakeOrchestrator::demo();
+    orch.store
+        .finish_run(ids::RUN_2, RunStatus::Cancelled, None, orch.clock.now())
+        .await
+        .expect("the seeded run is queued and cancellable");
+    let repo = RepoId::new();
+    orch.store
+        .create_repo(NewRepo {
+            id: repo,
+            project_id: ids::PROJECT_HTUI,
+            name: "htui".to_owned(),
+            remote_url: None,
+            default_branch: "main".to_owned(),
+            is_primary: true,
+        })
+        .await
+        .expect("the demo project has no repo yet");
+    let path = root.join("htui");
+    std::fs::create_dir_all(&path).expect("the repository directory");
+    repo_with_one_commit(&path);
+    attach(&orch.store, repo, &path).await;
+    executor(&orch.store, Executor::Worker).await;
+    orch
+}
+
+/// MOD-131 P29: an `ssh` target on [`SSH_HOST`], bound to a new remote box of this box's user,
+/// probed, and set at the demo project's level; the remote declares every tag this box has, so
+/// `FEAT-3` passes `R-ORCH-10` there.
+async fn bind_ssh_target(orch: &FakeOrchestrator) -> TargetId {
+    let target = orch
+        .store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: SSH_TARGET.to_owned(),
+            kind: TargetKind::Ssh,
+            locator: serde_json::json!({ "host": SSH_HOST }),
+        })
+        .await
+        .expect("the ssh target is created");
+    let remote = BoxId::new();
+    orch.store
+        .bind_remote_box(NewRemoteBox {
+            id: remote,
+            owner: orch.box_id(),
+            hostname: SSH_HOST.to_owned(),
+            os_family: OsFamily::Linux,
+            target: target.id,
+        })
+        .await
+        .expect("the ssh target takes a remote box");
+    assert!(
+        orch.store.set_target_probed(target.id, orch.clock.now()),
+        "the ssh target exists"
+    );
+    let here = orch
+        .store
+        .boxes()
+        .await
+        .expect("MemStore never fails a read")
+        .into_iter()
+        .find(|record| record.row.id == orch.box_id())
+        .expect("this box is the user's")
+        .row;
+    let mut tags: Vec<String> = here.declared_tags.clone();
+    tags.extend(here.probed_tags.iter().cloned());
+    tags.sort();
+    tags.dedup();
+    let edited = orch
+        .store
+        .edit_box(
+            remote,
+            0,
+            BoxEdit {
+                declared_tags: Some(tags),
+                ..BoxEdit::default()
+            },
+        )
+        .await
+        .expect("the remote box accepts the edit");
+    assert!(matches!(edited, CasOutcome::Applied(_)), "{edited:?}");
+    let project = orch
+        .store
+        .project(ids::PROJECT_HTUI)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the demo project");
+    let set = orch
+        .store
+        .set_project_target(ids::PROJECT_HTUI, project.updated_at, Some(target.id))
+        .await
+        .expect("the project takes the target");
+    assert!(matches!(set, CasOutcome::Applied(_)), "{set:?}");
+    target.id
+}
+
+/// `run`'s directory on the fake remote [`SSH_HOST`].
+fn remote_run_dir(fake: &FakeSsh, run: RunId) -> PathBuf {
+    fake.home(SSH_HOST).join("htui-runs").join(run.to_string())
+}
+
+/// MOD-131 P28: `run`'s directory on the fake remote with its marker for `server_id` and this
+/// box, as a process that crashed before the run's end leaves it.
+fn left_on_remote(fake: &FakeSsh, server_id: &str, target: TargetId, run: RunId) {
+    let dir = remote_run_dir(fake, run);
+    std::fs::create_dir_all(dir.join(".htui")).expect("the run's directory");
+    let marker = serde_json::json!({
+        "server": server_id,
+        "driver": ids::BOX.to_string(),
+        "run": run.to_string(),
+        "target": target.to_string(),
+    });
+    std::fs::write(dir.join(RUN_MARKER), marker.to_string()).expect("the run's marker");
+}
+
+/// `run`'s row.
+async fn run_row(store: &MemStore, run: RunId) -> htui_core::model::Run {
+    store
+        .run(run)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the run is there")
+}
+
+/// MOD-131 P29: a worker's production parts with `with_ssh_cli` and `with_ssh_helper` build
+/// `KindTargets` at its first command: a driven run on an ssh target is prepared on the fake
+/// remote through the given helper (and its end, a failed first session, releases its directory
+/// there), the runs of this server another process left on that remote are held, and the sweep releases the terminal one (`RUN_7`, `done`) and keeps the live one
+/// (`RUN_5`, `awaiting_approval`); in the same worker the docker side still answers through the
+/// fake docker, releasing `RUN_3` (`done`) and keeping `RUN_8` (`stopped`).
+#[tokio::test]
+async fn production_parts_build_kind_targets_and_the_sweep_releases_terminal_ssh_and_docker_runs() {
+    if let Err(skip) = usable_git() {
+        println!("{skip}");
+        return;
+    }
+    let dir = short_dir();
+    let root = std::fs::canonicalize(dir.path()).expect("the directory exists");
+    let orch = driven_demo(&root).await;
+    let server = orch.store.server_id().to_owned();
+    let target = bind_ssh_target(&orch).await;
+    let ssh = FakeSsh::new(root.join("ssh"));
+    let helper = write_fake_helper(&root.join("b"));
+    left_on_remote(&ssh, &server, target, ids::RUN_7);
+    left_on_remote(&ssh, &server, target, ids::RUN_5);
+    let docker = FakeDocker::new(root.join("docker"));
+    held_on(&docker, Some(&server), ids::RUN_3);
+    held_on(&docker, Some(&server), ids::RUN_8);
+    let run = enqueue_fake(&orch, ids::HTUI_FEAT_3)
+        .await
+        .expect("an ssh target is runnable on Linux");
+    let mut runtime = production(Role::Worker, &root)
+        .with_docker_cli(DockerCli::at(docker.program()))
+        .with_ssh_cli(SshCli::at(ssh.program()).with_control_dir(root.join("c")))
+        .with_ssh_helper(helper);
+    assert!(ssh.calls().is_empty(), "nothing is built before a command");
+
+    // The first sweep claims the run, whose prepare opens it on the remote and finds the runs
+    // left there; the second's run-host arm then lists them.
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+
+    assert_eq!(runtime.isolator_builds(), 1);
+    // The run was prepared on the remote through the given helper, then failed at its first
+    // session (this worker registers no agent), and its end removed its directory there.
+    let in_run_dir = format!("htui-runs/{run}/");
+    assert!(
+        ssh.calls().iter().any(|call| call
+            .last()
+            .is_some_and(|command| command.contains(&in_run_dir))),
+        "{:?}",
+        ssh.calls()
+    );
+    let uploaded = std::fs::read_dir(ssh.home(SSH_HOST).join(".cache/htui/helper"))
+        .expect("the helper directory")
+        .map(|entry| entry.expect("an entry").path().join("htui"))
+        .collect::<Vec<_>>();
+    assert_eq!(uploaded.len(), 1, "{uploaded:?}");
+    assert_eq!(
+        std::fs::read_to_string(&uploaded[0]).expect("the uploaded helper"),
+        FAKE_HELPER,
+        "the given helper is uploaded"
+    );
+    let row = run_row(&orch.store, run).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+    assert!(
+        !row.failure
+            .as_deref()
+            .is_some_and(|failure| failure.starts_with("prepare")),
+        "{row:?}"
+    );
+    assert!(
+        !remote_run_dir(&ssh, run).exists(),
+        "the run's end released it"
+    );
+    assert!(
+        !remote_run_dir(&ssh, ids::RUN_7).exists(),
+        "the done run's directory goes"
+    );
+    assert!(
+        remote_run_dir(&ssh, ids::RUN_5).join(RUN_MARKER).is_file(),
+        "the live run's directory stays"
+    );
+    assert!(
+        lists_run_containers(&docker.calls(), &server),
+        "{:?}",
+        docker.calls()
+    );
+    assert_eq!(docker.status(&run_name(ids::RUN_3)), None);
+    assert_eq!(
+        docker.status(&run_name(ids::RUN_8)).as_deref(),
+        Some("running")
+    );
+}
+
+/// MOD-131 review O-M1, O-M2: a worker's ssh host is built once per server and outlives a
+/// repo-map rebuild. Its helper is hashed at the first open of a run on an ssh target and never
+/// before (the sweep that builds the parts on a box with no ssh target hashes nothing), and not
+/// again at a rebuild. `RUN_5`, a run of this server another process left on the remote, found by
+/// that open and live at the rebuild, is still held after it, so once cancelled the next sweep
+/// removes its directory there.
+#[tokio::test]
+async fn the_ssh_host_hashes_its_helper_once_at_first_use_and_outlives_a_repo_map_rebuild() {
+    if let Err(skip) = usable_git() {
+        println!("{skip}");
+        return;
+    }
+    let dir = short_dir();
+    let root = std::fs::canonicalize(dir.path()).expect("the directory exists");
+    let orch = driven_demo(&root).await;
+    let server = orch.store.server_id().to_owned();
+    let ssh = FakeSsh::new(root.join("ssh"));
+    let helper = write_fake_helper(&root.join("b"));
+    let docker = FakeDocker::new(root.join("docker"));
+    let mut runtime = production(Role::Worker, &root)
+        .with_docker_cli(DockerCli::at(docker.program()))
+        .with_ssh_cli(SshCli::at(ssh.program()).with_control_dir(root.join("c")))
+        .with_ssh_helper(helper);
+
+    // The first sweep builds the parts while no target is an ssh one.
+    sweep(&mut runtime, &orch.store).await;
+    assert_eq!(runtime.isolator_builds(), 1);
+    assert_eq!(runtime.ssh_helper_hashes().await, 0, "no ssh use, no hash");
+    assert!(ssh.calls().is_empty(), "{:?}", ssh.calls());
+
+    // A run on an ssh target opens it: the helper is hashed then, and `RUN_5` is found there.
+    let target = bind_ssh_target(&orch).await;
+    left_on_remote(&ssh, &server, target, ids::RUN_5);
+    let run = enqueue_fake(&orch, ids::HTUI_FEAT_3)
+        .await
+        .expect("an ssh target is runnable on Linux");
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert_eq!(runtime.ssh_helper_hashes().await, 1);
+    let row = run_row(&orch.store, run).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+
+    // A new repo moves the repo map: the next sweep rebuilds the parts.
+    checkout(&orch.store, &root, "beta").await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert_eq!(runtime.isolator_builds(), 2);
+    assert!(
+        remote_run_dir(&ssh, ids::RUN_5).join(RUN_MARKER).is_file(),
+        "the live run's directory stays"
+    );
+
+    // `RUN_5` cancelled: the host the rebuild kept still holds it, so the sweep releases it.
+    orch.store
+        .finish_run(ids::RUN_5, RunStatus::Cancelled, None, orch.clock.now())
+        .await
+        .expect("the parked run is cancellable");
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert!(
+        !remote_run_dir(&ssh, ids::RUN_5).exists(),
+        "the cancelled run's directory goes"
+    );
+    assert_eq!(
+        runtime.ssh_helper_hashes().await,
+        1,
+        "a rebuild hashes nothing"
+    );
+}
+
+/// MOD-131 P29: on a box with neither a `docker` nor an `ssh` on its `PATH`, a worker's
+/// production targets refuse per kind: a driven run on the docker target fails at prepare with
+/// `no_docker_cli`, one on the ssh target with `no_ssh_cli`.
+#[tokio::test]
+async fn a_box_with_neither_cli_refuses_docker_and_ssh_runs_per_kind() {
+    if let Err(skip) = usable_git() {
+        println!("{skip}");
+        return;
+    }
+    let dir = short_dir();
+    let root = std::fs::canonicalize(dir.path()).expect("the directory exists");
+    let orch = driven_demo(&root).await;
+    let empty = root.join("empty-path");
+    std::fs::create_dir_all(&empty).expect("a directory");
+    let mut env = ProbeEnv::host(root.clone());
+    env.vars.retain(|name, _| !name.starts_with("HTUI_TOOL_"));
+    env.vars
+        .insert("PATH".to_owned(), empty.to_string_lossy().into_owned());
+    let mut runtime = production(Role::Worker, &root)
+        .with_docker_program(DockerProgram::OnPath(env.clone()))
+        .with_ssh_program(SshProgram::OnPath(env));
+
+    let on_docker = orch
+        .enqueue_driven(ids::HTUI_FEAT_3)
+        .await
+        .expect("the driven target is runnable in tests");
+    sweep(&mut runtime, &orch.store).await;
+    let row = run_row(&orch.store, on_docker).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+    assert_eq!(
+        row.failure,
+        Some(prepare_refused(
+            "driven docker",
+            &no_docker_cli("no `docker` on PATH")
+        ))
+    );
+
+    bind_ssh_target(&orch).await;
+    let on_ssh = enqueue_fake(&orch, ids::HTUI_FEAT_3)
+        .await
+        .expect("an ssh target is runnable on Linux");
+    sweep(&mut runtime, &orch.store).await;
+    let row = run_row(&orch.store, on_ssh).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+    assert_eq!(
+        row.failure,
+        Some(prepare_refused(SSH_TARGET, &no_ssh_cli("no `ssh` on PATH")))
     );
 }

@@ -756,7 +756,7 @@ impl DockerHost {
 
 /// Makes `dir` with mode `0700`, its parents as needed; an existing `dir` must be a directory
 /// (not a link) of this process's user that no one else may enter (MOD-44 P24).
-fn make_private_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn make_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};

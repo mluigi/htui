@@ -99,6 +99,10 @@ socket2                = { workspace = true }
 # MOD-122 R1: `fs`, so the log file opens with `O_NONBLOCK` (a FIFO never blocks it); already enabled
 # in htui's graph (cap-std, fs4), so nothing new is compiled.
 rustix                 = { workspace = true, features = ["fs"] }
+# MOD-131 M2 F3 (H-M1 repair): `target-session` holds SIGINT/SIGTERM in a flag its handler sets
+# at once, so a stop that lands just before the agent's spawn is seen. 0.3.18 is already in the
+# lock through crossterm (which turns its default features on), so nothing new is compiled.
+signal-hook            = { version = "0.3.18", default-features = false }
 
 [dev-dependencies]
 # The chat tab's snapshots drive the fake transport through the same registry the ACP one uses.

@@ -23,7 +23,11 @@ use htui_agent::error::DriverError;
 use htui_agent::event::DriverEvent;
 use htui_agent::launch::{AgentSettings, ResolvedLaunch, SESSION_VAR, Spawned, StopSignal, spawn};
 use htui_agent::placement::testkit::Hop;
-use htui_agent::placement::{LaunchDecorator, MountedDir, SessionPlace, not_probed_on_target};
+use htui_agent::placement::{
+    LaunchDecorator, MountedDir, PREAMBLE_MAX, PREAMBLE_VERSION, RelayLink, STAGED_MAX,
+    SessionPlace, StagedFile, StdinPreamble, not_probed_on_target, preamble_refused,
+    relay_not_mounted, spawn_wrapped,
+};
 use htui_agent::registry::caps_for;
 use htui_core::model::{Agent as AgentRow, AgentId, Billing, StepId, Transport};
 use serde_json::{Value, json};
@@ -643,4 +647,331 @@ fn debug_prints_the_place_by_its_description_and_no_value() {
     let debug = format!("{with:?}");
     assert!(debug.contains(&hop.describe()), "{debug}");
     assert!(!debug.contains("placed-value-81f2"), "{debug}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-131 M2 T1 (P20, P21): the stdin preamble
+// ---------------------------------------------------------------------------------------------
+
+/// A preamble holding every field, with values a line-based or shell-quoted encoding would break.
+fn full_preamble() -> StdinPreamble {
+    StdinPreamble {
+        env: BTreeMap::from([
+            ("PLAIN".to_owned(), "value".to_owned()),
+            ("LINES".to_owned(), "one\ntwo\r\nthree\n".to_owned()),
+            ("EQUALS".to_owned(), "a=b==c".to_owned()),
+            (
+                "QUOTES".to_owned(),
+                r#"it's "quoted" \ $HOME `x`"#.to_owned(),
+            ),
+            ("UNICODE".to_owned(), "naïve ☃ 日本語".to_owned()),
+            ("EMPTY".to_owned(), String::new()),
+        ]),
+        unset: vec!["BILLING_ONE".to_owned(), "BILLING_TWO".to_owned()],
+        files: vec![StagedFile {
+            here: PathBuf::new(),
+            there: "/run/.htui/cfg/htui-cli-1/mcp.json".to_owned(),
+            text: "{\"mcpServers\": {}}\n".to_owned(),
+        }],
+        link: Some(RelayLink {
+            address: "/run/.htui/0123456789ab.addr".to_owned(),
+            socket: "/run/.htui/ba9876543210.sock".to_owned(),
+        }),
+    }
+}
+
+/// `bytes` as one preamble header and its JSON payload.
+fn framed(version: u32, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = format!("htui-preamble {version} {}\n", payload.len()).into_bytes();
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+/// A reader that counts the bytes it has handed out.
+struct Counting<'a> {
+    bytes: &'a [u8],
+    read: usize,
+}
+
+impl std::io::Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.bytes.len() - self.read);
+        buf[..n].copy_from_slice(&self.bytes[self.read..self.read + n]);
+        self.read += n;
+        Ok(n)
+    }
+}
+
+/// `read_from`'s refusal of `bytes`, failing when it reads a preamble.
+fn refusal(bytes: &[u8]) -> String {
+    match StdinPreamble::read_from(&mut &bytes[..]) {
+        Ok(preamble) => panic!("{bytes:?} read as {preamble:?}"),
+        Err(why) => why,
+    }
+}
+
+/// Every field crosses intact, the values a line or shell encoding would split included.
+#[test]
+fn a_preamble_round_trips_every_field() {
+    let preamble = full_preamble();
+    let bytes = preamble.encode().expect("encodes");
+    let header_end = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .expect("a header line");
+    let header = std::str::from_utf8(&bytes[..header_end]).expect("an ASCII header");
+    assert_eq!(
+        header,
+        format!(
+            "htui-preamble {PREAMBLE_VERSION} {}",
+            bytes.len() - header_end - 1
+        )
+    );
+    let read = StdinPreamble::read_from(&mut &bytes[..]).expect("reads back");
+    assert_eq!(read, preamble);
+}
+
+/// `encode` reads a staged file's `here` into its `text`; `here` itself never crosses.
+#[test]
+fn encode_reads_each_staged_file_here() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let here = tmp.path().join("mcp.json");
+    std::fs::write(&here, "{\"staged\": true}\n").expect("write the staged file");
+    let preamble = StdinPreamble {
+        files: vec![StagedFile {
+            here: here.clone(),
+            there: "/r/.htui/cfg/mcp.json".to_owned(),
+            text: String::new(),
+        }],
+        ..StdinPreamble::default()
+    };
+    let bytes = preamble.encode().expect("encodes");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains(&*here.to_string_lossy()), "{text}");
+    let read = StdinPreamble::read_from(&mut &bytes[..]).expect("reads back");
+    assert_eq!(
+        read.files,
+        [StagedFile {
+            here: PathBuf::new(),
+            there: "/r/.htui/cfg/mcp.json".to_owned(),
+            text: "{\"staged\": true}\n".to_owned(),
+        }]
+    );
+}
+
+/// The reader stops at the preamble's last byte: what follows is the agent's.
+#[test]
+fn read_from_reads_nothing_past_the_preamble() {
+    let mut bytes = full_preamble().encode().expect("encodes").to_vec();
+    let preamble_len = bytes.len();
+    bytes.extend_from_slice(b"REST");
+    let mut input = Counting {
+        bytes: &bytes,
+        read: 0,
+    };
+    let read = StdinPreamble::read_from(&mut input).expect("reads");
+    assert_eq!(read, full_preamble());
+    assert_eq!(
+        input.read, preamble_len,
+        "nothing past the preamble was read"
+    );
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut input, &mut rest).expect("reads the rest");
+    assert_eq!(rest, "REST");
+}
+
+/// Each malformed preamble is refused with a sentence that says what is wrong.
+#[test]
+fn read_from_refuses_a_malformed_preamble_with_a_sentence() {
+    let payload = b"{}";
+
+    let other = refusal(&framed(PREAMBLE_VERSION + 1, payload));
+    assert!(other.starts_with(&preamble_refused("")), "{other}");
+    assert!(other.contains("version"), "{other}");
+
+    let big =
+        refusal(format!("htui-preamble {PREAMBLE_VERSION} {}\n", PREAMBLE_MAX + 1).as_bytes());
+    assert!(big.contains(&PREAMBLE_MAX.to_string()), "{big}");
+
+    let long =
+        refusal(format!("htui-preamble {PREAMBLE_VERSION} 2{}\n{{}}", " ".repeat(64)).as_bytes());
+    assert!(long.contains("64"), "{long}");
+
+    let unterminated = refusal(b"htui-preamble 1 2");
+    assert!(unterminated.contains("header"), "{unterminated}");
+
+    let words = refusal(b"htui-header 1 2\n{}");
+    assert!(words.contains("header"), "{words}");
+
+    let whole = framed(PREAMBLE_VERSION, payload);
+    let short = refusal(&whole[..whole.len() - 1]);
+    assert!(short.contains("short"), "{short}");
+
+    let json = refusal(&framed(PREAMBLE_VERSION, b"{nope"));
+    assert!(json.contains("JSON"), "{json}");
+
+    let empty = refusal(b"");
+    assert!(empty.starts_with(&preamble_refused("")), "{empty}");
+
+    for why in [&other, &big, &long, &unterminated, &words, &short, &json] {
+        assert!(why.starts_with(&preamble_refused("")), "{why}");
+        assert!(!why.contains('\n'), "one line: {why:?}");
+    }
+}
+
+/// A payload whose field holds a value of the wrong type is refused by where serde stopped and
+/// the kind of error alone: serde's own message would quote the value, a secret among them.
+#[test]
+fn a_wrong_typed_payload_is_refused_without_its_values() {
+    let secret = "sk-live-2f9c41d07a";
+    let payload = format!(r#"{{"env":"{secret}","unset":[],"files":[],"link":null}}"#);
+    let why = refusal(&framed(PREAMBLE_VERSION, payload.as_bytes()));
+    assert!(why.starts_with(&preamble_refused("")), "{why}");
+    assert!(!why.contains(secret), "{why}");
+    assert!(!why.contains("sk-live"), "{why}");
+    assert!(why.contains("JSON"), "{why}");
+    assert!(why.contains("line 1"), "{why}");
+    assert!(why.contains("column"), "{why}");
+
+    let nested = format!(r#"{{"env":{{"A":["{secret}"]}},"unset":[],"files":[],"link":null}}"#);
+    let why = refusal(&framed(PREAMBLE_VERSION, nested.as_bytes()));
+    assert!(!why.contains(secret), "{why}");
+}
+
+/// A header holding control characters is echoed escaped, never raw.
+#[test]
+fn a_refused_header_is_echoed_escaped() {
+    let why = refusal(b"htui-preamble \x1b[2J 2\n{}");
+    assert!(!why.contains('\x1b'), "{why:?}");
+    assert!(why.contains("\\u{1b}"), "{why:?}");
+}
+
+/// Staged files past [`STAGED_MAX`] together are not encoded.
+#[test]
+fn encode_refuses_staged_files_past_the_limit() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let here = tmp.path().join("big.json");
+    let size = usize::try_from(STAGED_MAX).expect("fits") + 1;
+    std::fs::write(&here, "x".repeat(size)).expect("write the staged file");
+    let preamble = StdinPreamble {
+        files: vec![StagedFile {
+            here,
+            there: "/r/big.json".to_owned(),
+            text: String::new(),
+        }],
+        ..StdinPreamble::default()
+    };
+    let err = preamble.encode().expect_err("past the limit");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+}
+
+/// `Debug` names every variable and path and prints no value and no file text.
+#[test]
+fn preamble_debug_prints_no_value_and_no_text() {
+    let mut preamble = full_preamble();
+    preamble
+        .env
+        .insert("SECRET".to_owned(), "secret-value-5d1e".to_owned());
+    preamble.files[0].text = "file-text-9c3a".to_owned();
+    let debug = format!("{preamble:?}");
+    assert!(debug.contains("SECRET"), "{debug}");
+    assert!(debug.contains("BILLING_ONE"), "{debug}");
+    assert!(
+        debug.contains("/run/.htui/cfg/htui-cli-1/mcp.json"),
+        "{debug}"
+    );
+    assert!(debug.contains("0123456789ab.addr"), "{debug}");
+    assert!(!debug.contains("secret-value-5d1e"), "{debug}");
+    assert!(!debug.contains("file-text-9c3a"), "{debug}");
+    assert!(!debug.contains("a=b==c"), "{debug}");
+}
+
+/// A placed child that reads its preamble (the header with `read`, the payload with `dd`) and
+/// echoes all of it and then the rest of stdin: the preamble is first, whole, and the bytes the
+/// session writes after it follow untouched.
+#[tokio::test]
+async fn spawn_wrapped_writes_the_preamble_before_the_session_bytes() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let hop = Hop::new();
+    let script = "IFS=' ' read -r magic version len\n\
+                  printf '%s %s %s\\n' \"$magic\" \"$version\" \"$len\"\n\
+                  dd bs=1 count=\"$len\" 2>/dev/null\n\
+                  exec cat\n";
+    let mut wrapped = hop.wrap(&sh(script), tmp.path(), true).expect("wraps");
+    wrapped.preamble = Some(full_preamble());
+    let mut spawned = spawn_wrapped(wrapped).await.expect("spawns and writes");
+
+    let mut stdin = spawned.take_stdin().expect("stdin").into_inner();
+    stdin
+        .write_all(b"REST\n")
+        .await
+        .expect("write after the preamble");
+    drop(stdin);
+    let mut stdout = spawned.take_stdout().expect("stdout").into_inner();
+    let mut echoed = Vec::new();
+    tokio::time::timeout(
+        WINDOW,
+        tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut echoed),
+    )
+    .await
+    .expect("the child ends with its stdin")
+    .expect("reads stdout");
+
+    let mut input = &echoed[..];
+    let read = StdinPreamble::read_from(&mut input).expect("the preamble came first");
+    assert_eq!(read, full_preamble());
+    assert_eq!(input, b"REST\n");
+    let _ = spawned.kill_tree().await;
+}
+
+/// A child that exits without reading is not a spawn error: its exit says why, as for any spawn.
+#[tokio::test]
+async fn a_child_that_ends_before_reading_its_preamble_is_not_an_error() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let hop = Hop::new();
+    let mut wrapped = hop.wrap(&sh("exit 3"), tmp.path(), true).expect("wraps");
+    let mut preamble = StdinPreamble::default();
+    preamble.env.insert("BIG".to_owned(), "x".repeat(256 << 10));
+    wrapped.preamble = Some(preamble);
+    let mut spawned = spawn_wrapped(wrapped)
+        .await
+        .expect("a broken pipe is the child's exit, not a spawn error");
+    let status = tokio::time::timeout(WINDOW, spawned.wait())
+        .await
+        .expect("the child ended")
+        .expect("waits");
+    assert_eq!(status.code(), Some(3));
+}
+
+/// A preamble that cannot be encoded fails before anything is spawned.
+#[tokio::test]
+async fn a_preamble_that_cannot_be_encoded_spawns_nothing() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let marker = tmp.path().join("spawned");
+    let hop = Hop::new();
+    let script = format!("touch '{}'", marker.display());
+    let mut wrapped = hop.wrap(&sh(&script), tmp.path(), true).expect("wraps");
+    wrapped.preamble = Some(StdinPreamble {
+        files: vec![StagedFile {
+            here: tmp.path().join("missing.json"),
+            there: "/r/missing.json".to_owned(),
+            text: String::new(),
+        }],
+        ..StdinPreamble::default()
+    });
+    match spawn_wrapped(wrapped).await {
+        Err(DriverError::Spawn(message)) => assert!(message.contains("preamble"), "{message}"),
+        Err(other) => panic!("expected a spawn error, got {other:?}"),
+        Ok(_) => panic!("a missing staged file must not spawn"),
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!marker.exists(), "nothing was spawned");
+    assert!(hop.inner_pid().is_none(), "no wrapper recorded a pid");
+}
+
+/// A decorator's default `relay_missing` is docker's sentence over its description.
+#[test]
+fn relay_missing_defaults_to_relay_not_mounted() {
+    let hop = Hop::new();
+    assert_eq!(hop.relay_missing(), relay_not_mounted(&hop.describe()));
 }

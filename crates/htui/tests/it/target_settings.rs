@@ -351,10 +351,10 @@ fn why_covers_each_branch() {
     let child = child_of(&host);
 
     let mut planned = docker_target(Some(&child), Some(now));
-    planned.kind = TargetKind::Ssh;
+    planned.kind = TargetKind::Enrolled;
     assert_eq!(
         why(&planned, Some(&child), Some(&host), Some("p"), now),
-        "planned \u{b7} runs once MOD-131 lands"
+        "planned \u{b7} runs once MOD-47 lands"
     );
 
     let unbound = docker_target(None, None);
@@ -363,6 +363,15 @@ fn why_covers_each_branch() {
         "no container box yet \u{b7} p probes it"
     );
     assert_eq!(why(&unbound, None, None, None, now), "no container box yet");
+
+    // MOD-131 M2 P30: an unbound ssh target has no box yet; its probe binds the remote machine.
+    let mut unbound_ssh = docker_target(None, None);
+    unbound_ssh.kind = TargetKind::Ssh;
+    assert_eq!(
+        why(&unbound_ssh, None, None, Some("p"), now),
+        "no box yet \u{b7} p probes it"
+    );
+    assert_eq!(why(&unbound_ssh, None, None, None, now), "no box yet");
 
     let never = docker_target(Some(&child), None);
     assert_eq!(
@@ -664,9 +673,9 @@ fn with_other_box() -> (MemStore, BoxId) {
 }
 
 /// MOD-131 P12: an ssh add stores the locator as given (absent keys for what was left out),
-/// binds no box (the first probe does), and reads `planned` until MOD-131 lands.
+/// binds no box (the first probe does), and reads `unprepared` until then (M2 P30).
 #[tokio::test]
-async fn an_ssh_add_stores_the_locator_unbound_and_planned() {
+async fn an_ssh_add_stores_the_locator_unbound_and_unprepared() {
     let store = docker_box();
     let backend = Backend::memory(store.clone());
     let (_, boxes_before) = world(&store).await;
@@ -688,8 +697,8 @@ async fn an_ssh_add_stores_the_locator_unbound_and_planned() {
     );
     assert_eq!(devbox.target.box_id, None);
     assert_eq!(devbox.bound, None);
-    assert_eq!(devbox.status, TargetStatus::Planned);
-    assert_eq!(devbox.why, "planned \u{b7} runs once MOD-131 lands");
+    assert_eq!(devbox.status, TargetStatus::Unprepared);
+    assert_eq!(devbox.why, "no box yet");
     assert!(!devbox.read_only(snapshot.here));
     assert_eq!(world(&store).await.1, boxes_before, "no box is made");
 
@@ -1676,21 +1685,23 @@ mod section {
     }
 
     /// MOD-131 P12: a never-probed ssh target shows its host, user and port, no box yet, and
-    /// reads `planned` until MOD-131 lands; it is not another box's to manage.
+    /// reads `unprepared` until its first probe binds it (M2 P30); it is not another box's to
+    /// manage.
     #[tokio::test]
     async fn ssh_never_probed() {
         let (_, _, snapshot) = with_devbox().await;
         let (bench, section) = bench_on(&snapshot, "devbox").await;
         let frame = frame(&bench, &section);
         let flat = flat(&frame);
-        assert!(flat.contains("devbox ssh planned"), "{frame}");
+        assert!(flat.contains("devbox ssh unprepared"), "{frame}");
         for line in [
             "kind ssh",
             "host dev.example",
             "user ci",
             "port 2222",
             "box none yet",
-            "why planned \u{b7} runs once MOD-131 lands",
+            "status unprepared",
+            "why no box yet \u{b7} p probes it",
             "last probe never",
         ] {
             assert!(flat.contains(line), "{line}: {frame}");
@@ -1798,8 +1809,9 @@ mod section {
         );
     }
 
-    /// MOD-131 P12, R1 (F3): a bound ssh target whose last probe failed shows the error's first
-    /// line as its `probe error`; a prober no longer listed reads as [`UNKNOWN_PROBER`].
+    /// MOD-131 P12, R1 (F3): a bound ssh target whose last probe failed reads `unreachable`, with
+    /// the error's first line as its why (M2 P30: the `probe error` row is off Linux's alone); a
+    /// prober no longer listed reads as [`UNKNOWN_PROBER`].
     #[tokio::test]
     async fn ssh_probe_error_and_an_unknown_prober() {
         let (store, backend, snapshot) = with_devbox().await;
@@ -1820,10 +1832,13 @@ mod section {
         let (bench, section) = bench_on(&snapshot, "devbox").await;
         let frame = frame(&bench, &section);
         let flat = flat(&frame);
-        assert!(
-            flat.contains("probe error devbox cannot be reached over ssh: no route"),
-            "{frame}"
-        );
+        for line in [
+            "status unreachable",
+            "why devbox cannot be reached over ssh: no route",
+        ] {
+            assert!(flat.contains(line), "{line}: {frame}");
+        }
+        assert!(!flat.contains("probe error"), "{frame}");
         assert!(!flat.contains("more detail"), "{frame}");
         snap("ssh_probe_error", &frame);
 

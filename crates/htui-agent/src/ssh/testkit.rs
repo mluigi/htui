@@ -13,7 +13,8 @@
 //! - `unreachable/<host>`: every call exits 255 with `ssh: connect to host <h> port <p>:
 //!   Connection refused`;
 //! - `noforward/<host>`: a call with a `-R` exits 255 with `Error: remote port forwarding failed
-//!   for listen path <remote>`;
+//!   for listen path <remote>`; so does a call whose `-R` names a remote path that already
+//!   exists, as sshd's default (`StreamLocalBindUnlink no`) refuses it (MOD-131 plan P33);
 //! - `lose/<host>`: a one-shot lost link on a shared connection: the command runs, and once it
 //!   wrote to stdout the call says what it has so far and exits 255 without a word of its own,
 //!   leaving the command running.
@@ -22,9 +23,12 @@
 //! pairs), then `--`, the host and the command string, which it runs as
 //! `cd <home> && HOME=<home> TMPDIR=<tmp> PATH="<bin>:$PATH" setsid -w sh -c "$cmd"`: a session
 //! and group of its own, as sshd gives a remote command, so killing the local client leaves it
-//! running. Each `-R <remote>:<local>` is a symlink `<remote>` (relative to the home; `/tmp/…` in
-//! the host's `tmp`) to `<local>` while the command runs: `test -S` follows it, and a client
+//! running. Each `-R <remote>:<local>` is a symlink `<remote>` (relative to the home; `/tmp/htui-…`
+//! in the host's `tmp`) to `<local>` while the command runs: `test -S` follows it, and a client
 //! connects through it.
+//!
+//! [`FAKE_HELPER`] stands in for the helper a target runs sessions through: it keeps the stdin
+//! preamble it reads in the home and runs the agent ([`write_fake_helper`]).
 //!
 //! [`Sshd`] is the other half: a real, user-level `sshd` and clients that reach it, for the
 //! `ssh_live` modules (`#[ignore]`d) that pin what the fake can only assume.
@@ -109,15 +113,23 @@ cd "$base/home" || exit 255
 # remote P: where the remote path P of a forward is on this box.
 remote() {
   case $1 in
-    /tmp/*) printf '%s/tmp/%s' "$base" "${1#/tmp/}" ;;
+    "$TMPS"*) printf '%s/tmp/htui-%s' "$base" "${1#"$TMPS"}" ;;
     *) printf '%s' "$1" ;;
   esac
 }
+# A remote path already there is refused, as sshd's default (StreamLocalBindUnlink no) does.
+set -f; ifs=$IFS; IFS=$NL
+for fw in $fwds; do
+  r=$(remote "${fw%%:*}")
+  if [ -e "$r" ] || [ -L "$r" ]; then
+    printf 'Error: remote port forwarding failed for listen path %s\n' "${fw%%:*}" >&2
+    exit 255
+  fi
+done
+IFS=$ifs; set +f
 printf '%s' "$fwds" | while IFS= read -r fw; do
   [ -n "$fw" ] || continue
-  r=$(remote "${fw%%:*}")
-  rm -f "$r"
-  ln -s "${fw#*:}" "$r"
+  ln -s "${fw#*:}" "$(remote "${fw%%:*}")"
 done
 
 if [ -n "$lose" ]; then
@@ -280,6 +292,48 @@ printf '%s\n' "$words"
     fn host_dir(&self, host: &str) -> PathBuf {
         self.root.join("hosts").join(host)
     }
+}
+
+/// The fake helper (MOD-131 plan P33): a POSIX `sh` script standing in for `htui` on a target.
+///
+/// - `--version` prints `htui 0.0.0-fake`;
+/// - `target-session -- <argv…>` reads the stdin preamble's header with `read` (byte by byte on a
+///   pipe) and its `<len>` bytes of JSON with `dd bs=1`, so nothing past it is read; keeps the
+///   JSON in `$HOME/.htui-test-preamble-<n>.json` (`<n>` the first number free, from 0); then
+///   `exec`s the argv, whose stdin is what followed the preamble. It applies nothing (no
+///   variable, staged file or link): tests read the file to see what crossed. A malformed header
+///   exits 125 with `htui-exec: <why>`.
+pub const FAKE_HELPER: &str = r#"#!/bin/sh
+# htui's fake helper (htui_agent::ssh::testkit): it keeps a session's preamble and runs the agent.
+case $1 in
+  --version) echo 'htui 0.0.0-fake'; exit 0 ;;
+  target-session) shift ;;
+  *) printf 'htui-exec: the fake helper has no verb %s\n' "$1" >&2; exit 2 ;;
+esac
+[ "$1" = -- ] && shift
+IFS=' ' read -r magic version len || { echo 'htui-exec: no preamble header' >&2; exit 125; }
+[ "$magic" = htui-preamble ] || { echo 'htui-exec: not a preamble header' >&2; exit 125; }
+case $version$len in ''|*[!0-9]*) echo 'htui-exec: a malformed preamble header' >&2; exit 125 ;; esac
+n=0
+# A subshell: a failed redirection on `:` (a special builtin) ends the shell that runs it.
+until (set -C; : >"$HOME/.htui-test-preamble-$n.json") 2>/dev/null; do
+  n=$((n + 1))
+  [ "$n" -lt 1000 ] || { echo 'htui-exec: cannot keep the preamble' >&2; exit 125; }
+done
+dd bs=1 count="$len" of="$HOME/.htui-test-preamble-$n.json" 2>/dev/null || exit 125
+exec "$@"
+"#;
+
+/// Writes [`FAKE_HELPER`] as `<dir>/htui` (making `dir`) and answers its path.
+///
+/// # Panics
+/// When the directory or the script cannot be written.
+#[must_use]
+pub fn write_fake_helper(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("the fake helper's directory");
+    let path = dir.join("htui");
+    write_executable::write_executable(&path, FAKE_HELPER);
+    path
 }
 
 /// Writes `path` whole through a rename, so the script never reads half of it.

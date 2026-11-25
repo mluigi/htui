@@ -205,6 +205,16 @@ pub enum Command {
     /// writes nothing but stdout.
     #[command(hide = true, name = "child-probe")]
     ChildProbe,
+    /// Run one agent session on an ssh target (MOD-131): read the session's stdin preamble, set
+    /// its environment, staged files and relay link up, run the agent, clean up and exit with its
+    /// code. Started by htui's session wrapper on the target, never by hand; it writes nothing to
+    /// stdout.
+    #[command(hide = true, name = "target-session")]
+    TargetSession {
+        /// The agent's program and its arguments, after `--`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        argv: Vec<String>,
+    },
 }
 
 /// `htui stop`'s arguments (MOD-125 M4 D1). None reads the environment.
