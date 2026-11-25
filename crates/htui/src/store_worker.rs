@@ -871,10 +871,13 @@ pub enum StoreRequest {
     /// Served by the agent runtime **without** the install claim: the read runs one read-only
     /// command per entry that declares a daemon probe and writes nothing but the runtime's own
     /// cache. Within [`READY_TTL`](crate::agent_worker::READY_TTL) of the last read, and with
-    /// `refresh` false, it is answered at once from that cache; a read already in flight is joined
-    /// (`refresh` too). Either way the answer is one [`StoreReply::BundleReadiness`], a row per
-    /// catalogue entry in key order, with a read that could not finish as an `Unknown` row; only a
-    /// read that panicked answers [`StoreReply::Failed`]. Nothing is stored (D8).
+    /// `refresh` false, it is answered at once from that cache; a read already in flight is joined,
+    /// except by a `refresh`, which is answered by a second read that starts after the first
+    /// lands. Either way the answer is one [`StoreReply::BundleReadiness`], a row per catalogue
+    /// entry in key order, with a read that could not finish as an `Unknown` row. Only a read that
+    /// cannot start answers [`StoreReply::Failed`]: a build with no agent runtime, a probe
+    /// environment or effective probe spec that cannot be read, or a read task that panicked.
+    /// Nothing is stored (D8).
     BundleReadiness {
         /// Read again, a fresh cache included.
         refresh: bool,

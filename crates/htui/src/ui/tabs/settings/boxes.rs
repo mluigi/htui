@@ -2884,6 +2884,10 @@ mod tests {
             VERSIONS_NAME
         );
         assert_eq!(
+            StoreRequest::BundleReadiness { refresh: false }.name(),
+            READY_NAME
+        );
+        assert_eq!(
             StoreRequest::ToolInstallPlan { key: String::new() }.name(),
             TOOL_INSTALL_NAMES[0]
         );

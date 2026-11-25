@@ -4248,6 +4248,11 @@ fn ready_reply(rows: Vec<EntryStatus>) -> StoreReply {
     StoreReply::BundleReadiness(rows)
 }
 
+/// The readiness request's own name, the one a refusal of it carries.
+fn ready_name() -> &'static str {
+    StoreRequest::BundleReadiness { refresh: false }.name()
+}
+
 /// A section over the demo box with the bundled `gortex` and `graphify` probed and the latest
 /// versions of those two and a made-up `faketool` (no catalogue entry installs it) read; the
 /// readiness has not answered.
@@ -4320,6 +4325,33 @@ async fn the_ready_cell_leaves_the_summary_and_the_state_word_alone() {
         words(&after).contains("code tools 2 of 3 installed \u{b7} c lists them"),
         "{after}"
     );
+
+    // `c` lists the tools: on every row the state word (`current`, `not installed`) follows the
+    // ready cell, the same one before the readiness answers and after.
+    let (bench, mut section) = ready_bench().await;
+    bench.key(&mut section, "c");
+    let waiting = words(&tools_frame(&bench, &section));
+    bench.reply(&mut section, &ready_rows());
+    let answered = words(&tools_frame(&bench, &section));
+    for (row, cell) in [
+        ("gortex 0.64.11 0.64.11", "ready"),
+        ("graphify 0.9.63 0.9.63", "not running"),
+    ] {
+        assert!(
+            waiting.contains(&format!("{row} reading\u{2026} current")),
+            "{row}: {waiting}"
+        );
+        assert!(
+            answered.contains(&format!("{row} {cell} current")),
+            "{row}: {answered}"
+        );
+    }
+    for frame in [&waiting, &answered] {
+        assert!(
+            frame.contains("faketool \u{2014} 1.2.0 - not installed"),
+            "{frame}"
+        );
+    }
 }
 
 /// T5: a state that is not `ready` puts its detail under the list when the cursor is on that row,
@@ -4485,13 +4517,13 @@ async fn a_refused_readiness_read_is_absorbed_and_shown_in_the_cell() {
     bench.reply(
         &mut section,
         &StoreReply::Failed {
-            request: "bundle_readiness",
+            request: ready_name(),
             message: "no agent runtime".to_owned(),
         },
     );
     bench.key(&mut section, "c");
 
-    assert!(section.absorbs_failure("bundle_readiness"));
+    assert!(section.absorbs_failure(ready_name()));
     assert!(
         section.absorbs_failure("tool_versions"),
         "still the versions'"
@@ -4526,7 +4558,7 @@ async fn an_answer_replaces_a_refusal_and_a_refusal_an_answer() {
     bench.reply(
         &mut section,
         &StoreReply::Failed {
-            request: "bundle_readiness",
+            request: ready_name(),
             message: "no agent runtime".to_owned(),
         },
     );
@@ -4542,7 +4574,7 @@ async fn an_answer_replaces_a_refusal_and_a_refusal_an_answer() {
     bench.reply(
         &mut section,
         &StoreReply::Failed {
-            request: "bundle_readiness",
+            request: ready_name(),
             message: "the bundle readiness task panicked".to_owned(),
         },
     );
