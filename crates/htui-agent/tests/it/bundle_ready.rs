@@ -38,8 +38,7 @@ fn now() -> DateTime<Utc> {
 const GORTEX_RANGE: &str = ">=0.64.11, <0.65.0";
 
 /// What a running, ready gortex daemon answers (shape as the sandbox's real one showed).
-const READY: &str =
-    r#"echo '{"ready":true,"version":"v0.64.11+c7abb9b9","warmup_seconds":186,"tool_preset":"core"}'"#;
+const READY: &str = r#"echo '{"ready":true,"version":"v0.64.11+c7abb9b9","warmup_seconds":186,"tool_preset":"core"}'"#;
 
 /// A catalogue: the bundled one with `edit` applied to its JSON, parsed and validated again.
 fn catalogue(edit: impl FnOnce(&mut Value)) -> BundleCatalogue {
@@ -414,7 +413,11 @@ async fn a_presence_only_entry_reads_ready_and_is_never_run() {
 
     let serena = row(&rows, "serena");
     assert_eq!(serena.readiness, Readiness::Ready);
-    assert_eq!(serena.installed.as_deref(), Some(""), "empty: presence-only");
+    assert_eq!(
+        serena.installed.as_deref(),
+        Some(""),
+        "empty: presence-only"
+    );
     assert_eq!(
         serena.path.as_deref(),
         Some(rig.bin().join("serena").to_string_lossy().as_ref())
@@ -627,7 +630,11 @@ async fn a_provider_line_in_the_home_file_is_seen_there_through_home_or_userprof
         );
         set_home(&mut rig, var);
         let rows = rig.read(bundled()).await;
-        assert_eq!(row(&rows, "gortex").llm, LlmSeen::File(path.clone()), "{var}");
+        assert_eq!(
+            row(&rows, "gortex").llm,
+            LlmSeen::File(path.clone()),
+            "{var}"
+        );
     }
 }
 
@@ -642,7 +649,7 @@ async fn a_home_file_without_the_line_or_no_home_at_all_is_not_seen() {
     assert_eq!(row(&rows, "gortex").llm, LlmSeen::NotSeen);
 
     // No `HOME` and no `USERPROFILE`: the placeholder cannot expand, so nothing is read.
-    let mut rig = Rig::new();
+    let rig = Rig::new();
     rig.gortex(READY);
     write_home_file(&rig, &relative, "llm:\n");
     let rows = rig.read(bundled()).await;

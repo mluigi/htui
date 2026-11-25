@@ -40,6 +40,11 @@
 //! through a data spec ([`box_probe::spec`]) that [`probe`]'s resolver walks. It never writes; the
 //! [`BoxProbe`](htui_core::model::BoxProbe) it returns is what the store records.
 //!
+//! [`bundle_ready`] is MOD-128 M2's answer to "does this tools-catalogue entry work *here*": each
+//! entry's binary resolved through the box probe's spec, and for an entry with a daemon the one
+//! read-only status command the catalogue names, never anything that starts one. The pure
+//! classification of what it saw stays in `htui_core::model::readiness`.
+//!
 //! [`private_dir`] is MOD-79's answer to "and where does a file another account must not read
 //! go": one `0700` per-process directory helper (on Windows, the per-user temp directory) that
 //! `htui-mcp`'s socket and the CLI driver's MCP config both live in.

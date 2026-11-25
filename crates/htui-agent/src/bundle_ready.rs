@@ -65,7 +65,9 @@ pub async fn probe_entries(
     let mut set = JoinSet::new();
     let mut keys = BTreeMap::new();
     for (key, entry) in &catalogue.entries {
-        let tool = tool_key(entry).and_then(|name| spec.spec.tools.get(name)).cloned();
+        let tool = tool_key(entry)
+            .and_then(|name| spec.spec.tools.get(name))
+            .cloned();
         let (task_key, entry) = (key.clone(), entry.clone());
         let env = Arc::clone(&env);
         let task = crate::contained::spawn_in(&mut set, async move {
@@ -126,7 +128,13 @@ async fn read_entry(
 
     // A tool that declares a version is read by it. One whose version did not come out is not
     // judged as presence-only, which would read it ready whatever it is.
-    let versioned = matches!(tool, ToolProbe::Path { version: Some(_), .. });
+    let versioned = matches!(
+        tool,
+        ToolProbe::Path {
+            version: Some(_),
+            ..
+        }
+    );
     if versioned && found.version.is_none() {
         let why = format!(
             "found at {}, but its version could not be read",
@@ -199,11 +207,9 @@ async fn read_llm(entry: &BundleEntry, env: &ProbeEnv) -> LlmSeen {
             texts.insert(source.path.clone(), text);
         }
     }
-    llm_seen(
-        probe,
-        &|name| env.var(name).map(str::to_owned),
-        &|path| texts.get(path).cloned(),
-    )
+    llm_seen(probe, &|name| env.var(name).map(str::to_owned), &|path| {
+        texts.get(path).cloned()
+    })
 }
 
 /// `path` with its leading home placeholder replaced by `HOME`, else `USERPROFILE`, of `env`;

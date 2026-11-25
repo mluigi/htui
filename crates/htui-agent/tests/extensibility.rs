@@ -394,10 +394,10 @@ fn the_tool_installer_names_no_tool() {
 /// catalogue offers, and every name, command and argument they run with, is `bundles.json`'s to
 /// say. The catalogue's code knows part kinds (a closed vocabulary) and never a tool.
 ///
-/// Sweeps the production half of every `.rs` under `crates/*/src` whose file stem is `bundle` or
-/// that sits in a `bundle/` directory, plus the Skills tab's Tools view, for the vocabulary of
-/// [`the_tool_installer_names_no_tool`]. Literal pins live in `#[cfg(test)] mod tests` blocks and
-/// under `tests/`; the JSON catalogue is data.
+/// Sweeps the production half of every `.rs` under `crates/*/src` whose file stem is `bundle`,
+/// `readiness` or `bundle_ready` or that sits in a `bundle/` directory, plus the Skills tab's Tools
+/// view, for the vocabulary of [`the_tool_installer_names_no_tool`]. Literal pins live in
+/// `#[cfg(test)] mod tests` blocks and under `tests/`; the JSON catalogue is data.
 #[test]
 fn the_bundle_code_names_no_tool() {
     /// The tools of the catalogue and the coordinates they install from.
@@ -412,9 +412,13 @@ fn the_bundle_code_names_no_tool() {
         "headroom-ai",
         "serena-agent",
     ];
+    /// The file stems of the catalogue's code: the model, its readiness read (MOD-128 M2) and the
+    /// runner that asks a box.
+    const BUNDLE_STEMS: [&str; 3] = ["bundle", "readiness", "bundle_ready"];
     let tools_view = Path::new("htui/src/ui/tabs/skills/tools.rs");
 
     let mut swept = 0;
+    let mut stems = Vec::new();
     let mut offenders = Vec::new();
     for path in tree_files() {
         let parts: Vec<&std::ffi::OsStr> = path.components().map(|part| part.as_os_str()).collect();
@@ -425,7 +429,10 @@ fn the_bundle_code_names_no_tool() {
         let under_src = below.get(1).is_some_and(|part| *part == "src");
         let relative: PathBuf = below.iter().collect();
         let in_bundle_dir = below.iter().rev().skip(1).any(|part| *part == "bundle");
-        let is_bundle = path.file_stem().is_some_and(|stem| stem == "bundle") || in_bundle_dir;
+        let is_bundle = path
+            .file_stem()
+            .is_some_and(|stem| BUNDLE_STEMS.iter().any(|name| stem == *name))
+            || in_bundle_dir;
         let wanted = (under_src && is_bundle) || relative == tools_view;
         if !wanted || path.extension().is_none_or(|ext| ext != "rs") {
             continue;
@@ -434,6 +441,11 @@ fn the_bundle_code_names_no_tool() {
             continue;
         };
         swept += 1;
+        stems.extend(
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_owned),
+        );
         for name in VOCABULARY {
             if names_identifier(production_half(&text), name) {
                 offenders.push(format!("{}: {name}", path.display()));
@@ -442,6 +454,12 @@ fn the_bundle_code_names_no_tool() {
     }
 
     assert!(swept > 0, "the sweep found no bundle source to read");
+    for stem in BUNDLE_STEMS {
+        assert!(
+            stems.iter().any(|swept| swept == stem),
+            "the sweep reached no `{stem}.rs`: a renamed file would leave the sweep empty-handed"
+        );
+    }
     assert!(
         offenders.is_empty(),
         "`R-AGT-5` says a tool costs a catalogue entry and no source change, so bundle code that \
