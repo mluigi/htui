@@ -17,7 +17,7 @@
     "go":         {"kind": "path", "names": ["go"],         "version": {"args": ["version"], "pattern": "^go version go(\\S+)"}},
     "gortex":     {"kind": "path", "names": ["gortex"],     "version": {"args": ["version"], "pattern": "^gortex v([^+\\s]+)"}},
     "graphify":   {"kind": "path", "names": ["graphify"],   "version": {"args": ["--version"], "pattern": "^graphify (\\S+)"}},
-    "headroom":   {"kind": "path", "names": ["headroom"]},
+    "headroom":   {"kind": "path", "names": ["headroom"],   "version": {"args": ["--version"], "pattern": "^headroom, version (\\S+)"}},
     "helm":       {"kind": "path", "names": ["helm"],       "version": {"args": ["version", "--short"], "pattern": "^v([^+\\s]+)"}},
     "java":       {"kind": "path", "names": ["java"],       "version": {"args": ["-version"], "pattern": "version \"([^\"]+)\""}},
     "javac":      {"kind": "path", "names": ["javac"],      "version": {"args": ["-version"], "pattern": "^javac (\\S+)"}},

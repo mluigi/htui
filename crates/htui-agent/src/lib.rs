@@ -106,6 +106,7 @@ macro_rules! wire_enum {
 pub mod acp;
 pub mod auth;
 pub mod box_probe;
+pub mod bundle_ready;
 pub mod cli;
 #[cfg(feature = "test-support")]
 pub mod conformance;
