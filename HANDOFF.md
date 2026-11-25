@@ -1164,7 +1164,12 @@ items it follows are done.
   reset). agy tool parity: `~/.gemini` mounted with per-run masks and read-only config, a per-run MCP set
   matching Claude's, `run_workflow` twin of `task-lane.js`, engine-aware skills. Existing `~/.claude`
   residuals stay TOOL-12's. Phases: M1 sandbox + agy-only, M2 stage engines + mixed modes, M3 unattended
-  supervisor + fallback + run state. Not blocked.
+  supervisor + fallback + run state. Not blocked. **Phase 1 landed (42011416..663c48dd, 2026-11-25):** `~/.gemini`
+  default-deny mounts (per-run agy state, read-only config/plugins, per-run MCP set = Claude's),
+  `scripts/hr attach --agy` (sync preflight, `HR_AGY_ORCHESTRATOR`), `.claude/skills/handoff-run/references/engine-agy.md` + `task_lane.py`
+  `run_workflow` twin, claude-memory rule; plan `.claude/plans/tool-19-m1-agy-sandbox.plan.md`. Owed on the
+  host: run `sync.py --project` once (out of sync today), a live `--agy` item (status line shows the
+  Neon planner; `run_workflow`; reviewer), docker bats, shellcheck. Next: M2.
 
 ## Summary
 
