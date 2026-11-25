@@ -153,6 +153,11 @@ impl WaitingList {
                 item: row.item,
                 key: row.item_key.clone(),
             },
+            WaitingReason::StatusRequest(id) => RevealTarget::StatusRequest {
+                id,
+                item: row.item,
+                key: row.item_key.clone(),
+            },
             WaitingReason::Gate
             | WaitingReason::JudgeFailed
             | WaitingReason::Selection
@@ -160,8 +165,7 @@ impl WaitingList {
             | WaitingReason::Landing
             | WaitingReason::Collect
             | WaitingReason::Interrupted
-            | WaitingReason::Permission
-            | WaitingReason::StatusRequest(_) => RevealTarget::Step {
+            | WaitingReason::Permission => RevealTarget::Step {
                 item: row.item,
                 key: row.item_key.clone(),
                 run: row.run,
@@ -263,7 +267,10 @@ fn step_text(row: &WaitingRow) -> &str {
 /// own open key, ` - <key>: accept or reject`, since `Enter` there opens the draft's form; nothing
 /// when that key is unbound.
 fn shown_text<'a>(row: &'a WaitingRow, keys: &Keys) -> Cow<'a, str> {
-    if let WaitingReason::Draft(_) | WaitingReason::RequirementDraft(_) = row.reason {
+    if let WaitingReason::Draft(_)
+    | WaitingReason::RequirementDraft(_)
+    | WaitingReason::StatusRequest(_) = row.reason
+    {
         return keys
             .label(views::WAITING_LIST, Act::WaitingOpen)
             .map_or(Cow::Borrowed(&row.text), |key| {
@@ -1120,6 +1127,61 @@ mod tests {
         );
         let gate = gate("ANA-2", ids::HTUI_ANA_2);
         assert_eq!(shown_text(&gate, Keys::compiled()), "gate");
+    }
+
+    /// MOD-154 D8: a `status request` row closes the list and reveals the status request for
+    /// the Backlog's review modal.
+    #[test]
+    fn enter_on_a_status_request_row_reveals_the_status_request() {
+        use htui_core::model::StatusRequestId;
+        let id = StatusRequestId::new();
+        let row = WaitingRow {
+            reason: WaitingReason::StatusRequest(id),
+            text: "request blocked: need design input".to_owned(),
+            ..gate("ANA-2", ids::HTUI_ANA_2)
+        };
+        let bench = Bench::over(Some(view(vec![row.clone()])));
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        match bench.emit.take().as_slice() {
+            [
+                Action::Overlay(OverlayAction::Close),
+                Action::Reveal(target),
+            ] => {
+                assert_eq!(
+                    *target,
+                    RevealTarget::StatusRequest {
+                        id,
+                        item: row.item,
+                        key: "ANA-2".to_owned(),
+                    }
+                );
+                assert_eq!(target.key(), "ANA-2");
+            }
+            other => panic!("expected Close then Reveal: {other:?}"),
+        }
+    }
+
+    /// MOD-154 D8: a `status request` row appends ` - {key}: accept or reject` using the waiting
+    /// list's open key, and omits it when unbound.
+    #[test]
+    fn a_status_request_row_names_the_open_key() {
+        use htui_core::model::StatusRequestId;
+        let row = WaitingRow {
+            reason: WaitingReason::StatusRequest(StatusRequestId::new()),
+            text: "request blocked: need design input".to_owned(),
+            ..gate("ANA-2", ids::HTUI_ANA_2)
+        };
+        assert_eq!(
+            shown_text(&row, Keys::compiled()),
+            "request blocked: need design input - Enter: accept or reject"
+        );
+        let unbound = crate::keys::load_str("version = 2\n[waiting]\nopen = []\n").expect("loads");
+        assert_eq!(
+            shown_text(&row, &unbound),
+            "request blocked: need design input",
+            "an unbound open key is not named"
+        );
     }
 
     /// MOD-135 M2 D7: a `close-out` row has no step to reveal; `Enter` closes the list and opens

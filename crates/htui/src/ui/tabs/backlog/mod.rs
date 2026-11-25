@@ -879,6 +879,7 @@ impl Tab for BacklogTab {
                 }
                 return true;
             }
+            RevealTarget::StatusRequest { .. } => return true,
         };
         let close_out = matches!(target, RevealTarget::CloseOut { .. });
         // A half-typed note or reject reason would be lost by the move (`go` resets the sub-tabs),
