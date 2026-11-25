@@ -1,28 +1,40 @@
-//! The ssh side of a box's ssh targets (MOD-131 plan P7, P10): each run's directory on the
-//! remote, and this box's `htui` uploaded there as the helper. The docker twin is
-//! [`DockerHost`](crate::docker::container::DockerHost).
+//! The ssh side of a box's ssh targets (MOD-131 plan P7, P10, P23, P24, P27, P28): each run's
+//! directory on the remote, this box's `htui` uploaded there as the helper, and each session's
+//! place. The docker twin is [`DockerHost`](crate::docker::container::DockerHost).
 //!
 //! A run's place is `htui-runs/<run>` under the remote's login directory, holding the marker
 //! [`RUN_MARKER`] (`{"server", "driver", "run", "target"}`) that names who made it; MOD-132's
-//! clones go below it. The host remembers the runs it opened in this process: the store-backed
-//! lookup and the remote sweep are M2's.
+//! clones go below it.
+//!
+//! With [`SshHost::with_sessions`] (M2) a run also has `htui-runs/<run>/.htui` ([`SESSION_DIR`],
+//! mode `0700`), where its sessions' processes record their groups and sockets, and every open
+//! sweeps the groups of the processes this one no longer holds
+//! ([`RUN_SWEEP_SCRIPT`](super::launch::RUN_SWEEP_SCRIPT)). The first open of a run in a process
+//! also finds the runs a crashed process of this server left on the same target, so the engine's
+//! sweep can release them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use htui_core::model::{BoxId, RunId, TargetBinding, TargetId};
 use sha2::{Digest as _, Sha256};
 
 use super::channel::SshChannel;
-use super::cli::SshCli;
+use super::cli::{SOCKET_PATH_MAX, SshCli};
+use super::launch::{LiveTokens, SshLauncher, SweepMode, sweep_command};
 use super::{
-    SshDest, SshLocator, escape_controls, helper_upload_corrupt, ssh_failed, ssh_not_linux,
+    SshDest, SshLocator, escape_controls, helper_upload_corrupt, ssh_failed, ssh_home_refused,
+    ssh_not_linux, ssh_run_path_too_long, target_unreachable_from,
 };
+use crate::docker::container::{RelaySource, make_private_dir};
 use crate::docker::no_helper;
+use crate::placement::{MountedDir, RelayView, TargetSession};
 use crate::probe::ProbeEnv;
+use crate::shell::quote;
 use crate::target_channel::{
     ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel,
 };
@@ -76,6 +88,54 @@ const READ_MARKER_SCRIPT: &str = r#"[ -e "$1" ] || exit 3; cat -- "$1/.htui-run"
 
 /// [`READ_MARKER_SCRIPT`]'s exit for a run directory that is not there.
 const GONE: i32 = 3;
+
+/// The directory in a run's directory that holds what its sessions' processes make (plan P23):
+/// their pid files and kill marks, their sockets, the sessions' relay addresses, the staged CLI
+/// configs and the sweep's mark.
+pub const SESSION_DIR: &str = ".htui";
+
+/// The prefix of a run's own directory on this box, `<run_dirs>/ssh-<run>`, where a CLI session's
+/// config is written before it is staged on the remote (plan P24, P25).
+pub const LOCAL_PREFIX: &str = "ssh-";
+
+/// What a process's socket name adds under [`SESSION_DIR`]: 12 hex digits and `.sock` (plan P23).
+const PROCESS_SOCKET: usize = 12 + ".sock".len();
+
+/// The discovery exec of a target (plan P28 step 6): `$0` is `htui-discover`, `$1` the marker's
+/// `"server":"<id>"` pair. It removes the kill marks in M1's pid directory older than an hour
+/// (a kill that found no process leaves one, and nothing else removes it there), then prints,
+/// one per line, each run marker under `htui-runs` that is a file (not a link) naming that pair.
+const DISCOVER_SCRIPT: &str = r#"find "$HOME/.cache/htui/run" -maxdepth 1 -type f -name 'htui-exec-*.killed' -mmin +60 -exec rm -f {} + 2>/dev/null
+for m in htui-runs/*/.htui-run; do
+  [ -f "$m" ] && [ ! -L "$m" ] || continue
+  grep -F -q -e "$1" -- "$m" 2>/dev/null || continue
+  tr -d '\n' <"$m"; echo
+done
+exit 0"#;
+
+/// What an [`SshHost`] gives a run's sessions (MOD-131 plan P24, P28): the twin of docker's
+/// [`SessionMounts`](crate::docker::container::SessionMounts).
+#[derive(Clone)]
+pub struct SshSessions {
+    /// This box's MCP relay socket, which each session's forward reaches; `None` for a box with
+    /// no relay.
+    pub relay: Option<RelaySource>,
+    /// The directory on this box under which each run's own directory, `ssh-<run>`, is made
+    /// (mode `0700`): a CLI session's config is written there.
+    pub run_dirs: PathBuf,
+    /// This box's hostname, which names it when a target cannot be reached from it (D1).
+    pub driver: String,
+}
+
+impl fmt::Debug for SshSessions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshSessions")
+            .field("relay", &self.relay.as_ref().map(|_| "<source>"))
+            .field("run_dirs", &self.run_dirs)
+            .field("driver", &self.driver)
+            .finish()
+    }
+}
 
 /// This box's `htui` as the helper an ssh target runs (plan P7): its path here, its sha256 and
 /// its version, which name its place on the remote.
@@ -163,15 +223,27 @@ pub enum SshProgram {
 ///
 /// It remembers each target's login directory once it was asked, and each run it opened in this
 /// process with the destination it went to, so a release goes there even when the target is
-/// gone.
+/// gone. With [`with_sessions`](Self::with_sessions) it also remembers each target's helper,
+/// which runs it opened once, the runs of this server it found on a remote, and the tokens of
+/// the processes it holds there ([`LiveTokens`]).
 #[derive(Debug)]
 pub struct SshHost {
     cli: SshCli,
     box_id: BoxId,
     server_id: String,
     helper: HelperBinary,
+    sessions: Option<SshSessions>,
     homes: Mutex<HashMap<TargetId, String>>,
     runs: Mutex<HashMap<RunId, (TargetId, SshDest)>>,
+    /// The helper on each target, absolute.
+    helpers: Mutex<HashMap<TargetId, String>>,
+    /// Each run's first open in this process: once, concurrent opens wait for it.
+    opened: Mutex<HashMap<RunId, Arc<tokio::sync::OnceCell<()>>>>,
+    /// Runs of this server found on a remote, not opened here.
+    discovered: Mutex<HashMap<RunId, (TargetId, SshDest)>>,
+    /// The targets whose runs were looked for in this process.
+    scanned: Mutex<HashSet<TargetId>>,
+    tokens: Arc<LiveTokens>,
 }
 
 impl SshHost {
@@ -188,9 +260,86 @@ impl SshHost {
             box_id,
             server_id: server_id.into(),
             helper,
+            sessions: None,
             homes: Mutex::default(),
             runs: Mutex::default(),
+            helpers: Mutex::default(),
+            opened: Mutex::default(),
+            discovered: Mutex::default(),
+            scanned: Mutex::default(),
+            tokens: Arc::default(),
         }
+    }
+
+    /// This host, giving each run's sessions their place (plan P24, P28): every first open of a
+    /// run in this process also checks the login directory, uploads the helper, makes the run's
+    /// [`SESSION_DIR`] and sweeps it, finds this server's other runs on the target, and makes the
+    /// run's own directory on this box; every later open sweeps again. Without it every open,
+    /// release and call sequence is M1's.
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: SshSessions) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    /// The tokens of the processes this host's launchers hold on their remotes (plan P27).
+    #[must_use]
+    pub fn tokens(&self) -> &Arc<LiveTokens> {
+        &self.tokens
+    }
+
+    /// What one of `run`'s sessions is given (plan P24): an [`SshLauncher`] to the run's target,
+    /// the run's directory on this box as the CLI config directory (`<dir>/cfg` there), and the
+    /// relay view when this box's relay is open, each call with a relay address of its own,
+    /// `<dir>/<sid>.addr` (`<dir>` the run's [`SESSION_DIR`]). A relay source that fails is
+    /// warned about, and the session has no relay. `None` without
+    /// [`with_sessions`](Self::with_sessions), or for a run this host has not opened.
+    #[must_use]
+    pub fn session(&self, run: RunId) -> Option<TargetSession> {
+        let sessions = self.sessions.as_ref()?;
+        let (target, dest) = lock(&self.runs).get(&run).cloned()?;
+        let home = self.home_of(target)?;
+        let helper = lock(&self.helpers).get(&target).cloned()?;
+        let dir = format!("{home}/{}", session_dir(run));
+        let sid = uuid::Uuid::new_v4().simple().to_string();
+        let address = format!("{dir}/{}.addr", &sid[..12]);
+        let relay = match sessions.relay.as_ref().map(|source| source()) {
+            Some(Ok(Some(path))) => Some(PathBuf::from(path)),
+            None | Some(Ok(None)) => None,
+            Some(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    %run,
+                    "the MCP relay is not open; the run's sessions have none"
+                );
+                None
+            }
+        };
+        let mcp_dir = MountedDir {
+            here: sessions.run_dirs.join(local_name(run)),
+            there: PathBuf::from(format!("{dir}/cfg")),
+        };
+        let view = relay.as_ref().map(|_| RelayView {
+            binary: helper.clone(),
+            address: address.clone(),
+        });
+        let launcher = SshLauncher::new(
+            self.cli.clone(),
+            dest,
+            run,
+            dir,
+            helper,
+            mcp_dir.here.clone(),
+            Arc::clone(&self.tokens),
+        )
+        .with_relay(relay)
+        .with_address(address)
+        .with_mcp_dir(Some(mcp_dir.clone()));
+        Some(TargetSession {
+            decorator: Arc::new(launcher),
+            mcp_dir: Some(mcp_dir),
+            relay: view,
+        })
     }
 
     /// The host for box `box_id` and server `server_id` as this process finds it: its client
@@ -265,11 +414,14 @@ impl SshHost {
         lock(&self.homes).get(&target).cloned()
     }
 
-    /// The runs this host opened and has not released, sorted.
+    /// The runs this host opened and has not released, and those of this server it found on a
+    /// remote (plan P28), sorted.
     #[must_use]
     pub fn held(&self) -> Vec<RunId> {
         let mut runs: Vec<RunId> = lock(&self.runs).keys().copied().collect();
+        runs.extend(lock(&self.discovered).keys().copied());
         runs.sort_unstable();
+        runs.dedup();
         runs
     }
 
@@ -284,8 +436,15 @@ impl SshHost {
     /// removed).
     pub async fn ensure_helper(&self, binding: &TargetBinding) -> Result<String, String> {
         let channel = self.channel_for(binding).map_err(|err| err.to_string())?;
+        self.helper_on(&channel)
+            .await
+            .map_err(|fail| fail.sentence(None))
+    }
+
+    /// [`ensure_helper`](Self::ensure_helper) through `channel`.
+    async fn helper_on(&self, channel: &SshChannel) -> Result<String, Fail> {
         let path = self.helper.remote_path();
-        if self.remote_helper(&channel, &path).await? == Remote::Matches {
+        if self.remote_helper(channel, &path).await? == Remote::Matches {
             return Ok(path);
         }
         let upload = ExecSpec {
@@ -298,27 +457,27 @@ impl SshHost {
             stdout: StdoutTo::Tail,
             timeout: UPLOAD_TIMEOUT,
         };
-        let out = exec(&channel, &upload).await?;
+        let out = exec(channel, &upload).await?;
         if !out.ok() {
-            return Err(failure(channel.dest(), upload.verb, &out));
+            return Err(Fail::Said(failure(channel.dest(), upload.verb, &out)));
         }
-        match self.remote_helper(&channel, &path).await? {
+        match self.remote_helper(channel, &path).await? {
             Remote::Matches => return Ok(path),
             Remote::Absent => {
-                return Err(ssh_failed(
+                return Err(Fail::Said(ssh_failed(
                     channel.dest(),
                     "test -x",
                     &format!(
                         "the uploaded helper {} cannot be executed there (a noexec mount?)",
                         escape_controls(&path)
                     ),
-                ));
+                )));
             }
             Remote::Differs => {}
         }
-        let removed = match call(&channel, "remove helper", &["rm", "-f", "--", &path]).await {
+        let removed = match call(channel, "remove helper", &["rm", "-f", "--", &path]).await {
             Ok(out) => ok_or(channel.dest(), "rm", &out),
-            Err(error) => Err(error),
+            Err(error) => Err(error.to_string()),
         };
         if let Err(error) = removed {
             tracing::warn!(
@@ -327,7 +486,7 @@ impl SshHost {
                 "a corrupt helper upload could not be removed"
             );
         }
-        Err(helper_upload_corrupt(channel.dest()))
+        Err(Fail::Said(helper_upload_corrupt(channel.dest())))
     }
 
     /// What `path` on the remote is: an executable that hashes to this helper's, one that does
@@ -336,7 +495,7 @@ impl SshHost {
     /// # Errors
     /// The channel's sentence; [`ssh_failed`] for `sha256sum` with the last line it said when
     /// the hash command fails (none on the remote, a file it cannot read).
-    async fn remote_helper(&self, channel: &SshChannel, path: &str) -> Result<Remote, String> {
+    async fn remote_helper(&self, channel: &SshChannel, path: &str) -> Result<Remote, Fail> {
         let out = call(
             channel,
             "hash helper",
@@ -363,21 +522,145 @@ impl SshHost {
     /// asked once per target and kept, `htui-runs/<run>` made, its [`RUN_MARKER`] written, and
     /// the run remembered.
     ///
+    /// With [`with_sessions`](Self::with_sessions) (plan P28), the first open of `run` in this
+    /// process (once: concurrent opens wait for it) also refuses a login directory too long for
+    /// the run's sockets or holding `:` or whitespace, before anything is made; ensures the
+    /// helper, once per target; makes the run's [`SESSION_DIR`] `0700` and sweeps it (one exec);
+    /// writes the marker; once per target, finds this server's other runs there ([`held`]
+    /// answers them) and removes the kill marks older than an hour; and makes `ssh-<run>` under
+    /// the run directories here. Every later open is one exec: the directory made again and
+    /// swept, sparing the groups of this run's live tokens.
+    ///
+    /// [`held`]: Self::held
+    ///
     /// # Errors
-    /// The channel's sentence (an unreachable remote names its destination); [`ssh_failed`]
-    /// when a command fails there or the login directory is not an absolute path.
+    /// The channel's sentence (an unreachable remote names its destination; with sessions,
+    /// [`target_unreachable_from`] this box); [`ssh_failed`] when a command fails there or the
+    /// login directory is not an absolute path; with sessions, [`ssh_run_path_too_long`],
+    /// [`ssh_home_refused`], what [`ensure_helper`](Self::ensure_helper) refuses, or the run
+    /// directory here not being private.
     pub async fn open(&self, binding: &TargetBinding, run: RunId) -> Result<(), String> {
         let channel = self.channel_for(binding).map_err(|err| err.to_string())?;
         let target = binding.target.id;
-        if self.home_of(target).is_none() {
-            let home = resolve_home(&channel).await?;
-            lock(&self.homes).insert(target, home);
+        let Some(sessions) = &self.sessions else {
+            return self
+                .open_bare(&channel, target, run)
+                .await
+                .map_err(|fail| fail.sentence(None));
+        };
+        let driver = Some(sessions.driver.as_str());
+        let once = Arc::clone(lock(&self.opened).entry(run).or_default());
+        if once.initialized() {
+            return self
+                .sweep_open(&channel, run)
+                .await
+                .map_err(|fail| fail.sentence(driver));
         }
+        once.get_or_try_init(|| self.open_first(&channel, target, run, sessions))
+            .await
+            .map(|&()| ())
+            .map_err(|fail| fail.sentence(driver))
+    }
+
+    /// M1's open: the home, `htui-runs/<run>`, the marker, the run remembered.
+    async fn open_bare(
+        &self,
+        channel: &SshChannel,
+        target: TargetId,
+        run: RunId,
+    ) -> Result<(), Fail> {
+        self.home(channel, target).await?;
         let dir = run_dir(run);
-        let out = call(&channel, "mkdir", &["mkdir", "-p", "--", &dir]).await?;
+        let out = call(channel, "mkdir", &["mkdir", "-p", "--", &dir]).await?;
         ok_or(channel.dest(), "mkdir", &out)?;
-        self.write_marker(&channel, target, run).await?;
+        self.write_marker(channel, target, run).await?;
         lock(&self.runs).insert(run, (target, channel.dest().clone()));
+        Ok(())
+    }
+
+    /// The first open of `run` in this process with sessions (plan P28).
+    async fn open_first(
+        &self,
+        channel: &SshChannel,
+        target: TargetId,
+        run: RunId,
+        sessions: &SshSessions,
+    ) -> Result<(), Fail> {
+        let home = self.home(channel, target).await?;
+        check_home(channel.dest(), &home, run)?;
+        if !lock(&self.helpers).contains_key(&target) {
+            let relative = self.helper_on(channel).await?;
+            lock(&self.helpers).insert(target, format!("{home}/{relative}"));
+        }
+        self.sweep_open(channel, run).await?;
+        self.write_marker(channel, target, run).await?;
+        if !lock(&self.scanned).contains(&target) {
+            self.discover(channel, target, run).await?;
+            lock(&self.scanned).insert(target);
+        }
+        make_private_dir(&sessions.run_dirs.join(local_name(run)))?;
+        lock(&self.runs).insert(run, (target, channel.dest().clone()));
+        Ok(())
+    }
+
+    /// `target`'s login directory: asked once, then kept.
+    async fn home(&self, channel: &SshChannel, target: TargetId) -> Result<String, Fail> {
+        if let Some(home) = self.home_of(target) {
+            return Ok(home);
+        }
+        let home = resolve_home(channel).await?;
+        lock(&self.homes).insert(target, home.clone());
+        Ok(home)
+    }
+
+    /// One exec: `run`'s [`SESSION_DIR`] made `0700`, then swept (plan P27) sparing the groups of
+    /// this run's live tokens.
+    async fn sweep_open(&self, channel: &SshChannel, run: RunId) -> Result<(), Fail> {
+        let dir = session_dir(run);
+        let script = format!(
+            "mkdir -p -- {dir} && chmod 700 -- {dir} && {}",
+            sweep_command(&dir, SweepMode::Keep, &self.tokens.live(run)),
+            dir = quote(&dir)
+        );
+        let out = call(channel, "sweep run", &["sh", "-c", &script]).await?;
+        ok_or(channel.dest(), "sweep", &out)?;
+        Ok(())
+    }
+
+    /// The runs of this server on `target` other than `run`, remembered as discovered (plan P28
+    /// step 6); the kill marks older than an hour removed there.
+    async fn discover(
+        &self,
+        channel: &SshChannel,
+        target: TargetId,
+        run: RunId,
+    ) -> Result<(), Fail> {
+        let server = format!(
+            "\"server\":{}",
+            serde_json::Value::from(self.server_id.as_str())
+        );
+        let out = call(
+            channel,
+            "find runs",
+            &["sh", "-c", DISCOVER_SCRIPT, "htui-discover", &server],
+        )
+        .await?;
+        ok_or(channel.dest(), "find runs", &out)?;
+        let found: Vec<RunId> = out
+            .stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|marker| {
+                marker.get("server").and_then(serde_json::Value::as_str)
+                    == Some(self.server_id.as_str())
+            })
+            .filter_map(|marker| marker.get("run")?.as_str()?.parse::<RunId>().ok())
+            .filter(|found| *found != run)
+            .collect();
+        let mut discovered = lock(&self.discovered);
+        for found in found {
+            discovered.insert(found, (target, channel.dest().clone()));
+        }
         Ok(())
     }
 
@@ -387,7 +670,7 @@ impl SshHost {
         channel: &SshChannel,
         target: TargetId,
         run: RunId,
-    ) -> Result<(), String> {
+    ) -> Result<(), Fail> {
         let marker = serde_json::json!({
             "server": self.server_id,
             "driver": self.box_id.to_string(),
@@ -420,20 +703,27 @@ impl SshHost {
             timeout: SSH_TIMEOUT,
         };
         let out = exec(channel, &spec).await?;
-        ok_or(channel.dest(), spec.verb, &out)
+        Ok(ok_or(channel.dest(), spec.verb, &out)?)
     }
 
-    /// Removes `run`'s place (plan P10) when this host opened it and its marker names this
-    /// server, and forgets it. A run this host never opened is `Ok` and touches nothing (the
-    /// store-backed lookup and the remote sweep are M2's); a directory already gone is `Ok`; one
-    /// whose marker names another server, or none, is left and warned about.
+    /// Removes `run`'s place (plan P10) when this host opened it (or, with sessions, found it)
+    /// and its marker names this server, and forgets it. A run this host never opened is `Ok`
+    /// and touches nothing on a remote; a directory already gone is `Ok`; one whose marker names
+    /// another server, or none, is left and warned about.
+    ///
+    /// With [`with_sessions`](Self::with_sessions) (plan P28) the removal first kills every
+    /// group recorded in the run's [`SESSION_DIR`], live or not; the run's directory on this box
+    /// goes and its live tokens are forgotten.
     ///
     /// # Errors
     /// The channel's sentence, or [`ssh_failed`] when the marker cannot be read or the removal
     /// fails; the run stays remembered, so a later release tries again.
     pub async fn release(&self, run: RunId) -> Result<(), String> {
-        let Some((target, dest)) = lock(&self.runs).get(&run).cloned() else {
+        let opened = lock(&self.runs).get(&run).cloned();
+        let known = opened.or_else(|| lock(&self.discovered).get(&run).cloned());
+        let Some((target, dest)) = known else {
             tracing::debug!(%run, "a run this ssh host never opened is left to the sweep");
+            self.forget(run);
             return Ok(());
         };
         let channel = SshChannel::new(self.cli.clone(), dest.clone(), LOGIN_DIR.to_owned());
@@ -443,9 +733,10 @@ impl SshHost {
             "read marker",
             &["sh", "-c", READ_MARKER_SCRIPT, "htui-marker", &dir],
         )
-        .await?;
+        .await
+        .map_err(|err| err.to_string())?;
         if out.code == Some(GONE) {
-            lock(&self.runs).remove(&run);
+            self.forget(run);
             return Ok(());
         }
         let server = out
@@ -461,14 +752,108 @@ impl SshHost {
                 server = ?server,
                 "a run directory on the ssh target is not this server's; it is left"
             );
-            lock(&self.runs).remove(&run);
+            self.forget(run);
             return Ok(());
         }
-        let out = call(&channel, "remove run", &["rm", "-rf", "--", &dir]).await?;
+        let out = if self.sessions.is_some() {
+            let script = format!(
+                "{}; rm -rf -- {}",
+                sweep_command(&session_dir(run), SweepMode::Remove, &[]),
+                quote(&dir)
+            );
+            call(&channel, "remove run", &["sh", "-c", &script]).await
+        } else {
+            call(&channel, "remove run", &["rm", "-rf", "--", &dir]).await
+        }
+        .map_err(|err| err.to_string())?;
         ok_or(&dest, "rm", &out)?;
-        lock(&self.runs).remove(&run);
+        self.forget(run);
         Ok(())
     }
+
+    /// Forgets `run`: remembered, found, opened, its live tokens, and (with sessions) its
+    /// directory on this box, removed.
+    fn forget(&self, run: RunId) {
+        lock(&self.runs).remove(&run);
+        lock(&self.discovered).remove(&run);
+        lock(&self.opened).remove(&run);
+        let Some(sessions) = &self.sessions else {
+            return;
+        };
+        self.tokens.forget(run);
+        let here = sessions.run_dirs.join(local_name(run));
+        match std::fs::remove_dir_all(&here) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                dir = %escape_controls(&here.display().to_string()),
+                %error,
+                "a released run's directory on this box could not be removed"
+            ),
+        }
+    }
+}
+
+/// Why a step of [`SshHost`] failed: the channel could not run it, or it ran and said no.
+#[derive(Debug)]
+enum Fail {
+    /// The channel's failure: an unreachable target told apart (D1).
+    Channel(ChannelError),
+    /// A sentence.
+    Said(String),
+}
+
+impl From<ChannelError> for Fail {
+    fn from(err: ChannelError) -> Self {
+        Self::Channel(err)
+    }
+}
+
+impl From<String> for Fail {
+    fn from(sentence: String) -> Self {
+        Self::Said(sentence)
+    }
+}
+
+impl Fail {
+    /// The sentence: an unreachable target as seen from `driver` when there is one (D1).
+    fn sentence(self, driver: Option<&str>) -> String {
+        match (self, driver) {
+            (Self::Channel(ChannelError::Unreachable(why)), Some(driver)) => {
+                target_unreachable_from(driver, &why)
+            }
+            (Self::Channel(err), _) => err.to_string(),
+            (Self::Said(sentence), _) => sentence,
+        }
+    }
+}
+
+/// Refuses a login directory a run's sockets cannot live under (plan P23): one holding `:` or
+/// whitespace, which a `-R` spec cannot name, or one so long that
+/// `<home>/htui-runs/<run>/.htui/<12 hex>.sock` passes a socket path's 107 bytes.
+fn check_home(dest: &SshDest, home: &str, run: RunId) -> Result<(), String> {
+    if home.contains(':') || home.chars().any(char::is_whitespace) {
+        return Err(ssh_home_refused(dest, home));
+    }
+    let room = format!("/{}/", session_dir(run)).len() + PROCESS_SOCKET;
+    if home.len() + room > SOCKET_PATH_MAX {
+        return Err(ssh_run_path_too_long(
+            dest,
+            home,
+            SOCKET_PATH_MAX.saturating_sub(room),
+        ));
+    }
+    Ok(())
+}
+
+/// `htui-runs/<run>/.htui`, relative to the login directory.
+fn session_dir(run: RunId) -> String {
+    format!("{}/{SESSION_DIR}", run_dir(run))
+}
+
+/// `ssh-<run>`: the run's own directory's name on this box.
+fn local_name(run: RunId) -> String {
+    format!("{LOCAL_PREFIX}{run}")
 }
 
 /// What the helper's place on the remote holds ([`SshHost::ensure_helper`]).
@@ -488,19 +873,19 @@ fn run_dir(run: RunId) -> String {
 }
 
 /// The remote's `$HOME`, which must be an absolute path on one line.
-async fn resolve_home(channel: &SshChannel) -> Result<String, String> {
+async fn resolve_home(channel: &SshChannel) -> Result<String, Fail> {
     let out = call(channel, "home", &["sh", "-c", r#"printf %s "$HOME""#]).await?;
     ok_or(channel.dest(), "printf $HOME", &out)?;
     let home = out.stdout;
     if !home.starts_with('/') || home.contains('\n') {
-        return Err(ssh_failed(
+        return Err(Fail::Said(ssh_failed(
             channel.dest(),
             "printf $HOME",
             &format!(
                 "the login directory \"{}\" is not an absolute path",
                 escape_controls(&home)
             ),
-        ));
+        )));
     }
     Ok(home)
 }
@@ -510,7 +895,7 @@ async fn call(
     channel: &SshChannel,
     verb: &'static str,
     argv: &[&str],
-) -> Result<ExecOutput, String> {
+) -> Result<ExecOutput, ChannelError> {
     let spec = ExecSpec {
         verb,
         argv: words(argv),
@@ -521,9 +906,9 @@ async fn call(
     exec(channel, &spec).await
 }
 
-/// `spec` through `channel`, its failure as a sentence.
-async fn exec(channel: &SshChannel, spec: &ExecSpec) -> Result<ExecOutput, String> {
-    channel.exec(spec).await.map_err(|err| err.to_string())
+/// `spec` through `channel`.
+async fn exec(channel: &SshChannel, spec: &ExecSpec) -> Result<ExecOutput, ChannelError> {
+    channel.exec(spec).await
 }
 
 /// `Ok` for a zero exit, else [`failure`].

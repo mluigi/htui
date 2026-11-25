@@ -563,3 +563,687 @@ async fn ssh_host_on_this_box_takes_the_helper_it_is_given() {
 fn ssh_host_uploads_have_ten_minutes() {
     assert_eq!(UPLOAD_TIMEOUT, std::time::Duration::from_secs(600));
 }
+
+/// MOD-131 M2 T3 (plan P23, P24, P27, P28, D1): a host with sessions opens, sweeps and releases a
+/// run over the fake ssh and the fake helper, and gives each session its place.
+///
+/// The scratch directory sits directly under `/tmp` with a one-letter prefix and the host is `h`,
+/// so the fake home stays within P23's 36 bytes.
+mod sessions {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use htui_agent::docker::container::RelaySource;
+    use htui_agent::launch::{ResolvedLaunch, Spawned};
+    use htui_agent::placement::{MountedDir, Wrapped, spawn_wrapped};
+    use htui_agent::shell::quote;
+    use htui_agent::ssh::cli::SshCli;
+    use htui_agent::ssh::host::{HelperBinary, RUN_MARKER, RUNS_DIR, SshHost, SshSessions};
+    use htui_agent::ssh::launch::SSH_SESSION_WRAPPER;
+    use htui_agent::ssh::testkit::{FakeSsh, write_fake_helper};
+    use htui_agent::ssh::{
+        SshDest, ssh_auth_refused, ssh_home_refused, ssh_host_key_unknown, ssh_run_path_too_long,
+        ssh_unreachable, target_unreachable_from,
+    };
+    use htui_core::model::RunId;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::{SERVER_A, SERVER_B, binding, box_a, target_id};
+
+    const HOST: &str = "h";
+    const DRIVER: &str = "drv";
+
+    /// How long a remote effect is given to land before the case calls it missing.
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    fn h() -> htui_core::model::TargetBinding {
+        binding(json!({ "host": HOST }))
+    }
+
+    fn dest() -> SshDest {
+        SshDest {
+            host: HOST.to_owned(),
+            user: None,
+            port: None,
+        }
+    }
+
+    fn new_run() -> RunId {
+        RunId::from_uuid(Uuid::new_v4())
+    }
+
+    /// `sh -c <script>` as the launch.
+    fn sh(script: &str) -> ResolvedLaunch {
+        ResolvedLaunch {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+        }
+    }
+
+    /// A fake ssh in a short scratch directory under `/tmp` (or below it, in `sub`), the fake
+    /// helper on this box, this box's relay path and its run directories.
+    struct Rig {
+        scratch: tempfile::TempDir,
+        fake: FakeSsh,
+        helper: PathBuf,
+        relay: PathBuf,
+        run_dirs: PathBuf,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self::under("")
+        }
+
+        /// The fake ssh in `<scratch>/<sub>`, the scratch itself when `sub` is empty.
+        fn under(sub: &str) -> Self {
+            let scratch = tempfile::Builder::new()
+                .prefix("s")
+                .tempdir_in("/tmp")
+                .expect("scratch");
+            let root = if sub.is_empty() {
+                scratch.path().to_path_buf()
+            } else {
+                scratch.path().join(sub)
+            };
+            let fake = FakeSsh::new(root);
+            std::fs::create_dir_all(fake.home(HOST)).expect("the fake home");
+            let helper = write_fake_helper(&scratch.path().join("b"));
+            Self {
+                relay: scratch.path().join("r.sock"),
+                run_dirs: scratch.path().join("sessions"),
+                helper,
+                fake,
+                scratch,
+            }
+        }
+
+        fn cli(&self) -> SshCli {
+            SshCli::at(self.fake.program()).with_control_dir(self.scratch.path().join("c"))
+        }
+
+        async fn helper(&self) -> HelperBinary {
+            HelperBinary::at(&self.helper)
+                .await
+                .expect("the fake helper hashes")
+        }
+
+        fn relay_source(&self) -> RelaySource {
+            let path = self.relay.to_string_lossy().into_owned();
+            Arc::new(move || Ok(Some(path.clone())))
+        }
+
+        async fn host_with(&self, server: &str, relay: Option<RelaySource>) -> SshHost {
+            SshHost::new(self.cli(), box_a(), server, self.helper().await).with_sessions(
+                SshSessions {
+                    relay,
+                    run_dirs: self.run_dirs.clone(),
+                    driver: DRIVER.to_owned(),
+                },
+            )
+        }
+
+        async fn host(&self) -> SshHost {
+            self.host_with(SERVER_A, Some(self.relay_source())).await
+        }
+
+        /// `HOST`'s home as the remote's `$HOME` answers it.
+        fn home(&self) -> String {
+            std::fs::canonicalize(self.fake.home(HOST))
+                .expect("the home")
+                .to_str()
+                .expect("utf-8")
+                .to_owned()
+        }
+
+        fn run_dir(&self, run: RunId) -> PathBuf {
+            self.fake.home(HOST).join(RUNS_DIR).join(run.to_string())
+        }
+
+        /// `<home>/htui-runs/<run>/.htui`.
+        fn dir_path(&self, run: RunId) -> PathBuf {
+            self.run_dir(run).join(".htui")
+        }
+
+        /// The `.htui` directory as the launcher names it.
+        fn dir(&self, run: RunId) -> String {
+            format!("{}/{RUNS_DIR}/{run}/.htui", self.home())
+        }
+
+        fn local(&self, run: RunId) -> PathBuf {
+            self.run_dirs.join(format!("ssh-{run}"))
+        }
+
+        fn pid_file(&self, run: RunId, token: &str) -> PathBuf {
+            self.dir_path(run).join(format!("htui-exec-{token}.pid"))
+        }
+
+        fn sock(&self, run: RunId, token: &str) -> PathBuf {
+            self.dir_path(run).join(format!("{token}.sock"))
+        }
+
+        /// How many calls carried `needle` in their command string.
+        fn calls_with(&self, needle: &str) -> usize {
+            self.fake
+                .calls()
+                .iter()
+                .filter(|call| call.last().is_some_and(|command| command.contains(needle)))
+                .count()
+        }
+
+        /// The group the session wrapper recorded for `token`, waiting for it.
+        async fn group(&self, run: RunId, token: &str) -> u32 {
+            let deadline = tokio::time::Instant::now() + WINDOW;
+            loop {
+                if let Some(pid) = std::fs::read_to_string(self.pid_file(run, token))
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                {
+                    return pid;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the wrapper never recorded its group; calls: {:?}",
+                    self.fake.calls()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// A marker written by hand for `run` of `server` on `HOST`.
+        fn marker_by_hand(&self, run: RunId, server: &str) {
+            let dir = self.run_dir(run);
+            std::fs::create_dir_all(&dir).expect("the run dir");
+            let marker = json!({
+                "server": server,
+                "driver": box_a().to_string(),
+                "run": run.to_string(),
+                "target": target_id().to_string(),
+            });
+            std::fs::write(dir.join(RUN_MARKER), marker.to_string()).expect("the marker");
+        }
+    }
+
+    /// The token the session wrapper is handed: the word after `htui-session`.
+    fn token_of(wrapped: &Wrapped) -> String {
+        let command = wrapped.local.args.last().expect("a command string");
+        let (_, rest) = command
+            .split_once(" htui-session ")
+            .expect("the session wrapper");
+        rest.split(' ').next().expect("a token").to_owned()
+    }
+
+    /// The processes of group `pgid` that are still running (not zombies).
+    fn running_in_group(pgid: u32) -> Vec<u32> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc")
+            .expect("/proc")
+            .filter_map(Result::ok)
+        {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            let running = !matches!(fields.first(), Some(&("Z" | "X")));
+            if running && fields.get(2).and_then(|pgrp| pgrp.parse::<u32>().ok()) == Some(pgid) {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    async fn await_group_gone(pgid: u32) {
+        let deadline = tokio::time::Instant::now() + WINDOW;
+        loop {
+            let left = running_in_group(pgid);
+            if left.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "group {pgid} still runs {left:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// SIGKILL to the local client's whole group: the remote runs on.
+    fn sigkill_client(spawned: &Spawned) {
+        let pid = spawned.pid().expect("the client runs");
+        let status = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status()
+            .expect("kill");
+        assert!(status.success(), "{status:?}");
+    }
+
+    /// Kills group `pgid` by hand, ignoring a group already gone.
+    fn kill_group(pgid: u32) {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pgid}")])
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// A session of `host`'s `run` running `sleep 1000` on the remote: its token, client and group.
+    async fn sleeping(rig: &Rig, host: &SshHost, run: RunId) -> (String, Spawned, u32) {
+        let session = host.session(run).expect("a session");
+        let wrapped = session
+            .decorator
+            .wrap(&sh("sleep 1000"), Path::new("."), true)
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let group = rig.group(run, &token).await;
+        (token, spawned, group)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // P23: the home check
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_long_home_is_refused_before_anything_is_made() {
+        let rig = Rig::under(&"l".repeat(40));
+        let host = rig.host().await;
+        let run = new_run();
+        let err = host.open(&h(), run).await.expect_err("too long a home");
+        assert_eq!(err, ssh_run_path_too_long(&dest(), &rig.home(), 36));
+        assert!(!rig.fake.home(HOST).join(RUNS_DIR).exists(), "nothing made");
+        assert_eq!(rig.calls_with("htui-up"), 0, "no upload");
+        assert!(!rig.local(run).exists());
+        assert_eq!(host.held(), Vec::<RunId>::new());
+    }
+
+    #[tokio::test]
+    async fn a_home_holding_a_space_is_refused_before_anything_is_made() {
+        let rig = Rig::under("a b");
+        assert!(rig.home().len() <= 36, "{}", rig.home());
+        let host = rig.host().await;
+        let run = new_run();
+        let err = host.open(&h(), run).await.expect_err("a space");
+        assert_eq!(err, ssh_home_refused(&dest(), &rig.home()));
+        assert!(!rig.fake.home(HOST).join(RUNS_DIR).exists(), "nothing made");
+        assert_eq!(rig.calls_with("htui-up"), 0, "no upload");
+        assert!(!rig.local(run).exists());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // P28: the first open of a run
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_first_open_uploads_the_helper_once_and_makes_the_runs_places_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let rig = Rig::new();
+        assert!(rig.home().len() <= 36, "{}", rig.home());
+        let host = rig.host().await;
+        let (one, two) = (new_run(), new_run());
+        host.open(&h(), one).await.expect("the run opens");
+        host.open(&h(), two).await.expect("another run opens");
+        assert_eq!(rig.calls_with("htui-up"), 1, "{:?}", rig.fake.calls());
+        assert_eq!(
+            rig.calls_with("htui-hash"),
+            2,
+            "hashed before and after the one upload"
+        );
+
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .expect("there")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        for run in [one, two] {
+            assert_eq!(mode(&rig.dir_path(run)), 0o700);
+            assert_eq!(mode(&rig.local(run)), 0o700);
+            let marker: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(rig.run_dir(run).join(RUN_MARKER)).expect("marker"),
+            )
+            .expect("JSON");
+            assert_eq!(marker["server"], SERVER_A);
+            assert_eq!(marker["run"], run.to_string());
+        }
+        assert_eq!(host.held(), {
+            let mut runs = vec![one, two];
+            runs.sort_unstable();
+            runs
+        });
+
+        // The launcher runs the helper by its absolute path.
+        let helper = format!("{}/{}", rig.home(), rig.helper().await.remote_path());
+        let wrapped = host
+            .session(one)
+            .expect("a session")
+            .decorator
+            .wrap(&sh("true"), Path::new("."), true)
+            .expect("wrap");
+        let command = wrapped.local.args.last().expect("a command string");
+        assert!(
+            command.contains(&format!(" {} target-session ", quote(&helper))),
+            "{command}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_open_kills_a_previous_processes_group_and_removes_its_socket() {
+        let rig = Rig::new();
+        let run = new_run();
+        let token = "0123456789ab";
+        // A previous process's session: a group recorded under the session wrapper, its socket.
+        let command = format!(
+            "sh -c {} htui-session {token} {} . sleep 1000",
+            quote(SSH_SESSION_WRAPPER),
+            quote(&rig.dir(run))
+        );
+        let mut client = Command::new(rig.fake.program())
+            .arg(HOST)
+            .arg(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the fake ssh");
+        let group = rig.group(run, token).await;
+        std::fs::write(rig.sock(run, token), "").expect("its socket");
+
+        let host = rig.host().await;
+        host.open(&h(), run).await.expect("the run opens");
+        await_group_gone(group).await;
+        assert!(
+            rig.sock(run, token).symlink_metadata().is_err(),
+            "socket removed"
+        );
+        assert!(!rig.pid_file(run, token).exists());
+        assert!(rig.dir_path(run).join(".sweep").exists());
+        let _ = client.kill();
+        let _ = client.wait();
+    }
+
+    #[tokio::test]
+    async fn the_first_open_discovers_this_servers_runs_and_drops_stale_kill_marks() {
+        let rig = Rig::new();
+        let (run, ours, theirs) = (new_run(), new_run(), new_run());
+        rig.marker_by_hand(ours, SERVER_A);
+        rig.marker_by_hand(theirs, SERVER_B);
+        let marks = rig.fake.home(HOST).join(".cache/htui/run");
+        std::fs::create_dir_all(&marks).expect("the pid dir");
+        let stale = marks.join("htui-exec-old.pid.killed");
+        let young = marks.join("htui-exec-new.pid.killed");
+        for mark in [&stale, &young] {
+            std::fs::write(mark, "").expect("a mark");
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .and_then(|file| {
+                file.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+            })
+            .expect("aged");
+
+        let host = rig.host().await;
+        host.open(&h(), run).await.expect("the run opens");
+        let mut want = vec![run, ours];
+        want.sort_unstable();
+        assert_eq!(
+            host.held(),
+            want,
+            "this server's other run is held, another's is not"
+        );
+        assert!(!stale.exists(), "a mark older than an hour goes");
+        assert!(young.exists(), "a young mark stays");
+
+        // Once per target per process.
+        assert_eq!(rig.calls_with("htui-discover"), 1, "{:?}", rig.fake.calls());
+        host.open(&h(), new_run()).await.expect("another run opens");
+        assert_eq!(rig.calls_with("htui-discover"), 1, "{:?}", rig.fake.calls());
+
+        // A discovered run is released as an opened one is.
+        host.release(ours).await.expect("released");
+        assert!(!rig.run_dir(ours).exists());
+        assert!(
+            rig.run_dir(theirs).join(RUN_MARKER).is_file(),
+            "another server's stays"
+        );
+        assert!(!host.held().contains(&ours));
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_opens_sweep_once_and_a_later_open_is_one_exec() {
+        let rig = Rig::new();
+        let host = rig.host().await;
+        let run = new_run();
+        let binding = h();
+        let (a, b) = tokio::join!(host.open(&binding, run), host.open(&binding, run));
+        a.expect("one opens");
+        b.expect("the other opens");
+        assert_eq!(rig.calls_with("htui-sweep"), 1, "{:?}", rig.fake.calls());
+
+        let before = rig.fake.calls().len();
+        host.open(&h(), run).await.expect("open again");
+        assert_eq!(rig.fake.calls().len(), before + 1, "{:?}", rig.fake.calls());
+        assert_eq!(rig.calls_with("htui-sweep"), 2);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // P27: the live-token rule at open
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn an_open_kills_a_dropped_sessions_group_and_spares_a_live_one() {
+        let rig = Rig::new();
+        let host = rig.host().await;
+        let run = new_run();
+        host.open(&h(), run).await.expect("the run opens");
+        let (dead, client, dead_group) = sleeping(&rig, &host, run).await;
+        let (live, mut held, live_group) = sleeping(&rig, &host, run).await;
+        assert!(
+            rig.sock(run, &dead).symlink_metadata().is_ok(),
+            "the forward is there"
+        );
+        // The link drops: the local client dies and its `Spawned` goes, without a kill.
+        sigkill_client(&client);
+        drop(client);
+        assert!(
+            !running_in_group(dead_group).is_empty(),
+            "the remote runs on"
+        );
+
+        host.open(&h(), run).await.expect("open again");
+        await_group_gone(dead_group).await;
+        assert!(
+            rig.sock(run, &dead).symlink_metadata().is_err(),
+            "its socket goes"
+        );
+        assert!(
+            !running_in_group(live_group).is_empty(),
+            "the live session survives"
+        );
+        assert!(rig.sock(run, &live).symlink_metadata().is_ok());
+
+        held.kill_tree().await.expect("kill");
+        let _ = held.wait().await;
+        kill_group(live_group);
+        await_group_gone(live_group).await;
+    }
+
+    #[tokio::test]
+    async fn a_kill_before_the_pid_file_then_an_open_leaves_nothing_running() {
+        let rig = Rig::new();
+        let host = rig.host().await;
+        let run = new_run();
+        host.open(&h(), run).await.expect("the run opens");
+        let wrapped = host
+            .session(run)
+            .expect("a session")
+            .decorator
+            .wrap(&sh("touch ran; sleep 1000"), Path::new("."), true)
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let remote = Arc::clone(&wrapped.remote);
+        remote.kill().await.expect("the kill");
+        let mut spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let status = tokio::time::timeout(WINDOW, spawned.wait())
+            .await
+            .expect("the client ends")
+            .expect("wait");
+        assert_eq!(status.code(), Some(137), "{:?}", spawned.stderr_tail());
+        drop(spawned);
+        drop(remote);
+
+        host.open(&h(), run).await.expect("open again");
+        assert!(
+            !rig.fake.home(HOST).join("ran").exists(),
+            "the command never ran"
+        );
+        assert!(!rig.pid_file(run, &token).exists());
+        assert!(
+            !rig.dir_path(run)
+                .join(format!("htui-exec-{token}.pid.killed"))
+                .exists(),
+            "the mark was honoured"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // P28: release
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn release_kills_a_live_group_removes_the_run_and_forgets_its_tokens() {
+        let rig = Rig::new();
+        let host = rig.host().await;
+        let run = new_run();
+        host.open(&h(), run).await.expect("the run opens");
+        let (_, mut spawned, group) = sleeping(&rig, &host, run).await;
+        assert_eq!(host.tokens().live(run).len(), 1);
+
+        host.release(run).await.expect("released");
+        await_group_gone(group).await;
+        assert!(!rig.run_dir(run).exists(), "the run dir goes");
+        assert!(!rig.local(run).exists(), "the local ssh-<run> goes");
+        assert!(
+            host.tokens().live(run).is_empty(),
+            "its tokens are forgotten"
+        );
+        assert_eq!(host.held(), Vec::<RunId>::new());
+        assert!(host.session(run).is_none(), "a released run has no session");
+        let _ = tokio::time::timeout(WINDOW, spawned.wait()).await;
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // P24: a session's place
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_session_mints_a_new_address_per_call_under_the_runs_directory() {
+        let rig = Rig::new();
+        let host = rig.host().await;
+        let run = new_run();
+        assert!(host.session(run).is_none(), "a run not opened has none");
+        host.open(&h(), run).await.expect("the run opens");
+        let helper = format!("{}/{}", rig.home(), rig.helper().await.remote_path());
+        let dir = rig.dir(run);
+
+        let one = host.session(run).expect("a session");
+        let two = host.session(run).expect("another");
+        let (a, b) = (one.relay.expect("a relay"), two.relay.expect("a relay"));
+        assert_ne!(a.address, b.address);
+        for view in [&a, &b] {
+            assert_eq!(view.binary, helper);
+            let sid = view
+                .address
+                .strip_prefix(&format!("{dir}/"))
+                .and_then(|rest| rest.strip_suffix(".addr"))
+                .unwrap_or_else(|| panic!("{} is not under {dir}", view.address));
+            assert_eq!(sid.len(), 12, "{sid}");
+            assert!(sid.bytes().all(|byte| byte.is_ascii_hexdigit()), "{sid}");
+        }
+        assert_eq!(
+            one.mcp_dir,
+            Some(MountedDir {
+                here: rig.local(run),
+                there: PathBuf::from(format!("{dir}/cfg")),
+            })
+        );
+        assert_eq!(one.decorator.describe(), format!("{} over ssh", dest()));
+    }
+
+    #[tokio::test]
+    async fn a_session_has_no_relay_when_the_source_fails_and_none_without_sessions() {
+        let rig = Rig::new();
+        let failing: RelaySource = Arc::new(|| Err("the relay did not bind".to_owned()));
+        let host = rig.host_with(SERVER_A, Some(failing)).await;
+        let run = new_run();
+        host.open(&h(), run).await.expect("the run opens");
+        let session = host.session(run).expect("a session");
+        assert!(session.relay.is_none());
+
+        let none = rig.host_with(SERVER_A, None).await;
+        none.open(&h(), run).await.expect("the run opens");
+        assert!(none.session(run).expect("a session").relay.is_none());
+
+        let bare = SshHost::new(rig.cli(), box_a(), SERVER_A, rig.helper().await);
+        bare.open(&h(), run).await.expect("the run opens");
+        assert!(
+            bare.session(run).is_none(),
+            "no sessions without with_sessions"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // D1: not reachable from this box
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn an_open_that_cannot_reach_the_target_names_this_box() {
+        type Setup = Box<dyn Fn(&FakeSsh)>;
+        let cases: [(Setup, String); 3] = [
+            (
+                Box::new(|fake: &FakeSsh| fake.unreachable(HOST)),
+                ssh_unreachable(
+                    &dest(),
+                    "ssh: connect to host h port 22: Connection refused",
+                ),
+            ),
+            (
+                Box::new(|fake: &FakeSsh| {
+                    fake.fail_next(HOST, 255, "dev@h: Permission denied (publickey).\n");
+                }),
+                ssh_auth_refused(&dest()),
+            ),
+            (
+                Box::new(|fake: &FakeSsh| {
+                    fake.fail_next(HOST, 255, "Host key verification failed.\n");
+                }),
+                ssh_host_key_unknown(&dest()),
+            ),
+        ];
+        for (setup, why) in cases {
+            let rig = Rig::new();
+            let host = rig.host().await;
+            setup(&rig.fake);
+            let err = host.open(&h(), new_run()).await.expect_err("not reachable");
+            assert_eq!(err, target_unreachable_from(DRIVER, &why));
+            assert_eq!(host.held(), Vec::<RunId>::new());
+        }
+    }
+}
