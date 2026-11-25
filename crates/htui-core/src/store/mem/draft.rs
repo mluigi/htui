@@ -12,13 +12,18 @@ use crate::model::{
     AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, BoxId,
     CitationKind, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN, Draft,
     DraftId, DraftStatus, DraftSubject, Item, ItemId, LinkKind, NewDocument, NewDraft, NewItem,
-    NewRequirement, NewRequirementDraft, ProjectId, REQUIREMENT_DRAFTS_PER_RUN, Requirement,
-    RequirementDraftOp, RequirementDraftPart, RequirementDraftText, RequirementId,
-    RequirementPatch, RequirementUpdate, RunId, RunStep, RunStepCommit, Scope,
-    StoredRequirementDraft, UserId, WaitingDraft,
+    NewRequirement, NewRequirementDraft, NewStatusRequest, ProjectId, REQUIREMENT_DRAFTS_PER_RUN,
+    Requirement, RequirementDraftOp, RequirementDraftPart, RequirementDraftText, RequirementId,
+    RequirementPatch, RequirementUpdate, RunId, RunStep, RunStepCommit, STATUS_REQUESTS_PER_RUN,
+    Scope, Status, StatusRequest, StatusRequestId, StoredRequirementDraft, UserId, WaitingDraft,
+    WaitingStatusRequest,
 };
 use crate::store::draft::{
     RequirementDraftRevision, draft_reason_refusal, requirement_draft_revision,
+    status_request_accept_closed, status_request_cap_reached, status_request_decided,
+    status_request_decision_reason_refusal, status_request_item_closed,
+    status_request_needs_an_item_run, status_request_reason_refusal,
+    status_request_resolution_needs_closed,
 };
 use crate::store::error::{Result, StoreError};
 use crate::store::{
@@ -161,6 +166,68 @@ impl DraftStore for MemStore {
     ) -> Result<StoredRequirementDraft> {
         let now = self.now();
         self.write(|state| state.reject_requirement_draft(id, by, reason, now))
+    }
+
+    async fn propose_status_request(
+        &self,
+        fence: StepFence,
+        new: NewStatusRequest,
+    ) -> Result<StatusRequest> {
+        let now = self.now();
+        self.write(|state| state.propose_status_request(fence, new, now))
+    }
+
+    async fn run_status_requests(&self, run: RunId) -> Result<Vec<StatusRequest>> {
+        Ok(self.read(|state| {
+            let mut rows: Vec<StatusRequest> = state
+                .status_requests
+                .values()
+                .filter(|row| row.run_id == run)
+                .cloned()
+                .collect();
+            rows.sort_by_key(|row| (row.created_at, row.id));
+            rows
+        }))
+    }
+
+    async fn item_pending_status_requests(&self, item: ItemId) -> Result<Vec<StatusRequest>> {
+        Ok(self.read(|state| {
+            let mut rows: Vec<StatusRequest> = state
+                .status_requests
+                .values()
+                .filter(|row| row.item_id == item && row.status == DraftStatus::Pending)
+                .cloned()
+                .collect();
+            rows.sort_by_key(|row| (row.created_at, row.id));
+            rows
+        }))
+    }
+
+    async fn status_request(&self, id: StatusRequestId) -> Result<Option<StatusRequest>> {
+        Ok(self.read(|state| state.status_requests.get(&id).cloned()))
+    }
+
+    async fn pending_status_requests(&self, scope: &Scope) -> Result<Vec<WaitingStatusRequest>> {
+        Ok(self.read(|state| state.pending_status_requests(scope)))
+    }
+
+    async fn accept_status_request(
+        &self,
+        id: StatusRequestId,
+        by: UserId,
+    ) -> Result<StatusRequest> {
+        let now = self.now();
+        self.write(|state| state.accept_status_request(id, by, now))
+    }
+
+    async fn reject_status_request(
+        &self,
+        id: StatusRequestId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> Result<StatusRequest> {
+        let now = self.now();
+        self.write(|state| state.reject_status_request(id, by, reason, now))
     }
 }
 
@@ -807,6 +874,215 @@ impl State {
         WaitingDraft::sort_canonical(&mut rows);
         rows
     }
+
+    /// MOD-154 D3: step & fence, run has an item, resolution only with `closed`, trimmed non-blank
+    /// `reason`, then cap=20. Every refusal is decided before insert.
+    fn propose_status_request(
+        &mut self,
+        fence: StepFence,
+        new: NewStatusRequest,
+        now: DateTime<Utc>,
+    ) -> Result<StatusRequest> {
+        let (run, item, _) = self.step_scope(new.step, fence)?;
+        let Some(item_id) = item else {
+            return Err(StoreError::Constraint(status_request_needs_an_item_run()));
+        };
+        if new.resolution.is_some() && new.requested_status != Status::Closed {
+            return Err(StoreError::Constraint(
+                status_request_resolution_needs_closed(),
+            ));
+        }
+        if let Some(refusal) = status_request_reason_refusal(&new.reason) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let reason = new.reason.trim().to_owned();
+        if self
+            .status_requests
+            .values()
+            .filter(|row| row.run_id == run)
+            .count()
+            >= STATUS_REQUESTS_PER_RUN
+        {
+            return Err(StoreError::Constraint(status_request_cap_reached()));
+        }
+        if self.status_requests.contains_key(&new.id) {
+            return Err(StoreError::Constraint(already_exists(
+                "status_request",
+                new.id,
+            )));
+        }
+        let req = StatusRequest {
+            id: new.id,
+            item_id,
+            run_id: run,
+            step_id: Some(new.step),
+            requested_status: new.requested_status,
+            resolution: new.resolution,
+            reason,
+            status: DraftStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            decision_reason: None,
+            created_at: now,
+        };
+        self.status_requests.insert(req.id, req.clone());
+        Ok(req)
+    }
+
+    /// MOD-154 D3: accepts a pending `open` or `blocked` status request on a non-closed item.
+    fn accept_status_request(
+        &mut self,
+        id: StatusRequestId,
+        by: UserId,
+        now: DateTime<Utc>,
+    ) -> Result<StatusRequest> {
+        let (item_id, status, requested_status) = {
+            let sr = self
+                .status_requests
+                .get(&id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "status_request",
+                    id: id.to_string(),
+                })?;
+            (sr.item_id, sr.status, sr.requested_status)
+        };
+        if status != DraftStatus::Pending {
+            return Err(StoreError::Constraint(status_request_decided(status)));
+        }
+        if requested_status == Status::Closed {
+            return Err(StoreError::Constraint(status_request_accept_closed()));
+        }
+        let item_status = {
+            let item = self
+                .items
+                .get(&item_id)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "item",
+                    id: item_id.to_string(),
+                })?;
+            if item.status == Status::Closed {
+                return Err(StoreError::Constraint(status_request_item_closed(
+                    &item.key,
+                )));
+            }
+            item.status
+        };
+        self.require_user(by, "status_request.decided_by")?;
+        if item_status != requested_status
+            && let Some(item) = self.items.get_mut(&item_id)
+        {
+            item.status = requested_status;
+            item.updated_at = now;
+        }
+        let sr = self
+            .status_requests
+            .get_mut(&id)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "status_request",
+                id: id.to_string(),
+            })?;
+        sr.status = DraftStatus::Accepted;
+        sr.decided_by = Some(by);
+        sr.decided_at = Some(now);
+        Ok(sr.clone())
+    }
+
+    /// MOD-154 D3: rejects a pending status request of any `requested_status`.
+    fn reject_status_request(
+        &mut self,
+        id: StatusRequestId,
+        by: UserId,
+        reason: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<StatusRequest> {
+        let status = self
+            .status_requests
+            .get(&id)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "status_request",
+                id: id.to_string(),
+            })?
+            .status;
+        if status != DraftStatus::Pending {
+            return Err(StoreError::Constraint(status_request_decided(status)));
+        }
+        let reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        if let Some(refusal) = reason
+            .as_deref()
+            .and_then(status_request_decision_reason_refusal)
+        {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.require_user(by, "status_request.decided_by")?;
+        let sr = self
+            .status_requests
+            .get_mut(&id)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "status_request",
+                id: id.to_string(),
+            })?;
+        sr.status = DraftStatus::Rejected;
+        sr.decided_by = Some(by);
+        sr.decided_at = Some(now);
+        sr.decision_reason = reason;
+        Ok(sr.clone())
+    }
+
+    /// MOD-154 D3: pending status requests whose item's project is in `scope`, sorted canonically.
+    fn pending_status_requests(&self, scope: &Scope) -> Vec<WaitingStatusRequest> {
+        let mut rows: Vec<WaitingStatusRequest> = self
+            .status_requests
+            .values()
+            .filter(|req| req.status == DraftStatus::Pending)
+            .filter_map(|req| {
+                let run = self.runs.get(&req.run_id)?;
+                let item = self.items.get(&req.item_id)?;
+                if !scope.contains(item.project_id) {
+                    return None;
+                }
+                let (step_position, step_attempt, step_fanout_index, step_fanned, phase_name) =
+                    match req.step_id {
+                        Some(step_id) => {
+                            let step = self.steps.get(&step_id)?;
+                            (
+                                Some(step.position),
+                                Some(step.attempt),
+                                Some(step.fanout_index),
+                                self.step_is_fanned(step),
+                                step.phase_name.clone(),
+                            )
+                        }
+                        None => (None, None, None, false, String::new()),
+                    };
+                Some(WaitingStatusRequest {
+                    item: item.id,
+                    project: item.project_id,
+                    item_key: item.key.clone(),
+                    key_prefix: item.key_prefix.clone(),
+                    key_number: item.key_number,
+                    run_id: run.id,
+                    run_queued_at: run.queued_at,
+                    step_id: req.step_id,
+                    step_position,
+                    step_attempt,
+                    step_fanout_index,
+                    step_fanned,
+                    phase_name,
+                    request: req.id,
+                    requested_status: req.requested_status,
+                    resolution: req.resolution,
+                    reason: req.reason.clone(),
+                    created_at: req.created_at,
+                })
+            })
+            .collect();
+        WaitingStatusRequest::sort_canonical(&mut rows);
+        rows
+    }
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -894,6 +1170,25 @@ mod tests {
         assert!(
             after.iter().all(|row| row.title != "zz-ready-draft"),
             "no ready row is the draft: {after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_request_cases_pass_on_mem_store() {
+        crate::store::draft::status_request_conformance::run_all_status_requests(|| async {
+            MemStore::demo()
+        })
+        .await;
+    }
+
+    #[test]
+    fn status_request_case_list_is_ten() {
+        use crate::store::draft::status_request_conformance::STATUS_REQUEST_CASES;
+        use std::collections::BTreeSet;
+        assert_eq!(STATUS_REQUEST_CASES.len(), 10);
+        assert_eq!(
+            STATUS_REQUEST_CASES.iter().collect::<BTreeSet<_>>().len(),
+            STATUS_REQUEST_CASES.len()
         );
     }
 }

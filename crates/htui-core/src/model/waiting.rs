@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::collect::RunCollect;
 use crate::model::draft::DraftRef;
-use crate::model::ids::{ItemId, ProjectId, RepoId, RunId, StepId};
+use crate::model::ids::{ItemId, ProjectId, RepoId, RunId, StatusRequestId, StepId};
 use crate::model::integration::IntegrateMode;
-use crate::model::item::Item;
+use crate::model::item::{Item, Resolution, Status};
 use crate::model::relay::StepPermission;
 use crate::model::requirement_draft::RequirementDraftOp;
 use crate::model::run::{Run, RunStep};
@@ -300,6 +300,55 @@ impl WaitingDraft {
     }
 }
 
+/// One row of [`crate::store::DraftStore::pending_status_requests`] (MOD-154 D2): a pending
+/// status request of an item run in scope, in [`WaitingStatusRequest::sort_canonical`] order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingStatusRequest {
+    /// `status_request.item_id`.
+    pub item: ItemId,
+    /// `item.project_id` of the item.
+    pub project: ProjectId,
+    /// `item.key`, e.g. `FEAT-1`.
+    pub item_key: String,
+    /// `item.key_prefix`.
+    pub key_prefix: String,
+    /// `item.key_number`.
+    pub key_number: i32,
+    /// `status_request.run_id`.
+    pub run_id: RunId,
+    /// `run.queued_at`.
+    pub run_queued_at: DateTime<Utc>,
+    /// `status_request.step_id` (`None` when proposed without a step).
+    pub step_id: Option<StepId>,
+    /// `run_step.position`, when `step_id` is present.
+    pub step_position: Option<i32>,
+    /// `run_step.attempt`, when `step_id` is present.
+    pub step_attempt: Option<i32>,
+    /// `run_step.fanout_index`, when `step_id` is present.
+    pub step_fanout_index: Option<i32>,
+    /// Whether the step's slot is fanned out, by [`WaitingPermission::step_fanned`]'s rule.
+    pub step_fanned: bool,
+    /// `run_step.phase_name`, or empty when `step_id` is `None`.
+    pub phase_name: String,
+    /// `status_request.id`.
+    pub request: StatusRequestId,
+    /// `status_request.requested_status`.
+    pub requested_status: Status,
+    /// `status_request.resolution`.
+    pub resolution: Option<Resolution>,
+    /// `status_request.reason`.
+    pub reason: String,
+    /// `status_request.created_at`: the row's `since`.
+    pub created_at: DateTime<Utc>,
+}
+
+impl WaitingStatusRequest {
+    /// `(created_at, request)`, applied in Rust on every backend.
+    pub fn sort_canonical(rows: &mut [Self]) {
+        rows.sort_by_key(|row| (row.created_at, row.request));
+    }
+}
+
 #[cfg(all(test, feature = "demo"))]
 mod tests {
     use chrono::Duration;
@@ -531,6 +580,38 @@ mod tests {
         let ids: Vec<u128> = rows
             .iter()
             .map(|row| row.permission.id.as_uuid().as_u128())
+            .collect();
+        assert_eq!(ids, [2, 3, 1]);
+    }
+
+    #[test]
+    fn waiting_status_requests_sort_by_creation_then_id() {
+        let t = demo_at(1, 0);
+        let row = |id: u128, created_at: DateTime<Utc>| WaitingStatusRequest {
+            item: ItemId::new(),
+            project: ProjectId::new(),
+            item_key: "FEAT-1".to_owned(),
+            key_prefix: "FEAT".to_owned(),
+            key_number: 1,
+            run_id: RunId::new(),
+            run_queued_at: t,
+            step_id: None,
+            step_position: None,
+            step_attempt: None,
+            step_fanout_index: None,
+            step_fanned: false,
+            phase_name: String::new(),
+            request: StatusRequestId::from_uuid(Uuid::from_u128(id)),
+            requested_status: Status::Blocked,
+            resolution: None,
+            reason: "waiting".to_owned(),
+            created_at,
+        };
+        let mut rows = vec![row(1, t + Duration::minutes(1)), row(3, t), row(2, t)];
+        WaitingStatusRequest::sort_canonical(&mut rows);
+        let ids: Vec<u128> = rows
+            .iter()
+            .map(|row| row.request.as_uuid().as_u128())
             .collect();
         assert_eq!(ids, [2, 3, 1]);
     }

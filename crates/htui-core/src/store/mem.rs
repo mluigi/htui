@@ -568,6 +568,9 @@ struct State {
     /// and its target (`ON DELETE CASCADE`); a part goes with its area, and a part's
     /// `minted_id` with its requirement (`SET NULL`). No fixture loads one.
     requirement_drafts: BTreeMap<crate::model::DraftId, crate::model::StoredRequirementDraft>,
+    /// MOD-154 D1: `status_request`, by id. Goes with its item, its run, and its step (`ON DELETE
+    /// CASCADE`). No fixture loads one.
+    status_requests: BTreeMap<crate::model::StatusRequestId, crate::model::StatusRequest>,
     /// MOD-117 M1 plan D4: `component_kind`, by id. Global; `MemStore::from_demo` applies the
     /// bundled catalogue, as `PgStore::bootstrap` seeds it (plan D10).
     component_kinds: BTreeMap<crate::model::ComponentKindId, crate::model::ComponentKind>,
@@ -771,6 +774,7 @@ impl MemStore {
             drafts: Vec::new(),
             draft_numbers: 0,
             requirement_drafts: BTreeMap::new(),
+            status_requests: BTreeMap::new(),
             component_kinds: BTreeMap::new(),
             component_catalogue: None,
             components: BTreeMap::new(),
@@ -7345,6 +7349,12 @@ impl State {
                 }
             }
         }
+        // MOD-154 D1: a status request goes with its item, its run, and its step (`ON DELETE CASCADE`).
+        self.status_requests.retain(|_, row| {
+            !gone.items.contains(&row.item_id)
+                && !gone.runs.contains(&row.run_id)
+                && !row.step_id.is_some_and(|step| gone.steps.contains(&step))
+        });
         self.lease_owners.retain(|id, _| !gone.runs.contains(id));
         // MOD-42 plan D1: both relay tables go with their run (`ON DELETE CASCADE`, F-18).
         self.permissions
@@ -10525,6 +10535,24 @@ impl State {
         row.resolution = Some(resolution);
         row.updated_at = now;
         row.closed_at = Some(now);
+        // MOD-154 D4: settle every pending status request of `item` atomically with close-out.
+        let rejected_reason = format!("item closed as {resolution}");
+        for sr in self
+            .status_requests
+            .values_mut()
+            .filter(|sr| sr.item_id == item && sr.status == crate::model::DraftStatus::Pending)
+        {
+            let matches = sr.requested_status == Status::Closed
+                && sr.resolution.is_none_or(|r| r == resolution);
+            sr.status = if matches {
+                crate::model::DraftStatus::Accepted
+            } else {
+                crate::model::DraftStatus::Rejected
+            };
+            sr.decided_by = Some(document.created_by);
+            sr.decided_at = Some(now);
+            sr.decision_reason = (!matches).then(|| rejected_reason.clone());
+        }
         Ok(document)
     }
 
