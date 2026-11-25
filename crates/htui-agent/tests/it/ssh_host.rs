@@ -14,7 +14,9 @@ use htui_agent::ssh::host::{
     HELPER_DIR, HelperBinary, RUN_MARKER, RUNS_DIR, SshHost, SshProgram, UPLOAD_TIMEOUT,
 };
 use htui_agent::ssh::testkit::FakeSsh;
-use htui_agent::ssh::{SshDest, helper_upload_corrupt, ssh_host_refused, ssh_unreachable};
+use htui_agent::ssh::{
+    SshDest, helper_upload_corrupt, ssh_failed, ssh_host_refused, ssh_unreachable,
+};
 use htui_agent::target_channel::{ExecSpec, StdinFrom, StdoutTo, TargetChannel as _};
 use htui_core::model::{BoxId, RunId, Target, TargetBinding, TargetId, TargetKind};
 use serde_json::json;
@@ -426,6 +428,113 @@ async fn ssh_host_ensure_helper_refuses_an_upload_whose_hash_does_not_match() {
     assert!(
         !rig.remote_helper(&helper.remote_path()).exists(),
         "the corrupt upload is removed"
+    );
+}
+
+impl Rig {
+    /// `name` on `HOST`'s `PATH`, first: a shim that says `said` on stderr and exits `code`.
+    fn shim(&self, name: &str, said: &str, code: i32) {
+        write_executable(
+            &self
+                .fake
+                .root()
+                .join("hosts")
+                .join(HOST)
+                .join("bin")
+                .join(name),
+            format!("#!/bin/sh\necho '{said}' >&2\nexit {code}\n"),
+        );
+    }
+
+    /// The names in the helper's directory on `HOST`.
+    fn helper_dir_names(&self, path: &str) -> Vec<String> {
+        let dir = self.remote_helper(path);
+        let dir = dir.parent().expect("a directory");
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| {
+                        entry
+                            .expect("an entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+}
+
+/// A hash command that fails on the remote (no `sha256sum`) is said as it is, before any
+/// upload: not a missing helper uploaded again, then called corrupt.
+#[tokio::test]
+async fn ssh_host_ensure_helper_reports_a_failing_hash_command_before_any_upload() {
+    let rig = Rig::new();
+    let host = rig.host().await;
+    let helper = rig.helper().await;
+    let remote = rig.remote_helper(&helper.remote_path());
+    std::fs::create_dir_all(remote.parent().expect("dir")).expect("the helper's dir");
+    write_executable(&remote, FAKE_HELPER);
+    rig.shim("sha256sum", "sh: 1: sha256sum: not found", 127);
+
+    let err = host
+        .ensure_helper(&devbox())
+        .await
+        .expect_err("no hash command");
+    assert_eq!(
+        err,
+        ssh_failed(&dest(), "sha256sum", "sh: 1: sha256sum: not found")
+    );
+    assert_eq!(rig.calls_with("htui-up"), 0, "{:?}", rig.fake.calls());
+}
+
+/// A failed upload leaves no partial file beside the helper.
+#[tokio::test]
+async fn ssh_host_a_failed_upload_leaves_no_partial_file() {
+    let rig = Rig::new();
+    let host = rig.host().await;
+    rig.shim("mv", "mv: refused", 1);
+    let err = host
+        .ensure_helper(&devbox())
+        .await
+        .expect_err("the upload fails");
+    assert_eq!(err, ssh_failed(&dest(), "upload helper", "mv: refused"));
+    let path = rig.helper().await.remote_path();
+    assert_eq!(rig.helper_dir_names(&path), Vec::<String>::new());
+}
+
+/// An upload first sweeps the partial files an upload killed past its deadline left (older
+/// than [`UPLOAD_TIMEOUT`]), and leaves a younger one, which may be another's in flight.
+#[tokio::test]
+async fn ssh_host_an_upload_sweeps_stale_partial_files() {
+    let rig = Rig::new();
+    let host = rig.host().await;
+    let path = rig.helper().await.remote_path();
+    let remote = rig.remote_helper(&path);
+    let dir = remote.parent().expect("dir");
+    std::fs::create_dir_all(dir).expect("the helper's dir");
+    let stale = dir.join("htui.part.111");
+    let young = dir.join("htui.part.222");
+    let other = dir.join("notes.part.333");
+    for file in [&stale, &young, &other] {
+        std::fs::write(file, "half").expect("a partial file");
+    }
+    let old = std::time::SystemTime::now() - UPLOAD_TIMEOUT - std::time::Duration::from_secs(300);
+    for file in [&stale, &other] {
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|file| file.set_modified(old))
+            .expect("aged");
+    }
+
+    host.ensure_helper(&devbox()).await.expect("uploaded");
+    assert_eq!(
+        rig.helper_dir_names(&path),
+        ["htui", "htui.part.222", "notes.part.333"]
     );
 }
 

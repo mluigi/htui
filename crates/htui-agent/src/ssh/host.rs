@@ -47,12 +47,26 @@ pub const HELPER_DIR: &str = ".cache/htui/helper";
 /// Every exec's working directory: the login directory, the remote `$HOME` (plan P3).
 const LOGIN_DIR: &str = ".";
 
-/// Prints `$1`'s sha256 line when it is an executable file.
-const HASH_SCRIPT: &str = r#"test -x "$1" && sha256sum "$1""#;
+/// Prints `$1`'s sha256 line when it is an executable file; exits [`ABSENT`] when it is not one
+/// (not there, or not executable), and the hash command's own failure otherwise.
+const HASH_SCRIPT: &str = r#"test -x "$1" || exit 3; sha256sum "$1""#;
+
+/// [`HASH_SCRIPT`]'s exit for a helper that is not there as an executable.
+const ABSENT: i32 = 3;
 
 /// Writes stdin to `$1` through a partial file in the same directory, made executable, then
 /// moved into place, its directory made first (plan P7).
-const UPLOAD_SCRIPT: &str = r#"d=${1%/*}; mkdir -p "$d" && t="$1.part.$$" && cat >"$t" && chmod 0755 "$t" && mv -f "$t" "$1""#;
+///
+/// It first removes the partial files (`<name>.part.*`) in that directory older than the upload
+/// deadline (10 minutes, [`UPLOAD_TIMEOUT`]): an upload killed past it (`SIGKILL`, which no trap
+/// sees) left them. Its own partial file goes on any exit or `HUP`/`INT`/`TERM` before the move.
+const UPLOAD_SCRIPT: &str = r#"d=${1%/*}; mkdir -p "$d" || exit
+find "$d" -maxdepth 1 -type f -name "${1##*/}.part.*" -mmin +10 -exec rm -f {} + 2>/dev/null
+t="$1.part.$$"; trap 'rm -f "$t"' EXIT; trap 'exit 1' HUP INT TERM
+cat >"$t" && chmod 0755 "$t" && mv -f "$t" "$1" && trap - EXIT"#;
+
+// The sweep's `-mmin +10` in [`UPLOAD_SCRIPT`] is the upload deadline.
+const _: () = assert!(UPLOAD_TIMEOUT.as_secs() == 600);
 
 /// Writes stdin to `$1` through a partial file beside it, so a reader never sees half of it.
 const MARKER_SCRIPT: &str = r#"t="$1.part.$$" && cat >"$t" && mv -f "$t" "$1""#;
@@ -264,12 +278,14 @@ impl SshHost {
     /// uploaded (under [`UPLOAD_TIMEOUT`]) and hashed again.
     ///
     /// # Errors
-    /// The channel's sentence; [`ssh_failed`] when the upload fails;
-    /// [`helper_upload_corrupt`] when the upload does not hash to this one's (it is removed).
+    /// The channel's sentence; [`ssh_failed`] when the hash command fails there (`sha256sum`,
+    /// before any upload), when the upload fails, or when the uploaded file is not executable
+    /// there; [`helper_upload_corrupt`] when the upload does not hash to this one's (it is
+    /// removed).
     pub async fn ensure_helper(&self, binding: &TargetBinding) -> Result<String, String> {
         let channel = self.channel_for(binding).map_err(|err| err.to_string())?;
         let path = self.helper.remote_path();
-        if self.remote_matches(&channel, &path).await? {
+        if self.remote_helper(&channel, &path).await? == Remote::Matches {
             return Ok(path);
         }
         let upload = ExecSpec {
@@ -286,8 +302,19 @@ impl SshHost {
         if !out.ok() {
             return Err(failure(channel.dest(), upload.verb, &out));
         }
-        if self.remote_matches(&channel, &path).await? {
-            return Ok(path);
+        match self.remote_helper(&channel, &path).await? {
+            Remote::Matches => return Ok(path),
+            Remote::Absent => {
+                return Err(ssh_failed(
+                    channel.dest(),
+                    "test -x",
+                    &format!(
+                        "the uploaded helper {} cannot be executed there (a noexec mount?)",
+                        escape_controls(&path)
+                    ),
+                ));
+            }
+            Remote::Differs => {}
         }
         let removed = match call(&channel, "remove helper", &["rm", "-f", "--", &path]).await {
             Ok(out) => ok_or(channel.dest(), "rm", &out),
@@ -303,20 +330,33 @@ impl SshHost {
         Err(helper_upload_corrupt(channel.dest()))
     }
 
-    /// Whether `path` on the remote is an executable that hashes to this helper's.
-    async fn remote_matches(&self, channel: &SshChannel, path: &str) -> Result<bool, String> {
+    /// What `path` on the remote is: an executable that hashes to this helper's, one that does
+    /// not, or no executable at all.
+    ///
+    /// # Errors
+    /// The channel's sentence; [`ssh_failed`] for `sha256sum` with the last line it said when
+    /// the hash command fails (none on the remote, a file it cannot read).
+    async fn remote_helper(&self, channel: &SshChannel, path: &str) -> Result<Remote, String> {
         let out = call(
             channel,
             "hash helper",
             &["sh", "-c", HASH_SCRIPT, "htui-hash", path],
         )
         .await?;
-        Ok(out.ok()
-            && out
-                .stdout
-                .split_whitespace()
-                .next()
-                .is_some_and(|hash| hash.eq_ignore_ascii_case(&self.helper.sha256)))
+        if out.code == Some(ABSENT) {
+            return Ok(Remote::Absent);
+        }
+        ok_or(channel.dest(), "sha256sum", &out)?;
+        let matches = out
+            .stdout
+            .split_whitespace()
+            .next()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&self.helper.sha256));
+        Ok(if matches {
+            Remote::Matches
+        } else {
+            Remote::Differs
+        })
     }
 
     /// Makes `run`'s place on `binding`'s remote (plan P10), idempotent: the login directory
@@ -429,6 +469,17 @@ impl SshHost {
         lock(&self.runs).remove(&run);
         Ok(())
     }
+}
+
+/// What the helper's place on the remote holds ([`SshHost::ensure_helper`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remote {
+    /// An executable that hashes to this helper's.
+    Matches,
+    /// An executable that does not.
+    Differs,
+    /// No executable: nothing there, or a file that cannot be executed.
+    Absent,
 }
 
 /// `htui-runs/<run>`, relative to the login directory.
