@@ -12,6 +12,13 @@
 //! come from the agent runtime's cache ([`StoreRequest::ToolVersions`], M2-D2); the stream is
 //! this section's alone, so an agent install's frames never touch it.
 //!
+//! Each row also has a `ready` cell (MOD-128 M2 T5): how ready the tools catalogue's entry that
+//! installs the row's seed key is on this box (`ready`, `not running`, `warming`, ...), read from
+//! the runtime beside the versions ([`StoreRequest::BundleReadiness`]). The catalogue ties row to
+//! entry through its `install` key, so no tool is named here; a row no entry installs reads `-`.
+//! A state that says more (a daemon's stderr, a version the catalogue was not verified on) puts
+//! that line under the list while the cursor is on the row. Nothing is stored.
+//!
 //! Holds no store handle and mints no id (`R-NF-3`): every `BoxId` it sends came out of a
 //! [`BoxesSnapshot`].
 //!
@@ -68,6 +75,8 @@ use htui_agent::install::tool::{ToolAction, ToolOutcome, ToolPlan, older};
 use htui_agent::{InstallPhase, ManualSteps};
 use htui_core::model::BoxEdit;
 use htui_core::model::BoxTool;
+use htui_core::model::bundle::bundled;
+use htui_core::model::readiness::{EntryStatus, Readiness};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -235,6 +244,9 @@ const BOXES_CONSENT_SWALLOWS: &[Act] = &[
 /// [`StoreRequest::ToolVersions`]'s name: its refusal is this section's to say (M2-D2).
 const VERSIONS_NAME: &str = "tool_versions";
 
+/// [`StoreRequest::BundleReadiness`]'s name: its refusal is this section's to say (MOD-128 M2 T5).
+const READY_NAME: &str = "bundle_readiness";
+
 /// [`StoreRequest::ToolInstallPlan`]'s and [`StoreRequest::ToolInstallConfirm`]'s names: their
 /// refusals are the shell's sentence, and this section returns to `Idle` (M2-D4).
 const TOOL_INSTALL_NAMES: [&str; 2] = ["tool_install_plan", "tool_install_confirm"];
@@ -296,6 +308,19 @@ const READING: &str = "reading\u{2026}";
 
 /// A version the tools view has none of: not installed, presence-only, or no latest read.
 const ABSENT: &str = "\u{2014}";
+
+/// The `ready` cell of a row no catalogue entry installs (MOD-128 M2 T5).
+const NO_ENTRY: &str = "-";
+
+/// The catalogue key of the entry that installs seed key `install`, if any. The catalogue says
+/// which row is which entry, so no tool is named here.
+fn entry_installing(install: &str) -> Option<&'static str> {
+    bundled()
+        .entries
+        .iter()
+        .find(|(_, entry)| entry.install.as_deref() == Some(install))
+        .map(|(key, _)| key.as_str())
+}
 
 /// The dim line above the probe spec editor: what the text is, and what blank does (MOD-51 D6).
 /// It names no setting key (MOD-115 M3: no internal value on screen) and wraps in a narrow body.
@@ -423,6 +448,11 @@ pub struct BoxesSection {
     /// A `ToolVersions` is in flight over rows already read: every row's state says `reading…`
     /// until it answers.
     rereading: bool,
+    /// How ready the catalogue's entries are, as the runtime last answered (MOD-128 M2 T5).
+    ready: Ready,
+    /// A `BundleReadiness` is in flight over rows already read: every row with an entry says
+    /// `reading…` until it answers.
+    ready_rereading: bool,
     /// This section's code tool install (MOD-179 M2-D4): on the section, not the mode, so it
     /// outlives leaving the tools view.
     tool_install: ToolInstall,
@@ -441,6 +471,61 @@ enum Versions {
     Read(Vec<ToolLatest>),
     /// The read was refused (`Failed { request: "tool_versions" }`): why.
     Unavailable(String),
+}
+
+/// How ready the catalogue's entries are (MOD-128 M2 T5): one status per entry, in key order.
+#[derive(Debug, Default)]
+enum Ready {
+    /// Nothing answered yet.
+    #[default]
+    NotRead,
+    /// The last `BundleReadiness`.
+    Read(Vec<EntryStatus>),
+    /// The read was refused (`Failed { request: "bundle_readiness" }`): why.
+    Unavailable(String),
+}
+
+/// What the `ready` cell of one code tools row has to say.
+#[derive(Debug)]
+enum ReadyLook<'a> {
+    /// No catalogue entry installs the row's key, or the answer holds none for it.
+    NoEntry,
+    /// The read is still out.
+    Reading,
+    /// The read was refused: why.
+    Refused(&'a str),
+    /// The entry's status.
+    Of(&'a EntryStatus),
+}
+
+impl ReadyLook<'_> {
+    /// The cell: the state word, `reading…`, `unavailable`, or `-` for a row with no entry.
+    fn cell(&self) -> String {
+        match self {
+            Self::NoEntry => NO_ENTRY.to_owned(),
+            Self::Reading => READING.to_owned(),
+            Self::Refused(_) => "unavailable".to_owned(),
+            Self::Of(status) => status.readiness.word().to_owned(),
+        }
+    }
+
+    /// The line under the list while the cursor is on the row, when the cell says less than there
+    /// is to say: why a read was refused, the stderr of a daemon that is not running, the version
+    /// found and the range wanted. A ready, warming or not installed row has nothing to add.
+    fn line(&self) -> Option<String> {
+        match self {
+            Self::NoEntry | Self::Reading => None,
+            Self::Refused(why) => Some(format!("unavailable: {why}")),
+            Self::Of(status) => match &status.readiness {
+                Readiness::WrongSurface { found, want } => Some(format!(
+                    "{}: found {found}, want {want}",
+                    status.readiness.word()
+                )),
+                _ if status.detail.is_empty() => None,
+                other => Some(format!("{}: {}", other.word(), status.detail)),
+            },
+        }
+    }
 }
 
 /// How far a code tool install this section asked for has got (MOD-179 M2-D4; Agents'
@@ -1093,13 +1178,44 @@ impl BoxesSection {
         }
     }
 
+    /// How the `ready` cell of the row for seed key `key` reads: no entry installs it, the
+    /// answer is out, the read was refused, or the entry's status.
+    fn ready_look(&self, key: &str) -> ReadyLook<'_> {
+        let Some(entry) = entry_installing(key) else {
+            return ReadyLook::NoEntry;
+        };
+        match &self.ready {
+            Ready::NotRead => ReadyLook::Reading,
+            _ if self.ready_rereading => ReadyLook::Reading,
+            Ready::Unavailable(why) => ReadyLook::Refused(why),
+            Ready::Read(rows) => rows
+                .iter()
+                .find(|status| status.key == entry)
+                .map_or(ReadyLook::NoEntry, ReadyLook::Of),
+        }
+    }
+
     /// `r` (M2-D2b): the boxes and the code tools' versions, `refresh` reading every key again
     /// (the tools view) rather than serving a fresh cache (Browse, how a lost reply is
-    /// recovered). Rows already read say `reading…` until the answer.
+    /// recovered). Rows already read say `reading…` until the answer. The readiness is read
+    /// beside them (MOD-128 M2 T5), under the same `refresh`.
     fn read_versions(&mut self, refresh: bool, ctx: &Ctx<'_>) {
+        self.read_tools(refresh, refresh, ctx);
+    }
+
+    /// The reads of [`read_versions`](Self::read_versions), the latest versions and the readiness
+    /// each with its own `refresh`: a finished install asks for the versions from the cache it
+    /// seeded, but for the readiness read again, because what the box holds just changed.
+    fn read_tools(&mut self, versions_refresh: bool, ready_refresh: bool, ctx: &Ctx<'_>) {
         ctx.request(StoreRequest::Boxes);
-        ctx.request(StoreRequest::ToolVersions { refresh });
+        ctx.request(StoreRequest::ToolVersions {
+            refresh: versions_refresh,
+        });
+        ctx.request(StoreRequest::BundleReadiness {
+            refresh: ready_refresh,
+        });
         self.rereading = matches!(self.versions, Versions::Read(_));
+        self.ready_rereading = matches!(self.ready, Ready::Read(_));
     }
 
     /// `c` (MOD-179 M2-D3): the tools view over this box; on another box, why not.
@@ -1278,7 +1394,7 @@ impl BoxesSection {
                 if matches!(self.tool_install, ToolInstall::Running { .. }) {
                     self.tool_install = ToolInstall::Idle;
                     self.say_install(tool_notice(outcome));
-                    self.read_versions(false, ctx);
+                    self.read_tools(false, true, ctx);
                 }
             }
             InstallFrame::Progress { phase, done, total } => {
@@ -1511,6 +1627,7 @@ impl SettingsSection for BoxesSection {
         vec![
             StoreRequest::Boxes,
             StoreRequest::ToolVersions { refresh: false },
+            StoreRequest::BundleReadiness { refresh: false },
         ]
     }
 
@@ -1635,6 +1752,16 @@ impl SettingsSection for BoxesSection {
                 self.versions = Versions::Unavailable(message.clone());
                 self.rereading = false;
             }
+            // MOD-128 M2 T5: how ready the catalogue's tools are, or why that is not known; the
+            // `ready` cell says the refusal, so the shell keeps it off the status line.
+            StoreReply::BundleReadiness(rows) => {
+                self.ready = Ready::Read(rows.clone());
+                self.ready_rereading = false;
+            }
+            StoreReply::Failed { request, message } if *request == READY_NAME => {
+                self.ready = Ready::Unavailable(message.clone());
+                self.ready_rereading = false;
+            }
             StoreReply::Install(frame) => self.on_tool_frame(frame, ctx),
             // MOD-179 M2-D4: a refused pre-flight or confirm (the claim held by an agent install,
             // no runtime) is the shell's sentence; all this section owes is a state a second `i`
@@ -1654,7 +1781,7 @@ impl SettingsSection for BoxesSection {
     }
 
     fn absorbs_failure(&self, request: &str) -> bool {
-        request == VERSIONS_NAME
+        request == VERSIONS_NAME || request == READY_NAME
     }
 
     fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
@@ -1787,8 +1914,9 @@ impl BoxesSection {
     }
 
     /// The tools view (MOD-179 M2-D1, M2-D4): a dim header naming this box, one `kit::list` row
-    /// per seed key (key, installed, latest, state; a running row's state is its progress cell),
-    /// then the install question's lines or a failed plan's manual steps under a blank line.
+    /// per seed key (key, installed, latest, ready, state; a running row's state is its progress
+    /// cell), then the highlighted row's readiness line when its `ready` cell has more to say, then
+    /// the install question's lines or a failed plan's manual steps under a blank line.
     fn render_tools(&self, frame: &mut Frame<'_>, area: Rect, cursor: usize, ctx: &Ctx<'_>) {
         let theme = ctx.theme;
         let host = self
@@ -1819,7 +1947,7 @@ impl BoxesSection {
 
         let record = self.this_record();
         let running = self.stream_cell();
-        let cells: Vec<[String; 4]> = rows
+        let cells: Vec<[String; 5]> = rows
             .iter()
             .map(|row| {
                 let found = record.and_then(|record| probed(record, row));
@@ -1834,10 +1962,13 @@ impl BoxesSection {
                     Some((key, cell)) if *key == row.key => cell.clone(),
                     _ => tool_state(found, (!self.rereading).then_some(&row.latest)).word(),
                 };
-                [row.key.clone(), installed, latest, state]
+                let ready = self.ready_look(&row.key).cell();
+                [row.key.clone(), installed, latest, ready, state]
             })
             .collect();
-        let widths: [usize; 3] = core::array::from_fn(|column| {
+        // The state is the last cell and is free text, so it is the one left to clip: the `ready`
+        // cell, a short word, comes before it and keeps its place on a narrow pane.
+        let widths: [usize; 4] = core::array::from_fn(|column| {
             cells
                 .iter()
                 .map(|row| cell_width(&row[column]))
@@ -1846,7 +1977,7 @@ impl BoxesSection {
         });
         let lines: Vec<list::Row<'static>> = cells
             .into_iter()
-            .map(|[key, installed, latest, state]| {
+            .map(|[key, installed, latest, ready, state]| {
                 let pad = |text: String, width: usize| {
                     let gap = width.saturating_sub(cell_width(&text));
                     format!("{text}{}", " ".repeat(gap))
@@ -1854,10 +1985,11 @@ impl BoxesSection {
                 list::Row {
                     line: Line::styled(
                         format!(
-                            "{}  {}  {}  {state}",
+                            "{}  {}  {}  {}  {state}",
                             pad(key, widths[0]),
                             pad(installed, widths[1]),
                             pad(latest, widths[2]),
+                            pad(ready, widths[3]),
                         ),
                         theme.base,
                     ),
@@ -1880,6 +2012,13 @@ impl BoxesSection {
         // so a long line wraps without its spaces collapsed.
         let behind_gutter = |text: &str, style: Style| Line::styled(format!(" {text}"), style);
         let mut pane: Vec<Line<'static>> = Vec::new();
+        // MOD-128 M2 T5: what the highlighted row's `ready` cell has no room for.
+        if let Some(line) = rows
+            .get(cursor)
+            .and_then(|row| self.ready_look(&row.key).line())
+        {
+            pane.push(behind_gutter(&line, theme.dim));
+        }
         match &self.tool_install {
             ToolInstall::Pending { plan } => {
                 pane.push(Line::default());
