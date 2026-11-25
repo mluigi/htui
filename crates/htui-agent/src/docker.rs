@@ -251,7 +251,11 @@ pub fn probe_output_unreadable(why: &str) -> String {
 /// written as `\u{..}`, so docker's stderr can neither move a terminal's cursor nor start a line
 /// of its own in a sentence a person reads. A copy of `htui_orch`'s `target::util::escape_controls`,
 /// which this crate cannot depend on.
-pub(crate) fn escape_controls(text: &str) -> String {
+///
+/// The shared sentence escaper of the crates that depend on this one (the `htui` helper among
+/// them): any text a remote, a file or a peer wrote that goes into a sentence passes through it.
+#[must_use]
+pub fn escape_controls(text: &str) -> String {
     use std::fmt::Write as _;
 
     let mut escaped = String::with_capacity(text.len());
