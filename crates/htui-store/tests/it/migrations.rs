@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 72 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 74 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -43,7 +43,8 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0050_item_drafts.sql` (MOD-112 M5) adds `item_draft`, and `0054_component_catalogue.sql`
 /// (MOD-117 M1) adds `component_kind` and `component_catalogue`, and
 /// `0055_workspace_components.sql` (MOD-117 M2) adds `component` and `component_use`, and
-/// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`.
+/// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`, and
+/// then the two of `0058_requirement_drafts.sql` (MOD-118 M4).
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",

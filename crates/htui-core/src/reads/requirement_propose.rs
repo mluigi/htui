@@ -1077,7 +1077,7 @@ mod tests {
     async fn a_withdrawn_target_is_refused() {
         let store = MemStore::demo();
         let reach = platform(&store).await;
-        // Withdrawn at version 2 (R-ENT-2) and 2 (W-PLT-1.1 was v1).
+        // R-ENT-2 and W-PLT-1.1 are both at version 1; withdrawn, each is at version 2.
         store
             .withdraw_requirement(ids::REQ_ENT_2, 1, ids::HTUI_FEAT_3, ids::USER, None)
             .await

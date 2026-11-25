@@ -7334,6 +7334,8 @@ impl State {
         for row in self.requirement_drafts.values_mut() {
             row.parts
                 .retain(|part| !gone.requirement_areas.contains(&part.area_id));
+            // Defensive: a surviving part's area survives, and the requirement it minted lives in
+            // that area, so this cannot match here; it mirrors Pg's `ON DELETE SET NULL`.
             for part in &mut row.parts {
                 if part
                     .minted_id

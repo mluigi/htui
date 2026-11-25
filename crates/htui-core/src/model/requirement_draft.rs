@@ -223,11 +223,11 @@ pub struct NewRequirementDraft {
 }
 
 /// The text a person accepts for one part, `position` naming the draft part it edits: a `new`'s
-/// one part (position 0); a `split`'s kept subset, ascending, distinct, each an existing part; an
-/// `amend`'s one text (position 0, all three fields, prefilled from the head overlaid with the
-/// draft's); a `withdraw` takes none. A dropped `split` part has no text, is never minted and
-/// keeps `minted_id` NULL (OQ2: keep or drop each part).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// one part (position 0); a `split`'s kept subset, in any order, distinct, each an existing part,
+/// minted in position order; an `amend`'s one text (position 0, all three fields, prefilled from
+/// the head overlaid with the draft's); a `withdraw` takes none. A dropped `split` part has no
+/// text, is never minted and keeps `minted_id` NULL (OQ2: keep or drop each part).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequirementDraftText {
     /// The draft part this text edits.
     pub position: i16,
@@ -237,6 +237,19 @@ pub struct RequirementDraftText {
     pub rationale: String,
     /// The priority to write.
     pub priority: Priority,
+}
+
+/// The position, the priority and the lengths of the body and the rationale, never the words: a
+/// text rides in the TUI's `StoreRequest`, which a trace may print.
+impl fmt::Debug for RequirementDraftText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequirementDraftText")
+            .field("position", &self.position)
+            .field("body_len", &self.body.len())
+            .field("rationale_len", &self.rationale.len())
+            .field("priority", &self.priority)
+            .finish()
+    }
 }
 
 /// Arguments of
@@ -328,6 +341,37 @@ mod tests {
             "body_len: 22",
         ] {
             assert!(printed.contains(shown), "`{shown}` missing: {printed}");
+        }
+    }
+
+    /// An accept's texts ride in `StoreRequest`, whose `{:?}` a trace may print: `{:?}` of a text
+    /// names the position and the priority and measures the body and the rationale (review R1 L5).
+    #[test]
+    fn a_requirement_draft_text_s_debug_holds_no_text() {
+        let text = RequirementDraftText {
+            position: 3,
+            body: "secret-body-words".to_owned(),
+            rationale: "secret-rationale-words".to_owned(),
+            priority: Priority::Must,
+        };
+        let accept = AcceptRequirementDraft {
+            draft: DraftId::from_uuid(Uuid::from_u128(7)),
+            decided_by: UserId::from_uuid(Uuid::from_u128(8)),
+            box_id: None,
+            texts: vec![text.clone()],
+        };
+        for printed in [format!("{text:?}"), format!("{accept:?}")] {
+            for words in ["secret-body-words", "secret-rationale-words"] {
+                assert!(!printed.contains(words), "`{words}` leaked: {printed}");
+            }
+            for shown in [
+                "position: 3",
+                "body_len: 17",
+                "rationale_len: 22",
+                "priority: Must",
+            ] {
+                assert!(printed.contains(shown), "`{shown}` missing: {printed}");
+            }
         }
     }
 

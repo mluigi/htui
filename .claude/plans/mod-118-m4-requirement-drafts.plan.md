@@ -149,7 +149,7 @@ act) rejects.
       pub rationale: Option<String>, pub priority: Option<Priority>, pub why: String,
       pub parts: Vec<NewRequirementDraftPart>, pub step: StepId }
   /// The text a person accepts, one per kept part, `position` naming the draft part it edits: new → the one part
-  /// (position 0); split → the kept subset, ascending, distinct, each an existing part; amend → one text, position 0
+  /// (position 0); split → the kept subset, in any order, distinct, each an existing part, minted in position order; amend → one text, position 0
   /// (all three fields, prefilled from the head overlaid with the draft's); withdraw → none. A dropped split part
   /// has no text, is never minted and keeps `minted_id` NULL (OQ2: keep or drop each part).
   pub struct RequirementDraftText { pub position: i16, pub body: String, pub rationale: String, pub priority: Priority }
