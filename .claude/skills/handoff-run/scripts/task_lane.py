@@ -1,0 +1,217 @@
+# handoff-task-lane (agy twin of task-lane.js): run plan tasks serially on one branch: one TDD implementer per task
+# from a task brief; a single verifier only where the task asks for one.
+# Phases: Implement (one implementer per task, brief-only context, crate-scoped tests), Verify (one read-only
+# verifier, only for tasks marked verify), Repair (one repair of medium/high findings).
+#
+# Run with run_workflow(ScriptPath="<repo>/.claude/skills/handoff-run/scripts/task_lane.py", Args={...}).
+# Keep the prompts, schemas and control flow in step with task-lane.js; they differ only where the engine does
+# (Gortex through call_mcp_tool, the commit trailer, a failing agent() raises, models are tiers).
+# args: {
+#   item:   'MOD-150 M1'            commit-subject tag
+#   dir:    '/abs/checkout'         the checkout this lane owns (primary or a worktree)
+#   branch: 'hr/MOD-150'
+#   env:    'hr sandbox: ...'       one or two lines of environment facts (database, sandbox, no push)
+#   notes:  '...'                   repo gotchas that apply to this item (from memory), a few lines
+#   models: { implementer: 'flash', verifier: null }   optional; a missing, null or 'inherit' stage inherits the
+#                                   session model; values are agy tiers (inherit|pro|flash|flash_lite), anything
+#                                   else raises ValueError before the first agent
+#   tasks: [{
+#     key:    'T1', title: '...',
+#     brief:  '.claude/plans/<name>.briefs/T1.md'   the ONLY planning text the agents read
+#     files:  'crates/x/src/a.rs, ...'              files the task owns
+#     test:   'cargo test -p htui-store --all-features --no-fail-fast -- --test-threads=1'
+#     verify: false | 'foundation' | 'fix-round'    default false: no verifier
+#     attack: '...'                                 optional: what the verifier should try to break
+#     skipImpl: 'reason'                            optional: work already committed, go to verify
+#     resume: true                                  optional: a previous implementer was cut off
+#   }]
+# }
+# The full gate is NOT run here at all: the main thread runs targeted checks once per lane, and the full gate is the
+# maintainer's on the merged tree.
+# Prints {"item": ..., "results": [...]} as JSON (the tool result's Output: section).
+import json
+
+A = args  # noqa: F821 - run_workflow global
+M = A.get("models") or {}
+TIERS = ("inherit", "pro", "flash", "flash_lite")
+for _stage, _tier in M.items():
+    if _tier is not None and _tier not in TIERS:
+        raise ValueError(f"models.{_stage} = {_tier!r}: agy takes a tier ({'|'.join(TIERS)}), not a model name")
+
+
+def on(stage):
+    """agent() keyword options: no `model` key at all when the stage inherits."""
+    m = M.get(stage)
+    return {"model": m} if m and m != "inherit" else {}
+
+
+def common(t):
+    return f"""
+Repo: htui (Rust workspace). {A.get('env') or ''} Work ONLY in `{A['dir']}` (cd there first; branch `{A['branch']}`).
+Your task is **{t['key']}: {t['title']}**. Its brief is `{t['brief']}`: read it once, in full. It is the complete
+specification for this task; do not open the plan, the PRD or any blueprint unless the brief names a section to read.
+Files this task owns (touch nothing else; if you must, say so in the report): {t['files']}.
+Reading code: Gortex MCP tools when working in the primary checkout (call_mcp_tool(ServerName="gortex",
+ToolName="read"|"search"|"relations", Arguments={{...}})); read one symbol or a line window, never a whole
+large file. A Gortex hook may block reads/greps of indexed source there; then use `git grep -n` and
+`git show HEAD:<path> | sed -n 'A,Bp'`, and edit with an anchored scripted replace that asserts one match. A worktree
+is not indexed: use native read/grep/edit there, and never a Gortex edit tool.
+{A.get('notes') or ''}"""
+
+
+def git(t):
+    return f"""
+Git: commit incrementally, staging explicit paths only. Subjects use the conventional prefix and contain
+`{A['item']} {t['key']}`; the body ends with the line "Co-Authored-By: <the model you are running as> <noreply@google.com>" (e.g. Gemini 4 Hydrogen High).
+FORBIDDEN: git add -A / git add . (repo-wide), git stash, commit --amend, rebase, reset --hard, other branches,
+WORKFLOW_SKIP_HOOK, --no-verify, pushing. Never kill cargo processes you did not start; never wait with a
+`until ! pgrep ...` loop.
+Tests: run ONLY this task's check, never the workspace gate (the main thread runs targeted checks once for the lane):
+  {t['test']}
+plus clippy and rustfmt on the crates you touched. `--no-fail-fast` goes BEFORE the `--`.
+Live Qdrant tests (qdrant_live, qdrant_worker, live_qdrant_*) run in an hr sandbox too. Only if one fails with
+"create collection: ... Timeout expired" (a run whose Qdrant predates its tmpfs): stop running them, prefix every
+cargo command with `env -u HTUI_TEST_QDRANT_URL`, and report the live cases as owed on the host.
+Keep every single command under 4 minutes of wall time: a longer one must run in the background and be checked at
+intervals under 4 minutes, because an agent idle for 5 minutes pays to reload its whole context.
+Report every commit hash. Keep the report short: what changed, what is owed, nothing the diff already says."""
+
+
+REPORT = {
+    "type": "object",
+    "properties": {
+        "commits": {"type": "array", "items": {"type": "string"}},
+        "checks_passed": {"type": "boolean"},
+        "summary": {"type": "string"},
+        "deviations": {"type": "array", "items": {"type": "string"}},
+        "owed_on_host": {"type": "array", "items": {"type": "string"}},
+        "rejected_findings": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["commits", "checks_passed", "summary", "deviations"],
+}
+
+FINDINGS = {
+    "type": "object",
+    "properties": {
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+                    "file": {"type": "string"},
+                    "line": {"type": "number"},
+                    "claim": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "fix": {"type": "string"},
+                },
+                "required": ["severity", "file", "claim", "evidence"],
+            },
+        },
+        "verdict": {"type": "string"},
+    },
+    "required": ["findings", "verdict"],
+}
+
+
+async def stage_agent(prompt, schema, role, stage):
+    """One agent; None when it fails (agy's agent() raises where Claude's returns null)."""
+    try:
+        return await agent(prompt, schema, role=role, **on(stage))  # noqa: F821 - run_workflow global
+    except Exception as e:  # noqa: BLE001 - any agent failure is a dead stage, as null is in the JS
+        log(f"{role}: agent failed: {e}")  # noqa: F821
+        return None
+
+
+def base_of(rep):
+    return next((d for d in rep.get("deviations", []) if d.startswith("base=")), "")[5:]
+
+
+async def verify(t, rng, rnd):
+    fix_round = ("This is a fix round: look hardest for behaviour the fix regressed next to the lines it touched."
+                 if t.get("verify") == "fix-round" else "")
+    return await stage_agent(
+        f"""{common(t)}
+You are the VERIFIER for {t['key']}. STRICTLY no edits, no commits, no file writes inside the repo (scratch only under
+/tmp). Review exactly this range and nothing else: `git -C {A['dir']} diff {rng}` (write it to a /tmp file once and
+read that; do not re-run the diff).
+Check two things. Conformance: does the change do what the brief requires, are the tests asserting the behaviour they
+are named for, was anything changed that the brief did not ask for? Breakage: try to break it. {t.get('attack') or ''}
+{fix_round}
+Run only the tests that cover the touched code. Report a defect only with evidence (file:line, a failing command, a
+quoted brief line); default to no finding when uncertain. Style, naming and wording points are not findings.""",
+        FINDINGS, f"verify:{t['key']}:r{rnd}", "verifier",
+    )
+
+
+results = []
+
+for t in A["tasks"]:
+    phase("Implement")  # noqa: F821
+    if t.get("skipImpl"):
+        impl = {"commits": [], "checks_passed": True, "summary": "implement skipped: " + t["skipImpl"],
+                "deviations": []}
+    else:
+        resume = ("RESUME: a previous implementer was cut off. Read `git -C " + A["dir"] + " log --oneline -15` and `git -C "
+                  + A["dir"] + " status`, then continue; do not restart." if t.get("resume") else "")
+        impl = await stage_agent(  # noqa: F704 - top-level await under run_workflow
+            f"""{common(t)}
+You are the IMPLEMENTER for {t['key']}. Implement the brief test-first: write the tests, watch them fail, then implement.
+{resume}
+Before you start, note the current commit (`git -C {A['dir']} rev-parse HEAD`) and return it as the first entry of
+"deviations" in the form "base=<hash>".
+{git(t)}""",
+            REPORT, f"implement:{t['key']}", "implementer",
+        )
+    if not impl:
+        log(f"{t['key']}: implementer died; lane stopped here, resume with tasks from {t['key']} and resume:true")  # noqa: F821
+        results.append({"key": t["key"], "impl": None, "stopped": True})
+        break
+    log(f"{t['key']} implement: checks_passed={impl['checks_passed']} commits={len(impl['commits'])}")  # noqa: F821
+    out = {"key": t["key"], "impl": impl, "verify": "not requested", "remaining": [], "low": []}
+
+    if t.get("verify"):
+        base = t.get("base") or base_of(impl)
+        if not base:
+            log(f"{t['key']}: no base commit known; verifier skipped, main thread reviews this task's diff")  # noqa: F821
+            out["verify"] = "skipped: no base"
+        else:
+            v1 = await verify(t, f"{base}..HEAD", 1)  # noqa: F704
+            if not v1:
+                log(f"{t['key']}: verifier died; result is UNVERIFIED")  # noqa: F821
+                out["verify"] = "UNVERIFIED: verifier died"
+            else:
+                act = [f for f in v1["findings"] if f["severity"] != "low"]
+                out["low"] = [f for f in v1["findings"] if f["severity"] == "low"]
+                out["verify"] = v1["verdict"]
+                if act:
+                    phase("Repair")  # noqa: F821
+                    rep = await stage_agent(  # noqa: F704
+                        f"""{common(t)}
+You are the REPAIR agent for {t['key']}. For EACH finding below: first confirm it against the code (verifiers can be
+wrong); fix only what you confirm, test-first where a test can pin it; list what you reject, with the reason, in
+"rejected_findings". Before you start, note the current commit and return it as the first entry of "deviations" in the
+form "base=<hash>".
+FINDINGS:
+{json.dumps(act, indent=2)}
+{git(t)}""",
+                        REPORT, f"repair:{t['key']}", "implementer",
+                    )
+                    out["repair"] = rep
+                    rep_base = base_of(rep) if rep else ""
+                    # One re-check, of the repair's own diff only, and only when a high finding was repaired.
+                    if rep and rep["commits"] and rep_base and any(f["severity"] == "high" for f in act):
+                        v2 = await verify({**t, "verify": "fix-round"}, f"{rep_base}..HEAD", 2)  # noqa: F704
+                        out["remaining"] = [f for f in v2["findings"] if f["severity"] != "low"] if v2 else []
+                        if not v2:
+                            out["verify"] = "UNVERIFIED: re-check died"
+                    elif not rep:
+                        out["remaining"] = act
+    if out["remaining"]:
+        log(f"{t['key']}: {len(out['remaining'])} finding(s) remain; main thread decides")  # noqa: F821
+    results.append(out)
+    if not impl["checks_passed"]:
+        log(f"{t['key']}: checks did not pass; lane stopped so later tasks do not build on it")  # noqa: F821
+        break
+
+print(json.dumps({"item": A["item"], "results": results}, indent=2))
