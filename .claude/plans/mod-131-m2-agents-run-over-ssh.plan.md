@@ -5,6 +5,7 @@
 **Complexity**: Large
 **Status**: planned (2026-11-25); fact-checked and amended the same day (three slices + code-architect), against
 `8cd8423d` (M1 merged: `4ce8a16f..82ac53eb`). Record: `.claude/plans/mod-131-m2-agents-run-over-ssh.factcheck.md`.
+Complete (2026-11-25, `a9953d12..718b6288`: T1-T8, rust-reviewer in three areas, fix round F1-F3 from `briefs/F*.md`).
 **Routing**: PRD path (C2, C3, C4), ultracode for implement, run by `/handoff-run MOD-131` in the `hr/MOD-131`
 sandbox, which has **no `ssh`, `sshd` or `docker`**. Sandbox tests go through M1's fake ssh CLI
 (`htui_agent::ssh::testkit::FakeSsh`) and a fake helper script (P33). The live set (`ssh_live`, T8) runs in the
