@@ -32,11 +32,19 @@ const BASE_OPTIONS: [&str; 11] = [
     "ServerAliveCountMax=4",
 ];
 
-/// The longest `ControlPath` this client uses: a Unix socket path's limit, with room to spare.
-const CONTROL_PATH_MAX: usize = 100;
+/// The longest path a Unix socket binds: `sun_path`'s 108 bytes on Linux, less the closing NUL.
+const SOCKET_PATH_MAX: usize = 107;
 
 /// The length of `%C`, the hash ssh names a control socket by.
 const CONTROL_HASH_LEN: usize = 40;
+
+/// What a control master adds to its `ControlPath` for the socket it binds first, before it
+/// renames it into place: `.` and 16 random characters (OpenSSH's `muxserver_listen`).
+const CONTROL_TEMP_SUFFIX: usize = 17;
+
+/// The longest control directory: `<dir>/`, `%C` and the master's temporary suffix within a
+/// socket path, 49 bytes.
+const CONTROL_DIR_MAX: usize = SOCKET_PATH_MAX - CONTROL_TEMP_SUFFIX - CONTROL_HASH_LEN - 1;
 
 /// One stream-local forward (`-R <remote>:<local>`): a socket on the remote that connects to
 /// `local` on this box.
@@ -53,8 +61,9 @@ pub struct Forward {
 /// The client inherits this process's environment minus `htui_core::secret::HTUI_OWN_ENV`: ssh
 /// reads `HOME`, `SSH_AUTH_SOCK` and its configuration from it. Every call shares one control
 /// master per destination (`ControlMaster=auto`, `ControlPersist=60`) through sockets in
-/// `$XDG_RUNTIME_DIR/htui-ssh`, else `<temp dir>/htui-ssh-<uid>`, made `0700`; when that
-/// directory cannot be made, or is too long for a socket path, calls go without multiplexing.
+/// `$XDG_RUNTIME_DIR/htui-ssh`, else `<temp dir>/htui-ssh-<uid>`, made `0700` (again on every
+/// call, should it vanish); when that directory cannot be made, is too long for a socket path,
+/// or holds whitespace, `%`, `"` or `'`, calls go without multiplexing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshCli {
     program: PathBuf,
@@ -132,11 +141,13 @@ impl SshCli {
     }
 
     /// `-o ControlMaster=auto -o ControlPath=<dir>/%C -o ControlPersist=60`, or
-    /// `-o ControlMaster=no` when the directory cannot be made or is too long.
+    /// `-o ControlMaster=no` when the directory cannot be used ([`usable_control_dir`]). The
+    /// directory is made again on each call: a long-running process outlives a `/run/user`
+    /// removed at logout, or a temp directory aged out.
     fn control_options(&self) -> Vec<String> {
         let dir = match &self.control {
             Some(dir) => usable_control_dir(dir),
-            None => default_control_dir().clone(),
+            None => usable_control_dir(default_control_dir()),
         };
         match dir {
             Some(dir) => [
@@ -158,8 +169,18 @@ impl SshCli {
     /// A deadline or the cap kills the local client only; the channel owes the kill on the
     /// remote itself.
     pub(crate) async fn run_spec(&self, spec: &ExecSpec) -> Result<ExecOutput, ChannelError> {
-        let stdin = open_stdin(&spec.stdin)?;
-        let sink = Sink::open(&spec.stdout)?;
+        self.run_spec_spawned(spec).await.map_err(|(err, _)| err)
+    }
+
+    /// [`run_spec`](Self::run_spec), its failure paired with whether the client was spawned:
+    /// one that never was (its stdin or stdout could not be opened, or the program not run) ran
+    /// nothing on the remote.
+    pub(crate) async fn run_spec_spawned(
+        &self,
+        spec: &ExecSpec,
+    ) -> Result<ExecOutput, (ChannelError, bool)> {
+        let stdin = open_stdin(&spec.stdin).map_err(|err| (err, false))?;
+        let sink = Sink::open(&spec.stdout).map_err(|err| (err, false))?;
         let piped = stdin.is_some();
         let build =
             || -> std::io::Result<tokio::process::Command> { Ok(self.command(&spec.argv, piped)) };
@@ -167,13 +188,18 @@ impl SshCli {
             Ok(child) => child,
             Err(err) => {
                 sink.discard();
-                return Err(ChannelError::Unreachable(no_ssh_cli(&format!(
-                    "cannot run {}: {err}",
-                    self.program.display()
-                ))));
+                return Err((
+                    ChannelError::Unreachable(no_ssh_cli(&format!(
+                        "cannot run {}: {err}",
+                        self.program.display()
+                    ))),
+                    false,
+                ));
             }
         };
-        supervise(spec, child.as_mut(), stdin, sink).await
+        supervise(spec, child.as_mut(), stdin, sink)
+            .await
+            .map_err(|err| (err, true))
     }
 
     /// The client's command: `args`, `htui_core::secret::HTUI_OWN_ENV` removed; stdout and
@@ -197,17 +223,16 @@ impl SshCli {
     }
 }
 
-/// The default control directory, made once per process: `$XDG_RUNTIME_DIR/htui-ssh`, else
-/// `<temp dir>/htui-ssh-<uid>`; `None` when it cannot be used.
-fn default_control_dir() -> &'static Option<PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+/// The default control directory, chosen once per process (made on each use):
+/// `$XDG_RUNTIME_DIR/htui-ssh`, else `<temp dir>/htui-ssh-<uid>`.
+fn default_control_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(
+        || match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
             Some(runtime) => PathBuf::from(runtime).join("htui-ssh"),
             None => std::env::temp_dir().join(format!("htui-ssh-{}", user_id())),
-        };
-        usable_control_dir(&dir)
-    })
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -220,11 +245,18 @@ fn user_id() -> u32 {
     0
 }
 
-/// `dir` when its control sockets fit a socket path and it is (or is made) a private directory
-/// of this user's; else `None`, logged once per process.
+/// `dir` when its control sockets fit a socket path ([`CONTROL_DIR_MAX`]), its path is UTF-8
+/// without whitespace, `%` (ssh's token escape), `"` or `'` (`ControlPath`'s own quoting), and it
+/// is (or is made) a private directory of this user's; else `None`, logged once per process.
 fn usable_control_dir(dir: &Path) -> Option<PathBuf> {
-    let why = if dir.as_os_str().len() + 1 + CONTROL_HASH_LEN > CONTROL_PATH_MAX {
+    let plain = dir.to_str().is_some_and(|dir| {
+        !dir.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '%' | '"' | '\''))
+    });
+    let why = if dir.as_os_str().len() > CONTROL_DIR_MAX {
         "it is too long for a control socket's path".to_owned()
+    } else if !plain {
+        "its path holds whitespace, `%`, a quote, or is not UTF-8".to_owned()
     } else {
         match make_private(dir) {
             Ok(()) => return Some(dir.to_path_buf()),
@@ -273,30 +305,41 @@ fn make_private(dir: &Path) -> Result<(), String> {
 /// ([`SSH_EXEC_WRAPPER`](super::channel::SSH_EXEC_WRAPPER)).
 pub const EXITED: &str = "htui-exec: exit";
 
-/// The status `line` says when it is the wrapper's [`EXITED`] line.
-fn exit_status(line: &str) -> Option<&str> {
-    line.trim_end()
-        .strip_prefix(EXITED)?
+/// The text before the wrapper's [`EXITED`] line at the end of `line`, and the status it says.
+///
+/// The wrapper prints the line straight after the command's last stderr byte, so a command that
+/// left its last line open (`printf x >&2`) shares it: the marker ends the line, it need not
+/// start it.
+fn exit_line(line: &str) -> Option<(&str, &str)> {
+    let (before, rest) = line.trim_end().rsplit_once(EXITED)?;
+    let status = rest
         .strip_prefix(' ')
-        .filter(|status| !status.is_empty() && status.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|status| !status.is_empty() && status.bytes().all(|byte| byte.is_ascii_digit()))?;
+    Some((before, status))
 }
 
 /// The status the last [`EXITED`] line of `stderr` says, if it holds one.
 fn exit_said(stderr: &str) -> Option<&str> {
-    stderr.lines().rev().find_map(exit_status)
+    stderr
+        .lines()
+        .rev()
+        .find_map(|line| exit_line(line).map(|(_, status)| status))
 }
 
 /// `stderr`, a started exec's, without its last [`EXITED`] line: the wrapper's, which never
-/// reaches the command's answer.
+/// reaches the command's answer. Text of the command's before it on the same line is kept, as
+/// the command left it (without a newline).
 #[must_use]
 pub fn strip_exited(stderr: &str) -> String {
     let lines: Vec<&str> = stderr.split_inclusive('\n').collect();
-    let at = lines.iter().rposition(|line| exit_status(line).is_some());
+    let at = lines.iter().rposition(|line| exit_line(line).is_some());
     lines
         .iter()
         .enumerate()
-        .filter(|(index, _)| Some(*index) != at)
-        .map(|(_, line)| *line)
+        .map(|(index, line)| match exit_line(line) {
+            Some((before, _)) if Some(index) == at => before,
+            _ => line,
+        })
         .collect()
 }
 

@@ -29,6 +29,7 @@
 //!   port are classified.
 #![cfg(all(feature = "test-support", target_os = "linux"))]
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -120,6 +121,20 @@ async fn an_exec_round_trips_through_a_real_login_shell() {
     assert_eq!(lines[0], lines[1], "the login directory is $HOME: {out:?}");
     assert_eq!(out.stderr, "said\n", "{out:?}");
     assert_eq!(out.code, Some(3));
+
+    // A stderr without a final newline: the exit line glued to it is still the wrapper's.
+    for code in [255, 1] {
+        let script = format!("printf x >&2; exit {code}");
+        let out = channel
+            .exec(&spec(&["sh", "-c", &script]))
+            .await
+            .unwrap_or_else(|err| panic!("{code}: the command's answer, got {err}"));
+        assert_eq!(
+            (out.code, out.stderr.as_str()),
+            (Some(code), "x"),
+            "{out:?}"
+        );
+    }
 
     // Every byte of an awkward argument arrives as one word, through the login shell and `sh`.
     for awkward in [
@@ -246,10 +261,21 @@ async fn a_killed_client_leaves_the_command_until_the_kill_exec() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_group_gone(&group).await;
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let pid_dir = home.join(".cache/htui/run");
     assert!(
-        !Path::new(&format!("/tmp/htui-exec-{token}.pid")).exists(),
+        !pid_dir.join(format!("htui-exec-{token}.pid")).exists(),
         "the kill removed the pid file"
     );
+    assert!(
+        !Path::new(&format!("/tmp/htui-exec-{token}.pid")).exists(),
+        "nothing in the shared /tmp"
+    );
+    let mode = std::fs::metadata(&pid_dir)
+        .expect("the pid dir")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700, "{mode:o}");
 
     // A dropped exec kills its local client, and its guard sends the kill exec itself.
     let group_file = scratch.path().join("group-dropped");

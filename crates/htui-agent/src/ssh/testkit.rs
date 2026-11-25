@@ -4,9 +4,10 @@
 //!
 //! - `calls.log`: every call's arguments, `\x1f` between them and `\x1e` after the last, as the
 //!   fake docker CLI's;
-//! - `hosts/<host>/home`: the remote `$HOME`, where every command starts; `hosts/<host>/tmp`:
-//!   its `TMPDIR`, where what a command string names under `/tmp/htui-` lands (the wrappers'
-//!   pid files, the probe's forwarded socket), so each host keeps its own; `hosts/<host>/bin`: first on its `PATH` (the
+//! - `hosts/<host>/home`: the remote `$HOME`, where every command starts (the ssh wrapper's pid
+//!   files land in its `.cache/htui/run`); `hosts/<host>/tmp`: its `TMPDIR`, where what a command
+//!   string names under `/tmp/htui-` lands (the probe's forwarded socket, a kill script's default
+//!   pid directory), so each host keeps its own; `hosts/<host>/bin`: first on its `PATH` (the
 //!   `uname` shim of [`FakeSsh::platform`]);
 //! - `fail/<host>`: a one-shot failure, its exit code on the first line and its stderr after;
 //! - `unreachable/<host>`: every call exits 255 with `ssh: connect to host <h> port <p>:
@@ -48,8 +49,8 @@ US=$(printf '\037')
 RS=$(printf '\036')
 NL='
 '
-# The fixed prefix of htui's files under the remote's /tmp: the wrappers' pid files
-# (/tmp/htui-exec-...) and the probe's forwarded socket (/tmp/htui-fwd-...).
+# The fixed prefix of htui's files under the remote's /tmp: the probe's forwarded socket
+# (/tmp/htui-fwd-...) and the kill script's default pid files (/tmp/htui-exec-...).
 TMPS=/tmp/htui-
 
 rec=
@@ -320,7 +321,9 @@ pub const HOST_KEY_ALIAS: &str = "htui-test-sshd";
 /// The client configs send every host to `127.0.0.1` on the daemon's port, so a test reaches it
 /// as [`dest`](Self::dest) (`localhost`, no port and no user: the config's port, this user).
 /// The remote is this box and this user: commands start in this user's real home, so a case
-/// works under a directory of its own and removes what it made there.
+/// works under a directory of its own and removes what it made there. The ssh wrapper's private
+/// pid directory, `~/.cache/htui/run`, and `~/.cache/htui` above it are removed on drop when
+/// they were not there at start and are empty by then.
 ///
 /// The binaries are `HTUI_TEST_SSHD` ([`SSHD_VAR`]; by default `sshd` on `PATH`, else
 /// `/usr/sbin/sshd`), and `ssh` and `ssh-keygen` on `PATH`. Dropping it ends every client's
@@ -331,6 +334,9 @@ pub struct Sshd {
     port: u16,
     ssh: PathBuf,
     daemon: std::process::Child,
+    /// The directories under this user's home the wrapper may make that were not there at
+    /// start, innermost first.
+    home_debris: Vec<PathBuf>,
 }
 
 impl Sshd {
@@ -395,11 +401,22 @@ impl Sshd {
             .stderr(log)
             .spawn()
             .unwrap_or_else(|err| panic!("{} did not start: {err}", sshd.display()));
+        let home_debris = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| {
+                [".cache/htui/run", ".cache/htui"]
+                    .into_iter()
+                    .map(|dir| home.join(dir))
+                    .filter(|dir| !dir.exists())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut sshd_up = Self {
             dir,
             port,
             ssh,
             daemon,
+            home_debris,
         };
         sshd_up.await_listening();
         Ok(sshd_up)
@@ -549,6 +566,10 @@ impl Drop for Sshd {
         }
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
+        // Only an empty directory goes: a case's own files there are its to remove.
+        for dir in &self.home_debris {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 

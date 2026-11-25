@@ -7,8 +7,10 @@
 //! deadline or the stdout cap can kill the command's whole group on the remote with a second
 //! exec, [`KILL_SCRIPT`]: killing the local `ssh` alone leaves the command running there.
 //!
-//! The pid file's place is the fixed `/tmp/htui-exec-<token>.pid` that [`KILL_SCRIPT`] reads,
-//! never the remote's `TMPDIR` (MOD-44 R1 A-M4).
+//! The pid file's place is `<SSH_PID_DIR>/htui-exec-<token>.pid`, a directory of the login
+//! user's own that the wrapper makes `0700`, and the kill exec hands [`KILL_SCRIPT`] that
+//! directory: never the remote's `TMPDIR` (MOD-44 R1 A-M4), nor its shared `/tmp`, where another
+//! user who read the token in `/proc/*/cmdline` could plant the file first.
 
 use std::path::PathBuf;
 
@@ -22,26 +24,45 @@ use crate::target_channel::{
     StdoutTo, TargetChannel, started, strip_started,
 };
 
+/// [`SSH_PID_DIR`] as a literal, for `concat!`.
+macro_rules! ssh_pid_dir {
+    () => {
+        "$HOME/.cache/htui/run"
+    };
+}
+
+/// The remote directory of the ssh wrapper's pid files and kill marks, as shell text the remote
+/// expands: a directory of the login user's own, under the login directory's `.cache` (MOD-131
+/// M1 F2). [`SSH_EXEC_WRAPPER`] makes it `0700` before each use.
+pub const SSH_PID_DIR: &str = ssh_pid_dir!();
+
 /// The `sh -c` script every exec runs under: `$0` is `htui-exec`, `$1` the token, `$2` the
 /// working directory, the rest the command.
 ///
-/// It enters the working directory (126 with `htui-exec: cannot enter <dir>` when it cannot),
-/// then goes on as docker's wrapper does: 127 with `htui-exec: <prog>: not found` when the
-/// program is not on the remote's `PATH`, its process **group** recorded in
-/// `/tmp/htui-exec-<token>.pid` (read from `/proc`, so the kill stays right when a login shell
-/// forks rather than execs; `$$` without `/proc`), 137 without running the command when a kill
-/// came first, [`STARTED`](crate::target_channel::STARTED) on stderr, the command, then
-/// [`EXITED`](super::cli::EXITED) with its status on stderr, and that status passed through. sshd
-/// makes the remote command a session and group leader.
+/// It makes [`SSH_PID_DIR`] (`mkdir -p`, then `chmod 700`), or exits 126 with
+/// `htui-exec: cannot make <dir>`; enters the working directory, or exits 126 with
+/// `htui-exec: cannot enter <dir>`; then goes on as docker's wrapper does: 127 with
+/// `htui-exec: <prog>: not found` when the program is not on the remote's `PATH`, its process
+/// **group** recorded in `<SSH_PID_DIR>/htui-exec-<token>.pid` (read from `/proc`, so the kill
+/// stays right when a login shell forks rather than execs; `$$` without `/proc`) under `set -C`,
+/// so a file already there is never written over (126 with
+/// `htui-exec: <file> is already there`, the command never run), 137 without running the
+/// command when a kill came first, [`STARTED`](crate::target_channel::STARTED) on stderr, the
+/// command, then [`EXITED`](super::cli::EXITED) with its status on stderr, and that status
+/// passed through. sshd makes the remote command a session and group leader.
 ///
 /// The exit line is how a started exit 255 is told apart: the command's when the line says 255,
-/// else ssh's, the link lost (a client on a shared connection says nothing then).
+/// else ssh's, the link lost (a client on a shared connection says nothing then). It follows the
+/// command's last stderr byte, so it ends that line when the command left it open.
 pub const SSH_EXEC_WRAPPER: &str = concat!(
-    r#"t=$1; w=$2; shift 2; p=/tmp/htui-exec-$t.pid
+    r#"t=$1; w=$2; shift 2; d=""#,
+    ssh_pid_dir!(),
+    r#""; p=$d/htui-exec-$t.pid
+{ mkdir -p "$d" && chmod 700 "$d"; } 2>/dev/null || { printf 'htui-exec: cannot make %s\n' "$d" >&2; exit 126; }
 cd "$w" 2>/dev/null || { printf 'htui-exec: cannot enter %s\n' "$w" >&2; exit 126; }
 "#,
     wrapper_tail!(
-        r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; echo "$g" >"$p""#,
+        r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; set -C; { echo "$g" >"$p"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p" >&2; exit 126; }; set +C"#,
         r#"printf 'htui-exec: exit %s\n' "$s" >&2; "#
     )
 );
@@ -62,10 +83,15 @@ pub fn command_string(token: &str, workdir: &str, argv: &[String]) -> String {
     words.join(" ")
 }
 
-/// The command string of the kill exec for `token`: `sh -c <KILL_SCRIPT> htui-kill <token>`.
+/// The command string of the kill exec for `token`: `sh -c <KILL_SCRIPT> htui-kill <token>
+/// "<SSH_PID_DIR>"`, the last word double-quoted so the remote login shell expands its `$HOME`.
 #[must_use]
 pub fn kill_command(token: &str) -> String {
-    format!("sh -c {} htui-kill {}", quote(KILL_SCRIPT), quote(token))
+    format!(
+        "sh -c {} htui-kill {} \"{SSH_PID_DIR}\"",
+        quote(KILL_SCRIPT),
+        quote(token)
+    )
 }
 
 /// A [`TargetChannel`] to one ssh destination, through the ssh client on this box.
@@ -136,7 +162,7 @@ impl SshChannel {
         let mut guard = KillGuard {
             channel: Some((self.clone(), spec.verb, token.clone())),
         };
-        let answer = self.cli.run_spec(&ssh).await;
+        let answer = self.cli.run_spec_spawned(&ssh).await;
         guard.channel = None;
         match answer {
             Ok(mut out) => match classify_exec(out.code, &out.stderr, &self.dest) {
@@ -155,10 +181,13 @@ impl SshChannel {
                     Err(err)
                 }
             },
-            // The client could not start: nothing runs on the remote.
-            Err(err @ (ChannelError::Unreachable(_) | ChannelError::Spawn(_))) => Err(err),
-            Err(err) => {
-                self.kill(spec.verb, &token).await;
+            // A client that never started (its stdin or stdout could not be opened, or the
+            // program not run) ran nothing on the remote: no kill, so no kill mark left there.
+            Err((err, spawned)) => {
+                if spawned && !matches!(err, ChannelError::Unreachable(_) | ChannelError::Spawn(_))
+                {
+                    self.kill(spec.verb, &token).await;
+                }
                 Err(err)
             }
         }

@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use htui_agent::ssh::channel::{SSH_EXEC_WRAPPER, SshChannel, command_string};
-use htui_agent::ssh::cli::{Forward, SshCli, classify_exec};
+use htui_agent::ssh::channel::{
+    SSH_EXEC_WRAPPER, SSH_PID_DIR, SshChannel, command_string, kill_command,
+};
+use htui_agent::ssh::cli::{Forward, SshCli, classify_exec, strip_exited};
 use htui_agent::ssh::testkit::FakeSsh;
 use htui_agent::ssh::{
     SshDest, no_ssh_cli, ssh_auth_refused, ssh_forwarding_refused, ssh_host_key_changed,
@@ -90,15 +92,29 @@ impl Rig {
 
     /// The kill exec for `token`, if one was made.
     fn kill_call(&self, token: &str) -> Option<Vec<String>> {
-        let want = command_string_of(KILL_SCRIPT, "htui-kill", token);
+        let want = kill_command(token);
         self.fake
             .calls()
             .into_iter()
             .find(|call| call.last() == Some(&want))
     }
 
+    /// The remote's private directory of pid files, under its home.
+    fn pid_dir(&self) -> PathBuf {
+        self.fake.home(HOST).join(".cache/htui/run")
+    }
+
     fn pid_file(&self, token: &str) -> PathBuf {
-        self.fake.tmp(HOST).join(format!("htui-exec-{token}.pid"))
+        self.pid_dir().join(format!("htui-exec-{token}.pid"))
+    }
+
+    /// `command` run by the fake ssh on `HOST` with this rig's options, as the channel would.
+    fn raw(&self, command: &str) -> std::process::Output {
+        Command::new(self.fake.program())
+            .args(self.cli().exec_argv(&dest(), &[], command))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the fake ssh runs")
     }
 }
 
@@ -106,11 +122,6 @@ impl Rig {
 fn token_after(command: &str, marker: &str) -> Option<String> {
     let (_, rest) = command.split_once(marker)?;
     Some(rest.split(' ').next()?.to_owned())
-}
-
-/// `sh -c '<script>' <name> <token>` as the channel quotes it.
-fn command_string_of(script: &str, name: &str, token: &str) -> String {
-    format!("sh -c {} {name} {token}", htui_agent::shell::quote(script))
 }
 
 #[test]
@@ -242,6 +253,257 @@ fn a_control_dir_too_long_for_its_hash_turns_multiplexing_off() {
         .with_control_dir(blocked.join("ctl"))
         .exec_argv(&dest(), &[], "true");
     assert!(argv.contains(&"ControlMaster=no".to_owned()), "{argv:?}");
+}
+
+/// `dir` padded under `base` to exactly `len` bytes, or `None` when `base` is longer already.
+fn dir_of_len(base: &Path, len: usize) -> Option<PathBuf> {
+    let base_len = base.as_os_str().len() + 1;
+    (len > base_len).then(|| base.join("c".repeat(len - base_len)))
+}
+
+fn multiplexes(dir: &Path) -> bool {
+    let argv = SshCli::at("ssh")
+        .with_control_dir(dir)
+        .exec_argv(&dest(), &[], "true");
+    let auto = argv.contains(&"ControlMaster=auto".to_owned());
+    let off = argv.contains(&"ControlMaster=no".to_owned());
+    assert!(auto != off, "{argv:?}");
+    auto
+}
+
+/// The master binds `<ControlPath>.<16 random>` first, so a 107-byte socket path leaves 49
+/// bytes for the directory: `<dir>/`, the 40 of `%C`, and those 17.
+#[test]
+fn a_control_dir_past_49_bytes_turns_multiplexing_off() {
+    // A short base of its own: the system temp dir may be long.
+    let base = Path::new("/tmp").join(format!("hc{}", std::process::id()));
+    std::fs::create_dir_all(&base).expect("base");
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _gone = Gone(base.clone());
+    for len in 50..=59 {
+        let dir = dir_of_len(&base, len).expect("a short base");
+        assert_eq!(dir.as_os_str().len(), len);
+        assert!(!multiplexes(&dir), "{len} bytes");
+    }
+    let dir = dir_of_len(&base, 49).expect("a short base");
+    assert!(multiplexes(&dir), "49 bytes");
+}
+
+/// ssh reads `%` in a `ControlPath` as a token and the option's value as its own words.
+#[test]
+fn a_control_dir_with_whitespace_a_percent_or_a_quote_turns_multiplexing_off() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    for name in ["a b", "a\tb", "a%b", "a\"b", "a'b"] {
+        assert!(!multiplexes(&scratch.path().join(name)), "{name:?}");
+    }
+    assert!(multiplexes(&scratch.path().join("ok")));
+}
+
+/// A control directory removed under a running process (tmpfiles ageing, a logout) is made
+/// again on the next call.
+#[test]
+fn a_vanished_control_dir_is_made_again() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let ctl = scratch.path().join("ctl");
+    let cli = SshCli::at("ssh").with_control_dir(ctl.clone());
+    let _ = cli.exec_argv(&dest(), &[], "true");
+    assert!(ctl.is_dir());
+    std::fs::remove_dir(&ctl).expect("removed");
+    let argv = cli.exec_argv(&dest(), &[], "true");
+    assert!(argv.contains(&"ControlMaster=auto".to_owned()), "{argv:?}");
+    assert!(ctl.is_dir(), "made again");
+}
+
+/// A command's stderr without a final newline: the wrapper's exit line follows on the same
+/// line, and is still read and stripped.
+#[tokio::test]
+async fn an_unterminated_stderr_keeps_the_exit_line_apart() {
+    let rig = Rig::new();
+    for code in [255, 1, 0] {
+        let script = format!("printf x >&2; exit {code}");
+        let out = rig
+            .run(&spec(&["sh", "-c", &script]))
+            .await
+            .unwrap_or_else(|err| panic!("{code}: the command's answer, got {err:?}"));
+        assert_eq!(out.code, Some(code), "{out:?}");
+        assert_eq!(out.stderr, "x", "{out:?}");
+    }
+    let d = dest();
+    assert!(classify_exec(Some(255), "htui-exec: started\nxhtui-exec: exit 255\n", &d).is_none());
+    assert!(matches!(
+        classify_exec(Some(255), "htui-exec: started\nxhtui-exec: exit 25\n", &d),
+        Some(ChannelError::Unreachable(_))
+    ));
+    assert_eq!(strip_exited("said\nxhtui-exec: exit 1\n"), "said\nx");
+    assert_eq!(strip_exited("said\nhtui-exec: exit 1\n"), "said\n");
+    assert_eq!(
+        strip_exited("xhtui-exec: exit 255\nConnection closed.\n"),
+        "xConnection closed.\n"
+    );
+}
+
+/// Plan P5 hardened: the pid files live in a directory of the login user's own, `0700`, under
+/// the remote home, never in the remote's shared `/tmp`.
+#[tokio::test]
+async fn the_pid_file_lives_in_a_private_directory_under_the_remote_home() {
+    let rig = Rig::new();
+    assert_eq!(SSH_PID_DIR, "$HOME/.cache/htui/run");
+    let out = rig
+        .run(&spec(&["sh", "-c", r#"ls "$HOME/.cache/htui/run""#]))
+        .await
+        .expect("exec");
+    let token = rig.last_token();
+    assert_eq!(out.stdout, format!("htui-exec-{token}.pid\n"), "{out:?}");
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |dir: &Path| {
+        std::fs::metadata(dir)
+            .expect("the pid dir")
+            .permissions()
+            .mode()
+    };
+    assert_eq!(mode(&rig.pid_dir()) & 0o777, 0o700);
+    assert!(!rig.pid_file(&token).exists(), "the pid file is removed");
+    let in_tmp: Vec<_> = std::fs::read_dir(rig.fake.tmp(HOST))
+        .expect("the host's tmp")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(in_tmp.is_empty(), "{in_tmp:?}");
+
+    // A directory someone opened up is made private again.
+    std::fs::set_permissions(rig.pid_dir(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    rig.run(&spec(&["true"])).await.expect("exec");
+    assert_eq!(mode(&rig.pid_dir()) & 0o777, 0o700);
+}
+
+/// A pid file already there under the token is someone else's: the wrapper refuses to run the
+/// command (126) rather than write over it.
+#[test]
+fn a_pid_file_already_there_refuses_the_command() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.pid_dir()).expect("the pid dir");
+    std::fs::write(rig.pid_file("tok"), "1\n").expect("a planted pid file");
+    let ran = rig.scratch().join("ran");
+    let argv = [
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("touch '{}'", ran.display()),
+    ];
+    let out = rig.raw(&command_string("tok", ".", &argv));
+    assert_eq!(out.status.code(), Some(126), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("htui-exec: "), "{stderr}");
+    assert!(!stderr.contains("htui-exec: started"), "{stderr}");
+    assert!(!ran.exists(), "the command never ran");
+    assert_eq!(
+        std::fs::read_to_string(rig.pid_file("tok")).expect("still there"),
+        "1\n"
+    );
+}
+
+/// A process in a group of its own, killed on drop.
+struct Victim(std::process::Child);
+
+impl Victim {
+    fn start() -> Self {
+        use std::os::unix::process::CommandExt as _;
+        Self(
+            Command::new("sleep")
+                .arg("300")
+                .process_group(0)
+                .spawn()
+                .expect("sleep"),
+        )
+    }
+
+    fn group(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().expect("try_wait").is_none()
+    }
+}
+
+impl Drop for Victim {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `KILL_SCRIPT` with its pid directory `dir`, for `token`.
+fn kill_in(dir: &Path, token: &str) -> std::process::Output {
+    Command::new("sh")
+        .args(["-c", KILL_SCRIPT, "htui-kill", token])
+        .arg(dir)
+        .output()
+        .expect("sh")
+}
+
+/// The kill acts only on a regular file of this user's that names a group past 1: a planted
+/// symlink, `1` (every process), `0` or anything but digits is refused and kills nothing.
+#[test]
+fn the_kill_script_refuses_a_pid_file_that_is_not_a_plain_group() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let dir = scratch.path();
+    let mut victim = Victim::start();
+    let pid_file = dir.join("htui-exec-tok.pid");
+
+    let elsewhere = dir.join("elsewhere");
+    std::fs::write(&elsewhere, format!("{}\n", victim.group())).expect("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, &pid_file).expect("symlink");
+    let out = kill_in(dir, "tok");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(victim.alive(), "a symlinked pid file killed");
+    assert!(
+        std::fs::symlink_metadata(&pid_file).is_ok(),
+        "left as it is"
+    );
+    std::fs::remove_file(&pid_file).expect("rm");
+
+    for bad in ["1", "0", "-1", "12 34", "abc", "01"] {
+        std::fs::write(&pid_file, format!("{bad}\n")).expect("pid file");
+        let out = kill_in(dir, "tok");
+        assert!(!out.status.success(), "{bad:?}: {out:?}");
+        assert!(victim.alive(), "{bad:?} killed");
+    }
+
+    std::fs::write(&pid_file, format!("{}\n", victim.group())).expect("pid file");
+    let out = kill_in(dir, "tok");
+    assert!(out.status.success(), "{out:?}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while victim.alive() {
+        assert!(Instant::now() < deadline, "the group outlived the kill");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!pid_file.exists(), "the kill removed the pid file");
+
+    // No pid yet: the mark the wrapper honours, in the same directory.
+    let out = kill_in(dir, "early");
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("htui-exec-early.pid.killed").exists());
+}
+
+/// A client that never started (its stdin file cannot be opened) ran nothing on the remote,
+/// so no kill exec goes there.
+#[tokio::test]
+async fn an_exec_whose_client_never_started_sends_no_kill() {
+    let rig = Rig::new();
+    let mut cat = spec(&["cat"]);
+    cat.stdin = StdinFrom::File {
+        path: rig.scratch().join("no-such-input"),
+        offset: 0,
+    };
+    rig.run(&cat).await.expect_err("no stdin");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
+    assert!(!rig.pid_dir().exists());
 }
 
 #[tokio::test]
