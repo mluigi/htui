@@ -611,7 +611,9 @@ impl Target {
 }
 
 /// A target to create (MOD-130 M1, P4): never `local`, and never bound to a box here, since only
-/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) binds one in M1. A machine's
+/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) (a `docker` or `ssh_docker`
+/// target's container) and [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) (an
+/// `ssh` target's remote machine, MOD-131 M1) bind one. A machine's
 /// bound `local` row comes from [`box_target`](crate::store::WriteStore::box_target) alone
 /// (MOD-43 M1, P2).
 #[derive(Debug, Clone, PartialEq)]
@@ -938,6 +940,54 @@ mod tests {
                 row.status_with(all, Some(&bound), Some(&bare_host)),
                 TargetStatus::Ready,
                 "{kind}"
+            );
+        }
+    }
+
+    /// MOD-131 M1 P9: `docker` and `ssh_docker` need a digest, `ssh` takes none, `enrolled`
+    /// takes either, and a malformed digest is refused on every kind that takes one. No store
+    /// writer binds an `enrolled` target in M1, so its arm is pinned here rather than in the
+    /// conformance suite.
+    #[test]
+    fn probe_digest_refusal_follows_the_kind() {
+        let good = format!("sha256:{}", "a".repeat(64));
+        for kind in [TargetKind::Docker, TargetKind::SshDocker] {
+            let row = target(kind);
+            assert_eq!(
+                probe_digest_refusal(&row, None),
+                Some(image_digest_required(&row.name)),
+                "{kind}: no digest"
+            );
+            assert_eq!(probe_digest_refusal(&row, Some(&good)), None, "{kind}");
+        }
+        let ssh = target(TargetKind::Ssh);
+        assert_eq!(probe_digest_refusal(&ssh, None), None, "ssh: no digest");
+        assert_eq!(
+            probe_digest_refusal(&ssh, Some(&good)),
+            Some(target_takes_no_digest(&ssh.name)),
+            "ssh: a digest"
+        );
+        let enrolled = target(TargetKind::Enrolled);
+        assert_eq!(
+            probe_digest_refusal(&enrolled, None),
+            None,
+            "enrolled: none"
+        );
+        assert_eq!(
+            probe_digest_refusal(&enrolled, Some(&good)),
+            None,
+            "enrolled: a digest"
+        );
+        for kind in [
+            TargetKind::Docker,
+            TargetKind::SshDocker,
+            TargetKind::Enrolled,
+        ] {
+            let row = target(kind);
+            assert_eq!(
+                probe_digest_refusal(&row, Some("sha256:short")),
+                Some(image_digest_refused(&row.name, "sha256:short")),
+                "{kind}: malformed"
             );
         }
     }
