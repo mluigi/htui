@@ -186,9 +186,23 @@ fn held_on(fake: &FakeDocker, server_id: Option<&str>, run: RunId) {
 
 /// One explicit sweep of `runtime`, settled.
 async fn sweep(runtime: &mut RunRuntime<Backend, TestSink>, store: &MemStore) {
+    sweep_within(runtime, store, PATIENCE).await;
+}
+
+/// MOD-131 P29: how long a sweep that prepares a run over the fake ssh may take: some thirty
+/// calls, each a few shells, take under a second on an idle box and ten times that under a
+/// loaded gate.
+const SSH_PATIENCE: Duration = Duration::from_secs(90);
+
+/// One explicit sweep of `runtime`, settled within `patience`.
+async fn sweep_within(
+    runtime: &mut RunRuntime<Backend, TestSink>,
+    store: &MemStore,
+    patience: Duration,
+) {
     runtime.sweep_with(&Backend::memory(store.clone()), &TestSink::default());
     assert!(
-        runtime.settle(PATIENCE).await.is_empty(),
+        runtime.settle(patience).await.is_empty(),
         "no task is stuck"
     );
 }
@@ -909,8 +923,8 @@ async fn production_parts_build_kind_targets_and_the_sweep_releases_terminal_ssh
 
     // The first sweep claims the run, whose prepare opens it on the remote and finds the runs
     // left there; the second's run-host arm then lists them.
-    sweep(&mut runtime, &orch.store).await;
-    sweep(&mut runtime, &orch.store).await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
 
     assert_eq!(runtime.isolator_builds(), 1);
     // The run was prepared on the remote through the given helper, then failed at its first
