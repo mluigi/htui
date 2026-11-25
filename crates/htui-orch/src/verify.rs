@@ -760,6 +760,11 @@ impl PlacedShell {
             .decorator
             .wrap(launch, cwd, false)
             .map_err(driver_sentence)?;
+        // MOD-131 P22: a decorator answers a preamble only for a launch with stdin.
+        debug_assert!(
+            wrapped.preamble.is_none(),
+            "a launch wrapped without stdin carries no preamble"
+        );
         let spawned = htui_agent::launch::spawn(&wrapped.local, &wrapped.local_cwd)
             .await
             .map_err(driver_sentence)?

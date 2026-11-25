@@ -11747,13 +11747,14 @@ where
         env = layered;
         env_plan.apply(&mut env);
         // MOD-44 P24: htui's own server as an agent on the target reaches it, through the relay
-        // the run's place mounts; a place without one cannot serve htui's tools there.
+        // the run's place mounts; a place without one cannot serve htui's tools there, and its
+        // decorator says why in its own words (MOD-131 P21).
         let own = match (&lease, &target_session, &self.parts.tools) {
             (Some(lease), Some(there), Some(host)) => match &there.relay {
                 Some(relay) => Some(host.relayed(&lease.spec, &relay.binary, &relay.address)),
                 None => {
                     return Err(EngineError::Driver(DriverError::Spawn(
-                        htui_agent::placement::relay_not_mounted(&there.decorator.describe()),
+                        there.decorator.relay_missing(),
                     )));
                 }
             },
