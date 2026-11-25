@@ -2,6 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-128-toolbox-bundles.prd.md` (maintainer decision D-A: desired state only, no run change)
 **Selected Milestone**: 1 - Bundle entries and switches in the Toolbox
+**Status**: complete (2026-11-25) - T1-T6 `a59e063d`..`5608aeb7`, fix round R1a-R1c `66e7dbec`..`30204e77`.
 **Complexity**: Large (catalogue file and pure model; a narrow store trait on MemStore, PgStore and `Writer` with its
 own conformance list; migration 0056 and its pins; a seed at connect; owned-row refusals on `mcp_server`; one worker
 request; a sixth Skills-tab view, two acts, one key stack)
