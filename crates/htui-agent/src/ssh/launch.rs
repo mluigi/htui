@@ -1,0 +1,584 @@
+//! A session's launch carried to an ssh target (MOD-131 plan P22, P23, P25, P27): the twin of
+//! [`crate::docker::launch`].
+//!
+//! [`SshLauncher`] is the [`LaunchDecorator`] of a run on an ssh target: this box spawns the ssh
+//! client, `ssh <options> -- <host> 'sh -c <SSH_SESSION_WRAPPER> htui-session <token> <dir>
+//! <cwd> <helper> target-session -- <command> <args…>'`, and the agent runs on the remote under
+//! the helper htui uploaded there.
+//!
+//! - **Values never ride on an argument.** ssh carries no environment, so a session's variables,
+//!   the names to unset, its staged CLI config and its relay link go on the client's stdin as a
+//!   [`StdinPreamble`], which the helper reads before the agent's first byte. htui's own variables
+//!   (`HTUI_OWN_ENV`) are never in it.
+//! - **A session has a connection of its own** (`ControlMaster=no`): its relay forward,
+//!   `<dir>/<token>.sock`, lives and dies with it. Commands and stops go through the shared
+//!   master.
+//! - **Everything a run's processes make lives in its `.htui` directory** (`<dir>`, P23):
+//!   `htui-exec-<token>.pid` (and its `.killed` mark), `<token>.sock`, the sessions' relay
+//!   addresses, the staged configs and the sweep's mark. Tokens are never reused.
+//! - **Stops go to the remote.** Killing the local client leaves the remote process running, so
+//!   [`SshRemote`] signals and kills the group the wrapper recorded with an exec of its own. A
+//!   token is live while the [`Spawned`](crate::launch::Spawned) holding its remote lives
+//!   ([`LiveTokens`]); every open of the run sweeps the groups of the tokens that are not
+//!   ([`RUN_SWEEP_SCRIPT`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use htui_core::model::RunId;
+
+use super::channel::{ssh_wrapper_dirs, ssh_wrapper_tail};
+use super::cli::{Forward, SshCli, classify_exec};
+use super::{
+    SshDest, ssh_env_name_refused, ssh_env_needs_stdin, ssh_env_value_refused, ssh_relay_not_open,
+    ssh_staged_file_refused,
+};
+use crate::docker::escape_controls;
+use crate::driver::DriverFuture;
+use crate::error::{DriverError, Result};
+use crate::launch::{RemoteStop, ResolvedLaunch, StopSignal};
+use crate::placement::{
+    LaunchDecorator, MountedDir, RelayLink, STAGED_MAX, StagedFile, StdinPreamble, Wrapped,
+};
+use crate::shell::quote;
+use crate::target_channel::{ExecSpec, KILL_SCRIPT, KILL_TIMEOUT, StdinFrom, StdoutTo};
+
+/// The `sh -c` script a launch runs under on the remote (plan P22): `$0` is `htui-session`, `$1`
+/// the token, `$2` the run's `.htui` directory, `$3` the working directory (absolute, or relative
+/// to the login directory), then the command.
+///
+/// It makes the directory `0700` and enters the working directory as
+/// [`SSH_EXEC_WRAPPER`](super::channel::SSH_EXEC_WRAPPER) does (126 with `htui-exec: cannot
+/// make <dir>` or `htui-exec: cannot enter <dir>`), then runs the same tail: 127 with
+/// `htui-exec: <prog>: not found`, the group recorded in `<dir>/htui-exec-<token>.pid` (never
+/// written over), 137 when a kill came first,
+/// [`STARTED`](crate::target_channel::STARTED) on stderr, the command, then
+/// [`EXITED`](super::cli::EXITED) with its status on stderr, and that status passed through.
+/// Every M1 classification of the wrapper's lines ([`classify_exec`]) holds for it.
+pub const SSH_SESSION_WRAPPER: &str = concat!(
+    "t=$1; d=$2; w=$3; shift 3; p=$d/htui-exec-$t.pid\n",
+    ssh_wrapper_dirs!(),
+    ssh_wrapper_tail!()
+);
+
+/// The `sh -c` script of the signal exec (plan P27): `$0` is `htui-signal`, `$1` the token, `$2`
+/// the signal's name (`INT`, `TERM`), `$3` the run's `.htui` directory. It signals the group the
+/// session wrapper recorded in `<dir>/htui-exec-<token>.pid`.
+///
+/// It holds [`KILL_SCRIPT`]'s rules: a pid file that is a symlink or not this user's, and a value
+/// that is not digits alone or is 0 or 1, are refused with exit 1 and a line on stderr, and
+/// signal nothing. With no pid (none yet, or the process gone) it answers 0.
+pub const SSH_SIGNAL_SCRIPT: &str = r#"p=$3/htui-exec-$1.pid; if [ -L "$p" ] || { [ -e "$p" ] && [ ! -O "$p" ]; }; then printf 'htui-signal: %s is not a file of this user\n' "$p" >&2; exit 1; fi
+g=$(cat "$p" 2>/dev/null); [ -n "$g" ] || exit 0
+case $g in *[!0-9]* | 0*) g=0 ;; esac
+[ "$g" -gt 1 ] || { printf 'htui-signal: %s names no process group\n' "$p" >&2; exit 1; }
+case $2 in INT | TERM) ;; *) printf 'htui-signal: %s is not a stop signal\n' "$2" >&2; exit 1 ;; esac
+kill -s "$2" -- "-$g""#;
+
+/// The `sh -c` script of a run's sweep (plan P27): `$0` is `htui-sweep`, `$1` [`KILL_SCRIPT`]'s
+/// text, `$2` the run's `.htui` directory, `$3` `keep` or `remove`, the rest the run's live
+/// tokens (arguments, never spliced into the script's text). [`sweep_command`] builds the call.
+///
+/// A directory that is not there is nothing to sweep (0). Else it touches `<dir>/.sweep` first
+/// (1 when it cannot), then for each `htui-exec-<token>.pid` there runs [`KILL_SCRIPT`] on the
+/// token and removes `<dir>/<token>.sock`:
+///
+/// - in `keep` mode (every open of a run), only for a pid file not newer than `.sweep` (`find !
+///   -newer`: a sibling recorded meanwhile is spared) whose token is not among the arguments;
+/// - in `remove` mode (the run's release), for every one, live or not.
+///
+/// A pid file [`KILL_SCRIPT`] refuses (a symlink, another user's, no group in it) kills nothing,
+/// and its line passes through on stderr; the sweep goes on and answers 0.
+pub const RUN_SWEEP_SCRIPT: &str = r#"k=$1; d=$2; m=$3; shift 3
+[ -d "$d" ] || exit 0
+touch "$d/.sweep" || exit 1
+for f in "$d"/htui-exec-*.pid; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  t=${f##*/htui-exec-}; t=${t%.pid}
+  if [ "$m" != remove ]; then
+    [ -n "$(find "$f" -prune ! -newer "$d/.sweep" 2>/dev/null)" ] || continue
+    l=; for a do [ "$a" = "$t" ] && l=1; done
+    [ -z "$l" ] || continue
+  fi
+  sh -c "$k" htui-kill "$t" "$d" >/dev/null
+  rm -f -- "$d/$t.sock"
+done
+exit 0"#;
+
+/// Which groups a [`RUN_SWEEP_SCRIPT`] kills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepMode {
+    /// Every open of a run: the groups of tokens no longer live, recorded before the sweep.
+    Keep,
+    /// The run's release: every recorded group.
+    Remove,
+}
+
+/// The command string of a sweep of `dir` (a run's `.htui` directory): `sh -c
+/// <RUN_SWEEP_SCRIPT> htui-sweep <KILL_SCRIPT> <dir> <keep|remove> <live…>`, every word quoted.
+#[must_use]
+pub fn sweep_command(dir: &str, mode: SweepMode, live: &[String]) -> String {
+    let mut words = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        quote(RUN_SWEEP_SCRIPT),
+        "htui-sweep".to_owned(),
+        quote(KILL_SCRIPT),
+        quote(dir),
+        match mode {
+            SweepMode::Keep => "keep",
+            SweepMode::Remove => "remove",
+        }
+        .to_owned(),
+    ];
+    words.extend(live.iter().map(|token| quote(token)));
+    words.join(" ")
+}
+
+/// The tokens of the processes this process holds on its ssh targets, per run (plan P27): one
+/// shared by an `SshHost` and every launcher it makes.
+///
+/// [`SshLauncher::wrap`] adds each token it mints; dropping the [`SshRemote`] that carries it
+/// removes it. A token is thus live while the `Spawned` holding its remote lives: a dropped link,
+/// a released child and a restart all leave it dead, and the run's next sweep kills its group.
+#[derive(Debug, Default)]
+pub struct LiveTokens(Mutex<BTreeMap<RunId, BTreeSet<String>>>);
+
+impl LiveTokens {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<RunId, BTreeSet<String>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `token` is live in `run`.
+    pub fn add(&self, run: RunId, token: &str) {
+        self.lock().entry(run).or_default().insert(token.to_owned());
+    }
+
+    /// `token` is no longer live in `run`.
+    pub fn remove(&self, run: RunId, token: &str) {
+        let mut runs = self.lock();
+        if let Some(tokens) = runs.get_mut(&run) {
+            tokens.remove(token);
+            if tokens.is_empty() {
+                runs.remove(&run);
+            }
+        }
+    }
+
+    /// `run`'s live tokens, sorted.
+    #[must_use]
+    pub fn live(&self, run: RunId) -> Vec<String> {
+        self.lock()
+            .get(&run)
+            .map(|tokens| tokens.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Forgets every token of `run` (its release).
+    pub fn forget(&self, run: RunId) {
+        self.lock().remove(&run);
+    }
+}
+
+/// The [`LaunchDecorator`] of one run on an ssh target: every launch is one `ssh` call to it.
+#[derive(Debug)]
+pub struct SshLauncher {
+    cli: SshCli,
+    dest: SshDest,
+    run: RunId,
+    /// The run's `.htui` directory on the remote, absolute.
+    dir: String,
+    /// The helper on the remote, absolute.
+    helper: String,
+    /// This box's relay listener a session's forward reaches.
+    relay: Option<PathBuf>,
+    /// The session's relay address on the remote, linked to its process's forward.
+    address: Option<String>,
+    mcp_dir: Option<MountedDir>,
+    local_dir: PathBuf,
+    tokens: Arc<LiveTokens>,
+    /// Every token this launcher minted that may still have a group on the remote.
+    minted: Mutex<Vec<String>>,
+}
+
+impl SshLauncher {
+    /// The launcher of `run` on `dest` through `cli`: `dir` is the run's `.htui` directory there
+    /// and `helper` the uploaded helper, both absolute; the client runs in `local_dir` on this
+    /// box; `tokens` is the host's [`LiveTokens`]. Without a relay, an address or a CLI
+    /// directory (the `with_` methods), a session gets no forward, no link and no staged file.
+    #[must_use]
+    pub fn new(
+        cli: SshCli,
+        dest: SshDest,
+        run: RunId,
+        dir: String,
+        helper: String,
+        local_dir: PathBuf,
+        tokens: Arc<LiveTokens>,
+    ) -> Self {
+        Self {
+            cli,
+            dest,
+            run,
+            dir,
+            helper,
+            relay: None,
+            address: None,
+            mcp_dir: None,
+            local_dir,
+            tokens,
+            minted: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// This launcher with each session's forward reaching `relay`, this box's relay listener.
+    #[must_use]
+    pub fn with_relay(mut self, relay: Option<PathBuf>) -> Self {
+        self.relay = relay;
+        self
+    }
+
+    /// This launcher with each session's relay address, `<dir>/<sid>.addr`, linked to its
+    /// process's forward (with a relay set).
+    #[must_use]
+    pub fn with_address(mut self, address: String) -> Self {
+        self.address = Some(address);
+        self
+    }
+
+    /// This launcher with a CLI session's config directory: an argument naming a file under its
+    /// `there` is staged from `here` (plan P25).
+    #[must_use]
+    pub fn with_mcp_dir(mut self, mcp_dir: Option<MountedDir>) -> Self {
+        self.mcp_dir = mcp_dir;
+        self
+    }
+
+    /// `<dir>/<token>.sock`: a process's forward on the remote.
+    fn socket(&self, token: &str) -> String {
+        format!("{}/{token}.sock", self.dir)
+    }
+
+    /// The files under the CLI config directory that `args` name (`<there>/…`, or `…=<there>/…`),
+    /// each once, to be read into the preamble.
+    fn staged(&self, args: &[String]) -> Result<Vec<StagedFile>> {
+        let Some(mcp) = &self.mcp_dir else {
+            return Ok(Vec::new());
+        };
+        let Some(there) = mcp.there.to_str() else {
+            return Ok(Vec::new());
+        };
+        let prefix = format!("{}/", there.trim_end_matches('/'));
+        let marker = format!("={prefix}");
+        let mut files: Vec<StagedFile> = Vec::new();
+        let mut total: u64 = 0;
+        for arg in args {
+            let path = if arg.starts_with(&prefix) {
+                arg.as_str()
+            } else if let Some(at) = arg.find(&marker) {
+                &arg[at + 1..]
+            } else {
+                continue;
+            };
+            if files.iter().any(|file| file.there == path) {
+                continue;
+            }
+            let rest = &path[prefix.len()..];
+            let here = mcp.here.join(rest);
+            let refuse = |why: &str| {
+                DriverError::Spawn(ssh_staged_file_refused(&here.to_string_lossy(), why))
+            };
+            if rest.split('/').any(|part| part == "..") {
+                return Err(refuse(
+                    "its path climbs out of the session's config directory with `..`",
+                ));
+            }
+            let meta = std::fs::metadata(&here)
+                .map_err(|error| refuse(&format!("it cannot be read on this box: {error}")))?;
+            if !meta.is_file() {
+                return Err(refuse("it is not a file on this box"));
+            }
+            total = total.saturating_add(meta.len());
+            if total > STAGED_MAX {
+                return Err(refuse(&format!(
+                    "the staged files hold more than {STAGED_MAX} bytes together"
+                )));
+            }
+            files.push(StagedFile {
+                here,
+                there: path.to_owned(),
+                text: String::new(),
+            });
+        }
+        Ok(files)
+    }
+
+    /// A fresh token, live and minted; the minted tokens no longer live are answered (and
+    /// forgotten), for this launch to kill first.
+    fn mint(&self) -> (String, Vec<String>) {
+        let token = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let live = self.tokens.live(self.run);
+        let mut minted = self.minted.lock().unwrap_or_else(PoisonError::into_inner);
+        let (kept, dead): (Vec<String>, Vec<String>) =
+            minted.drain(..).partition(|old| live.contains(old));
+        *minted = kept;
+        minted.push(token.clone());
+        self.tokens.add(self.run, &token);
+        (token, dead)
+    }
+}
+
+/// Whether `name` can be a variable's name: not empty, no `=` and no NUL.
+fn passable(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
+impl LaunchDecorator for SshLauncher {
+    fn describe(&self) -> String {
+        format!("{} over ssh", self.dest)
+    }
+
+    /// `launch` as one `ssh` call to the remote (plan P22).
+    ///
+    /// With `stdin` (a session): a connection of its own, one forward `<dir>/<token>.sock` to the
+    /// relay when one is set, the helper's `target-session` running the command, and a
+    /// [`StdinPreamble`] carrying the launch's variables but htui's own, the names to unset, the
+    /// staged CLI config and the relay link. Without (a command): the shared master, `-n`, the
+    /// command itself, no preamble.
+    ///
+    /// Each launch mints a token; before it, the command string kills the groups of this
+    /// launcher's earlier tokens that are no longer live (a turn whose client died).
+    ///
+    /// # Errors
+    /// [`DriverError::Spawn`], before anything is minted or spawned: [`ssh_env_name_refused`] or
+    /// [`ssh_env_value_refused`] for a variable no environment carries, [`ssh_env_needs_stdin`]
+    /// for a command given variables, [`ssh_staged_file_refused`] for a config that cannot be
+    /// staged, a sentence for a `cwd` or ssh program that is not UTF-8.
+    fn wrap(&self, launch: &ResolvedLaunch, cwd: &Path, stdin: bool) -> Result<Wrapped> {
+        let env: BTreeMap<String, String> = launch
+            .env
+            .iter()
+            .filter(|(name, _)| !htui_core::secret::HTUI_OWN_ENV.contains(&name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        if !stdin && !env.is_empty() {
+            return Err(DriverError::Spawn(ssh_env_needs_stdin(&self.dest)));
+        }
+        if let Some(name) = env.keys().find(|name| !passable(name)) {
+            return Err(DriverError::Spawn(ssh_env_name_refused(name)));
+        }
+        if let Some((name, _)) = env.iter().find(|(_, value)| value.contains('\0')) {
+            return Err(DriverError::Spawn(ssh_env_value_refused(name)));
+        }
+        let workdir = cwd.to_str().ok_or_else(|| {
+            DriverError::Spawn(format!(
+                "the working directory {} on {} is not a UTF-8 path",
+                escape_controls(&cwd.to_string_lossy()),
+                self.describe()
+            ))
+        })?;
+        let program = self.cli.program().to_str().ok_or_else(|| {
+            DriverError::Spawn(format!(
+                "the ssh program {} is not a UTF-8 path",
+                escape_controls(&self.cli.program().to_string_lossy())
+            ))
+        })?;
+        let files = if stdin {
+            self.staged(&launch.args)?
+        } else {
+            Vec::new()
+        };
+
+        let (token, dead) = self.mint();
+        let mut command = String::new();
+        for old in &dead {
+            command.push_str(&format!(
+                "sh -c {} htui-kill {} {} >/dev/null 2>&1; ",
+                quote(KILL_SCRIPT),
+                quote(old),
+                quote(&self.dir)
+            ));
+        }
+        let mut words = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            quote(SSH_SESSION_WRAPPER),
+            "htui-session".to_owned(),
+            quote(&token),
+            quote(&self.dir),
+            quote(workdir),
+        ];
+        if stdin {
+            words.extend([
+                quote(&self.helper),
+                "target-session".to_owned(),
+                "--".to_owned(),
+            ]);
+        }
+        words.push(quote(&launch.command));
+        words.extend(launch.args.iter().map(|arg| quote(arg)));
+        command.push_str(&words.join(" "));
+
+        let forwards: Vec<Forward> = match (&self.relay, stdin) {
+            (Some(relay), true) => vec![Forward {
+                remote: self.socket(&token),
+                local: relay.clone(),
+            }],
+            _ => Vec::new(),
+        };
+        let preamble = stdin.then(|| StdinPreamble {
+            env,
+            unset: launch.env_remove.clone(),
+            files,
+            link: match (&self.relay, &self.address) {
+                (Some(_), Some(address)) => Some(RelayLink {
+                    address: address.clone(),
+                    socket: self.socket(&token),
+                }),
+                _ => None,
+            },
+        });
+        let args = self
+            .cli
+            .session_argv(&self.dest, &forwards, &command, stdin);
+        Ok(Wrapped {
+            local: ResolvedLaunch {
+                command: program.to_owned(),
+                args,
+                env: BTreeMap::new(),
+                env_remove: Vec::new(),
+            },
+            local_cwd: self.local_dir.clone(),
+            remote: Arc::new(SshRemote {
+                cli: self.cli.clone(),
+                dest: self.dest.clone(),
+                run: self.run,
+                socket: (!forwards.is_empty()).then(|| self.socket(&token)),
+                token,
+                dir: self.dir.clone(),
+                tokens: Arc::clone(&self.tokens),
+            }),
+            preamble,
+        })
+    }
+
+    /// ssh's own failure (an unknown or changed host key, a refused login or forward, a host
+    /// that cannot be reached, a lost link) or the wrapper's (a working directory or program not
+    /// there), as [`classify_exec`] tells it.
+    fn classify(&self, code: Option<i32>, stderr: &str) -> Option<String> {
+        classify_exec(code, stderr, &self.dest).map(|err| err.to_string())
+    }
+
+    fn relay_missing(&self) -> String {
+        ssh_relay_not_open(&self.dest)
+    }
+}
+
+/// How an [`SshLauncher`] launch is stopped on its remote (plan P27): an exec through the shared
+/// master of [`SSH_SIGNAL_SCRIPT`] or [`KILL_SCRIPT`] on the group its wrapper recorded under the
+/// token, under [`KILL_TIMEOUT`]. A failure is a warning, never an error, and nothing is
+/// recorded: the run's next sweep kills what a failed kill left.
+///
+/// Dropping it removes its token from the [`LiveTokens`].
+#[derive(Debug)]
+pub struct SshRemote {
+    cli: SshCli,
+    dest: SshDest,
+    run: RunId,
+    token: String,
+    dir: String,
+    /// The process's forward, removed by the kill.
+    socket: Option<String>,
+    tokens: Arc<LiveTokens>,
+}
+
+impl SshRemote {
+    /// The token naming the launch's pid file.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// One stop exec, `command`, best effort.
+    async fn stop(&self, what: &'static str, command: &str) {
+        let spec = ExecSpec {
+            verb: what,
+            argv: self.cli.exec_argv(&self.dest, &[], command),
+            stdin: StdinFrom::Null,
+            stdout: StdoutTo::Tail,
+            timeout: KILL_TIMEOUT,
+        };
+        match self.cli.run_spec(&spec).await {
+            Ok(out) if out.ok() => {}
+            Ok(out) => tracing::warn!(
+                dest = %self.dest,
+                what,
+                code = ?out.code,
+                stderr = %escape_controls(out.stderr.trim()),
+                "the stop on the ssh target failed; the run's next open sweeps what it left"
+            ),
+            Err(error) => tracing::warn!(
+                dest = %self.dest,
+                what,
+                %error,
+                "the stop on the ssh target did not run; the run's next open sweeps what it left"
+            ),
+        }
+    }
+}
+
+impl RemoteStop for SshRemote {
+    fn signal(&self, signal: StopSignal) -> DriverFuture<'_, ()> {
+        Box::pin(async move {
+            let name = match signal {
+                StopSignal::Interrupt => "INT",
+                StopSignal::Terminate => "TERM",
+            };
+            let command = format!(
+                "sh -c {} htui-signal {} {name} {}",
+                quote(SSH_SIGNAL_SCRIPT),
+                quote(&self.token),
+                quote(&self.dir)
+            );
+            self.stop("signal", &command).await;
+            Ok(())
+        })
+    }
+
+    fn kill(&self) -> DriverFuture<'_, ()> {
+        Box::pin(async move {
+            let mut command = format!(
+                "sh -c {} htui-kill {} {}",
+                quote(KILL_SCRIPT),
+                quote(&self.token),
+                quote(&self.dir)
+            );
+            if let Some(socket) = &self.socket {
+                command.push_str(&format!("; s=$?; rm -f -- {}; exit $s", quote(socket)));
+            }
+            self.stop("kill", &command).await;
+            Ok(())
+        })
+    }
+}
+
+impl Drop for SshRemote {
+    fn drop(&mut self) {
+        self.tokens.remove(self.run, &self.token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::passable;
+
+    #[test]
+    fn a_passable_name_is_not_empty_and_holds_no_equals_or_nul() {
+        assert!(passable("HTUI_SESSION"));
+        assert!(passable("a.b-c"));
+        assert!(!passable(""));
+        assert!(!passable("A=B"));
+        assert!(!passable("A\0B"));
+    }
+}

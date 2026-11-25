@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use super::SshDest;
 use super::cli::{Forward, SshCli, classify_exec, strip_exited};
 use crate::docker::escape_controls;
-use crate::docker::wrapper_tail;
 use crate::shell::quote;
 use crate::target_channel::{
     ChannelError, ChannelFuture, ExecOutput, ExecSpec, KILL_SCRIPT, KILL_TIMEOUT, StdinFrom,
@@ -35,6 +34,34 @@ macro_rules! ssh_pid_dir {
 /// expands: a directory of the login user's own, under the login directory's `.cache` (MOD-131
 /// M1 F2). [`SSH_EXEC_WRAPPER`] makes it `0700` before each use.
 pub const SSH_PID_DIR: &str = ssh_pid_dir!();
+
+/// The two lines every ssh wrapper runs once `$d` names its pid directory and `$w` its working
+/// directory: `$d` made `0700` (126 with `htui-exec: cannot make <dir>`), then `$w` entered (126
+/// with `htui-exec: cannot enter <dir>`, which [`classify_exec`] reads), as literal shell for
+/// `concat!`. [`SSH_EXEC_WRAPPER`] and the session wrapper
+/// ([`SSH_SESSION_WRAPPER`](super::launch::SSH_SESSION_WRAPPER)) both run them.
+macro_rules! ssh_wrapper_dirs {
+    () => {
+        r#"{ mkdir -p "$d" && chmod 700 "$d"; } 2>/dev/null || { printf 'htui-exec: cannot make %s\n' "$d" >&2; exit 126; }
+cd "$w" 2>/dev/null || { printf 'htui-exec: cannot enter %s\n' "$w" >&2; exit 126; }
+"#
+    };
+}
+pub(crate) use ssh_wrapper_dirs;
+
+/// The tail of every ssh wrapper, as literal shell for `concat!`: docker's shared tail
+/// (`crate::docker::wrapper_tail!`) with the ssh group line (its group read from `/proc`, the pid
+/// file written under `set -C`, so one already there is never written over) and the exit line
+/// ([`EXITED`](super::cli::EXITED)) a lost shared connection is told apart by.
+macro_rules! ssh_wrapper_tail {
+    () => {
+        $crate::docker::wrapper_tail!(
+            r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; set -C; { echo "$g" >"$p"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p" >&2; exit 126; }; set +C"#,
+            r#"printf 'htui-exec: exit %s\n' "$s" >&2; "#
+        )
+    };
+}
+pub(crate) use ssh_wrapper_tail;
 
 /// The `sh -c` script every exec runs under: `$0` is `htui-exec`, `$1` the token, `$2` the
 /// working directory, the rest the command.
@@ -58,13 +85,9 @@ pub const SSH_EXEC_WRAPPER: &str = concat!(
     r#"t=$1; w=$2; shift 2; d=""#,
     ssh_pid_dir!(),
     r#""; p=$d/htui-exec-$t.pid
-{ mkdir -p "$d" && chmod 700 "$d"; } 2>/dev/null || { printf 'htui-exec: cannot make %s\n' "$d" >&2; exit 126; }
-cd "$w" 2>/dev/null || { printf 'htui-exec: cannot enter %s\n' "$w" >&2; exit 126; }
 "#,
-    wrapper_tail!(
-        r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; set -C; { echo "$g" >"$p"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p" >&2; exit 126; }; set +C"#,
-        r#"printf 'htui-exec: exit %s\n' "$s" >&2; "#
-    )
+    ssh_wrapper_dirs!(),
+    ssh_wrapper_tail!()
 );
 
 /// The command string of one exec: `sh -c <SSH_EXEC_WRAPPER> htui-exec <token> <workdir>
