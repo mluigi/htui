@@ -9,14 +9,16 @@
 use chrono::{TimeDelta, Utc};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    ArtifactLinkKind, Claim, Document, DocumentId, GraphSnapshot, Isolation, ItemId, LinkKind,
-    LinkedDocument, NewDocument, NewItem, NewOwnerDocument, NewRun, NewRunStep, Note, NoteId,
-    ProjectId, RunId, RunMode, SnapshotGraph, SnapshotSettings, StepId, StepRole, Transport,
+    ArtifactLinkKind, Claim, Document, DocumentId, DraftStatus, GraphSnapshot, Isolation, ItemId,
+    LinkKind, LinkedDocument, NewDocument, NewItem, NewOwnerDocument, NewRun, NewRunStep, Note,
+    NoteId, ProjectId, Resolution, RunId, RunMode, STATUS_REQUEST_REASON_MAX,
+    STATUS_REQUESTS_PER_RUN, SnapshotGraph, SnapshotSettings, Status, StatusRequestId, StepId,
+    StepRole, Transport,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::scrub::{MinimalScrubber, Scrubber, Unmasked};
 use htui_core::store::traits::second_parent;
-use htui_core::store::{MemStore, ReadStore, StepFence, WriteStore};
+use htui_core::store::{DraftStore, MemStore, ReadStore, StepFence, WriteStore};
 use htui_mcp::protocol::CallResult;
 use htui_mcp::{ENV_TOKEN, McpClient, McpHost};
 use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
@@ -502,9 +504,10 @@ async fn note_add_over_16_kib_is_refused() {
 // item_status
 // ---------------------------------------------------------------------------------------------
 
-/// I-4: a status request is a note through the step; the item's status and version stay put.
+/// MOD-154 D5 (I-4): `item_status` writes a typed `status_request`, writes NO `item_note`, and
+/// never moves `item.status`.
 #[tokio::test]
-async fn item_status_writes_a_note_and_never_moves_the_status() {
+async fn item_status_proposes_a_typed_request_and_never_moves_the_status() {
     let fx = Leased::ana_2().await;
     let before = fx
         .store
@@ -512,16 +515,21 @@ async fn item_status_writes_a_note_and_never_moves_the_status() {
         .await
         .expect("a read")
         .expect("the item");
+    let before_notes = fx.notes().await.len();
     let host = fx.host();
     let (_lease, mut client) = open(&host, fx.scope()).await;
 
     let blocked = ok(&client
         .call(
             "item_status",
-            json!({"status": "blocked", "reason": "every test passes"}),
+            json!({"status": "blocked", "reason": "  every test passes  "}),
         )
         .await
         .expect("a call"));
+    assert_eq!(blocked["requested_status"], "blocked");
+    assert_eq!(blocked["status"], "pending");
+    assert!(blocked.get("resolution").is_none(), "{blocked}");
+
     let closed = ok(&client
         .call(
             "item_status",
@@ -529,26 +537,33 @@ async fn item_status_writes_a_note_and_never_moves_the_status() {
         )
         .await
         .expect("a call"));
+    assert_eq!(closed["requested_status"], "closed");
+    assert_eq!(closed["resolution"], "superseded");
+    assert_eq!(closed["status"], "pending");
 
-    let notes = fx.notes().await;
-    for (answer, body) in [
-        (
-            &blocked,
-            "status request: blocked \u{2014} every test passes",
-        ),
-        (
-            &closed,
-            "status request: closed (superseded) \u{2014} FEAT-1 covers it",
-        ),
-    ] {
-        let id: NoteId = serde_json::from_value(answer["note_id"].clone()).expect("a note id");
-        let note = notes
-            .iter()
-            .find(|note| note.id == id)
-            .expect("the request is a note on the item");
-        assert_eq!(note.body, body);
-        assert_eq!(note.via_step_id, Some(fx.step));
-    }
+    let blocked_id: StatusRequestId =
+        serde_json::from_value(blocked["request_id"].clone()).expect("request_id");
+    let closed_id: StatusRequestId =
+        serde_json::from_value(closed["request_id"].clone()).expect("request_id");
+    let requests = DraftStore::run_status_requests(&fx.store, fx.run)
+        .await
+        .expect("run status requests");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].id, blocked_id);
+    assert_eq!(requests[0].item_id, fx.item);
+    assert_eq!(requests[0].step_id, Some(fx.step));
+    assert_eq!(requests[0].requested_status, Status::Blocked);
+    assert_eq!(requests[0].resolution, None);
+    assert_eq!(requests[0].reason, "every test passes");
+    assert_eq!(requests[0].status, DraftStatus::Pending);
+
+    assert_eq!(requests[1].id, closed_id);
+    assert_eq!(requests[1].requested_status, Status::Closed);
+    assert_eq!(requests[1].resolution, Some(Resolution::Superseded));
+    assert_eq!(requests[1].reason, "FEAT-1 covers it");
+    assert_eq!(requests[1].status, DraftStatus::Pending);
+
+    assert_eq!(fx.notes().await.len(), before_notes, "no note written");
     let after = fx
         .store
         .item(fx.item)
@@ -563,11 +578,11 @@ async fn item_status_writes_a_note_and_never_moves_the_status() {
 }
 
 #[tokio::test]
-async fn item_status_rejects_an_unknown_status_and_a_stray_resolution() {
+async fn item_status_rejects_bad_arguments_and_oversize_or_empty_reasons() {
     let fx = Leased::ana_2().await;
     let host = fx.host();
     let (_lease, mut client) = open(&host, fx.scope()).await;
-    let before = fx.notes().await.len();
+    let before_notes = fx.notes().await.len();
 
     let unknown = client
         .call(
@@ -614,7 +629,225 @@ async fn item_status_rejects_an_unknown_status_and_a_stray_resolution() {
         "{}",
         bad_resolution.text
     );
-    assert_eq!(fx.notes().await.len(), before, "nothing was written");
+    let empty = client
+        .call(
+            "item_status",
+            json!({"status": "open", "reason": "  \t\n "}),
+        )
+        .await
+        .expect("a call");
+    assert_eq!(refused(&empty), "invalid arguments: reason is empty");
+    let nul = client
+        .call(
+            "item_status",
+            json!({"status": "open", "reason": "bad\0reason"}),
+        )
+        .await
+        .expect("a call");
+    assert!(refused(&nul).contains("NUL"), "{}", nul.text);
+    let too_long = client
+        .call(
+            "item_status",
+            json!({"status": "open", "reason": "x".repeat(STATUS_REQUEST_REASON_MAX + 1)}),
+        )
+        .await
+        .expect("a call");
+    assert_eq!(
+        refused(&too_long),
+        format!(
+            "refused: reason is {} bytes, the limit is {STATUS_REQUEST_REASON_MAX}",
+            STATUS_REQUEST_REASON_MAX + 1
+        )
+    );
+    assert!(
+        DraftStore::run_status_requests(&fx.store, fx.run)
+            .await
+            .expect("query")
+            .is_empty(),
+        "no refused call wrote a request"
+    );
+
+    // 2048 trimmed bytes with surrounding whitespace fits.
+    ok(&client
+        .call(
+            "item_status",
+            json!({"status": "open", "reason": format!(" {} ", "x".repeat(STATUS_REQUEST_REASON_MAX))}),
+        )
+        .await
+        .expect("a call"));
+    assert_eq!(
+        DraftStore::run_status_requests(&fx.store, fx.run)
+            .await
+            .expect("query")
+            .len(),
+        1
+    );
+    assert_eq!(fx.notes().await.len(), before_notes, "no note written");
+}
+
+/// MOD-154 D5 (R-ID-7, I-5, I-3): credentials in `reason` are scrubbed/refused fail-closed, a
+/// lost lease answers `fenced: lease lost`, and a run is capped at 20 status requests.
+#[tokio::test]
+async fn item_status_refuses_credentials_fencing_and_run_cap() {
+    let fx = Leased::ana_2().await;
+    let host = fx
+        .host()
+        .with_scrubber(Arc::new(MinimalScrubber::new([SECRET.to_owned()])));
+    let (_lease, mut client) = open(&host, fx.scope()).await;
+
+    // Known secret is masked before storage; pattern credential fails closed.
+    let masked = ok(&client
+        .call(
+            "item_status",
+            json!({"status": "blocked", "reason": format!("needs {SECRET}")}),
+        )
+        .await
+        .expect("a call"));
+    let masked_id: StatusRequestId =
+        serde_json::from_value(masked["request_id"].clone()).expect("request_id");
+    let stored = DraftStore::run_status_requests(&fx.store, fx.run)
+        .await
+        .expect("query");
+    assert_eq!(stored[0].id, masked_id);
+    assert!(!stored[0].reason.contains(SECRET));
+    assert_eq!(stored[0].reason, "needs [REDACTED]");
+
+    let credential = "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa";
+    let bad = client
+        .call(
+            "item_status",
+            json!({"status": "blocked", "reason": format!("key {credential}")}),
+        )
+        .await
+        .expect("a call");
+    assert!(
+        refused(&bad).starts_with("refused: the text matched credential rule "),
+        "{}",
+        bad.text
+    );
+    assert!(!bad.text.contains(credential), "{}", bad.text);
+
+    // Fill up to 20, then check cap=20 refusal.
+    for i in 1..STATUS_REQUESTS_PER_RUN {
+        ok(&client
+            .call(
+                "item_status",
+                json!({"status": "open", "reason": format!("request {i}")}),
+            )
+            .await
+            .expect("a call"));
+    }
+    let over_cap = client
+        .call(
+            "item_status",
+            json!({"status": "open", "reason": "twenty-first"}),
+        )
+        .await
+        .expect("a call");
+    assert_eq!(
+        refused(&over_cap),
+        format!(
+            "refused: this run has proposed {STATUS_REQUESTS_PER_RUN} status requests, the most a run may"
+        )
+    );
+    assert_eq!(
+        DraftStore::run_status_requests(&fx.store, fx.run)
+            .await
+            .expect("query")
+            .len(),
+        STATUS_REQUESTS_PER_RUN
+    );
+
+    // A lost lease is refused as fenced and writes nothing.
+    let fx2 = Leased::ana_2().await;
+    let host2 = fx2.host();
+    let (_lease2, mut client2) = open(&host2, fx2.scope()).await;
+    fx2.take_the_lease().await;
+    let fenced = client2
+        .call(
+            "item_status",
+            json!({"status": "blocked", "reason": "late"}),
+        )
+        .await
+        .expect("a call");
+    assert_eq!(refused(&fenced), "fenced: lease lost");
+    assert!(
+        DraftStore::run_status_requests(&fx2.store, fx2.run)
+            .await
+            .expect("query")
+            .is_empty()
+    );
+}
+
+/// MOD-154 D5 (R-ID-6): `item_read` shows `status_requests` only to the proposing run.
+#[tokio::test]
+async fn item_read_shows_status_requests_only_to_the_proposing_run() {
+    let fx_a = Leased::ana_2().await;
+    let host_a = fx_a.host();
+    let (_lease_a, mut client_a) = open(&host_a, fx_a.scope()).await;
+
+    let first = ok(&client_a
+        .call(
+            "item_status",
+            json!({"status": "blocked", "reason": "waiting"}),
+        )
+        .await
+        .expect("a call"));
+    let second = ok(&client_a
+        .call(
+            "item_status",
+            json!({"status": "closed", "resolution": "done", "reason": "finished"}),
+        )
+        .await
+        .expect("a call"));
+
+    let own = ok(&client_a
+        .call("item_read", json!({}))
+        .await
+        .expect("item_read"));
+    assert_eq!(
+        own["status_requests"],
+        json!([
+            {
+                "request_id": first["request_id"],
+                "requested_status": "blocked",
+                "status": "pending",
+                "author": {"by": "agent", "phase": "implement", "attempt": 1, "agent": "claude"},
+            },
+            {
+                "request_id": second["request_id"],
+                "requested_status": "closed",
+                "resolution": "done",
+                "status": "pending",
+                "author": {"by": "agent", "phase": "implement", "attempt": 1, "agent": "claude"},
+            },
+        ])
+    );
+
+    // End run A and open run B on the same item: run B must not see run A's status requests.
+    WriteStore::fail_run(&fx_a.store, fx_a.run, "ended", Utc::now())
+        .await
+        .expect("end run A");
+    let fx_b = Leased::on_store(fx_a.store.clone(), fx_a.project, fx_a.item).await;
+    let host_b = fx_b.host();
+    let (_lease_b, mut client_b) = open(&host_b, fx_b.scope()).await;
+    let other_run = ok(&client_b
+        .call("item_read", json!({}))
+        .await
+        .expect("item_read"));
+    assert!(other_run.get("status_requests").is_none(), "{other_run}");
+
+    // A fresh chat reading the same item sees no `status_requests` either.
+    let mut chat_scope = fx_b.scope();
+    chat_scope.item_id = None;
+    chat_scope.output_kind = None;
+    chat_scope.fence = StepFence::Unleased;
+    let (_chat_lease, mut chat_client) = open(&host_b, chat_scope).await;
+    let chat_read = ok(&chat_client
+        .call("item_read", json!({"key": "ANA-2"}))
+        .await
+        .expect("item_read"));
+    assert!(chat_read.get("status_requests").is_none(), "{chat_read}");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 //!
 //! The item is the run's (I-1) and the note names the step that wrote it; the write goes through
 //! the session's fence (I-3, [`add_step_note`]). The body is scrubbed first, fail closed (I-5),
-//! then capped at [`NOTE_LIMIT`] bytes. `item_status` writes its request through [`write`] too.
+//! then capped at [`NOTE_LIMIT`] bytes.
 //!
 //! [`add_step_note`]: htui_core::store::WorkerStore::add_step_note
 
