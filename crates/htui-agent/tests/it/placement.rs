@@ -819,6 +819,25 @@ fn read_from_refuses_a_malformed_preamble_with_a_sentence() {
     }
 }
 
+/// A payload whose field holds a value of the wrong type is refused by where serde stopped and
+/// the kind of error alone: serde's own message would quote the value, a secret among them.
+#[test]
+fn a_wrong_typed_payload_is_refused_without_its_values() {
+    let secret = "sk-live-2f9c41d07a";
+    let payload = format!(r#"{{"env":"{secret}","unset":[],"files":[],"link":null}}"#);
+    let why = refusal(&framed(PREAMBLE_VERSION, payload.as_bytes()));
+    assert!(why.starts_with(&preamble_refused("")), "{why}");
+    assert!(!why.contains(secret), "{why}");
+    assert!(!why.contains("sk-live"), "{why}");
+    assert!(why.contains("JSON"), "{why}");
+    assert!(why.contains("line 1"), "{why}");
+    assert!(why.contains("column"), "{why}");
+
+    let nested = format!(r#"{{"env":{{"A":["{secret}"]}},"unset":[],"files":[],"link":null}}"#);
+    let why = refusal(&framed(PREAMBLE_VERSION, nested.as_bytes()));
+    assert!(!why.contains(secret), "{why}");
+}
+
 /// A header holding control characters is echoed escaped, never raw.
 #[test]
 fn a_refused_header_is_echoed_escaped() {

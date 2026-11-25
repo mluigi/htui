@@ -261,10 +261,19 @@ impl StdinPreamble {
                 payload.len()
             )));
         }
+        // serde's own message can quote a value of the payload (a variable's, a file's text):
+        // the refusal names where it stopped and the kind of error, never what it read.
         serde_json::from_slice(&payload).map_err(|error| {
+            let kind = match error.classify() {
+                serde_json::error::Category::Io => "a read",
+                serde_json::error::Category::Syntax => "a syntax",
+                serde_json::error::Category::Data => "a data",
+                serde_json::error::Category::Eof => "an end-of-input",
+            };
             preamble_refused(&format!(
-                "its payload is not the JSON expected: {}",
-                escape_controls(&error.to_string())
+                "its payload is not the JSON expected: {kind} error at line {}, column {}",
+                error.line(),
+                error.column()
             ))
         })
     }
