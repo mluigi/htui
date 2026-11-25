@@ -42,7 +42,7 @@ use crate::placement::{
     LaunchDecorator, MountedDir, RelayLink, StagedFile, StdinPreamble, Wrapped,
 };
 use crate::shell::quote;
-use crate::target_channel::{ExecSpec, KILL_SCRIPT, KILL_TIMEOUT, StdinFrom, StdoutTo};
+use crate::target_channel::{ExecSpec, KILL_TIMEOUT, StdinFrom, StdoutTo};
 
 /// The `sh -c` script a launch runs under on the remote (plan P22): `$0` is `htui-session`, `$1`
 /// the token, `$2` the run's `.htui` directory, `$3` the working directory (absolute, or relative
@@ -56,39 +56,85 @@ use crate::target_channel::{ExecSpec, KILL_SCRIPT, KILL_TIMEOUT, StdinFrom, Stdo
 /// [`STARTED`](crate::target_channel::STARTED) on stderr, the command, then
 /// [`EXITED`](super::cli::EXITED) with its status on stderr, and that status passed through.
 /// Every M1 classification of the wrapper's lines ([`classify_exec`]) holds for it.
+///
+/// Beside the pid file it records the group's proof, `<pid file>.proof` holding the leader's
+/// start time and the boot's id (MOD-131 M2 F1 A-M2), which [`SSH_KILL_SCRIPT`] and
+/// [`SSH_SIGNAL_SCRIPT`] check before they signal the group. The pid file itself stays one
+/// number, as M1's.
 pub const SSH_SESSION_WRAPPER: &str = concat!(
     "t=$1; d=$2; w=$3; shift 3; p=$d/htui-exec-$t.pid\n",
     ssh_wrapper_dirs!(),
-    ssh_wrapper_tail!()
+    ssh_wrapper_tail!(proof)
+);
+
+/// The proof check of [`SSH_KILL_SCRIPT`] and [`SSH_SIGNAL_SCRIPT`], as literal shell for
+/// `concat!`, once `$p` names the pid file and `$g` the group it holds.
+///
+/// With a `<pid file>.proof` there, the group is signalled only when its boot id is this boot's
+/// and, while a process `$g` runs, that process started when the leader the wrapper recorded did.
+/// A group whose leader has gone is still this boot's own: no process can take a number a live
+/// group holds. Otherwise the number names someone else's group (pid files outlive a reboot, and
+/// a number is reused once its group is gone): the pid file, its proof and its kill mark are
+/// removed and the script answers 0, signalling nothing. With no proof (no `/proc` when the
+/// wrapper ran) the group is signalled as before.
+macro_rules! ssh_proof_check {
+    () => {
+        r#"if [ -e "$p.proof" ]; then x=; y=; z=; { read -r x y z <"$p.proof"; } 2>/dev/null; b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); l=$(sed 's/.*) //' "/proc/$g/stat" 2>/dev/null | cut -d' ' -f20); if [ -z "$x" ] || [ -z "$y" ] || [ -n "$z" ] || [ "$y" != "$b" ] || { [ -n "$l" ] && [ "$l" != "$x" ]; }; then rm -f "$p" "$p.proof" "$p.killed"; exit 0; fi; fi
+"#
+    };
+}
+
+/// The `sh -c` script of an ssh session's kill (plan P27, MOD-131 M2 F1 A-M2): `$0` is
+/// `htui-kill`, `$1` the token, `$2` the run's `.htui` directory. It is
+/// [`KILL_SCRIPT`](crate::target_channel::KILL_SCRIPT) with the session wrapper's proof checked
+/// first, so docker's kill stays as it was: the directory made (`mkdir -p`, mode 700), a pid file
+/// or proof that is a symlink or not this user's refused (exit 1), the `.killed` mark left when
+/// there is no pid yet, a value that is not digits alone or is 0 or 1 refused; then, when the
+/// proof does not match (`ssh_proof_check!`), the files removed and nothing killed; else the
+/// group killed and its pid file, proof and mark removed.
+pub const SSH_KILL_SCRIPT: &str = concat!(
+    r#"p=$2/htui-exec-$1.pid; mkdir -p "$2" && chmod 700 "$2" || exit 1
+r() { for f in "$p" "$p.proof"; do if [ -L "$f" ] || { [ -e "$f" ] && [ ! -O "$f" ]; }; then printf 'htui-kill: %s is not a file of this user\n' "$f" >&2; exit 1; fi; done; g=$(cat "$p" 2>/dev/null); }
+r; if [ -z "$g" ]; then : >"$p.killed"; r; [ -n "$g" ] || exit 0; fi
+case $g in *[!0-9]* | 0*) g=0 ;; esac
+[ "$g" -gt 1 ] || { printf 'htui-kill: %s names no process group\n' "$p" >&2; exit 1; }
+"#,
+    ssh_proof_check!(),
+    r#"kill -s KILL -- "-$g"; s=$?; rm -f "$p" "$p.proof" "$p.killed"; exit $s"#
 );
 
 /// The `sh -c` script of the signal exec (plan P27): `$0` is `htui-signal`, `$1` the token, `$2`
 /// the signal's name (`INT`, `TERM`), `$3` the run's `.htui` directory. It signals the group the
 /// session wrapper recorded in `<dir>/htui-exec-<token>.pid`.
 ///
-/// It holds [`KILL_SCRIPT`]'s rules: a pid file that is a symlink or not this user's, and a value
-/// that is not digits alone or is 0 or 1, are refused with exit 1 and a line on stderr, and
-/// signal nothing. With no pid (none yet, or the process gone) it answers 0.
-pub const SSH_SIGNAL_SCRIPT: &str = r#"p=$3/htui-exec-$1.pid; if [ -L "$p" ] || { [ -e "$p" ] && [ ! -O "$p" ]; }; then printf 'htui-signal: %s is not a file of this user\n' "$p" >&2; exit 1; fi
+/// It holds [`SSH_KILL_SCRIPT`]'s rules: a pid file or proof that is a symlink or not this
+/// user's, and a value that is not digits alone or is 0 or 1, are refused with exit 1 and a line
+/// on stderr, and signal nothing; a proof that does not match (`ssh_proof_check!`) removes the
+/// files and signals nothing. With no pid (none yet, or the process gone) it answers 0.
+pub const SSH_SIGNAL_SCRIPT: &str = concat!(
+    r#"p=$3/htui-exec-$1.pid; for f in "$p" "$p.proof"; do if [ -L "$f" ] || { [ -e "$f" ] && [ ! -O "$f" ]; }; then printf 'htui-signal: %s is not a file of this user\n' "$f" >&2; exit 1; fi; done
 g=$(cat "$p" 2>/dev/null); [ -n "$g" ] || exit 0
 case $g in *[!0-9]* | 0*) g=0 ;; esac
 [ "$g" -gt 1 ] || { printf 'htui-signal: %s names no process group\n' "$p" >&2; exit 1; }
 case $2 in INT | TERM) ;; *) printf 'htui-signal: %s is not a stop signal\n' "$2" >&2; exit 1 ;; esac
-kill -s "$2" -- "-$g""#;
+"#,
+    ssh_proof_check!(),
+    r#"kill -s "$2" -- "-$g""#
+);
 
-/// The `sh -c` script of a run's sweep (plan P27): `$0` is `htui-sweep`, `$1` [`KILL_SCRIPT`]'s
+/// The `sh -c` script of a run's sweep (plan P27): `$0` is `htui-sweep`, `$1` [`SSH_KILL_SCRIPT`]'s
 /// text, `$2` the run's `.htui` directory, `$3` `keep` or `remove`, the rest the run's live
 /// tokens (arguments, never spliced into the script's text). [`sweep_command`] builds the call.
 ///
 /// A directory that is not there is nothing to sweep (0). Else it touches `<dir>/.sweep` first
-/// (1 when it cannot), then for each `htui-exec-<token>.pid` there runs [`KILL_SCRIPT`] on the
+/// (1 when it cannot), then for each `htui-exec-<token>.pid` there runs [`SSH_KILL_SCRIPT`] on the
 /// token and removes `<dir>/<token>.sock`:
 ///
 /// - in `keep` mode (every open of a run), only for a pid file not newer than `.sweep` (`find !
 ///   -newer`: a sibling recorded meanwhile is spared) whose token is not among the arguments;
 /// - in `remove` mode (the run's release), for every one, live or not.
 ///
-/// A pid file [`KILL_SCRIPT`] refuses (a symlink, another user's, no group in it) kills nothing,
+/// A pid file [`SSH_KILL_SCRIPT`] refuses (a symlink, another user's, no group in it) kills nothing,
 /// and its line passes through on stderr; the sweep goes on and answers 0.
 pub const RUN_SWEEP_SCRIPT: &str = r#"k=$1; d=$2; m=$3; shift 3
 [ -d "$d" ] || exit 0
@@ -116,7 +162,7 @@ pub enum SweepMode {
 }
 
 /// The command string of a sweep of `dir` (a run's `.htui` directory): `sh -c
-/// <RUN_SWEEP_SCRIPT> htui-sweep <KILL_SCRIPT> <dir> <keep|remove> <live…>`, every word quoted.
+/// <RUN_SWEEP_SCRIPT> htui-sweep <SSH_KILL_SCRIPT> <dir> <keep|remove> <live…>`, every word quoted.
 #[must_use]
 pub fn sweep_command(dir: &str, mode: SweepMode, live: &[String]) -> String {
     let mut words = vec![
@@ -124,7 +170,7 @@ pub fn sweep_command(dir: &str, mode: SweepMode, live: &[String]) -> String {
         "-c".to_owned(),
         quote(RUN_SWEEP_SCRIPT),
         "htui-sweep".to_owned(),
-        quote(KILL_SCRIPT),
+        quote(SSH_KILL_SCRIPT),
         quote(dir),
         match mode {
             SweepMode::Keep => "keep",
@@ -404,7 +450,7 @@ impl LaunchDecorator for SshLauncher {
         for old in &dead {
             command.push_str(&format!(
                 "sh -c {} htui-kill {} {} >/dev/null 2>&1; ",
-                quote(KILL_SCRIPT),
+                quote(SSH_KILL_SCRIPT),
                 quote(old),
                 quote(&self.dir)
             ));
@@ -485,7 +531,7 @@ impl LaunchDecorator for SshLauncher {
 }
 
 /// How an [`SshLauncher`] launch is stopped on its remote (plan P27): an exec through the shared
-/// master of [`SSH_SIGNAL_SCRIPT`] or [`KILL_SCRIPT`] on the group its wrapper recorded under the
+/// master of [`SSH_SIGNAL_SCRIPT`] or [`SSH_KILL_SCRIPT`] on the group its wrapper recorded under the
 /// token, under [`KILL_TIMEOUT`]. A failure is a warning, never an error, and nothing is
 /// recorded: the run's next sweep kills what a failed kill left.
 ///
@@ -559,7 +605,7 @@ impl RemoteStop for SshRemote {
         Box::pin(async move {
             let mut command = format!(
                 "sh -c {} htui-kill {} {}",
-                quote(KILL_SCRIPT),
+                quote(SSH_KILL_SCRIPT),
                 quote(&self.token),
                 quote(&self.dir)
             );

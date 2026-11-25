@@ -53,11 +53,25 @@ pub(crate) use ssh_wrapper_dirs;
 /// (`crate::docker::wrapper_tail!`) with the ssh group line (its group read from `/proc`, the pid
 /// file written under `set -C`, so one already there is never written over) and the exit line
 /// ([`EXITED`](super::cli::EXITED)) a lost shared connection is told apart by.
+///
+/// `ssh_wrapper_tail!(proof)` is the session wrapper's (MOD-131 M2 F1 A-M2): before the pid
+/// file, under the same `set -C`, it records the group's proof in `<pid file>.proof`, `<start>
+/// <boot id>`: the leader's start time (field 22 of `/proc/<group>/stat`, read past the `comm`'s
+/// last `) `) and `/proc/sys/kernel/random/boot_id`. Without either (no `/proc`) no proof is
+/// written. The proof goes with the pid file: when the pid file is already there (126), when a
+/// kill came first (137), and once the command ended.
+/// [`SSH_KILL_SCRIPT`](super::launch::SSH_KILL_SCRIPT) reads it.
 macro_rules! ssh_wrapper_tail {
     () => {
         $crate::docker::wrapper_tail!(
             r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; set -C; { echo "$g" >"$p"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p" >&2; exit 126; }; set +C"#,
             r#"printf 'htui-exec: exit %s\n' "$s" >&2; "#
+        )
+    };
+    (proof) => {
+        $crate::docker::wrapper_tail!(
+            r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; x=$(sed 's/.*) //' "/proc/$g/stat" 2>/dev/null | cut -d' ' -f20); y=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); set -C; if [ -n "$x" ] && [ -n "$y" ]; then { echo "$x $y" >"$p.proof"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p.proof" >&2; exit 126; }; fi; { echo "$g" >"$p"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p" >&2; rm -f "$p.proof"; exit 126; }; set +C; [ ! -e "$p.killed" ] || rm -f "$p.proof""#,
+            r#"rm -f "$p.proof"; printf 'htui-exec: exit %s\n' "$s" >&2; "#
         )
     };
 }

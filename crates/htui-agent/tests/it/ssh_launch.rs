@@ -21,8 +21,8 @@ use htui_agent::placement::{
 use htui_agent::ssh::channel::SSH_EXEC_WRAPPER;
 use htui_agent::ssh::cli::{SshCli, classify_exec};
 use htui_agent::ssh::launch::{
-    LiveTokens, RUN_SWEEP_SCRIPT, SSH_SESSION_WRAPPER, SSH_SIGNAL_SCRIPT, SshLauncher, SweepMode,
-    sweep_command,
+    LiveTokens, RUN_SWEEP_SCRIPT, SSH_KILL_SCRIPT, SSH_SESSION_WRAPPER, SSH_SIGNAL_SCRIPT,
+    SshLauncher, SweepMode, sweep_command,
 };
 use htui_agent::ssh::testkit::{FakeSsh, write_fake_helper};
 use htui_agent::ssh::{
@@ -31,7 +31,6 @@ use htui_agent::ssh::{
     ssh_relay_not_open, ssh_run_path_too_long, ssh_staged_file_refused, ssh_unreachable,
     ssh_workdir_missing, target_unreachable_from,
 };
-use htui_agent::target_channel::KILL_SCRIPT;
 use htui_core::model::RunId;
 use uuid::Uuid;
 
@@ -156,6 +155,11 @@ impl Rig {
         self.dir_path().join(format!("htui-exec-{token}.pid"))
     }
 
+    /// `<pid file>.proof`: the recorded group's leader start time and boot id.
+    fn proof_file(&self, token: &str) -> PathBuf {
+        self.dir_path().join(format!("htui-exec-{token}.pid.proof"))
+    }
+
     fn sock(&self, token: &str) -> PathBuf {
         self.dir_path().join(format!("{token}.sock"))
     }
@@ -233,6 +237,19 @@ fn running_in_group(pgid: u32) -> Vec<u32> {
         }
     }
     found
+}
+
+/// `pid`'s start time (field 22 of `/proc/<pid>/stat`) and this boot's id, as the session
+/// wrapper records them.
+fn proof_of(pid: u32) -> (String, String) {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("its stat");
+    let (_, rest) = stat.rsplit_once(") ").expect("a comm");
+    let start = rest.split(' ').nth(19).expect("field 22").to_owned();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .expect("the boot id")
+        .trim()
+        .to_owned();
+    (start, boot)
 }
 
 async fn await_group_gone(pgid: u32) {
@@ -547,11 +564,29 @@ command -v "$1" >/dev/null 2>&1 || { printf 'htui-exec: %s: not found\n' "$1" >&
 g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; set -C; { echo "$g" >"$p"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p" >&2; exit 126; }; set +C; if [ -e "$p.killed" ]; then rm -f "$p" "$p.killed"; exit 137; fi
 echo 'htui-exec: started' >&2; "$@"; s=$?; rm -f "$p"; printf 'htui-exec: exit %s\n' "$s" >&2; exit $s"#;
     assert_eq!(SSH_EXEC_WRAPPER, m1);
-    // The session wrapper shares its lines past the first.
+    // The session wrapper shares its lines past the first, but for its group line, which also
+    // records the group's proof (A-M2), and its end, which removes that proof.
     let (_, exec_rest) = SSH_EXEC_WRAPPER.split_once('\n').expect("lines");
     let (first, session_rest) = SSH_SESSION_WRAPPER.split_once('\n').expect("lines");
     assert_eq!(first, "t=$1; d=$2; w=$3; shift 3; p=$d/htui-exec-$t.pid");
-    assert_eq!(session_rest, exec_rest);
+    let group = r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; set -C; { echo "$g" >"$p"; } 2>/dev/null || { printf 'htui-exec: %s is already there\n' "$p" >&2; exit 126; }; set +C"#;
+    let proof = concat!(
+        r#"g=$(cut -d' ' -f5 /proc/$$/stat 2>/dev/null) || g=$$; "#,
+        r#"x=$(sed 's/.*) //' "/proc/$g/stat" 2>/dev/null | cut -d' ' -f20); "#,
+        r#"y=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null); set -C; "#,
+        r#"if [ -n "$x" ] && [ -n "$y" ]; then { echo "$x $y" >"$p.proof"; } 2>/dev/null || "#,
+        r#"{ printf 'htui-exec: %s is already there\n' "$p.proof" >&2; exit 126; }; fi; "#,
+        r#"{ echo "$g" >"$p"; } 2>/dev/null || "#,
+        r#"{ printf 'htui-exec: %s is already there\n' "$p" >&2; rm -f "$p.proof"; exit 126; }; "#,
+        r#"set +C; [ ! -e "$p.killed" ] || rm -f "$p.proof""#,
+    );
+    let exit = r#"printf 'htui-exec: exit %s\n'"#;
+    assert_eq!(exec_rest.matches(group).count(), 1, "{exec_rest}");
+    assert_eq!(exec_rest.matches(exit).count(), 1, "{exec_rest}");
+    let tail = exec_rest
+        .replace(group, proof)
+        .replace(exit, &format!(r#"rm -f "$p.proof"; {exit}"#));
+    assert_eq!(session_rest, tail);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -683,9 +718,20 @@ async fn the_session_wrapper_records_its_group_under_the_runs_directory() {
             .exists(),
         "not under SSH_PID_DIR"
     );
+    // Beside the group, its proof: the leader's start time and this boot's id (A-M2).
+    let (start, boot) = proof_of(group);
+    assert_eq!(
+        std::fs::read_to_string(rig.proof_file(&token)).expect("the proof"),
+        format!("{start} {boot}\n")
+    );
     spawned.kill_tree().await.expect("kill");
     let _ = spawned.wait().await;
     await_group_gone(group).await;
+    assert!(
+        !rig.pid_file(&token).exists(),
+        "the kill removed the pid file"
+    );
+    assert!(!rig.proof_file(&token).exists(), "and its proof");
 }
 
 #[tokio::test]
@@ -810,7 +856,7 @@ async fn the_next_turn_kills_a_dead_turns_group_first() {
     let command = wrapped.local.args.last().expect("command").clone();
     let kill = format!(
         "sh -c {} htui-kill {old} {} >/dev/null 2>&1; ",
-        htui_agent::shell::quote(KILL_SCRIPT),
+        htui_agent::shell::quote(SSH_KILL_SCRIPT),
         rig.dir()
     );
     assert!(command.starts_with(&kill), "{command}");
@@ -994,6 +1040,135 @@ async fn the_sweep_kills_dead_tokens_and_spares_live_and_new_ones() {
     assert!(!running_in_group(planted).is_empty(), "still refused");
     assert!(rig.sock("bbbbbbbbbbbb").symlink_metadata().is_err());
     reap(vec![a, b, c, d]);
+}
+
+/// [`recorded`], with `proof` written beside the pid file.
+fn recorded_with_proof(rig: &Rig, token: &str, proof: &str) -> (std::process::Child, u32) {
+    let (child, group) = recorded(rig, token);
+    std::fs::write(rig.proof_file(token), format!("{proof}\n")).expect("the proof");
+    (child, group)
+}
+
+/// A pid file whose proof no longer matches (an earlier boot, or a group number another leader
+/// took since: A-M2) is removed by the kill, the signal and the sweep, and its group is never
+/// signalled; one whose proof matches is killed; one with no proof (docker's shape, or a remote
+/// without `/proc`) is killed as before.
+#[tokio::test]
+async fn a_pid_file_whose_proof_does_not_match_is_removed_and_its_group_spared() {
+    let rig = Rig::new();
+    let dir = rig.dir();
+    // This boot, another start time: the number a new leader took.
+    let (_, boot) = proof_of(std::process::id());
+    let (a, stale_start) = recorded_with_proof(&rig, "aaaaaaaaaaaa", &format!("1 {boot}"));
+    // The leader's start time, another boot.
+    let (start, _) = proof_of(std::process::id());
+    let (b, stale_boot) = recorded_with_proof(
+        &rig,
+        "bbbbbbbbbbbb",
+        &format!("{start} 00000000-0000-0000-0000-000000000000"),
+    );
+    let (c, matching) = recorded(&rig, "cccccccccccc");
+    let (start, boot) = proof_of(matching);
+    std::fs::write(rig.proof_file("cccccccccccc"), format!("{start} {boot}\n")).expect("proof");
+    let (d, bare) = recorded(&rig, "dddddddddddd");
+
+    // The release's sweep: every recorded group, live or not.
+    let out = rig.raw(&sweep_command(&dir, SweepMode::Remove, &[]));
+    assert!(out.status.success(), "{out:?}");
+    await_group_gone(matching).await;
+    await_group_gone(bare).await;
+    for (token, group) in [("aaaaaaaaaaaa", stale_start), ("bbbbbbbbbbbb", stale_boot)] {
+        assert!(!running_in_group(group).is_empty(), "{token} spared");
+        assert!(!rig.pid_file(token).exists(), "{token}'s pid file removed");
+        assert!(!rig.proof_file(token).exists(), "{token}'s proof removed");
+    }
+    assert!(!rig.proof_file("cccccccccccc").exists());
+
+    // The kill and the signal of a session hold the same rule.
+    let quote = htui_agent::shell::quote;
+    std::fs::write(rig.pid_file("eeeeeeeeeeee"), format!("{stale_start}\n")).expect("pid");
+    std::fs::write(rig.proof_file("eeeeeeeeeeee"), format!("1 {boot}\n")).expect("proof");
+    let kill = format!(
+        "sh -c {} htui-kill eeeeeeeeeeee {}",
+        quote(SSH_KILL_SCRIPT),
+        quote(&dir)
+    );
+    let out = rig.raw(&kill);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !running_in_group(stale_start).is_empty(),
+        "the kill spared it"
+    );
+    assert!(!rig.pid_file("eeeeeeeeeeee").exists());
+    assert!(!rig.proof_file("eeeeeeeeeeee").exists());
+    std::fs::write(rig.pid_file("ffffffffffff"), format!("{stale_boot}\n")).expect("pid");
+    std::fs::write(
+        rig.proof_file("ffffffffffff"),
+        format!("{start} not-this-boot\n"),
+    )
+    .expect("proof");
+    let signal = format!(
+        "sh -c {} htui-signal ffffffffffff TERM {}",
+        quote(SSH_SIGNAL_SCRIPT),
+        quote(&dir)
+    );
+    let out = rig.raw(&signal);
+    assert!(out.status.success(), "{out:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !running_in_group(stale_boot).is_empty(),
+        "the signal spared it"
+    );
+    assert!(!rig.pid_file("ffffffffffff").exists());
+    assert!(!rig.proof_file("ffffffffffff").exists());
+
+    kill_group(stale_start);
+    kill_group(stale_boot);
+    reap(vec![a, b, c, d]);
+}
+
+/// A group whose leader has gone while its members run on is still this boot's own when the boot
+/// id matches: no other process can take a number a live group still holds, so the kill goes on.
+#[tokio::test]
+async fn a_group_whose_leader_is_gone_is_killed_on_the_same_boot() {
+    let rig = Rig::new();
+    let token = "aaaaaaaaaaaa";
+    let mut leader = Command::new("setsid")
+        .args([
+            "sh",
+            "-c",
+            r#"sleep 1000 </dev/null >/dev/null 2>&1 & echo $$ >"$0"; cat /proc/$$/stat >"$0.stat""#,
+        ])
+        .arg(rig.pid_file(token))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("setsid");
+    let group = leader.id();
+    leader.wait().expect("the leader ends");
+    let stat_file = rig.dir_path().join(format!("htui-exec-{token}.pid.stat"));
+    let stat = std::fs::read_to_string(&stat_file).expect("its stat");
+    std::fs::remove_file(&stat_file).expect("tidy");
+    let (_, rest) = stat.rsplit_once(") ").expect("a comm");
+    let start = rest.split(' ').nth(19).expect("field 22");
+    let (_, boot) = proof_of(std::process::id());
+    std::fs::write(rig.proof_file(token), format!("{start} {boot}\n")).expect("proof");
+    assert!(
+        !Path::new(&format!("/proc/{group}")).exists(),
+        "the leader is reaped"
+    );
+    assert!(!running_in_group(group).is_empty(), "its member runs on");
+
+    let kill = format!(
+        "sh -c {} htui-kill {token} {}",
+        htui_agent::shell::quote(SSH_KILL_SCRIPT),
+        htui_agent::shell::quote(&rig.dir())
+    );
+    let out = rig.raw(&kill);
+    assert!(out.status.success(), "{out:?}");
+    await_group_gone(group).await;
+    assert!(!rig.pid_file(token).exists());
+    assert!(!rig.proof_file(token).exists());
 }
 
 #[test]
