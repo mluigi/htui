@@ -5,11 +5,13 @@
 //! the count the first confirmation shows is by construction the length of the table the second
 //! one writes.
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     CloseOutChecklist, DocumentHead, DocumentId, Draft, IntegrateMode, Integration,
     IntegrationState, Item, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId, Resolution,
-    RunId, RunStepCommit, RunSummary, Status, StepId, UserId, run_branch_name,
+    RunId, RunStepCommit, RunSummary, Status, StatusRequestId, StepId, UserId, run_branch_name,
 };
 
 use crate::infer::redact_remote;
@@ -53,6 +55,63 @@ pub struct Preview {
     /// [`DraftStore::run_drafts`](htui_core::store::DraftStore::run_drafts) (never the
     /// `ReadStore` checklist, MOD-112 D8).
     pub follow_ups: Vec<FollowUp>,
+    /// MOD-154 D6: the newest pending `closed` status request of the item, read through
+    /// [`DraftStore::item_pending_status_requests`](htui_core::store::DraftStore::item_pending_status_requests);
+    /// `None` when no pending `closed` request exists.
+    pub status_request: Option<ProposedStatus>,
+}
+
+/// MOD-154 D6: the newest pending `closed` status request carried on [`Preview`].
+///
+/// Hand-written [`fmt::Debug`] prints `id`, `resolution`, `step_label`, and `reason_bytes`, never
+/// the `reason` text itself (`StoreReply` redaction invariant).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProposedStatus {
+    /// `status_request.id`.
+    pub id: StatusRequestId,
+    /// `status_request.resolution`.
+    pub resolution: Option<Resolution>,
+    /// `status_request.reason`.
+    pub reason: String,
+    /// Formatted label of `status_request.step_id` when matched in `reads.summaries`.
+    pub step_label: Option<String>,
+}
+
+impl fmt::Debug for ProposedStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposedStatus")
+            .field("id", &self.id)
+            .field("resolution", &self.resolution)
+            .field("step_label", &self.step_label)
+            .field("reason_bytes", &self.reason.len())
+            .finish()
+    }
+}
+
+/// MOD-154 D6: formats `step_id` against `summaries` in the Runs pane / waiting list label format
+/// (`phase position.attempt`, with `/i` or `/j` when fanned, or `phase` alone if unnumbered).
+#[must_use]
+pub(crate) fn step_label(summaries: &[RunSummary], step_id: StepId) -> Option<String> {
+    for summary in summaries {
+        let Some(step) = summary.steps.iter().find(|step| step.id == step_id) else {
+            continue;
+        };
+        if step.position < 0 {
+            return Some(step.phase_name.clone());
+        }
+        let fanned = summary.steps.iter().any(|sibling| {
+            sibling.position == step.position
+                && sibling.attempt == step.attempt
+                && sibling.fanout_index != 0
+        });
+        let at = format!("{} {}.{}", step.phase_name, step.position, step.attempt);
+        return Some(match (fanned, step.fanout_index) {
+            (false, _) => at,
+            (true, -1) => format!("{at}/j"),
+            (true, index) => format!("{at}/{index}"),
+        });
+    }
+    None
 }
 
 /// MOD-135 M3 D1: a pending follow-up draft of the item, as the checklist shows it.
@@ -122,6 +181,7 @@ pub fn preview(
         },
         checklist,
         follow_ups: Vec::new(),
+        status_request: None,
     }
 }
 
@@ -1073,6 +1133,7 @@ mod tests {
                 superseded_by: Vec::new(),
                 checklist: done.clone(),
                 follow_ups: Vec::new(),
+                status_request: None,
             }
         );
         assert_eq!(first.rows, 2);
@@ -1174,8 +1235,62 @@ mod tests {
                 superseded_by: Vec::new(),
                 checklist: checklist(None),
                 follow_ups: Vec::new(),
+                status_request: None,
             },
             "no link stands"
         );
+    }
+
+    /// MOD-154 D6: `ProposedStatus`'s `Debug` prints `id`, `resolution`, `step_label`, and
+    /// `reason_bytes`, never the `reason` text itself.
+    #[test]
+    fn proposed_status_debug_prints_reason_bytes_and_not_text() {
+        let id = StatusRequestId::new();
+        let proposed = ProposedStatus {
+            id,
+            resolution: Some(Resolution::Done),
+            reason: "secret-closeout-reason".to_owned(),
+            step_label: Some("plan 0.1".to_owned()),
+        };
+        let printed = format!("{proposed:?}");
+        assert!(
+            !printed.contains("secret-closeout-reason"),
+            "reason text leaked: {printed}"
+        );
+        for shown in [
+            id.to_string(),
+            "resolution: Some(Done)".to_owned(),
+            "step_label: Some(\"plan 0.1\")".to_owned(),
+            "reason_bytes: 22".to_owned(),
+        ] {
+            assert!(printed.contains(&shown), "`{shown}` missing: {printed}");
+        }
+    }
+
+    #[test]
+    fn step_label_formats_numbered_fanned_and_unnumbered_steps() {
+        let runs = [run(
+            1,
+            at(2, 10),
+            RunStatus::Done,
+            Some(at(2, 12)),
+            vec![
+                step(1, 0, 1, 0, "plan"),
+                step(2, 1, 1, 0, "research"),
+                step(3, 1, 1, -1, "research"),
+                step(4, -4, 1, 0, "capture"),
+            ],
+        )];
+        assert_eq!(step_label(&runs, step_id(1)).as_deref(), Some("plan 0.1"));
+        assert_eq!(
+            step_label(&runs, step_id(2)).as_deref(),
+            Some("research 1.1/0")
+        );
+        assert_eq!(
+            step_label(&runs, step_id(3)).as_deref(),
+            Some("research 1.1/j")
+        );
+        assert_eq!(step_label(&runs, step_id(4)).as_deref(), Some("capture"));
+        assert_eq!(step_label(&runs, step_id(99)), None);
     }
 }

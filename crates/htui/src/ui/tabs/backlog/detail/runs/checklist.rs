@@ -522,6 +522,7 @@ pub(crate) mod tests {
             superseded_by: Vec::new(),
             checklist,
             follow_ups: Vec::new(),
+            status_request: None,
         }
     }
 
