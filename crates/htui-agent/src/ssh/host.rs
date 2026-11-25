@@ -598,7 +598,10 @@ impl SshHost {
             self.discover(channel, target, run).await?;
             lock(&self.scanned).insert(target);
         }
-        make_private_dir(&sessions.run_dirs.join(local_name(run)))?;
+        let here = sessions.run_dirs.join(local_name(run));
+        crate::contained::spawn_blocking(move || make_private_dir(&here))
+            .await
+            .map_err(|error| format!("making the run's directory on this box: {error}"))??;
         lock(&self.runs).insert(run, (target, channel.dest().clone()));
         Ok(())
     }
@@ -723,7 +726,7 @@ impl SshHost {
         let known = opened.or_else(|| lock(&self.discovered).get(&run).cloned());
         let Some((target, dest)) = known else {
             tracing::debug!(%run, "a run this ssh host never opened is left to the sweep");
-            self.forget(run);
+            self.forget(run).await;
             return Ok(());
         };
         let channel = SshChannel::new(self.cli.clone(), dest.clone(), LOGIN_DIR.to_owned());
@@ -736,7 +739,7 @@ impl SshHost {
         .await
         .map_err(|err| err.to_string())?;
         if out.code == Some(GONE) {
-            self.forget(run);
+            self.forget(run).await;
             return Ok(());
         }
         let server = out
@@ -752,7 +755,7 @@ impl SshHost {
                 server = ?server,
                 "a run directory on the ssh target is not this server's; it is left"
             );
-            self.forget(run);
+            self.forget(run).await;
             return Ok(());
         }
         let out = if self.sessions.is_some() {
@@ -767,13 +770,13 @@ impl SshHost {
         }
         .map_err(|err| err.to_string())?;
         ok_or(&dest, "rm", &out)?;
-        self.forget(run);
+        self.forget(run).await;
         Ok(())
     }
 
     /// Forgets `run`: remembered, found, opened, its live tokens, and (with sessions) its
-    /// directory on this box, removed.
-    fn forget(&self, run: RunId) {
+    /// directory on this box, removed on the blocking pool.
+    async fn forget(&self, run: RunId) {
         lock(&self.runs).remove(&run);
         lock(&self.discovered).remove(&run);
         lock(&self.opened).remove(&run);
@@ -782,7 +785,13 @@ impl SshHost {
         };
         self.tokens.forget(run);
         let here = sessions.run_dirs.join(local_name(run));
-        match std::fs::remove_dir_all(&here) {
+        let removed = {
+            let here = here.clone();
+            crate::contained::spawn_blocking(move || std::fs::remove_dir_all(here))
+                .await
+                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        };
+        match removed {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => tracing::warn!(
