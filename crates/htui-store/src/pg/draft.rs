@@ -12,8 +12,8 @@
 use htui_core::model::item_spec::parse_title;
 use htui_core::model::{
     AcceptDraft, AcceptedDraft, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN,
-    Draft, DraftId, DraftRef, DraftStatus, ItemId, ItemKindId, LinkKind, NewDocument, NewDraft,
-    NewItem, ProjectId, RunId, RunStepCommit, Scope, StepId, UserId, WaitingDraft,
+    Draft, DraftId, DraftRef, DraftStatus, DraftSubject, ItemId, ItemKindId, LinkKind, NewDocument,
+    NewDraft, NewItem, ProjectId, RunId, RunStepCommit, Scope, StepId, UserId, WaitingDraft,
 };
 use htui_core::store::draft::draft_reason_refusal;
 use htui_core::store::{
@@ -437,6 +437,7 @@ impl DraftStore for PgStore {
                 kind_prefix: row.kind_prefix,
                 title: row.title,
                 created_at: row.created_at,
+                subject: DraftSubject::Item,
             })
             .collect();
         WaitingDraft::sort_canonical(&mut out);

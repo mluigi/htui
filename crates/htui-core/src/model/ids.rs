@@ -143,7 +143,8 @@ id_newtype!(
     CommandId,
     /// `env_preset.id` (MOD-127 M3 D4): one environment preset of the global toolbox.
     EnvPresetId,
-    /// `item_draft.id` (MOD-112 M5 D2).
+    /// `item_draft.id` (MOD-112 M5 D2) or `requirement_draft.id` (MOD-118 M4 D2): the two kinds
+    /// of draft share one `draft:<n>` number space, so one id type names either.
     DraftId,
     /// `component_kind.id` (MOD-117 M1 D4): one kind of the component catalogue.
     ComponentKindId,

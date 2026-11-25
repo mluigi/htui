@@ -12,7 +12,7 @@
 //! [`WriteStore`] method of the same name by path (UFCS): this module defines the new traits, so
 //! both families are in scope here and a method-call body would be ambiguous.
 //!
-//! `WorkerStore` is 112 methods, in the sections its declaration marks: 19 [`ReadStore`] reads
+//! `WorkerStore` is 113 methods (MOD-118 M4 D6 adds the read `requirement_areas`), in the sections its declaration marks: 19 [`ReadStore`] reads
 //! (MOD-163 D12 adds `memory_entries`, MOD-139 M1 `run_plans`, MOD-150 M2 `links`, MOD-166 M1
 //! `item_requirements`, MOD-166 M2 `requirement_revisions`, MOD-135 M2 `close_out_checklist`);
 //! 9 [`WriteStore`] reads (MOD-166 M1 adds `requirement_versions`, MOD-117 M3
@@ -77,7 +77,9 @@ use crate::model::{
 };
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
-use crate::model::{CoverageRow, OwnerDocument, Requirement, RequirementFilter, RequirementId};
+use crate::model::{
+    CoverageRow, OwnerDocument, Requirement, RequirementArea, RequirementFilter, RequirementId,
+};
 use crate::model::{
     EnvPreset, McpServer, NewCommand, NewEnvPreset, NewMcpServer, NewSkill, Skill, SkillVersion,
 };
@@ -290,6 +292,12 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
         &self,
         project: ProjectId,
     ) -> impl Future<Output = Result<Vec<OwnerDocument>>> + Send;
+    /// [`ReadStore::requirement_areas`] (MOD-118 M4 D6): `requirement_propose` reads a project's
+    /// areas, to find the one a new requirement is written in.
+    fn requirement_areas(
+        &self,
+        project: ProjectId,
+    ) -> impl Future<Output = Result<Vec<RequirementArea>>> + Send;
 
     /// [`ReadStore::requirement_revisions`]: MOD-166 M2's re-validation pack puts the stamped
     /// body of a requirement beside its current one; `None` = not cached.
@@ -1206,6 +1214,9 @@ impl WorkerStore for MemStore {
     }
     async fn owner_documents(&self, project: ProjectId) -> Result<Vec<OwnerDocument>> {
         ReadStore::owner_documents(self, project).await
+    }
+    async fn requirement_areas(&self, project: ProjectId) -> Result<Vec<RequirementArea>> {
+        ReadStore::requirement_areas(self, project).await
     }
     async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
         ReadStore::close_out_checklist(self, item).await

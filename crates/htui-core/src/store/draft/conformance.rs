@@ -15,10 +15,10 @@ use uuid::Uuid;
 use crate::fixtures::ids;
 use crate::model::draft::DRAFT_REASON_MAX;
 use crate::model::{
-    AcceptDraft, Claim, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftStatus, GraphSnapshot,
-    Isolation, ItemFilter, ItemId, ItemKindId, LinkEdge, LinkKind, NewDraft, NewItem, NewItemKind,
-    NewRun, NewRunStep, ProjectId, PromptScope, RunId, RunMode, Scope, SnapshotGraph,
-    SnapshotSettings, StepId, StepRole, WaitingDraft,
+    AcceptDraft, Claim, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftStatus, DraftSubject,
+    GraphSnapshot, Isolation, ItemFilter, ItemId, ItemKindId, LinkEdge, LinkKind, NewDraft,
+    NewItem, NewItemKind, NewRun, NewRunStep, ProjectId, PromptScope, RunId, RunMode, Scope,
+    SnapshotGraph, SnapshotSettings, StepId, StepRole, WaitingDraft,
 };
 use crate::model::{
     AcceptedReconfirm, ChatRunSpec, CitationKind, CloseOutAccept, CloseOutFollowUps, DocumentId,
@@ -145,10 +145,10 @@ where
 
 /// A proposing step: its run, the step, and the fence its writes carry.
 #[derive(Debug, Clone, Copy)]
-struct Proposer {
-    run: RunId,
-    step: StepId,
-    fence: StepFence,
+pub(super) struct Proposer {
+    pub(super) run: RunId,
+    pub(super) step: StepId,
+    pub(super) fence: StepFence,
 }
 
 /// The smallest snapshot `create_run` accepts: the `htui` FEAT graph, no phases.
@@ -189,7 +189,7 @@ fn snapshot() -> GraphSnapshot {
 
 /// A run of `item` in `project` with one `implement` step at `(0, 1, 0)`; claimed by a fresh
 /// owner when `claim`, else left queued (lease `NULL`, so `StepFence::Unleased` writes).
-async fn proposer<S>(
+pub(super) async fn proposer<S>(
     case: &str,
     store: &S,
     project: ProjectId,
@@ -265,7 +265,7 @@ where
 }
 
 /// The fixture: a claimed run of `htui` `ANA-2` and its step.
-async fn ana_2<S>(case: &str, store: &S) -> Proposer
+pub(super) async fn ana_2<S>(case: &str, store: &S) -> Proposer
 where
     S: WriteStore + WorkerStore + DraftStore,
 {
@@ -273,7 +273,12 @@ where
 }
 
 /// A draft request from `by` targeting `project` with `kind`, titled `title`.
-fn new_draft(by: Proposer, project: ProjectId, kind: ItemKindId, title: &str) -> NewDraft {
+pub(super) fn new_draft(
+    by: Proposer,
+    project: ProjectId,
+    kind: ItemKindId,
+    title: &str,
+) -> NewDraft {
     NewDraft {
         id: DraftId::new(),
         project_id: project,
@@ -285,7 +290,7 @@ fn new_draft(by: Proposer, project: ProjectId, kind: ItemKindId, title: &str) ->
 }
 
 /// A draft of `by` targeting `htui` `FEAT`, written.
-async fn proposed<S>(case: &str, store: &S, by: Proposer, title: &str) -> Draft
+pub(super) async fn proposed<S>(case: &str, store: &S, by: Proposer, title: &str) -> Draft
 where
     S: WriteStore + WorkerStore + DraftStore,
 {
@@ -328,7 +333,7 @@ where
 }
 
 /// A scope of exactly `projects`.
-fn scope(projects: &[ProjectId]) -> Scope {
+pub(super) fn scope(projects: &[ProjectId]) -> Scope {
     Scope {
         workspace_id: ids::WORKSPACE_PLATFORM,
         project_ids: projects.to_vec(),
@@ -351,7 +356,7 @@ where
 }
 
 /// Asserts `result` is a `Constraint` whose text is `expected`.
-fn assert_refused<T: core::fmt::Debug>(
+pub(super) fn assert_refused<T: core::fmt::Debug>(
     case: &str,
     result: crate::store::Result<T>,
     expected: &str,
@@ -366,7 +371,11 @@ fn assert_refused<T: core::fmt::Debug>(
 }
 
 /// Asserts `result` is a `Constraint`, whatever its text.
-fn assert_constraint<T: core::fmt::Debug>(case: &str, result: crate::store::Result<T>, what: &str) {
+pub(super) fn assert_constraint<T: core::fmt::Debug>(
+    case: &str,
+    result: crate::store::Result<T>,
+    what: &str,
+) {
     assert!(
         matches!(result, Err(StoreError::Constraint(_))),
         "{case}: {what} is Constraint, got {result:?}"
@@ -762,6 +771,7 @@ where
         kind_prefix: Some(kind_prefix.to_owned()),
         title: draft.title.clone(),
         created_at: draft.created_at,
+        subject: DraftSubject::Item,
     };
     let mut expected = vec![
         row(&to_agy, slug(ids::PROJECT_AGY).await, "FIX"),

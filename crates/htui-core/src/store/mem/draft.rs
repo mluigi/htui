@@ -9,16 +9,24 @@ use chrono::{DateTime, Utc};
 use super::{MemStore, State, require_author};
 use crate::model::item_spec::parse_title;
 use crate::model::{
-    AcceptDraft, AcceptedDraft, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN,
-    Draft, DraftId, DraftStatus, Item, ItemId, LinkKind, NewDocument, NewDraft, NewItem, RunId,
-    RunStepCommit, Scope, UserId, WaitingDraft,
+    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, BoxId,
+    CitationKind, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN, Draft,
+    DraftId, DraftStatus, DraftSubject, Item, ItemId, LinkKind, NewDocument, NewDraft, NewItem,
+    NewRequirement, NewRequirementDraft, ProjectId, REQUIREMENT_DRAFTS_PER_RUN, Requirement,
+    RequirementDraftOp, RequirementDraftPart, RequirementDraftText, RequirementId,
+    RequirementPatch, RequirementUpdate, RunId, RunStep, RunStepCommit, Scope,
+    StoredRequirementDraft, UserId, WaitingDraft,
 };
 use crate::store::draft::draft_reason_refusal;
 use crate::store::error::{Result, StoreError};
 use crate::store::{
-    DraftStore, StepFence, already_exists, draft_body_refusal, draft_cap_reached, draft_decided,
-    draft_needs_an_item_run, draft_title_refusal, follow_up_has_no_kind, follow_up_of_another_item,
-    item_kind_not_in_project,
+    DraftStore, StepFence, accept_requirement_draft_text_refusal,
+    accept_requirement_draft_texts_refusal, already_exists, draft_body_refusal, draft_cap_reached,
+    draft_decided, draft_needs_an_item_run, draft_title_refusal, follow_up_has_no_kind,
+    follow_up_of_another_item, item_kind_not_in_project, new_requirement_draft_shape_refusal,
+    new_requirement_draft_text_refusal, references_no_row, requirement_draft_area_refusal,
+    requirement_draft_cap_reached, requirement_draft_shape, requirement_draft_stale,
+    requirement_draft_title,
 };
 
 impl DraftStore for MemStore {
@@ -80,6 +88,77 @@ impl DraftStore for MemStore {
         self.write(|state| {
             state.close_out_with_follow_ups(item, accept, follow_ups, summary, commits, now)
         })
+    }
+
+    async fn propose_requirement_draft(
+        &self,
+        fence: StepFence,
+        new: NewRequirementDraft,
+    ) -> Result<StoredRequirementDraft> {
+        let now = self.now();
+        self.write(|state| state.propose_requirement_draft(fence, new, now))
+    }
+
+    async fn run_requirement_drafts(&self, run: RunId) -> Result<Vec<StoredRequirementDraft>> {
+        Ok(self.read(|state| {
+            let mut rows: Vec<StoredRequirementDraft> = state
+                .requirement_drafts
+                .values()
+                .filter(|row| row.run_id == run)
+                .cloned()
+                .collect();
+            rows.sort_by_key(|row| row.number);
+            rows
+        }))
+    }
+
+    async fn requirement_draft(&self, id: DraftId) -> Result<Option<StoredRequirementDraft>> {
+        Ok(self.read(|state| state.requirement_drafts.get(&id).cloned()))
+    }
+
+    async fn pending_requirement_drafts(&self, scope: &Scope) -> Result<Vec<WaitingDraft>> {
+        Ok(self.read(|state| state.pending_requirement_drafts(scope)))
+    }
+
+    async fn requirement_drafts_touching(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<Vec<StoredRequirementDraft>> {
+        Ok(self.read(|state| {
+            let mut rows: Vec<StoredRequirementDraft> = state
+                .requirement_drafts
+                .values()
+                .filter(|row| {
+                    row.status == DraftStatus::Pending
+                        && (projects.contains(&row.project_id)
+                            || row
+                                .parts
+                                .iter()
+                                .any(|part| projects.contains(&part.project_id)))
+                })
+                .cloned()
+                .collect();
+            rows.sort_by_key(|row| row.number);
+            rows
+        }))
+    }
+
+    async fn accept_requirement_draft(
+        &self,
+        accept: AcceptRequirementDraft,
+    ) -> Result<AcceptedRequirementDraft> {
+        let now = self.now();
+        self.write(|state| state.accept_requirement_draft(accept, now))
+    }
+
+    async fn reject_requirement_draft(
+        &self,
+        id: DraftId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> Result<StoredRequirementDraft> {
+        let now = self.now();
+        self.write(|state| state.reject_requirement_draft(id, by, reason, now))
     }
 }
 
@@ -311,6 +390,370 @@ impl State {
         Ok(draft.clone())
     }
 
+    /// MOD-118 M4 D5, in its order: the step and fence, the run's item, the shape, the texts, each
+    /// part's area, the cap, then what the foreign keys would refuse. Every refusal is decided
+    /// before the insert, and the number is taken only for a draft that is written.
+    fn propose_requirement_draft(
+        &mut self,
+        fence: StepFence,
+        new: NewRequirementDraft,
+        now: DateTime<Utc>,
+    ) -> Result<StoredRequirementDraft> {
+        let (run, item, _) = self.step_scope(new.step, fence)?;
+        if item.is_none() {
+            return Err(StoreError::Constraint(draft_needs_an_item_run()));
+        }
+        if let Some(refusal) = new_requirement_draft_shape_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        if let Some(refusal) = new_requirement_draft_text_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let mut parts = Vec::with_capacity(new.parts.len());
+        for (at, part) in new.parts.iter().enumerate() {
+            let area =
+                self.requirement_areas
+                    .get(&part.area_id)
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "requirement_area",
+                        id: part.area_id.to_string(),
+                    })?;
+            let scope_row = self
+                .projects
+                .get(&area.project_id)
+                .is_some_and(|row| row.owner_workspace_id.is_some());
+            if let Some(refusal) = requirement_draft_area_refusal(
+                new.op,
+                &area.code,
+                area.project_id,
+                new.project_id,
+                scope_row,
+            ) {
+                return Err(StoreError::Constraint(refusal));
+            }
+            parts.push(RequirementDraftPart {
+                position: i16::try_from(at).unwrap_or(i16::MAX),
+                area_id: area.id,
+                project_id: area.project_id,
+                area_code: area.code.clone(),
+                body: part.body.clone(),
+                rationale: part.rationale.clone(),
+                priority: part.priority,
+                minted_id: None,
+            });
+        }
+        if self
+            .requirement_drafts
+            .values()
+            .filter(|row| row.run_id == run)
+            .count()
+            >= REQUIREMENT_DRAFTS_PER_RUN
+        {
+            return Err(StoreError::Constraint(requirement_draft_cap_reached()));
+        }
+        if !self.projects.contains_key(&new.project_id) {
+            return Err(StoreError::Constraint(references_no_row(
+                "requirement_draft.project_id",
+                new.project_id,
+                "project",
+            )));
+        }
+        if let Some(target) = new
+            .target_id
+            .filter(|target| !self.requirements.contains_key(target))
+        {
+            return Err(StoreError::Constraint(references_no_row(
+                "requirement_draft.target_id",
+                target,
+                "requirement",
+            )));
+        }
+        if self.requirement_drafts.contains_key(&new.id) {
+            return Err(StoreError::Constraint(already_exists(
+                "requirement_draft",
+                new.id,
+            )));
+        }
+        self.draft_numbers += 1;
+        let draft = StoredRequirementDraft {
+            id: new.id,
+            number: self.draft_numbers,
+            op: new.op,
+            project_id: new.project_id,
+            target_id: new.target_id,
+            base_version: new.base_version,
+            body: new.body,
+            rationale: new.rationale,
+            priority: new.priority,
+            why: new.why,
+            parts,
+            run_id: run,
+            step_id: Some(new.step),
+            status: DraftStatus::Pending,
+            applied_version: None,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            created_at: now,
+        };
+        self.requirement_drafts.insert(draft.id, draft.clone());
+        Ok(draft)
+    }
+
+    /// The pending requirement draft `id`: `NotFound requirement_draft`, then `draft_decided`.
+    fn pending_requirement_draft(&self, id: DraftId) -> Result<&StoredRequirementDraft> {
+        let draft = self
+            .requirement_drafts
+            .get(&id)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "requirement_draft",
+                id: id.to_string(),
+            })?;
+        if draft.status != DraftStatus::Pending {
+            return Err(StoreError::Constraint(draft_decided(
+                draft.reference(),
+                draft.status,
+            )));
+        }
+        Ok(draft)
+    }
+
+    /// MOD-118 M4 D7: the pending check, the shape of the texts, each text, then the operation,
+    /// which refuses before it writes (the mints snapshot and restore what they touch; the CAS
+    /// revise checks before its first write), and only then the mark, which cannot refuse. So a
+    /// refused accept leaves no row, counter, revision, citation or mark behind.
+    fn accept_requirement_draft(
+        &mut self,
+        accept: AcceptRequirementDraft,
+        now: DateTime<Utc>,
+    ) -> Result<AcceptedRequirementDraft> {
+        let draft = self.pending_requirement_draft(accept.draft)?.clone();
+        if let Some(refusal) = accept_requirement_draft_texts_refusal(&draft, &accept.texts) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        if let Some(refusal) = accept_requirement_draft_text_refusal(draft.op, &accept.texts) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let AcceptRequirementDraft {
+            decided_by,
+            box_id,
+            mut texts,
+            ..
+        } = accept;
+        texts.sort_by_key(|text| text.position);
+        let (minted, revised) = match draft.op {
+            RequirementDraftOp::New | RequirementDraftOp::Split => {
+                let batch = texts
+                    .iter()
+                    .filter_map(|text| {
+                        let part = draft
+                            .parts
+                            .iter()
+                            .find(|part| part.position == text.position)?;
+                        Some((
+                            part.area_id,
+                            NewRequirement {
+                                id: RequirementId::new(),
+                                body: text.body.clone(),
+                                rationale: text.rationale.clone(),
+                                priority: text.priority,
+                                created_by: decided_by,
+                                box_id,
+                                refines_id: draft.target_id,
+                            },
+                        ))
+                    })
+                    .collect();
+                (self.mint_requirements(batch, now)?, None)
+            }
+            RequirementDraftOp::Amend | RequirementDraftOp::Withdraw => (
+                Vec::new(),
+                Some(self.revise_for_draft(&draft, &texts, (decided_by, box_id), now)?),
+            ),
+        };
+        let proposed = self
+            .requirement_drafts
+            .get_mut(&draft.id)
+            .expect("the draft was read a statement ago under the same lock");
+        proposed.status = DraftStatus::Accepted;
+        proposed.decided_by = Some(decided_by);
+        proposed.decided_at = Some(now);
+        proposed.applied_version = revised.as_ref().map(|row| row.version);
+        for (text, row) in texts.iter().zip(&minted) {
+            if let Some(part) = proposed
+                .parts
+                .iter_mut()
+                .find(|part| part.position == text.position)
+            {
+                part.minted_id = Some(row.id);
+            }
+        }
+        Ok(AcceptedRequirementDraft {
+            draft: proposed.clone(),
+            minted,
+            revised,
+        })
+    }
+
+    /// An accepted `amend` or `withdraw`: the compare-and-set revise of the draft's target at its
+    /// base version, the proposing run's item the deciding item (the `amends` or `withdraws`
+    /// citation), authored by the decider. A head that moved is [`requirement_draft_stale`],
+    /// found before the revise so its words do not depend on the revision log.
+    fn revise_for_draft(
+        &mut self,
+        draft: &StoredRequirementDraft,
+        texts: &[RequirementDraftText],
+        (decided_by, box_id): (UserId, Option<BoxId>),
+        now: DateTime<Utc>,
+    ) -> Result<Requirement> {
+        let (Some(target), Some(base)) = (draft.target_id, draft.base_version) else {
+            return Err(StoreError::Constraint(requirement_draft_shape(
+                draft.op,
+                "needs the requirement it changes and the version it was written against",
+            )));
+        };
+        let proposing = self
+            .runs
+            .get(&draft.run_id)
+            .and_then(|run| run.item_id)
+            .ok_or_else(|| StoreError::Constraint(draft_needs_an_item_run()))?;
+        let head = self
+            .requirements
+            .get(&target)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "requirement",
+                id: target.to_string(),
+            })?;
+        if head.version != base {
+            return Err(StoreError::Constraint(requirement_draft_stale(
+                draft.reference(),
+                &head.key,
+                base,
+                head.version,
+            )));
+        }
+        let (patch, kind) = match (draft.op, texts) {
+            (RequirementDraftOp::Amend, [text]) => (
+                RequirementPatch {
+                    body: Some(text.body.clone()),
+                    rationale: Some(text.rationale.clone()),
+                    priority: Some(text.priority),
+                    author_id: decided_by,
+                    box_id,
+                    reason: "amended".to_owned(),
+                },
+                CitationKind::Amends,
+            ),
+            _ => (
+                RequirementPatch {
+                    author_id: decided_by,
+                    box_id,
+                    reason: "withdrawn".to_owned(),
+                    ..RequirementPatch::default()
+                },
+                CitationKind::Withdraws,
+            ),
+        };
+        match self.revise_requirement(target, base, patch, (proposing, kind), now)? {
+            RequirementUpdate::Updated(row) => Ok(row),
+            RequirementUpdate::Diverged { head, .. } => Err(StoreError::Constraint(
+                requirement_draft_stale(draft.reference(), &head.key, base, head.version),
+            )),
+        }
+    }
+
+    /// MOD-118 M4 D8: the pending check, then the reason (trimmed, blank as none, refused by
+    /// [`draft_reason_refusal`]), then the mark.
+    fn reject_requirement_draft(
+        &mut self,
+        id: DraftId,
+        by: UserId,
+        reason: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<StoredRequirementDraft> {
+        self.pending_requirement_draft(id)?;
+        let reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
+        if let Some(refusal) = reason.as_deref().and_then(draft_reason_refusal) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        self.require_user(by, "requirement_draft.decided_by")?;
+        let draft = self
+            .requirement_drafts
+            .get_mut(&id)
+            .expect("the draft was read a statement ago under the same lock");
+        draft.status = DraftStatus::Rejected;
+        draft.decided_by = Some(by);
+        draft.decided_at = Some(now);
+        draft.reason = reason;
+        Ok(draft.clone())
+    }
+
+    /// MOD-118 M4 D3: every pending requirement draft with a step whose proposing item's project
+    /// is in `scope`, joined as [`State::pending_drafts`] joins an item draft; its target slug is
+    /// its project's (the owner's), its place the target's key (a `new` that refines names it) or
+    /// its part's area code.
+    fn pending_requirement_drafts(&self, scope: &Scope) -> Vec<WaitingDraft> {
+        let mut rows: Vec<WaitingDraft> = self
+            .requirement_drafts
+            .values()
+            .filter(|draft| draft.status == DraftStatus::Pending)
+            .filter_map(|draft| {
+                let run = self.runs.get(&draft.run_id)?;
+                let item = self.items.get(&run.item_id?)?;
+                if !scope.contains(item.project_id) {
+                    return None;
+                }
+                let step = self.steps.get(&draft.step_id?)?;
+                let owner = self.projects.get(&draft.project_id)?;
+                let place = match draft.target_id {
+                    Some(target) => self.requirements.get(&target)?.key.clone(),
+                    None => draft.parts.first()?.area_code.clone(),
+                };
+                Some(WaitingDraft {
+                    item: item.id,
+                    project: item.project_id,
+                    item_key: item.key.clone(),
+                    key_prefix: item.key_prefix.clone(),
+                    key_number: item.key_number,
+                    run_id: run.id,
+                    run_queued_at: run.queued_at,
+                    step_id: step.id,
+                    step_position: step.position,
+                    step_attempt: step.attempt,
+                    step_fanout_index: step.fanout_index,
+                    step_fanned: self.step_is_fanned(step),
+                    phase_name: step.phase_name.clone(),
+                    draft: draft.reference(),
+                    target_slug: owner.slug.clone(),
+                    kind_prefix: None,
+                    title: requirement_draft_title(&draft.why),
+                    created_at: draft.created_at,
+                    subject: DraftSubject::Requirement {
+                        op: draft.op,
+                        place,
+                    },
+                })
+            })
+            .collect();
+        WaitingDraft::sort_canonical(&mut rows);
+        rows
+    }
+
+    /// The Runs pane's rule, as `open_permissions` applies it: a step of the same run at the same
+    /// `(position, attempt)` has a non-zero `fanout_index`.
+    fn step_is_fanned(&self, step: &RunStep) -> bool {
+        self.steps.values().any(|sibling| {
+            sibling.run_id == step.run_id
+                && sibling.position == step.position
+                && sibling.attempt == step.attempt
+                && sibling.fanout_index != 0
+        })
+    }
+
     /// Plan D11: every pending draft with a step whose proposing item's project is in `scope`,
     /// joined to its run, item, step, target project and kind.
     fn pending_drafts(&self, scope: &Scope) -> Vec<WaitingDraft> {
@@ -326,13 +769,7 @@ impl State {
                 }
                 let step = self.steps.get(&draft.step_id?)?;
                 let target = self.projects.get(&draft.project_id)?;
-                // The Runs pane's rule, as `open_permissions` applies it.
-                let step_fanned = self.steps.values().any(|sibling| {
-                    sibling.run_id == step.run_id
-                        && sibling.position == step.position
-                        && sibling.attempt == step.attempt
-                        && sibling.fanout_index != 0
-                });
+                let step_fanned = self.step_is_fanned(step);
                 Some(WaitingDraft {
                     item: item.id,
                     project: item.project_id,
@@ -355,6 +792,7 @@ impl State {
                         .map(|kind| kind.prefix.clone()),
                     title: draft.title.clone(),
                     created_at: draft.created_at,
+                    subject: DraftSubject::Item,
                 })
             })
             .collect();

@@ -1465,7 +1465,7 @@ mod tests {
         StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission,
         latest_graph_run,
     };
-    use htui_core::model::{DraftId, DraftRef, WaitingDraft};
+    use htui_core::model::{DraftId, DraftRef, DraftSubject, WaitingDraft};
     use htui_core::store::{MemStore, ReadStore as _, StoreError, WriteStore as _};
     use htui_orch::conformance::Orchestrate as _;
     use htui_orch::fake::{FakeOrchestrator, ScriptedStep};
@@ -3341,6 +3341,7 @@ mod tests {
             kind_prefix: kind.map(str::to_owned),
             title: title.to_owned(),
             created_at: demo_at(2, 0) + Duration::minutes(created_minute),
+            subject: DraftSubject::Item,
         }
     }
 
