@@ -39,7 +39,9 @@ use htui_core::model::{
     CatalogueUpdateReport, ComponentCatalogueState, ComponentId, ComponentKind, ComponentKindId,
     ComponentKindSpec, ComponentPort, NewComponent, NewComponentKind, UseChoice,
 };
-use htui_core::model::{Draft, DraftId, DraftRef, RequirementDraftText};
+use htui_core::model::{
+    Draft, DraftId, DraftRef, RequirementDraftText, Status, StatusRequest, StatusRequestId,
+};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
     QueueMove, QueueOverview, QueueSetting, WorkerLogLine,
@@ -1868,6 +1870,25 @@ pub enum StoreRequest {
         /// The pending draft.
         draft: DraftId,
     },
+    /// MOD-154 D8: the read that opens the Backlog's status request review modal; answered with
+    /// [`StoreReply::StatusRequestForm`]. Refuses decided or unknown request, and offline before
+    /// reading.
+    StatusRequestForm {
+        /// The status request.
+        id: StatusRequestId,
+    },
+    /// MOD-154 D8: accepts a pending `open` or `blocked` status request. Answered with
+    /// [`StoreReply::StatusRequestAccepted`].
+    AcceptStatusRequest {
+        /// The pending status request.
+        id: StatusRequestId,
+    },
+    /// MOD-154 D8: rejects a pending status request of any `requested_status`, with no reason.
+    /// Answered with [`StoreReply::StatusRequestRejected`].
+    RejectStatusRequest {
+        /// The pending status request.
+        id: StatusRequestId,
+    },
     /// MOD-13 milestone 5 D1-D3: the read that opens the Notes compose area; answered with
     /// [`StoreReply::NoteForm`]. Refused offline before anything is read (D2).
     NoteForm {
@@ -2203,14 +2224,17 @@ impl StoreRequest {
             Self::ReconfirmMemoryEntry { .. } => "reconfirm_memory_entry",
             Self::SetMemoryTrusted { .. } => "set_memory_trusted",
             Self::SetMemoryFacts { .. } => "set_memory_facts",
-            // The six of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2,
-            // MOD-112 M5 D12).
+            // The nine of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2,
+            // MOD-112 M5 D12, MOD-154 D8).
             Self::ItemForm { .. } => "item_form",
             Self::MintItem { .. } => "mint_item",
             Self::EditItem { .. } => "edit_item",
             Self::DraftForm { .. } => "draft_form",
             Self::AcceptDraft { .. } => "accept_draft",
             Self::RejectDraft { .. } => "reject_draft",
+            Self::StatusRequestForm { .. } => "status_request_form",
+            Self::AcceptStatusRequest { .. } => "accept_status_request",
+            Self::RejectStatusRequest { .. } => "reject_status_request",
             // The four of `hand_written::REQUEST_NAMES`, in that order (MOD-13 milestone 5 D1).
             Self::NoteForm { .. } => "note_form",
             Self::AddNote { .. } => "add_note",
@@ -2929,6 +2953,38 @@ pub enum StoreReply {
     DraftRejected {
         /// The rejected draft.
         draft: DraftRef,
+    },
+    /// Answer to [`StoreRequest::StatusRequestForm`] (MOD-154 D8): the pending status request, its
+    /// item's key and current status, and the proposing step's label.
+    StatusRequestForm {
+        /// The pending status request (`Debug` prints lengths, never `reason`).
+        request: StatusRequest,
+        /// The item's key, e.g. `FEAT-1`.
+        item_key: String,
+        /// The item's current status when read.
+        item_status: Status,
+        /// Formatted label of `request.step_id` when found in the item's runs.
+        step_label: Option<String>,
+    },
+    /// Answer to [`StoreRequest::AcceptStatusRequest`] (MOD-154 D8).
+    StatusRequestAccepted {
+        /// The accepted status request.
+        id: StatusRequestId,
+        /// The item whose status moved (or stayed at `status`).
+        item: ItemId,
+        /// The item's key.
+        item_key: String,
+        /// The accepted target status.
+        status: Status,
+        /// Whether the item's status actually changed.
+        moved: bool,
+    },
+    /// Answer to [`StoreRequest::RejectStatusRequest`] (MOD-154 D8).
+    StatusRequestRejected {
+        /// The rejected status request.
+        id: StatusRequestId,
+        /// The item's key.
+        item_key: String,
     },
     /// Answer to [`StoreRequest::NoteForm`]: the item exists and the store takes a write.
     NoteForm {
@@ -3808,15 +3864,18 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::ReconfirmMemoryEntry { .. }
         | StoreRequest::SetMemoryTrusted { .. }
         | StoreRequest::SetMemoryFacts { .. } => memory::serve(backend, request).await?,
-        // The six item requests, or-ed for the reason the arms above are: a guard does not
+        // The nine item requests, or-ed for the reason the arms above are: a guard does not
         // count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-13
-        // milestone 2 D1, MOD-112 M5 D12).
+        // milestone 2 D1, MOD-112 M5 D12, MOD-154 D8).
         StoreRequest::ItemForm { .. }
         | StoreRequest::MintItem { .. }
         | StoreRequest::EditItem { .. }
         | StoreRequest::DraftForm { .. }
         | StoreRequest::AcceptDraft { .. }
-        | StoreRequest::RejectDraft { .. } => item_writes::serve(backend, request).await?,
+        | StoreRequest::RejectDraft { .. }
+        | StoreRequest::StatusRequestForm { .. }
+        | StoreRequest::AcceptStatusRequest { .. }
+        | StoreRequest::RejectStatusRequest { .. } => item_writes::serve(backend, request).await?,
         // The four hand-written requests, or-ed for the reason the arms above are (MOD-13
         // milestone 5 D1).
         StoreRequest::NoteForm { .. }
@@ -10259,7 +10318,7 @@ mod tests {
             &store,
             htui_core::store::StepFence::Unleased,
             htui_core::model::NewStatusRequest {
-                id: htui_core::model::StatusRequestId::new(),
+                id: StatusRequestId::new(),
                 requested_status: Status::Closed,
                 resolution: Some(htui_core::model::Resolution::Done),
                 reason: "ready\nto close".to_owned(),

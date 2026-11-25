@@ -45,8 +45,9 @@
 use htui_core::model::item_spec::{self, NOTHING_TO_SAVE, SpecContext};
 use htui_core::model::{
     AcceptDraft, Draft, DraftId, DraftStatus, Item, ItemId, ItemKind, ItemRevision, ProjectId,
-    Repo, SpecError, StepGraph,
+    Repo, RunSummary, SpecError, StatusRequest, StatusRequestId, StepGraph, StepId,
 };
+use htui_core::store::draft::status_request_decided;
 use htui_core::store::{
     DraftStore as _, ReadStore as _, Result, StoreError, UpdateOutcome, WriteStore as _,
     draft_decided,
@@ -56,15 +57,18 @@ use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 use crate::catalogue::WorkspaceNames;
 use crate::store_worker::{StoreReply, StoreRequest};
 
-/// The six requests, in [`StoreRequest::name`] order. One list, so a name changed in one place
+/// The nine requests, in [`StoreRequest::name`] order. One list, so a name changed in one place
 /// and not the other fails `request_names_match_the_name_arms`.
-pub const REQUEST_NAMES: [&str; 6] = [
+pub const REQUEST_NAMES: [&str; 9] = [
     "item_form",
     "mint_item",
     "edit_item",
     "draft_form",
     "accept_draft",
     "reject_draft",
+    "status_request_form",
+    "accept_status_request",
+    "reject_status_request",
 ];
 
 /// The read that opens the form; its `Failed` opens nothing.
@@ -86,8 +90,18 @@ pub const ACCEPT_NAME: &str = REQUEST_NAMES[4];
 /// MOD-112 M5 D12: the reject.
 pub const REJECT_NAME: &str = REQUEST_NAMES[5];
 
-/// Whether `name` is one of this module's six requests: the item form's three and the draft
-/// form's three (MOD-112 M5 D12), so all their failures reach the Backlog's form.
+/// MOD-154 D8: the read that opens the status request review modal; its `Failed` opens nothing.
+pub const STATUS_REQUEST_FORM_NAME: &str = REQUEST_NAMES[6];
+
+/// MOD-154 D8: accepts a pending `open` or `blocked` status request.
+pub const ACCEPT_STATUS_REQUEST_NAME: &str = REQUEST_NAMES[7];
+
+/// MOD-154 D8: rejects a pending status request of any `requested_status`.
+pub const REJECT_STATUS_REQUEST_NAME: &str = REQUEST_NAMES[8];
+
+/// Whether `name` is one of this module's nine requests: the item form's three, the draft
+/// form's three (MOD-112 M5 D12), and the status request's three (MOD-154 D8), so all their
+/// failures reach the Backlog.
 #[must_use]
 pub fn is_item_request(name: &str) -> bool {
     REQUEST_NAMES.contains(&name)
@@ -402,6 +416,52 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 draft: rejected.reference(),
             })
         }
+        StoreRequest::StatusRequestForm { id } => {
+            let writer = write_access(backend)?;
+            let request = pending_status_request(&writer, *id).await?;
+            let item = existing(&writer, request.item_id).await?;
+            let step_label = match request.step_id {
+                Some(step_id) => {
+                    let runs = writer.runs(request.item_id).await?;
+                    format_step_label(&runs, step_id)
+                }
+                None => None,
+            };
+            Ok(StoreReply::StatusRequestForm {
+                request,
+                item_key: item.key,
+                item_status: item.status,
+                step_label,
+            })
+        }
+        StoreRequest::AcceptStatusRequest { id } => {
+            let writer = write_access(backend)?;
+            let me = backend.this_user().await?;
+            let before = match writer.status_request(*id).await? {
+                Some(sr) => writer.item(sr.item_id).await?,
+                None => None,
+            };
+            let accepted = writer.accept_status_request(*id, me).await?;
+            let item = existing(&writer, accepted.item_id).await?;
+            let moved = before.is_some_and(|prior| prior.status != accepted.requested_status);
+            Ok(StoreReply::StatusRequestAccepted {
+                id: accepted.id,
+                item: accepted.item_id,
+                item_key: item.key,
+                status: accepted.requested_status,
+                moved,
+            })
+        }
+        StoreRequest::RejectStatusRequest { id } => {
+            let writer = write_access(backend)?;
+            let me = backend.this_user().await?;
+            let rejected = writer.reject_status_request(*id, me, None).await?;
+            let item = existing(&writer, rejected.item_id).await?;
+            Ok(StoreReply::StatusRequestRejected {
+                id: rejected.id,
+                item_key: item.key,
+            })
+        }
         other => Err(StoreError::Backend(format!(
             "not an item request: {}",
             other.name()
@@ -449,6 +509,50 @@ async fn pending(writer: &Writer, id: DraftId) -> Result<Draft> {
         )));
     }
     Ok(draft)
+}
+
+/// The entity an unknown status request's `NotFound` names, as both stores do.
+const STATUS_REQUEST_ENTITY: &str = "status_request";
+
+/// MOD-154 D8: the status request, pending; `NotFound { entity: "status_request" }` for an unknown
+/// one, the store's [`status_request_decided`] refusal for an accepted or rejected one.
+async fn pending_status_request(writer: &Writer, id: StatusRequestId) -> Result<StatusRequest> {
+    let req = writer
+        .status_request(id)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: STATUS_REQUEST_ENTITY,
+            id: id.to_string(),
+        })?;
+    if req.status != DraftStatus::Pending {
+        return Err(StoreError::Constraint(status_request_decided(req.status)));
+    }
+    Ok(req)
+}
+
+/// MOD-154 D8: formats `step_id` against `summaries` (`phase position.attempt`, with `/i` or `/j`
+/// when fanned, or `phase` alone if unnumbered).
+fn format_step_label(summaries: &[RunSummary], step_id: StepId) -> Option<String> {
+    for summary in summaries {
+        let Some(step) = summary.steps.iter().find(|step| step.id == step_id) else {
+            continue;
+        };
+        if step.position < 0 {
+            return Some(step.phase_name.clone());
+        }
+        let fanned = summary.steps.iter().any(|sibling| {
+            sibling.position == step.position
+                && sibling.attempt == step.attempt
+                && sibling.fanout_index != 0
+        });
+        let at = format!("{} {}.{}", step.phase_name, step.position, step.attempt);
+        return Some(match (fanned, step.fanout_index) {
+            (false, _) => at,
+            (true, -1) => format!("{at}/j"),
+            (true, index) => format!("{at}/{index}"),
+        });
+    }
+    None
 }
 
 /// One project's catalogue, with no item: kinds, the non-override graphs it may use (A3, MOD-138
@@ -501,18 +605,25 @@ async fn item_graph(
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCEPT_NAME, DRAFT_FORM_NAME, EDIT_NAME, FORM_NAME, ItemDivergence, ItemFormContext,
-        ItemWrite, MINT_NAME, REJECT_NAME, REQUEST_NAMES, accept_refused, is_item_request,
-        item_not_in_project, mint_refused, serve,
+        ACCEPT_NAME, ACCEPT_STATUS_REQUEST_NAME, DRAFT_FORM_NAME, EDIT_NAME, FORM_NAME,
+        ItemDivergence, ItemFormContext, ItemWrite, MINT_NAME, REJECT_NAME,
+        REJECT_STATUS_REQUEST_NAME, REQUEST_NAMES, STATUS_REQUEST_FORM_NAME, accept_refused,
+        is_item_request, item_not_in_project, mint_refused, serve,
     };
     use crate::catalogue::{WorkspaceName, WorkspaceNames};
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use htui_core::fixtures::ids;
     use htui_core::model::item_spec::NOTHING_TO_SAVE;
+    use chrono::Utc;
     use htui_core::model::{
-        Draft, DraftId, DraftStatus, EditReason, GraphScope, Item, ItemId, ItemPatch, ItemRevision,
-        ItemSpec, LinkEdge, LinkKind, NewDraft, NewRepo, NewStepGraph, ProjectId, RepoId,
-        SpecChanges, StepGraph, StepGraphId, WorkspaceProject,
+        AcceptedReconfirm, CloseOutAccept, DocumentId, Draft, DraftId, DraftStatus, EditReason,
+        GraphScope, Item, ItemId, ItemPatch, ItemRevision, ItemSpec, LinkEdge, LinkKind,
+        NewDocument, NewDraft, NewRepo, NewStatusRequest, NewStepGraph, ProjectId, RepoId,
+        Resolution, SpecChanges, Status, StatusRequest, StatusRequestId, StepGraph, StepGraphId,
+        WorkspaceProject,
+    };
+    use htui_core::store::draft::{
+        status_request_accept_closed, status_request_decided, status_request_item_closed,
     };
     use htui_core::store::{
         DraftStore as _, MemStore, ReadStore as _, StepFence, StoreError, UpdateOutcome,
@@ -679,6 +790,15 @@ mod tests {
             StoreRequest::RejectDraft {
                 draft: DraftId::new(),
             },
+            StoreRequest::StatusRequestForm {
+                id: StatusRequestId::new(),
+            },
+            StoreRequest::AcceptStatusRequest {
+                id: StatusRequestId::new(),
+            },
+            StoreRequest::RejectStatusRequest {
+                id: StatusRequestId::new(),
+            },
         ];
         let names: Vec<&str> = samples.iter().map(StoreRequest::name).collect();
         assert_eq!(names, REQUEST_NAMES);
@@ -689,7 +809,10 @@ mod tests {
                 EDIT_NAME,
                 DRAFT_FORM_NAME,
                 ACCEPT_NAME,
-                REJECT_NAME
+                REJECT_NAME,
+                STATUS_REQUEST_FORM_NAME,
+                ACCEPT_STATUS_REQUEST_NAME,
+                REJECT_STATUS_REQUEST_NAME,
             ],
             REQUEST_NAMES
         );
@@ -1307,6 +1430,15 @@ mod tests {
             StoreRequest::RejectDraft {
                 draft: DraftId::new(),
             },
+            StoreRequest::StatusRequestForm {
+                id: StatusRequestId::new(),
+            },
+            StoreRequest::AcceptStatusRequest {
+                id: StatusRequestId::new(),
+            },
+            StoreRequest::RejectStatusRequest {
+                id: StatusRequestId::new(),
+            },
         ];
         for request in &requests {
             assert_eq!(
@@ -1770,5 +1902,307 @@ mod tests {
         ] {
             assert!(!accept_refused(&failure.to_string()), "{failure}");
         }
+    }
+
+    async fn proposed_status_request(
+        store: &MemStore,
+        requested_status: Status,
+        resolution: Option<Resolution>,
+        reason: &str,
+    ) -> StatusRequest {
+        store
+            .propose_status_request(
+                StepFence::Unleased,
+                NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status,
+                    resolution,
+                    reason: reason.to_owned(),
+                    step: ids::STEP_PLAN,
+                },
+            )
+            .await
+            .expect("the status request is proposed")
+    }
+
+    /// MOD-154 D8: the three status-request verbs are item requests routed by the worker.
+    #[tokio::test]
+    async fn the_status_request_requests_are_item_requests() {
+        for name in [
+            STATUS_REQUEST_FORM_NAME,
+            ACCEPT_STATUS_REQUEST_NAME,
+            REJECT_STATUS_REQUEST_NAME,
+        ] {
+            assert!(is_item_request(name), "{name}");
+        }
+        assert_eq!(
+            [
+                STATUS_REQUEST_FORM_NAME,
+                ACCEPT_STATUS_REQUEST_NAME,
+                REJECT_STATUS_REQUEST_NAME,
+            ],
+            [
+                "status_request_form",
+                "accept_status_request",
+                "reject_status_request",
+            ]
+        );
+
+        let (store, backend) = demo();
+        let sr = proposed_status_request(&store, Status::Blocked, None, "waiting on review").await;
+        let reply = store_worker::serve(
+            &backend,
+            &StoreRequest::StatusRequestForm { id: sr.id },
+        )
+        .await;
+        assert!(
+            matches!(reply, StoreReply::StatusRequestForm { .. }),
+            "worker routes StatusRequestForm to item_writes: {reply:?}"
+        );
+        let reply = store_worker::serve(
+            &backend,
+            &StoreRequest::AcceptStatusRequest { id: sr.id },
+        )
+        .await;
+        assert!(
+            matches!(reply, StoreReply::StatusRequestAccepted { .. }),
+            "worker routes AcceptStatusRequest to item_writes: {reply:?}"
+        );
+        let sr2 = proposed_status_request(&store, Status::Open, None, "reopen").await;
+        let reply = store_worker::serve(
+            &backend,
+            &StoreRequest::RejectStatusRequest { id: sr2.id },
+        )
+        .await;
+        assert!(
+            matches!(reply, StoreReply::StatusRequestRejected { .. }),
+            "worker routes RejectStatusRequest to item_writes: {reply:?}"
+        );
+    }
+
+    /// MOD-154 D8: `StatusRequestForm` answers the pending request, its item's key & current
+    /// status, and the proposing step's label.
+    #[tokio::test]
+    async fn status_request_form_answers_request_item_status_and_step_label() {
+        let (store, backend) = demo();
+        let sr = proposed_status_request(&store, Status::Blocked, None, "need design input").await;
+        let item = row(&store, ids::HTUI_FEAT_1).await;
+
+        let answer = serve(&backend, &StoreRequest::StatusRequestForm { id: sr.id })
+            .await
+            .expect("form reads");
+        let StoreReply::StatusRequestForm {
+            request,
+            item_key,
+            item_status,
+            step_label,
+        } = answer
+        else {
+            panic!("expected StatusRequestForm, got {answer:?}");
+        };
+        assert_eq!(request, sr);
+        assert_eq!(item_key, item.key);
+        assert_eq!(item_status, item.status);
+        assert!(step_label.is_some(), "expected step_label for STEP_PLAN");
+        assert!(
+            step_label.as_deref().is_some_and(|l| l.starts_with("plan ")),
+            "{step_label:?}"
+        );
+    }
+
+    /// MOD-154 D8: `StatusRequestForm` refuses a decided request, an unknown id, and offline
+    /// before anything is read.
+    #[tokio::test]
+    async fn status_request_form_refuses_decided_unknown_and_offline() {
+        let (store, backend) = demo();
+        let sr = proposed_status_request(&store, Status::Blocked, None, "decided").await;
+        store
+            .reject_status_request(sr.id, ids::USER, None)
+            .await
+            .expect("reject");
+
+        assert_eq!(
+            serve(&backend, &StoreRequest::StatusRequestForm { id: sr.id })
+                .await
+                .err(),
+            Some(StoreError::Constraint(status_request_decided(
+                DraftStatus::Rejected
+            )))
+        );
+        let unknown = StatusRequestId::new();
+        assert_eq!(
+            serve(&backend, &StoreRequest::StatusRequestForm { id: unknown })
+                .await
+                .err(),
+            Some(StoreError::NotFound {
+                entity: "status_request",
+                id: unknown.to_string(),
+            })
+        );
+
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = CacheStore::open(root.path(), "item-writes-sr-offline", 1)
+            .await
+            .expect("open mirror");
+        let offline = Backend::Offline { cache, since: None };
+        assert_eq!(
+            serve(&offline, &StoreRequest::StatusRequestForm { id: sr.id })
+                .await
+                .err(),
+            Some(StoreError::Unreachable(DATABASE_UNREACHABLE.to_owned()))
+        );
+    }
+
+    /// MOD-154 D8: `AcceptStatusRequest` moves the item and reports `moved: true` when status
+    /// changes, `moved: false` when already at the requested status, and refuses `closed` requests
+    /// and closed items.
+    #[tokio::test]
+    async fn accept_status_request_moves_item_and_reports_moved() {
+        let (store, backend) = demo();
+        let sr_block = proposed_status_request(&store, Status::Blocked, None, "block it").await;
+        let reply = serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_block.id })
+            .await
+            .expect("accept block");
+        assert_eq!(
+            match reply {
+                StoreReply::StatusRequestAccepted {
+                    id,
+                    item,
+                    item_key,
+                    status,
+                    moved,
+                } => (id, item, item_key, status, moved),
+                other => panic!("expected StatusRequestAccepted, got {other:?}"),
+            },
+            (
+                sr_block.id,
+                ids::HTUI_FEAT_1,
+                "FEAT-1".to_owned(),
+                Status::Blocked,
+                true
+            )
+        );
+        assert_eq!(row(&store, ids::HTUI_FEAT_1).await.status, Status::Blocked);
+
+        // Already blocked -> moved: false.
+        let sr_same = proposed_status_request(&store, Status::Blocked, None, "still blocked").await;
+        let reply = serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_same.id })
+            .await
+            .expect("accept already blocked");
+        assert!(
+            matches!(
+                reply,
+                StoreReply::StatusRequestAccepted {
+                    status: Status::Blocked,
+                    moved: false,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+
+        // Closed request is refused.
+        let sr_close = proposed_status_request(
+            &store,
+            Status::Closed,
+            Some(Resolution::Done),
+            "close it",
+        )
+        .await;
+        assert_eq!(
+            serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_close.id })
+                .await
+                .err(),
+            Some(StoreError::Constraint(status_request_accept_closed()))
+        );
+
+        // Closed item refuses accept on open/blocked request.
+        let checklist =
+            htui_core::store::WorkerStore::close_out_checklist(&store, ids::HTUI_ANA_1)
+                .await
+                .expect("checklist");
+        let reconfirm = checklist
+            .suspect
+            .iter()
+            .map(|row| AcceptedReconfirm {
+                requirement: row.requirement.id,
+                kind: row.kind,
+                version: row.requirement.version,
+            })
+            .collect();
+        htui_core::store::WriteStore::close_out_accepted(
+            &store,
+            ids::HTUI_ANA_1,
+            &CloseOutAccept {
+                resolution: checklist.proposed,
+                names: None,
+                reconfirm,
+            },
+            NewDocument {
+                id: DocumentId::new(),
+                item_id: ids::HTUI_ANA_1,
+                kind: "summary".to_owned(),
+                title: "summary of ANA-1".to_owned(),
+                body: String::new(),
+                produced_by_step_id: None,
+                created_by: ids::USER,
+                created_at: Utc::now(),
+            },
+            &[],
+        )
+        .await
+        .expect("close ANA-1");
+        let sr_open = store
+            .propose_status_request(
+                StepFence::Unleased,
+                NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status: Status::Open,
+                    resolution: None,
+                    reason: "reopen".to_owned(),
+                    step: ids::STEP_R3_RESEARCH_A,
+                },
+            )
+            .await
+            .expect("propose on closed item");
+        assert_eq!(
+            serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_open.id })
+                .await
+                .err(),
+            Some(StoreError::Constraint(status_request_item_closed("ANA-1")))
+        );
+    }
+
+    /// MOD-154 D8: `RejectStatusRequest` marks the request rejected (even for `closed` requests)
+    /// and returns `StatusRequestRejected { id, item_key }`.
+    #[tokio::test]
+    async fn reject_status_request_marks_rejected_and_reports_item_key() {
+        let (store, backend) = demo();
+        let sr = proposed_status_request(
+            &store,
+            Status::Closed,
+            Some(Resolution::Withdrawn),
+            "withdraw it",
+        )
+        .await;
+        let reply = serve(&backend, &StoreRequest::RejectStatusRequest { id: sr.id })
+            .await
+            .expect("reject");
+        assert!(
+            matches!(
+                reply,
+                StoreReply::StatusRequestRejected { id, ref item_key }
+                    if id == sr.id && item_key == "FEAT-1"
+            ),
+            "{reply:?}"
+        );
+        let stored = store
+            .status_request(sr.id)
+            .await
+            .expect("read")
+            .expect("exists");
+        assert_eq!(stored.status, DraftStatus::Rejected);
+        assert_eq!(stored.decided_by, Some(ids::USER));
+        assert_eq!(stored.decision_reason, None);
     }
 }
