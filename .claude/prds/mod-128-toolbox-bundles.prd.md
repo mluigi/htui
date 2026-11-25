@@ -120,20 +120,21 @@ not running, warming, wrong surface or ready without any daemon being started by
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Bundle entries and switches in the Toolbox | The four entries exist in every store with roles, defaults and linked parts (Gortex's MCP server a real, undeletable-alone row); a person sees them in a Toolbox `tools` view and switches an entry or part off for one project; the effective state follows the project's type. | complete | `.claude/plans/mod-128-m1-bundle-entries.plan.md` |
-| 2 | Readiness probe and probe status | The local box's status per entry and part — installed vs latest, readiness (not installed, not running, warming, wrong surface, ready), LLM provider configured — shown in the `tools` view and Settings > Boxes, refreshed on demand, never starting a daemon. | in-progress | `.claude/plans/mod-128-m2-readiness-probe.plan.md` |
+| 2 | Readiness probe and probe status | The local box's status per entry and part — installed vs latest, readiness (not installed, not running, warming, wrong surface, ready), LLM provider configured — shown in the `tools` view and Settings > Boxes, refreshed on demand, never starting a daemon. | complete | `.claude/plans/mod-128-m2-readiness-probe.plan.md` |
 
 ## Open Questions
 
 - [x] Does MOD-128 make a bundle part reach runs — D-A (no).
-- [ ] Which Gortex command reads daemon state without starting a daemon (`gortex status`? `gortex
-      daemon status`?), and its exit codes for not running and warming (ANA-39: exit 75 while loading) —
-      a plan fact-check probe on the sandbox's Gortex; a command that cannot be shown safe is not used.
-- [ ] How "wrong surface" is checked without spawning `gortex mcp` (which starts a daemon) — only after
-      the state probe says running, or from a non-MCP listing; plan fact-check.
-- [ ] How a configured LLM provider is detected (daemon env, `~/.gortex` config, a repo's
-      `.gortex.yaml`) — plan fact-check against Gortex's help and docs.
-- [ ] Whether switches reuse MOD-127's binding levels (global/workspace/project) or a project-only
-      switch — plan decision (C2 seam), recorded in the plan's shared decisions.
+- [x] Which Gortex command reads daemon state without starting a daemon — `gortex daemon status --format json
+      --loading-wait 0`: exit 0 with `ready`/`version` when a daemon answers, exit 1 and nothing created when none
+      does (M2 plan C1, C2). Warming (`ready:false` or exit 75) is mapped but not shown without starting a daemon
+      (C3, owed on the host).
+- [x] How "wrong surface" is checked without spawning `gortex mcp` — it is not: `gortex mcp --proxy` also starts a
+      daemon, and `gortex tools list/describe` follows the daemon's own preset (M2 plan C5-C7). Wrong surface is the
+      version range only; the session-level tool-name check belongs to MOD-177.
+- [x] How a configured LLM provider is detected — not from outside the daemon (M2 plan C8, D7): an environment variable
+      and a `llm:` line in the user config are read, and the view says "not seen here", never "not configured".
+- [x] Whether switches reuse MOD-127's binding levels or a project-only switch — project-only (M1 plan D8).
 
 ## Risks
 

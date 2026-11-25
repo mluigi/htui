@@ -15,6 +15,17 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-25):** **MOD-128 is done** (`docs/decisions/mod/mod-128.md`; M1 merged on main, M2 on
+`hr/MOD-128`): the Skills tab `Tools` view lists Gortex, Graphify, Headroom and Serena as bundle entries with linked
+parts, switched per project (Gortex on for coding projects, the rest off), and shows each entry's readiness on the local
+box (not installed, not running, warming, wrong surface, ready; installed vs latest; an LLM provider seen) from one
+read-only command that never starts a daemon; Settings › Boxes `code tools` gains a `ready` cell; `t` re-reads. Nothing
+reaches a run yet (MOD-177). Wrong surface is the version range only: `gortex mcp --proxy` starts a daemon, so a
+session's tool names are not compared. Migration `0056` (M1), none in M2. Post-fix gate at `acb44d91`: every step green but `test` (11,767/11,768): the one red is the known load flake `cache::the_spawned_refresher_passes_and_follows_the_scope` (no `cache/` change here; alone it passed, 11.6 s). Owed on the host: `scripts/hr collect MOD-128`,
+the merged-tree Postgres gate, the Windows build, one status read while a daemon loads (`warming`), a real readiness
+read of the four tools. Open for the maintainer: Serena's `--agent-interface tools` flag and the Graphify/Headroom
+version floors. MOD-129, MOD-177, MOD-178 and MOD-180 are no longer blocked.
+
 **Current status (2026-11-24):** **MOD-44 is done** (`docs/decisions/mod/mod-44.md`; M1, M2 and M3 merged on
 main): a `docker` target runs an item's agents in a per-run container on this box (Linux). Settings ›
 Targets adds, probes and retires one and prints each agent's login command; the Workspaces picker warns about a target
@@ -36,20 +47,7 @@ projects. Key catalogue 277 on the merged tree (274 on its branch); no migration
 `ps --format json`, retire by label, a run finding `db` up), real Infisical writes with a write-permitted identity, the
 OS keyring round trip, the merged-tree Postgres gate and the Windows build. Filed MOD-187.
 
-**Current status (2026-11-18):** **MOD-135 is done** (`docs/decisions/mod/mod-135.md`; merged on main): a finished, settled item shows a `close-out` row on the waiting-on-you list (auto mode never
-closes); its checklist shows the integration outcomes, the proposed resolution (`done`/`concluded` only over landed
-work), suspect citations to re-confirm, open children, and the pending follow-up drafts its runs proposed; one typed
-key closes, re-confirms and mints the accepted follow-ups in one transaction (`DraftStore::close_out_with_follow_ups`).
-PgStore's `accept_draft` now locks the proposing item before minting (a sibling-draft deadlock). No migration. Owed on
-the host: the merged-tree Postgres gate. MOD-136 and MOD-154 are no longer blocked.
-
-**Current status (2026-11-18):** **MOD-166 is done** (`docs/decisions/mod/mod-166.md`; merged on main): project memory checks itself. A sweep flags entries whose pinned paths or stamped
-requirements moved, or whose prompts mostly failed. Those entries are held back from prompts, re-validated by the
-light model at the next run's end, and auto-retired after 14 days if unresolved. Settings > Hierarchy > Memory shows
-why each entry is there. A person can re-confirm (`c`), trust (`t`) and pin paths and keys on their own entries (`p`).
-No new migration in M3. Owed on the host: the merged-tree Postgres gate.
-
-## Parallel runs (2026-11-24)
+## Parallel runs (2026-11-25)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
@@ -61,7 +59,6 @@ items it follows are done.
 
 - MOD-131: opus
 - MOD-118: sonnet
-- MOD-128: sonnet
 - MOD-145: opus
 - MOD-167: opus
 - MOD-136: opus
@@ -69,6 +66,10 @@ items it follows are done.
 - MOD-162: opus
 - MOD-47: opus
 - MOD-108: opus
+- MOD-129: opus
+- MOD-177: opus
+- MOD-178: opus
+- MOD-180: opus
 
 **Wave 2**
 
@@ -78,10 +79,6 @@ items it follows are done.
 **Wave 3**
 
 - MOD-155: opus
-- MOD-129: opus
-- MOD-177: opus
-- MOD-178: opus
-- MOD-180: opus
 
 ---
 
@@ -926,7 +923,7 @@ items it follows are done.
   (`crates/htui/src/ui/graph_editor/host.rs`), tested on all three scopes. Owed here from its M3 review (L1): a
   `StoreReply::GraphBody` carries no id, so a late `GraphBody(None)` or `Failed{"graph_body"}` from a replaced open
   can refuse a newer one; carry the requested id before opening by id twice. MOD-115 is done
-  (`docs/decisions/mod/mod-115.md`); the generic binding is MOD-127 (done, `docs/decisions/mod/mod-127.md`), bundles are MOD-128.
+  (`docs/decisions/mod/mod-115.md`); the generic binding is MOD-127 (done, `docs/decisions/mod/mod-127.md`), bundles are MOD-128 (done, `docs/decisions/mod/mod-128.md`).
 - [ ] **MOD-126 - Light model setting and run-start workflow pick** (from ANA-40, `docs/ANA-40.md` §5.4, §8 P1).
   **Amended by MOD-164 (2026-11-13, `docs/decisions/mod/mod-164.md`):** the light-model key is built: app key
   `light_model` `{agent_id, model}` (`SettingKey::LightModel`, `resolve_light_model`) and its Settings > Prompt
@@ -942,52 +939,12 @@ items it follows are done.
   its record a `workflow_pick` document; the pick runs before `create_run` and is re-run after a crash. MOD-139 is
   done (`docs/decisions/mod/mod-139.md`): the `stage` role and position -3 (`node_key = 'pick'`) are reserved in
   `0029`; writing the row is this item's.
-- [ ] **MOD-128 - Toolbox bundle entries with linked parts and probe status** (from ANA-40, §8 P4). `R-LATER-7`,
-  `R-AGT-10`, `R-BOX-2`, `R-TUI-7`. A bundle record (Gortex, Headroom, Serena, Graphify) is one `tools` entry with
-  linked parts, each toggleable alone, default-on for coding projects and switchable off per project; the box
-  probe reports install, daemon and proxy status per part, which may need `box_probe_spec` beyond `kind:path`
-  (unverified). "Coding projects" are those whose type has `project_type.coding` (shipped by MOD-146,
-  `docs/decisions/mod/mod-146.md`). Not blocked: MOD-127 is done (`docs/decisions/mod/mod-127.md`: the generic
-  binding and its `BindingKind`/`BindingRef` are the seam a bundle part attaches through) and ANA-39 is concluded
-  (`docs/decisions/ana/ana-39.md`).
-  **ANA-39 input (2026-11-17, `docs/ANA-39.md` §7.1, §7.4, §8 Q2, Q3):** each tool (gortex, serena, graphify,
-  headroom) is one bundle entry whose parts are its component rows (Gortex: MCP server, daemon, later a hook), per
-  ANA-40 §4.2 — not one bundle with the four tools as parts. Each entry carries a **role** (`reader`, `excerpt`,
-  `architecture`, `compressor`) and whether it is the mandatory reader (Gortex). Defaults: Gortex on for coding
-  projects; Serena and Graphify optional, **off** by default; Headroom optional, MCP route only, never a proxy.
-  Per-entry catalogue data: pinned version range and preset, the tool names it expects, an `edit_tools` list, an
-  `excerpt` command (MOD-180), per-tool hygiene env (7.4). Probe seed entries for the four tools; a **readiness
-  probe** kind (not installed, not running, warming, wrong surface, ready) that never auto-starts a daemon; an
-  installed-vs-latest column in the probe status. MOD-177 and MOD-180 build on it. **MOD-181 input (2026-11-17,
-  `docs/decisions/mod/mod-181.md`):** Gortex's `readonly` preset publishes the legacy names (`read_file`,
-  `search_symbols`, …, 145 tools; list in `.claude/plans/mod-181.probes/T3-results.md`), not `read`/`search`, so
-  the row's expected names follow the preset. A configured LLM provider (daemon env or config, or a repo's
-  `.gortex.yaml`) turns on `ask` and `search_symbols`' assist mode: surface it in the probe status.
-  **MOD-179 (done, `docs/decisions/mod/mod-179.md`):** a bundle part names its install entry by key in
-  `crates/htui-agent/src/install/tool/tools.json` (`gortex`, `serena`, `graphify`, `headroom`); the four probe
-  seed entries exist (presence only for `serena` and `headroom`); a tool htui installed from an archive is on the
-  box probe's `PATH` only, so a binding uses `box_tool.path`.
-  **Phase 1 landed (`a59e063d`..`30204e77`, 2026-11-25, `hr/MOD-128`):** M1 - bundle entries and switches. PRD
-  `.claude/prds/mod-128-toolbox-bundles.prd.md` (D-A: desired state only, no run change), plan
-  `.claude/plans/mod-128-m1-bundle-entries.plan.md`. Compiled catalogue `htui-core/src/model/bundles.json` (four
-  entries: roles, reader flag, defaults, parts, install key, languages, versions, preset, expected/edit tools,
-  excerpt, hygiene); migration `0056_bundle.sql` (`bundle_entry`, `bundle_part`, `bundle_switch`); `BundleStore` on
-  Mem, Pg and `Writer` (11 `BUNDLE_CASES`), seeded at connect and in the demo; seeded MCP parts are real
-  `mcp_server` rows that refuse delete, edit and attach; a user's same-named server is never adopted (part reads
-  blocked); switches are per project only, stored as deviations from `entry_default` (`project_type.coding`); a
-  part toggle under an off entry is refused so a part's own off survives an entry cycle; Skills tab `Tools` view
-  (`space` switch, `p` project, `p` shadows `layout.next_preset` there). Review (3 areas): 1 high, 1 medium, 13
-  lows, all fixed in R1a-R1c. Gate: every step green but `test`, whose one failure is the known
-  `cache::the_spawned_refresher_passes_and_follows_the_scope` load flake (passes alone). Open for M2 (readiness
-  probe): Serena's MCP part publishes only its REPL tools without `--agent-interface tools` (lists left empty);
-  Graphify min 0.9.119 and Headroom 0.44.0 unconfirmed by the maintainer. Owed on the host: merged-tree Postgres gate
-  (`0056` renumbers if a sibling migration lands first).
 - [ ] **MOD-129 - Hooks, sub-agents and mods as run resources; plugin import into parts** (from ANA-40, §8 P5, P6).
   `R-SKL-4`, `R-TUI-7`, `R-ID-5`, `R-ID-4`. Capability flags on the agent registry row, per-run materialisation
   in an htui-owned location or by launch arguments (never into a managed repository), skip-and-record on mismatch;
   starts with a spike on loading mods per run under isolation, which is unverified. Then extend `R-SKL-4` import so
-  a Claude Code plugin yields one bundle with skill, command, sub-agent, hook, MCP and mod parts. Blocked on
-  MOD-128 (MOD-127 is done, `docs/decisions/mod/mod-127.md`). **ANA-39 input (2026-11-17, `docs/ANA-39.md` §7.2, §10):** an htui-owned PreToolUse
+  a Claude Code plugin yields one bundle with skill, command, sub-agent, hook, MCP and mod parts. Not blocked:
+  MOD-128 (`docs/decisions/mod/mod-128.md`) and MOD-127 (`docs/decisions/mod/mod-127.md`) are done. **ANA-39 input (2026-11-17, `docs/ANA-39.md` §7.2, §10):** an htui-owned PreToolUse
   hook (`gortex hook --agent <x>` speaks Claude, Codex, Gemini and Antigravity) is the route for a per-denial
   reason and for Read redirection in coding sessions. MOD-181 (`docs/decisions/mod/mod-181.md`) showed it safe
   for Edit while Read stays in the tool list: Edit's read check is off then. Removing Read in favour of an MCP
@@ -1002,7 +959,10 @@ items it follows are done.
   the daemon, run without, switch off for this project) after a ready deadline setting (default 120 s). Pin the
   reader's cwd or view to the step tree (`McpServer` has no `cwd` today); `gortex track` is a permission card once
   per repo and box. Record "run without", "not served: copy mode" and "reader lost" on the step. Ships before
-  MOD-148 with "switch off" on the card. Blocked on MOD-128. **MOD-181 input (2026-11-17,
+  MOD-148 with "switch off" on the card. Not blocked: MOD-128 is done (`docs/decisions/mod/mod-128.md`: the
+  readiness read is `htui_agent::bundle_ready::probe_entries`, the entry's `ready` catalogue block names the one
+  read-only command, and `gortex mcp --proxy` starts a daemon, so the session-level tool-name check is this item's
+  to do on its own session). **MOD-181 input (2026-11-17,
   `docs/decisions/mod/mod-181.md`):** `gortex mcp` started with its cwd in an htui locked worktree serves that tree
   (`exact:true`, `worktree:<id>` view), so a `cwd` on the binding pins the view. The first call waits about 10 s
   for the overlay. A session opened right after `worktree add` may answer `repo_not_tracked` (1 in 7): treat that
@@ -1019,7 +979,8 @@ items it follows are done.
   ACP's session options and as relay rules, behind a per-project "search deny" switch (default on) and only
   where the reader indexes the repo's languages; Read is kept. Bind Gortex read-only (`--tools readonly,-ask`):
   the entry's `edit_tools` join `McpServer.deny` when the step denies edits, memory and forge tools always.
-  Settings shows each row's enforcement level (removed, rule-backed partial, steered only). Blocked on MOD-128.
+  Settings shows each row's enforcement level (removed, rule-backed partial, steered only). Not blocked: MOD-128 is
+  done (`docs/decisions/mod/mod-128.md`).
   **MOD-181 input (2026-11-17, `docs/decisions/mod/mod-181.md`):**
   - **ACP:** `disallowedTools` in `isolation_meta`'s options works on adapter 0.75.0 and 0.108.0. The adapter
     appends its own `AskUserQuestion`.
@@ -1044,7 +1005,8 @@ items it follows are done.
   stdin or bounded, non-TTY fail-fast, 1,500 ms deadline); a ceiling below tier 1 (`MAX_PROVIDER_WEIGHT` is
   `TIER1_TOUCHED` today); `excerpt_pass` takes providers from the run's frozen toolbox, the Backlog preview from
   the resolved one; local box only, skipped and recorded in `ExcerptAudit.provider_set` on a remote target.
-  Gortex `context -f json` seeded. Blocked on MOD-128 (and MOD-127's command kind).
+  Gortex `context -f json` seeded. Not blocked: MOD-128 (`docs/decisions/mod/mod-128.md`) and MOD-127's command
+  kind are done.
 - [ ] **MOD-140 - The planner's MCP tools and run-time changes** (from ANA-33, `docs/ANA-33.md` §7.6, §10). `R-MCP-2`,
   `R-MCP-1`, `R-ID-6`, `R-ORCH-1`. `plan_bounds`, `plan_submit` and `plan_status` in `htui-mcp`, with a fenced
   `run_plan` proposal writer in the `write_step_document` style; the `ToolScope` role and plan scope set in
@@ -1236,6 +1198,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 71 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-128 bundles, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 70 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

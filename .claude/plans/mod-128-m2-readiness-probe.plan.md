@@ -2,7 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-128-toolbox-bundles.prd.md` (D-A: desired state only, no run change)
 **Selected Milestone**: 2 - Readiness probe and probe status
-**Status**: planned (2026-11-25), fact-checked below; not started.
+**Status**: complete (2026-11-25) - T1-T5 `18529b74`..`3ad28c76`, review fix round F1 `5450788a`..`a1e1ceb0`, F2 `d8049088`..`acb44d91`.
 **Complexity**: Medium-Large (one catalogue field and a pure classifier in `htui-core`; one runner in `htui-agent`;
 one request/reply pair in the `htui` workers; two views). No migration, no store schema, no run change.
 **Plan-only waiver**: `plan`'s confirm gate is waived (run from `/handoff-run`, sandbox `hr/MOD-128`, base `8cd8423d`).
