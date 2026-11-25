@@ -72,10 +72,11 @@ impl GraphNode {
     }
 
     /// The node a tree row stands for: a `↑ from` row its parent, a `⇢` row its child, a `↳` row
-    /// its item; `None` for an area header.
+    /// its item; `None` for an area header and for a draft row (a draft is no requirement yet,
+    /// and the graph draws none).
     pub(crate) const fn of(row: Row) -> Option<Self> {
         match row {
-            Row::Area(_) => None,
+            Row::Area(_) | Row::Draft(_) => None,
             Row::Requirement(id) | Row::From { parent: id, .. } | Row::Split { child: id, .. } => {
                 Some(Self::Requirement(id))
             }
@@ -222,7 +223,7 @@ fn link_of(
         kind: LinkKind::Refines,
     };
     match row {
-        Row::Area(_) => None,
+        Row::Area(_) | Row::Draft(_) => None,
         Row::Requirement(id) => snapshot
             .requirement(id)
             .and_then(|row| row.refines_id)
@@ -425,7 +426,7 @@ mod tests {
     };
     use crate::requirements::RequirementsSnapshot;
     use crate::ui::kit::scroll::Step;
-    use crate::ui::tabs::workspaces::requirements::tests::platform;
+    use crate::ui::tabs::workspaces::requirements::tests::{draft_id, platform, with_drafts};
     use crate::ui::tabs::workspaces::requirements::tree::{Owner, Row};
 
     const AGY: Owner = Owner::Project(ids::PROJECT_AGY);
@@ -901,6 +902,25 @@ mod tests {
         let graph = project(&snapshot, Owner::Project(ids::PROJECT_VULKAN), "");
         assert_eq!(graph, Projection::default());
         assert_eq!(graph.width, 0.0);
+    }
+
+    /// MOD-118 M4 D13: a draft is no requirement yet, so its row stands for no node: the graph of
+    /// a snapshot holding drafts is the graph of one without, and a cursor left on a draft row
+    /// (the tree's) falls back to the first node, as an area's with nothing in it does.
+    #[tokio::test]
+    async fn a_draft_row_stands_for_no_node() {
+        let (plain, ..) = platform().await;
+        let drafted = with_drafts(plain.clone());
+        assert_eq!(GraphNode::of(Row::Draft(draft_id(7))), None);
+        for owner in OWNERS {
+            let graph = project(&drafted, owner, "");
+            assert_eq!(graph, project(&plain, owner, ""), "{owner:?}");
+            assert_eq!(
+                graph.node_for(Some(Row::Draft(draft_id(7))), &drafted),
+                graph.nodes.first().map(|placed| placed.node),
+                "{owner:?}"
+            );
+        }
     }
 
     /// The projection is a function of its inputs.

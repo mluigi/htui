@@ -687,6 +687,18 @@ impl RequirementsView {
             Some(Row::Split { child, .. }) => reveal(child),
             // R1 F6: an outside parent too; the tab lands on it in its owner's workspace.
             Some(Row::From { parent, .. }) => reveal(parent),
+            // MOD-118 M4 D13: the one path the waiting list's `Enter` takes too: the reveal opens
+            // the draft's review on this sub-tab.
+            Some(Row::Draft(id)) => {
+                snapshot
+                    .drafts
+                    .iter()
+                    .find(|draft| draft.id == id)
+                    .map(|draft| RevealTarget::RequirementDraft {
+                        draft: draft.reference(),
+                        key: draft.reference().to_string(),
+                    })
+            }
             Some(Row::Area(_) | Row::Requirement(_)) | None => return self.fold(),
         };
         match target {
@@ -2230,6 +2242,103 @@ pub(crate) mod tests {
             .await
             .expect("the demo's requirements");
         (snapshot, workspace)
+    }
+
+    /// The ids of the draft rows' fixtures.
+    pub(crate) fn draft_id(at: u128) -> htui_core::model::DraftId {
+        htui_core::model::DraftId::from_uuid(uuid::Uuid::from_u128(0x7000 + at))
+    }
+
+    /// A pending draft, the way the store lists one.
+    pub(crate) fn pending(
+        at: u128,
+        op: htui_core::model::RequirementDraftOp,
+        project: htui_core::model::ProjectId,
+        target: Option<RequirementId>,
+        parts: &[(
+            htui_core::model::ProjectId,
+            htui_core::model::RequirementAreaId,
+            &str,
+        )],
+    ) -> htui_core::model::StoredRequirementDraft {
+        htui_core::model::StoredRequirementDraft {
+            id: draft_id(at),
+            number: i64::try_from(at).expect("a small number"),
+            op,
+            project_id: project,
+            target_id: target,
+            base_version: matches!(
+                op,
+                htui_core::model::RequirementDraftOp::Amend
+                    | htui_core::model::RequirementDraftOp::Withdraw
+            )
+            .then_some(2),
+            body: None,
+            rationale: None,
+            priority: None,
+            why: "Why one.\nA second line.".to_owned(),
+            parts: parts
+                .iter()
+                .enumerate()
+                .map(|(position, &(project_id, area_id, code))| {
+                    htui_core::model::RequirementDraftPart {
+                        position: i16::try_from(position).expect("a few parts"),
+                        area_id,
+                        project_id,
+                        area_code: code.to_owned(),
+                        body: format!("Part {position} of draft {at}."),
+                        rationale: String::new(),
+                        priority: htui_core::model::Priority::Must,
+                        minted_id: None,
+                    }
+                })
+                .collect(),
+            run_id: htui_core::model::RunId::new(),
+            step_id: None,
+            status: htui_core::model::DraftStatus::Pending,
+            applied_version: None,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// `snapshot` with three drafts: draft 7 splits `W-PLT-1` into `agy`'s `DRV` and `htui`'s
+    /// `ENT`; draft 8 amends `R-ENT-1`; draft 9 is a new requirement of `agy`'s own `DRV`.
+    pub(crate) fn with_drafts(mut snapshot: RequirementsSnapshot) -> RequirementsSnapshot {
+        snapshot.drafts = vec![
+            pending(
+                7,
+                htui_core::model::RequirementDraftOp::Split,
+                ids::PROJECT_SCOPE_PLATFORM,
+                Some(ids::REQ_PLT_1),
+                &[
+                    (ids::PROJECT_AGY, ids::AREA_DRV, "DRV"),
+                    (ids::PROJECT_HTUI, ids::AREA_ENT, "ENT"),
+                ],
+            ),
+            pending(
+                8,
+                htui_core::model::RequirementDraftOp::Amend,
+                ids::PROJECT_HTUI,
+                Some(ids::REQ_ENT_1),
+                &[],
+            ),
+            pending(
+                9,
+                htui_core::model::RequirementDraftOp::New,
+                ids::PROJECT_AGY,
+                None,
+                &[(ids::PROJECT_AGY, ids::AREA_DRV, "DRV")],
+            ),
+        ];
+        snapshot.proposers = snapshot
+            .drafts
+            .iter()
+            .map(|draft| (draft.id, "agy:FIX-1".to_owned()))
+            .collect();
+        snapshot
     }
 
     /// A view on `snapshot`, `htui`'s tree, R-ENT-1 selected.

@@ -3794,9 +3794,7 @@ mod tests {
     /// MOD-118 M4 T5: the requirement drafts on the worker's side: the snapshot's draft rows, the
     /// review's read, and the accept and the reject through the maintainer gate (D15).
     mod drafts {
-        use super::{
-            amend as amend_request, demo, keys, platform_scope, read, serve, stranger_store,
-        };
+        use super::{amend as amend_request, keys, platform_scope, read, serve, stranger_store};
         use crate::requirements::{
             DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME, DRAFT_REVIEW_NAME, not_the_maintainer,
         };

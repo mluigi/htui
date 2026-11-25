@@ -12,12 +12,18 @@
 //! parent. A scope-row requirement lists the member requirements refining it under `split into`,
 //! one `⇢` row each. Every live citation is a `↳` row. Nested children (same owner) follow with
 //! `├─ `/`└─ ` connectors and `│  ` continuations, at any depth.
+//!
+//! MOD-118 M4 D13: above its first area each owner's tree draws a dim `proposed by agents` note
+//! and one `✎` row per pending requirement draft touching the owner (its project, or the project
+//! of any of its parts), which `Enter` reviews. A draft row is never folded and never filtered
+//! away.
 
 use std::collections::{BTreeSet, HashSet};
 
 use htui_core::model::{
-    CitationKind, CoverageRow, CoverageState, ItemId, Priority, ProjectId, Requirement,
-    RequirementArea, RequirementAreaId, RequirementId, RequirementState,
+    CitationKind, CoverageRow, CoverageState, DraftId, ItemId, Priority, ProjectId, Requirement,
+    RequirementArea, RequirementAreaId, RequirementDraftOp, RequirementId, RequirementState,
+    StoredRequirementDraft,
 };
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -76,6 +82,11 @@ const FROM: &str = "from";
 const SPLIT: &str = "split";
 /// A `↳` row's cursor.
 const ITEM: &str = "item";
+/// A draft row's cursor (MOD-118 M4 D13).
+const DRAFT: &str = "draft";
+
+/// The note over an owner's draft rows (MOD-118 M4 D13).
+pub(crate) const PROPOSED_BY_AGENTS: &str = "proposed by agents";
 
 /// Which row of the tree the cursor is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,14 +118,17 @@ pub(crate) enum Row {
         /// How it cites.
         kind: CitationKind,
     },
+    /// `✎`: a pending requirement draft touching the owner, which `Enter` reviews (MOD-118 M4
+    /// D13).
+    Draft(DraftId),
 }
 
 impl Row {
     /// The requirement the row hangs under (itself for a requirement row): what a write key on
-    /// it acts on. `None` for an area header.
+    /// it acts on. `None` for an area header and for a draft row, which is no requirement's.
     pub(crate) const fn anchor(self) -> Option<RequirementId> {
         match self {
-            Self::Area(_) => None,
+            Self::Area(_) | Self::Draft(_) => None,
             Self::Requirement(id)
             | Self::From { child: id, .. }
             | Self::Split { parent: id, .. }
@@ -126,7 +140,7 @@ impl Row {
 
     /// The [`TabLoc`](crate::ui::shell::TabLoc) cursor's row part (D10): `area:<id>`,
     /// `req:<id>:<key>` (the key names a miss, as a reveal's does), `from:<id>:<parent>`,
-    /// `split:<id>:<child>` or `item:<id>:<item>:<kind>`.
+    /// `split:<id>:<child>`, `item:<id>:<item>:<kind>` or `draft:<id>:<number>`.
     pub(crate) fn cursor(&self, snapshot: Option<&RequirementsSnapshot>) -> String {
         match *self {
             Self::Area(id) => format!("{AREA}:{id}"),
@@ -143,6 +157,13 @@ impl Row {
                 item,
                 kind,
             } => format!("{ITEM}:{requirement}:{item}:{}", kind.as_str()),
+            Self::Draft(id) => {
+                let number = snapshot
+                    .and_then(|snapshot| snapshot.drafts.iter().find(|draft| draft.id == id))
+                    .map(|draft| draft.number.to_string())
+                    .unwrap_or_default();
+                format!("{DRAFT}:{id}:{number}")
+            }
         }
     }
 
@@ -175,6 +196,12 @@ impl Row {
                 item: parts.next()?.parse().ok()?,
                 kind: parts.next()?.parse().ok()?,
             },
+            // The number after the id only names a miss; the id alone is the row.
+            DRAFT => {
+                let row = Self::Draft(first.parse().ok()?);
+                let _ = parts.next();
+                row
+            }
             _ => return None,
         };
         parts.next().is_none().then_some((row, String::new()))
@@ -379,6 +406,10 @@ enum What<'a> {
     Covering(&'a CoverageRow),
     /// The `nobody covers it yet` note.
     Nobody,
+    /// The `proposed by agents` note over an owner's draft rows.
+    Proposed,
+    /// A `✎` row.
+    Draft(&'a StoredRequirementDraft),
 }
 
 /// One drawn row: its cursor row (`None` for a note), its indent and connector, and what it is.
@@ -420,8 +451,39 @@ impl<'a> Walk<'a, '_> {
             .count()
     }
 
-    /// Every area, then under an unfolded one its top-level requirements.
+    /// MOD-118 M4 D13: the `proposed by agents` note and a row per pending draft touching the
+    /// owner, in number order; nothing when none does. Neither folded nor filtered.
+    fn drafts(&mut self) {
+        let project = self.entry.project_id;
+        let touching: Vec<&'a StoredRequirementDraft> = self
+            .snapshot
+            .drafts
+            .iter()
+            .filter(|draft| {
+                draft.project_id == project
+                    || draft.parts.iter().any(|part| part.project_id == project)
+            })
+            .collect();
+        if touching.is_empty() {
+            return;
+        }
+        self.out.push(Node {
+            row: None,
+            prefix: String::new(),
+            what: What::Proposed,
+        });
+        for draft in touching {
+            self.out.push(Node {
+                row: Some(Row::Draft(draft.id)),
+                prefix: TOP_INDENT.to_owned(),
+                what: What::Draft(draft),
+            });
+        }
+    }
+
+    /// The draft rows, then every area, then under an unfolded one its top-level requirements.
     fn areas(&mut self) {
+        self.drafts();
         let entry = self.entry;
         for area in &entry.areas {
             let tops: Vec<&'a Requirement> = entry
@@ -569,7 +631,8 @@ fn walk<'a>(
     walk.out
 }
 
-/// The selectable rows in draw order: area headers, requirements and their link rows (D8).
+/// The selectable rows in draw order: draft rows, area headers, requirements and their link rows
+/// (D8).
 pub(crate) fn rows(
     snapshot: &RequirementsSnapshot,
     owner: Owner,
@@ -588,6 +651,27 @@ pub(crate) fn count(snapshot: &RequirementsSnapshot, owner: Owner, filter: &str)
         Some(keep) => keep.len(),
         None => entry.requirements.len(),
     })
+}
+
+/// What a draft does and where, as the waiting list words it (`DraftSubject::Requirement`'s
+/// `place`): `new in <place>`, `amend <key>`, `withdraw <key>`, `split <key>`; the place is the
+/// target's key, or for an unrefined `new` its part's area code.
+pub(crate) fn draft_words(
+    draft: &StoredRequirementDraft,
+    snapshot: &RequirementsSnapshot,
+) -> String {
+    let place = draft
+        .target_id
+        .and_then(|id| snapshot.requirement(id))
+        .map(|row| row.key.clone())
+        .or_else(|| draft.parts.first().map(|part| part.area_code.clone()))
+        .unwrap_or_else(|| "?".to_owned());
+    match draft.op {
+        RequirementDraftOp::New => format!("new in {place}"),
+        RequirementDraftOp::Amend => format!("amend {place}"),
+        RequirementDraftOp::Withdraw => format!("withdraw {place}"),
+        RequirementDraftOp::Split => format!("split {place}"),
+    }
 }
 
 /// The first line of `text`.
@@ -754,6 +838,23 @@ fn draw(
             spans.push(Span::styled(NOBODY_COVERS, theme.dim));
             return (spans, RowKind::Note);
         }
+        What::Proposed => {
+            spans.push(Span::styled(PROPOSED_BY_AGENTS, theme.dim));
+            return (spans, RowKind::Note);
+        }
+        What::Draft(draft) => {
+            spans.push(Span::styled("\u{270e} ", theme.warning));
+            spans.push(Span::styled(draft.reference().to_string(), theme.key));
+            spans.push(Span::styled(
+                format!(" {}", draft_words(draft, snapshot)),
+                theme.base,
+            ));
+            if let Some(who) = snapshot.proposers.get(&draft.id) {
+                spans.push(Span::styled(format!(" \u{b7} {who}"), theme.dim));
+            }
+            spans.push(Span::styled(" \u{b7} ", theme.dim));
+            (first_line(&draft.why).to_owned(), theme.base, Vec::new())
+        }
     };
     let fixed: usize = spans
         .iter()
@@ -776,16 +877,19 @@ mod tests {
     use htui_store::Backend;
     use ratatui::text::Line;
 
-    use super::{Fold, Look, Owner, Row, SUSPECT, glyph, lines, rows};
+    use super::{Fold, Look, Owner, Row, SUSPECT, count, glyph, lines, rows};
     use crate::requirements::RequirementsSnapshot;
     use crate::ui::Theme;
     use crate::ui::cells::cell_width;
-    use crate::ui::tabs::workspaces::requirements::tests::platform;
+    use crate::ui::tabs::workspaces::requirements::tests::{
+        draft_id, pending, platform, with_drafts,
+    };
     use htui_core::model::RequirementAreaId;
+    use htui_core::model::{ProjectId, RequirementDraftOp};
     use uuid::Uuid;
 
     /// `agy` for every project: the slug a `⇢` row names.
-    fn slug(project: htui_core::model::ProjectId) -> String {
+    fn slug(project: ProjectId) -> String {
         if project == ids::PROJECT_AGY {
             "agy".to_owned()
         } else {
@@ -1162,7 +1266,7 @@ mod tests {
         snapshot: &RequirementsSnapshot,
         owner: Owner,
         width: usize,
-        slugs: &dyn Fn(htui_core::model::ProjectId) -> String,
+        slugs: &dyn Fn(ProjectId) -> String,
     ) -> Vec<Line<'static>> {
         let look = Look {
             owner,
@@ -1223,7 +1327,7 @@ mod tests {
     #[tokio::test]
     async fn a_wide_project_name_is_clipped_by_cells() {
         let (snapshot, ..) = platform().await;
-        let wide = |_: htui_core::model::ProjectId| "\u{6f22}\u{5b57}".repeat(6);
+        let wide = |_: ProjectId| "\u{6f22}\u{5b57}".repeat(6);
         let lines = drawn_at(&snapshot, Owner::Workspace, 24, &wide);
         let split = lines
             .iter()
@@ -1259,7 +1363,7 @@ mod tests {
                 }
             }
         }
-        let wide = |_: htui_core::model::ProjectId| "\u{6f22}\u{5b57}".repeat(6);
+        let wide = |_: ProjectId| "\u{6f22}\u{5b57}".repeat(6);
         let owners = [
             Owner::Workspace,
             Owner::Project(ids::PROJECT_HTUI),
@@ -1288,6 +1392,212 @@ mod tests {
         }
         for owner in owners {
             for width in 1..=60 {
+                for line in &drawn_at(&snapshot, owner, width, &wide) {
+                    assert!(
+                        line_width(line) <= width,
+                        "{:?} at {width} in {owner:?}",
+                        text(line)
+                    );
+                }
+            }
+        }
+    }
+
+    /// MOD-118 M4 D13: each view draws, above its first area, a dim `proposed by agents` header
+    /// and one row per draft touching its owner: a split shows in the workspace view (its
+    /// parent's owner) and in every project holding one of its parts.
+    #[tokio::test]
+    async fn draft_rows_lead_the_view_they_touch() {
+        let (snapshot, ..) = platform().await;
+        let snapshot = with_drafts(snapshot);
+
+        let workspace = rows(&snapshot, Owner::Workspace, &Fold::default(), "");
+        assert_eq!(
+            workspace[..2],
+            [Row::Draft(draft_id(7)), Row::Area(ids::AREA_PLT)],
+            "{workspace:?}"
+        );
+        let lines = texts(&snapshot, Owner::Workspace, &Fold::default(), "");
+        assert_eq!(lines[0].trim_end(), "proposed by agents", "{lines:#?}");
+        assert_eq!(
+            lines[1].trim_end(),
+            "  \u{270e} draft:7 split W-PLT-1 \u{b7} agy:FIX-1 \u{b7} Why one.",
+            "{lines:#?}"
+        );
+        assert_eq!(lines[2], "\u{25be} PLT Platform (2)", "{lines:#?}");
+
+        let agy = rows(
+            &snapshot,
+            Owner::Project(ids::PROJECT_AGY),
+            &Fold::default(),
+            "",
+        );
+        assert_eq!(
+            agy[..3],
+            [
+                Row::Draft(draft_id(7)),
+                Row::Draft(draft_id(9)),
+                Row::Area(ids::AREA_DRV)
+            ],
+            "{agy:?}"
+        );
+        let lines = texts(
+            &snapshot,
+            Owner::Project(ids::PROJECT_AGY),
+            &Fold::default(),
+            "",
+        );
+        assert_eq!(lines[0].trim_end(), "proposed by agents", "{lines:#?}");
+        assert!(lines[1].contains("draft:7 split W-PLT-1"), "{lines:#?}");
+        assert!(
+            lines[2].contains("draft:9 new in DRV"),
+            "an unrefined new says its area: {lines:#?}"
+        );
+
+        let htui = rows(
+            &snapshot,
+            Owner::Project(ids::PROJECT_HTUI),
+            &Fold::default(),
+            "",
+        );
+        assert_eq!(
+            htui[..3],
+            [
+                Row::Draft(draft_id(7)),
+                Row::Draft(draft_id(8)),
+                Row::Area(ids::AREA_ENT)
+            ],
+            "{htui:?}"
+        );
+        let lines = texts(
+            &snapshot,
+            Owner::Project(ids::PROJECT_HTUI),
+            &Fold::default(),
+            "",
+        );
+        assert!(lines[2].contains("draft:8 amend R-ENT-1"), "{lines:#?}");
+        // The draft rows are the only ones of the group: the notes are no rows.
+        assert_eq!(
+            htui.iter()
+                .filter(|row| matches!(row, Row::Draft(_)))
+                .count(),
+            2
+        );
+    }
+
+    /// A view no draft touches draws no header; a withdraw says its target; an agent unknown to
+    /// the snapshot (its run gone) is left out of the row.
+    #[tokio::test]
+    async fn a_view_no_draft_touches_has_no_group() {
+        let (mut snapshot, ..) = platform().await;
+        snapshot.drafts = vec![pending(
+            4,
+            RequirementDraftOp::Withdraw,
+            ids::PROJECT_HTUI,
+            Some(ids::REQ_STO_1),
+            &[],
+        )];
+        let agy = texts(
+            &snapshot,
+            Owner::Project(ids::PROJECT_AGY),
+            &Fold::default(),
+            "",
+        );
+        assert_eq!(agy[0], "\u{25be} DRV Driver (3)", "{agy:#?}");
+        let htui = texts(
+            &snapshot,
+            Owner::Project(ids::PROJECT_HTUI),
+            &Fold::default(),
+            "",
+        );
+        assert_eq!(
+            htui[1].trim_end(),
+            "  \u{270e} draft:4 withdraw R-STO-1 \u{b7} Why one.",
+            "no proposer is named when the snapshot holds none: {htui:#?}"
+        );
+    }
+
+    /// D13: a draft row is not folded and not filtered away.
+    #[tokio::test]
+    async fn a_filter_and_a_fold_keep_every_draft_row() {
+        let (snapshot, ..) = platform().await;
+        let snapshot = with_drafts(snapshot);
+        let htui = Owner::Project(ids::PROJECT_HTUI);
+        let drafts = [Row::Draft(draft_id(7)), Row::Draft(draft_id(8))];
+
+        assert_eq!(
+            rows(
+                &snapshot,
+                htui,
+                &Fold::default(),
+                "no requirement says this"
+            ),
+            drafts
+        );
+        let mut folded = Fold::default();
+        folded.toggle_area(ids::AREA_ENT);
+        folded.toggle_area(ids::AREA_STO);
+        assert_eq!(
+            rows(&snapshot, htui, &folded, "")[..2],
+            drafts,
+            "a folded tree still lists them"
+        );
+        // The count the filter band shows is the requirements', not the drafts'.
+        assert_eq!(count(&snapshot, htui, ""), 3);
+    }
+
+    /// D10: a draft row's cursor is `draft:<id>:<number>`, and parses back with no key; the row
+    /// anchors no requirement.
+    #[tokio::test]
+    async fn a_draft_row_cursor_parses_back() {
+        let (snapshot, ..) = platform().await;
+        let snapshot = with_drafts(snapshot);
+        let row = Row::Draft(draft_id(7));
+
+        let cursor = row.cursor(Some(&snapshot));
+
+        assert_eq!(cursor, format!("draft:{}:7", draft_id(7)));
+        assert_eq!(Row::parse(&cursor), Some((row, String::new())));
+        // The number names a miss and is never needed: an id alone parses too.
+        assert_eq!(
+            Row::parse(&format!("draft:{}", draft_id(7))),
+            Some((row, String::new()))
+        );
+        assert_eq!(
+            row.cursor(None),
+            format!("draft:{}:", draft_id(7)),
+            "before a read the number is not known"
+        );
+        assert_eq!(Row::parse(&row.cursor(None)), Some((row, String::new())));
+        assert_eq!(Row::parse("draft:not-an-id:7"), None);
+        assert_eq!(Row::parse(&format!("draft:{}:7:extra", draft_id(7))), None);
+        assert_eq!(row.anchor(), None, "a write key on it has no requirement");
+        // And the whole tree's cursors still parse back with the group in it.
+        for owner in [
+            Owner::Workspace,
+            Owner::Project(ids::PROJECT_HTUI),
+            Owner::Project(ids::PROJECT_AGY),
+        ] {
+            for row in rows(&snapshot, owner, &Fold::default(), "") {
+                let cursor = row.cursor(Some(&snapshot));
+                assert_eq!(Row::parse(&cursor).map(|(parsed, _)| parsed), Some(row));
+            }
+        }
+    }
+
+    /// The draft rows give way to the pane's width at every width, like every other row.
+    #[tokio::test]
+    async fn no_draft_row_is_wider_than_the_pane() {
+        let (snapshot, ..) = platform().await;
+        let mut snapshot = with_drafts(snapshot);
+        snapshot.drafts[0].why = "\u{6587}".repeat(40);
+        let wide = |_: ProjectId| "\u{6f22}\u{5b57}".repeat(6);
+        for owner in [
+            Owner::Workspace,
+            Owner::Project(ids::PROJECT_HTUI),
+            Owner::Project(ids::PROJECT_AGY),
+        ] {
+            for width in 1..=80 {
                 for line in &drawn_at(&snapshot, owner, width, &wide) {
                     assert!(
                         line_width(line) <= width,
