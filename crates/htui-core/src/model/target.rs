@@ -50,9 +50,10 @@ str_enum!(
 );
 
 /// The kinds this build can run (MOD-130 M1, D1): `local`, and on Linux `docker` (MOD-44 P34,
-/// whose containers are Linux ones run through a Unix-socket relay). MOD-131 and MOD-47 extend it.
+/// whose containers are Linux ones run through a Unix-socket relay) and `ssh` (MOD-131 M2 P30,
+/// whose sessions reach this box's relay through a Unix-socket forward). MOD-47 extends it.
 pub const RUNNABLE_KINDS: &[TargetKind] = if cfg!(target_os = "linux") {
-    &[TargetKind::Local, TargetKind::Docker]
+    &[TargetKind::Local, TargetKind::Docker, TargetKind::Ssh]
 } else {
     &[TargetKind::Local]
 };
@@ -398,6 +399,8 @@ impl TargetKind {
     ///
     /// `docker` runs on Linux (MOD-44), so its owner is read only where it does not: MOD-184, the
     /// Windows follow-up (MOD-44 M3 P45). macOS shares it until an item of its own is filed.
+    /// `ssh` runs on Linux too (MOD-131 M2 P30); its owner, read only off Linux, stays MOD-131
+    /// until that item files its D3 follow-up.
     #[must_use]
     pub const fn owner(self) -> Option<&'static str> {
         match self {
@@ -833,14 +836,18 @@ mod tests {
         }
     }
 
-    /// D1, MOD-44 P34: in this build `local` runs, and `docker` on Linux; every other kind reads
-    /// `planned` whatever its box. A runnable `docker` reads by D4: `unprepared` with no bound
-    /// box, `ready` once bound to a box with docker.
+    /// D1, MOD-44 P34, MOD-131 M2 P30: in this build `local` runs, and `docker` and `ssh` on
+    /// Linux; every other kind reads `planned` whatever its box. A runnable `docker` or `ssh`
+    /// reads by D4: `unprepared` with no bound box, `ready` once bound and probed (a `docker` on
+    /// a box with docker).
     #[test]
-    fn every_kind_but_local_and_linux_docker_is_planned_in_this_build() {
-        let docker_runs = cfg!(target_os = "linux");
-        if docker_runs {
-            assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local, TargetKind::Docker]);
+    fn every_kind_but_local_and_linux_docker_and_ssh_is_planned_in_this_build() {
+        let linux = cfg!(target_os = "linux");
+        if linux {
+            assert_eq!(
+                RUNNABLE_KINDS,
+                &[TargetKind::Local, TargetKind::Docker, TargetKind::Ssh]
+            );
         } else {
             assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local]);
         }
@@ -848,7 +855,8 @@ mod tests {
         for &kind in TargetKind::ALL {
             let mut row = target(kind);
             row.probed_at = Some(at());
-            let runs = kind == TargetKind::Local || (kind == TargetKind::Docker && docker_runs);
+            let runs = kind == TargetKind::Local
+                || (matches!(kind, TargetKind::Docker | TargetKind::Ssh) && linux);
             let (unbound, bound) = match kind {
                 TargetKind::Local => (TargetStatus::Ready, TargetStatus::Ready),
                 _ if runs => (TargetStatus::Unprepared, TargetStatus::Ready),
@@ -1245,10 +1253,10 @@ mod tests {
             })
         );
 
-        // Not runnable names the item that brings the kind; `docker` runs on Linux (MOD-44 P34).
+        // Not runnable names the item that brings the kind; `docker` (MOD-44 P34) and `ssh`
+        // (MOD-131 M2 P30) run on Linux.
         let planned: &[(TargetKind, &str)] = if cfg!(target_os = "linux") {
             &[
-                (TargetKind::Ssh, "MOD-131"),
                 (TargetKind::SshDocker, "MOD-131"),
                 (TargetKind::Enrolled, "MOD-47"),
             ]
@@ -1488,6 +1496,51 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// MOD-131 M2 P30: with this build's own runnable set, an `ssh` target runs on Linux, so
+    /// one never probed is refused as not ready and a probed one starts; off Linux it is
+    /// `NotRunnable` and names MOD-131.
+    #[test]
+    fn an_ssh_target_runs_on_linux_once_probed() {
+        let here_box = a_box(&[], &[]);
+        let elsewhere = a_box(&[], &[]);
+        let mut fresh = target(TargetKind::Ssh);
+        fresh.box_id = Some(elsewhere.id);
+        let mut probed = fresh.clone();
+        probed.probed_at = Some(at());
+        let refuse = |row: &Target| {
+            run_start_refusal(
+                &binding(
+                    row.clone(),
+                    Some(elsewhere.clone()),
+                    Some(elsewhere.clone()),
+                ),
+                here_box.id,
+                RUNNABLE_KINDS,
+            )
+        };
+        if cfg!(target_os = "linux") {
+            assert!(TargetKind::Ssh.runnable());
+            assert_eq!(
+                refuse(&fresh),
+                Some(TargetRefusal::NotReady {
+                    name: fresh.name.clone(),
+                    status: TargetStatus::Unprepared
+                })
+            );
+            assert_eq!(refuse(&probed), None);
+        } else {
+            assert!(!TargetKind::Ssh.runnable());
+            assert_eq!(
+                refuse(&probed),
+                Some(TargetRefusal::NotRunnable {
+                    name: probed.name.clone(),
+                    kind: TargetKind::Ssh,
+                    owner: "MOD-131"
+                })
+            );
+        }
     }
 
     /// The sentences are the contract (MOD-130 M2, P6): pinned verbatim.
