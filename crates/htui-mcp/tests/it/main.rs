@@ -7,5 +7,6 @@ mod tools_command_log;
 mod tools_draft;
 mod tools_permission;
 mod tools_read;
+mod tools_requirement_propose;
 mod tools_search;
 mod tools_toolbox;

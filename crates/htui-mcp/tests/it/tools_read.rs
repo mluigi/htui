@@ -633,7 +633,11 @@ async fn the_reads_are_listed_everywhere_and_pre_approved() {
         (fresh_chat_scope(), reads.to_vec()),
         (
             platform_step(),
-            [&reads[..], &["transcript_read", "item_create"]].concat(),
+            [
+                &reads[..],
+                &["transcript_read", "item_create", "requirement_propose"],
+            ]
+            .concat(),
         ),
     ] {
         let (lease, mut client) = open(&host, scope).await;

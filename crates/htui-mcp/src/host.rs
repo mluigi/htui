@@ -805,6 +805,7 @@ pub(crate) mod tests {
                 "requirement_read",
                 "transcript_read",
                 "item_create",
+                "requirement_propose",
             ]
         );
     }

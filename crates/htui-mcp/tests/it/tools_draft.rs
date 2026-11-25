@@ -500,8 +500,9 @@ async fn a_draft_is_returned_only_to_its_own_run() {
     assert_eq!(still["drafts"], own["drafts"]);
 }
 
-/// D9 (ANA-36 §7.4 rule 11): `item_create` is offered with an item, last in the table, and
-/// pre-approved under `ask`; a fresh chat is neither offered nor served it.
+/// D9 (ANA-36 §7.4 rule 11): `item_create` is offered with an item, last in the table but
+/// `requirement_propose` (MOD-118 M4 D6), and pre-approved under `ask`; a fresh chat is neither
+/// offered nor served it.
 #[tokio::test]
 async fn item_create_is_offered_with_an_item_and_pre_approved() {
     let store = MemStore::demo();
@@ -524,7 +525,11 @@ async fn item_create_is_offered_with_an_item_and_pre_approved() {
 
     let (lease, mut step) = open(&host, platform_step()).await;
     let names = step.tool_names().await.expect("tools/list");
-    assert_eq!(names.last().map(String::as_str), Some("item_create"));
+    assert_eq!(
+        names[names.len() - 2..],
+        ["item_create", "requirement_propose"],
+        "{names:?}"
+    );
     assert_eq!(lease.tools, names, "the lease names what tools/list lists");
     let mut policy = PermissionPolicy::default();
     pre_approve(&mut policy, &lease);
