@@ -21,7 +21,7 @@ hr_clear_env() {
         HR_GIT_EMAIL HR_HOME HR_UID HR_GID HR_STATE_HOST HR_MISE_PATH HR_INTERACTIVE HR_DOCKER \
         HR_ROOT HR_SSD_ROOT HR_RUNS HR_HOST_REPO XDG_CONFIG_HOME GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
         GIT_CONFIG_GLOBAL HR_TEST_DOCKER_IMAGE HR_TEST_DOCKER_RUNNING HR_TEST_DOCKER_FAIL_UP \
-        HR_TEST_DOCKER_RUN HR_TEST_DOCKER_VOLUMES HR_CLAUDE_PROJECT HR_CLAUDE_MASK
+        HR_TEST_DOCKER_RUN HR_TEST_DOCKER_VOLUMES HR_CLAUDE_PROJECT HR_CLAUDE_MASK HR_AGY_DIR
 }
 
 # Per-test baseline for the non-Docker cases.
@@ -74,6 +74,15 @@ hr_fake_home() {
     chmod 644 "$h/.claude.json"
     printf 'fake: gortex\n' >"$h/.gortex/config.yaml"
     printf '**/.claude/settings.local.json\n*.fake-global-ignore\n' >"$h/.config/git/ignore"
+    # agy (TOOL-19): its MCP config (gortex, fetch, and a disabled coolify) and its settings.
+    mkdir -p "$h/.gemini/config" "$h/.gemini/antigravity-cli"
+    cat >"$h/.gemini/config/mcp_config.json" <<'JSON'
+{"mcpServers": {"gortex": {"command": "gortex", "args": ["mcp"]},
+                "fetch": {"command": "npx", "args": ["-y", "fetch"]},
+                "coolify": {"serverUrl": "https://coolify.invalid", "disabled": true}},
+ "other": "kept"}
+JSON
+    printf '{"fake": "agy settings"}\n' >"$h/.gemini/antigravity-cli/settings.json"
 }
 
 # The stub docker: logs every call's argv to $HR_TEST_DOCKER_LOG, and on `compose` the HR_* env it
@@ -187,6 +196,13 @@ HR_CLAUDE_RW_UNDER_RO=(plugins/data plugins/store)
 declare -gA HR_CLAUDE_TMPFS_SIZE=([projects]=268435456 [file-history]=134217728 [paste-cache]=67108864)
 for _d in "${HR_CLAUDE_MASK_DIRS[@]}"; do : "${HR_CLAUDE_TMPFS_SIZE[$_d]:=16777216}"; done
 unset _d
+
+# What of ~/.gemini a run sees besides the shared ~/.gemini/antigravity-cli (TOOL-19 S2): per-run
+# dirs and files from $HR_AGY_DIR/home, and agy's own code and config read-only.
+HR_AGY_MASK_DIRS=(brain conversations knowledge implicit annotations cache presence log crashes mcp updater)
+HR_AGY_MASK_FILES=(history.jsonl cli.log conversation_summaries.db conversation_summaries.db-wal
+    conversation_summaries.db-shm jetbox_summaries_proto.pb jetski_state.pbtxt last_check.timestamp)
+HR_AGY_RO_DIRS=(plugins bin builtin)
 
 # src_of ITEM [ROOT] — the run's clone.
 src_of() { printf '%s/%s/src' "${2:-$HR_ROOT}" "$1"; }

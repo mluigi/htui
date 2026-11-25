@@ -490,6 +490,15 @@ CLAUDE_MASK_FILES=(history.jsonl bash-commands.log cost-tracker.log security/log
 CLAUDE_RO_DIRS=(plugins skills)
 CLAUDE_RW_UNDER_RO=(plugins/data plugins/store)
 
+# What of ~/.gemini/antigravity-cli (agy, TOOL-19) is per run (compose.hr.yaml binds each from
+# RUN_DIR/agy/home): the run's conversations and everything agy keeps across them. The rest of
+# antigravity-cli (the login, plugin_data) stays shared read-write, AGY_RO_DIRS are read-only, and
+# nothing else of ~/.gemini is in a run.
+AGY_MASK_DIRS=(brain conversations knowledge implicit annotations cache presence log crashes mcp updater)
+AGY_MASK_FILES=(history.jsonl cli.log conversation_summaries.db conversation_summaries.db-wal
+    conversation_summaries.db-shm jetbox_summaries_proto.pb jetski_state.pbtxt last_check.timestamp)
+AGY_RO_DIRS=(plugins bin builtin)
+
 # claude_project NAME_VAR — Claude Code's ~/.claude/projects/<name> for HOST (every character
 # outside [A-Za-z0-9] becomes '-'; longer names than 200 get a hash suffix, not reproduced here).
 claude_project() {
@@ -517,6 +526,89 @@ prepare_claude_mounts() {
         mkdir -p "$(dirname -- "$rd/claude-mask/$f")" && rm -rf -- "${rd:?}/claude-mask/$f" \
             && (umask 077 && : >"$rd/claude-mask/$f") || return 1
     done
+}
+
+# prepare_agy_mounts RUN_DIR — every mount point compose puts inside ~/.gemini exists on the host,
+# owned by the user (Docker would make a missing one root-owned, and cannot make one inside a
+# read-only bind); existing entries are left as they are. A host without agy gets empty directories
+# and files. The two files bound into place get valid JSON, so a host agy reads them as before.
+# Then the run's own sources: RUN_DIR/agy/home/<name>, kept across restarts (a run's conversations).
+prepare_agy_mounts() {
+    local g="$HOME/.gemini" a="$HOME/.gemini/antigravity-cli" h="$1/agy/home" d f
+    mkdir -p "$g/config" "$g/claude-sync" "$a/plugin_data" || return 1
+    for d in "${AGY_RO_DIRS[@]}" "${AGY_MASK_DIRS[@]}"; do
+        mkdir -p "$a/$d" || return 1
+    done
+    for f in "${AGY_MASK_FILES[@]}"; do
+        [[ -e "$a/$f" || -L "$a/$f" ]] || (umask 077 && : >"$a/$f") || return 1
+    done
+    [[ -e "$a/settings.json" || -L "$a/settings.json" ]] \
+        || (umask 077 && printf '{}\n' >"$a/settings.json") || return 1
+    [[ -e "$g/config/mcp_config.json" || -L "$g/config/mcp_config.json" ]] \
+        || (umask 077 && printf '{"mcpServers": {}}\n' >"$g/config/mcp_config.json") || return 1
+    (umask 077 && mkdir -p "$h") || return 1
+    for d in "${AGY_MASK_DIRS[@]}"; do
+        [[ -d "$h/$d" && ! -L "$h/$d" ]] && continue
+        rm -rf -- "${h:?}/$d" && (umask 077 && mkdir "$h/$d") || return 1
+    done
+    for f in "${AGY_MASK_FILES[@]}"; do
+        [[ -f "$h/$f" && ! -L "$h/$f" ]] && continue
+        rm -rf -- "${h:?}/$f" && (umask 077 && : >"$h/$f") || return 1
+    done
+}
+
+# The run's agy MCP set (TOOL-19 S3), on stdout: argv = the run's Claude seed, agy's MCP config,
+# the host repo. Names = the seed's global mcpServers and the repo's own, minus the repo's
+# disabledMcpServers (Claude's effective set for the repo); agy's config with mcpServers cut to
+# those names, entries marked disabled dropped. An unreadable file counts as empty.
+AGY_MCP_PY='import json, sys
+seed_path, cfg_path, host = sys.argv[1:4]
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            value = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+def obj(value):
+    return value if isinstance(value, dict) else {}
+seed = load(seed_path)
+project = obj(obj(seed.get("projects")).get(host))
+names = set(obj(seed.get("mcpServers"))) | set(obj(project.get("mcpServers")))
+off = project.get("disabledMcpServers")
+names -= {n for n in off if isinstance(n, str)} if isinstance(off, list) else set()
+cfg = load(cfg_path)
+cfg["mcpServers"] = {n: s for n, s in obj(cfg.get("mcpServers")).items()
+                     if n in names and not (isinstance(s, dict) and s.get("disabled") is True)}
+json.dump(cfg, sys.stdout, indent=2)
+print()'
+
+# agy_mcp_config RUN_DIR — RUN_DIR/agy/mcp_config.json (mode 600, written tmp + mv), bound
+# read-only over ~/.gemini/config/mcp_config.json in the run. Regenerated at every container start.
+agy_mcp_config() {
+    local out="$1/agy/mcp_config.json"
+    mkdir -p "$1/agy" || return 1
+    if ! (umask 077 && python3 -I -c "$AGY_MCP_PY" "$1/claude.json" "$HOME/.gemini/config/mcp_config.json" "$HOST" \
+        >"$out.tmp"); then
+        rm -f -- "$out.tmp"
+        return 1
+    fi
+    chmod 600 "$out.tmp" && mv -f -- "$out.tmp" "$out"
+}
+
+# agy_seed_settings RUN_DIR — RUN_DIR/agy/settings.json, the run's agy settings (bound read-write),
+# seeded from the host's ~/.gemini/antigravity-cli/settings.json ({} without one) only when the
+# run has none: a run's own edits are never overwritten, and the host file is never written.
+agy_seed_settings() {
+    local out="$1/agy/settings.json" src="$HOME/.gemini/antigravity-cli/settings.json"
+    [[ -f "$out" && ! -L "$out" ]] && return 0
+    mkdir -p "$1/agy" && rm -rf -- "$out" || return 1
+    if [[ -f "$src" ]]; then
+        (umask 077 && cat -- "$src" >"$out.tmp")
+    else
+        (umask 077 && printf '{}\n' >"$out.tmp")
+    fi || { rm -f -- "$out.tmp"; return 1; }
+    chmod 600 "$out.tmp" && mv -f -- "$out.tmp" "$out"
 }
 
 # make_cargo_empty RUN_DIR — the empty read-only file compose binds over the shared cargo volume's
@@ -566,7 +658,7 @@ cargo_volume_ok() {
 }
 
 # resolve_mise_path STRICT — HR_MISE_PATH unless preset: claude and uv (required; before the stale
-# uv in ~/.local/bin), ripgrep (optional). Colon-joined, no trailing slashes. Never mise shims.
+# uv in ~/.local/bin), ripgrep and agy (optional). Colon-joined, no trailing slashes. Never mise shims.
 resolve_mise_path() {
     local strict="$1"
     if [[ -n "${HR_MISE_PATH:-}" ]]; then
@@ -588,6 +680,7 @@ resolve_mise_path() {
     for d in "$m"/ripgrep/latest/ripgrep-*/; do
         [[ -d "$d" ]] && parts+=("${d%/}")
     done
+    [[ -x "$m/agy/latest/agy" ]] && parts+=("$m/agy/latest")
     [[ ${#parts[@]} -gt 0 ]] || parts=(/usr/bin)
     local IFS=:
     export HR_MISE_PATH="${parts[*]}"
@@ -635,6 +728,7 @@ load_run() {
     export HR_CARGO_EMPTY="${RUN[run_dir]}/cargo-empty"
     export HR_CLAUDE_MASK="${RUN[run_dir]}/claude-mask"
     export HR_TMP="${RUN[run_dir]}/tmp"
+    export HR_AGY_DIR="${RUN[run_dir]}/agy"
     export HR_CPUS="${RUN[cpus]:-4}"
     SRC="$HR_SRC"
     set_compose "${RUN[project]:-hr-${item,,}}"
@@ -856,6 +950,9 @@ cmd_up() {
     install -m 600 "$HOME/.claude.json" "$run_dir/claude.json" || up_abort 3 "cannot snapshot ~/.claude.json"
     make_cargo_empty "$run_dir" || up_abort 3 "cannot create $run_dir/cargo-empty"
     prepare_claude_mounts "$run_dir" || up_abort 3 "cannot create the ~/.claude mount points or $run_dir/claude-mask"
+    prepare_agy_mounts "$run_dir" || up_abort 3 "cannot create the ~/.gemini mount points or $run_dir/agy/home"
+    agy_mcp_config "$run_dir" || up_abort 3 "cannot create $run_dir/agy/mcp_config.json"
+    agy_seed_settings "$run_dir" || up_abort 3 "cannot create $run_dir/agy/settings.json"
     make_bulk_dirs "$run_dir" || up_abort 3 "cannot create $run_dir/tmp"
 
     # 8. registry before compose, so `down --purge --force` can clean a failed up
@@ -870,7 +967,7 @@ cmd_up() {
     # 9. containers
     export HR_ITEM="$item" HR_SRC="$SRC" HR_CLAUDE_JSON="$run_dir/claude.json" HR_CPUS="$cpus"
     export HR_CARGO_EMPTY="$run_dir/cargo-empty" HR_CLAUDE_MASK="$run_dir/claude-mask"
-    export HR_TMP="$run_dir/tmp"
+    export HR_TMP="$run_dir/tmp" HR_AGY_DIR="$run_dir/agy"
     set_compose "hr-${item,,}"
     spin "Starting $PROJECT" "${COMPOSE[@]}" up -d --wait \
         || die 3 "docker compose up failed for $PROJECT — clean up with: scripts/hr down $item --purge --force"
@@ -963,6 +1060,11 @@ cmd_attach() {
         make_cargo_empty "${RUN[run_dir]}" || die 3 "cannot create ${RUN[run_dir]}/cargo-empty"
         prepare_claude_mounts "${RUN[run_dir]}" \
             || die 3 "cannot create the ~/.claude mount points or ${RUN[run_dir]}/claude-mask"
+        # The agy MCP set follows the host's at every container start; settings are seeded once.
+        prepare_agy_mounts "${RUN[run_dir]}" \
+            || die 3 "cannot create the ~/.gemini mount points or $HR_AGY_DIR/home"
+        agy_mcp_config "${RUN[run_dir]}" || die 3 "cannot create $HR_AGY_DIR/mcp_config.json"
+        agy_seed_settings "${RUN[run_dir]}" || die 3 "cannot create $HR_AGY_DIR/settings.json"
         make_bulk_dirs "${RUN[run_dir]}" || die 3 "cannot create ${RUN[run_dir]}/tmp"
         "$DOCKER" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
         cargo_volume_ok
