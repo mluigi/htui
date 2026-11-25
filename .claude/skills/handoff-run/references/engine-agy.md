@@ -5,6 +5,9 @@ sets it), or the session has an `invoke_subagent` tool and no `Agent` tool. `SKI
 every rule, question stop, artifact and the review gate apply as written. Only the mechanics below change.
 Probed on agy 1.5.17 (2026-11-25).
 
+Step 0 of `SKILL.md` (print `HR_SANDBOX`, `HR_ITEM`, `HR_ENGINE`, `HR_MODELS` with `run_command`) comes first
+here too: agy does not see the environment otherwise, and a bare `/handoff-run` in a sandbox means `$HR_ITEM`.
+
 ## Tool mapping
 
 | `SKILL.md` says | Under agy |

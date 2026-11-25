@@ -88,6 +88,15 @@ a headless Neon High `agy` process. There is no second copy of this skill.
 
 ## Flow
 
+### 0. Read the environment
+
+Before anything else, run one shell command:
+`printf '%s\n' "HR_SANDBOX=${HR_SANDBOX-}" "HR_ITEM=${HR_ITEM-}" "HR_ENGINE=${HR_ENGINE-}" "HR_MODELS=${HR_MODELS-}"`.
+A session does not see its environment until it runs a command, so every rule below that names one of these
+variables (the engine, Sandbox mode and its item, stage models) is decided from that output, never assumed.
+`HR_ENGINE=agy` → read `references/engine-agy.md` now. `HR_SANDBOX=1` → Sandbox mode: with no argument, `next`,
+or the same ID, the item is `HR_ITEM`.
+
 ### 1. Locate the item
 
 In a sandbox (`HR_SANDBOX=1` is set) read **Sandbox mode** below first — it overrides steps 1, 1.5 and 5.
