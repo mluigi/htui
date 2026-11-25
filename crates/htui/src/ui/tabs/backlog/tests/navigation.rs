@@ -290,6 +290,27 @@ async fn a_step_reveal_with_no_run_opens_runs_without_asking_twice() {
     assert!(runs_reads(&actions).is_empty(), "{actions:?}");
 }
 
+/// MOD-118 M4 D12: a requirement draft is the Workspaces tab's, so the Backlog declines its
+/// reveal, as it does a requirement's, and neither moves nor asks for anything.
+#[tokio::test]
+async fn the_backlog_declines_a_requirement_draft_reveal() {
+    let bench = Bench::new().await;
+    let mut tab = bench.tab();
+    let selected = tab.selected;
+    let draft = htui_core::model::DraftRef {
+        number: 9,
+        id: DraftId::new(),
+    };
+    let target = RevealTarget::RequirementDraft {
+        draft,
+        key: draft.to_string(),
+    };
+    assert!(!tab.reveal(&target, &mut bench.ctx()));
+    assert_eq!(tab.selected, selected, "the cursor stays");
+    assert!(tab.pending_reveal.is_none(), "nothing is armed");
+    assert!(bench.actions().is_empty(), "nothing is emitted");
+}
+
 /// A filtered reply without the cursor's row moves the cursor to its first item, which
 /// re-reads that item's detail.
 #[tokio::test]

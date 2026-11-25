@@ -1,0 +1,21 @@
+---
+source: crates/htui/src/ui/overlay/waiting_list.rs
+expression: "bench.render(&WaitingList::new())"
+---
+
+
+
+
+
+
+
+
+
+
+
+
+
+   ╭ Waiting on you ─────────────────────────────────────────────────────────────────────────────╮
+   │▌ ANA-2  prd 0.1  draft  draft:7 · agy · FEAT · Parse the flag - Enter: accept or reject     │
+   │  ANA-2  prd 0.1  draft  draft:9 · @platform · amend W-PLT-1 · Fix - Enter: accept or reject │
+   ╰ j/k move · Enter open · Esc close ──────────────────────────────────────────────────────────╯

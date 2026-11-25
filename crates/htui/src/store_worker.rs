@@ -3316,10 +3316,16 @@ pub(crate) async fn serve_waiting(
         Some(writer) => permissions_or_unknown(read_permissions(writer, &read).await)?,
         None => None,
     };
-    // MOD-112 M5 D11: `item_draft` is not mirrored, so offline lists no drafts.
+    // MOD-112 M5 D11 and MOD-118 M4 D11: `item_draft` and `requirement_draft` are not mirrored,
+    // so offline lists no drafts; online the item drafts come first, then the requirement drafts.
     let drafts = match &writer {
         Some(writer) => {
-            drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?
+            let mut drafts =
+                drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?;
+            drafts.extend(drafts_or_none(
+                htui_core::store::DraftStore::pending_requirement_drafts(writer, &read).await,
+            )?);
+            drafts
         }
         None => Vec::new(),
     };
@@ -10035,6 +10041,107 @@ mod tests {
                 text: format!("draft:{} · agy · FEAT · Split the parser", draft.number),
                 since: draft.created_at,
             }]
+        );
+        assert_eq!(view.working, 2, "the proposing run is still working");
+    }
+
+    /// MOD-118 M4 D11: the list also reads the scope's pending requirement drafts, one `draft`
+    /// row each on its proposing item and step, after the item drafts of that step.
+    #[tokio::test]
+    async fn serve_waiting_lists_a_pending_requirement_draft() {
+        let store = MemStore::demo();
+        let step = store
+            .create_step(htui_core::model::NewRunStep {
+                id: StepId::new(),
+                run_id: ids::RUN_4,
+                position: 0,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "prd".to_owned(),
+                agent_id: Some(ids::AGENT_CLAUDE),
+                model: Some("opus".to_owned()),
+                role: htui_core::model::StepRole::Step,
+                parent_step_id: None,
+                node_key: None,
+            })
+            .await
+            .expect("create_step")
+            .id;
+        let item_draft = htui_core::store::DraftStore::propose_draft(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewDraft {
+                id: DraftId::new(),
+                project_id: ids::PROJECT_AGY,
+                kind_id: ids::KIND_AGY_FEAT,
+                title: "Split the parser".to_owned(),
+                body: String::new(),
+                step,
+            },
+        )
+        .await
+        .expect("the item draft lands");
+        let target = htui_core::store::WorkerStore::requirement(&store, ids::REQ_PLT_1)
+            .await
+            .expect("the read")
+            .expect("the demo's W-PLT-1");
+        let amend = htui_core::store::DraftStore::propose_requirement_draft(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewRequirementDraft {
+                id: DraftId::new(),
+                op: htui_core::model::RequirementDraftOp::Amend,
+                project_id: target.project_id,
+                target_id: Some(target.id),
+                base_version: Some(target.version),
+                body: Some("A tighter body.".to_owned()),
+                rationale: None,
+                priority: None,
+                why: "Tighten the wording.\nSecond line.".to_owned(),
+                parts: Vec::new(),
+                step,
+            },
+        )
+        .await
+        .expect("the requirement draft lands");
+        let backend = Backend::memory(store);
+        let scope = platform_scope(&backend).await;
+        let StoreReply::Waiting { view, .. } =
+            serve(&backend, &StoreRequest::Waiting { scope }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let drafted: Vec<(WaitingReason, &str)> = view
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.reason,
+                    WaitingReason::Draft(_) | WaitingReason::RequirementDraft(_)
+                )
+            })
+            .map(|row| (row.reason, row.text.as_str()))
+            .collect();
+        assert_eq!(
+            drafted,
+            [
+                (
+                    WaitingReason::Draft(item_draft.reference()),
+                    format!(
+                        "draft:{} · agy · FEAT · Split the parser",
+                        item_draft.number
+                    )
+                    .as_str()
+                ),
+                (
+                    WaitingReason::RequirementDraft(amend.reference()),
+                    format!(
+                        "draft:{} · @platform · amend W-PLT-1 · Tighten the wording.",
+                        amend.number
+                    )
+                    .as_str()
+                ),
+            ]
         );
         assert_eq!(view.working, 2, "the proposing run is still working");
     }

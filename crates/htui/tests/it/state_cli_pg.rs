@@ -30,7 +30,8 @@ use htui::state_cmd::{self, Answer, Context, Outcome, StateExit, Verb};
 use htui_core::fixtures::ids;
 use htui_core::model::{
     BoxId, DraftId, GraphSnapshot, IndexedCollection, ItemFilter, ItemId, KeyQualifier, NewDraft,
-    NewItem, NewRepo, NewRun, NewRunStep, RepoBoxPath, RepoId, RunId, RunMode, Scope, StepId,
+    NewItem, NewRepo, NewRequirementDraft, NewRun, NewRunStep, RepoBoxPath, RepoId,
+    RequirementDraftOp, RunId, RunMode, Scope, StepId,
 };
 use htui_core::qdrant::QdrantUrl;
 use htui_core::store::{DraftStore, ReadStore as _, StepFence, WriteStore as _};
@@ -259,9 +260,14 @@ async fn waiting_matches_the_tuis_classifier() {
         .open_permissions(&scope)
         .await
         .expect("permissions");
-    let drafts = DraftStore::pending_drafts(&db.store, &scope)
+    let mut drafts = DraftStore::pending_drafts(&db.store, &scope)
         .await
         .expect("drafts");
+    drafts.extend(
+        DraftStore::pending_requirement_drafts(&db.store, &scope)
+            .await
+            .expect("requirement drafts"),
+    );
     // Its parity compares no key text, so the qualifier is the empty one.
     let view = htui_worker::waiting(
         &scope,
@@ -338,6 +344,111 @@ async fn waiting_matches_the_tuis_classifier() {
     insta::with_settings!({ filters => vec![STAMP, AGE] }, {
         insta::assert_snapshot!("waiting_project_htui", run.pretty());
     });
+    db.drop_db().await;
+}
+
+/// MOD-118 M4 D11: `htui waiting --json` lists a pending requirement draft as a `draft` row of its
+/// proposing step, owned by the draft's project, saying it is `draft_of` a `requirement`; the item
+/// draft beside it carries no such key.
+#[tokio::test]
+async fn waiting_json_lists_a_requirement_draft() {
+    let Some(db) = testkit::demo_db().await else {
+        return;
+    };
+    seed_gate(&db).await;
+    let item_draft = DraftStore::propose_draft(
+        &db.store,
+        StepFence::Unleased,
+        NewDraft {
+            id: DraftId::from_uuid(uuid::Uuid::from_u128(0xd1)),
+            project_id: ids::PROJECT_AGY,
+            kind_id: ids::KIND_AGY_FEAT,
+            title: "Split the parser".to_owned(),
+            body: String::new(),
+            step: ids::STEP_R2_PRD,
+        },
+    )
+    .await
+    .expect("the item draft lands");
+    let target = htui_core::store::WorkerStore::requirement(&db.store, ids::REQ_PLT_1)
+        .await
+        .expect("the read")
+        .expect("the demo's W-PLT-1");
+    let amend = DraftStore::propose_requirement_draft(
+        &db.store,
+        StepFence::Unleased,
+        NewRequirementDraft {
+            id: DraftId::from_uuid(uuid::Uuid::from_u128(0xd2)),
+            op: RequirementDraftOp::Amend,
+            project_id: target.project_id,
+            target_id: Some(target.id),
+            base_version: Some(target.version),
+            body: Some("A tighter body.".to_owned()),
+            rationale: None,
+            priority: None,
+            why: "Tighten the wording.\nSecond line.".to_owned(),
+            parts: Vec::new(),
+            step: ids::STEP_R2_PRD,
+        },
+    )
+    .await
+    .expect("the requirement draft lands");
+    let identity = fixture_identity();
+    let run = ran(
+        Verb::Waiting,
+        project("htui"),
+        &db.url,
+        Some(&identity),
+        WAIT,
+    )
+    .await;
+    assert_eq!(run.code(), 0, "{}", run.pretty());
+
+    let rows = run.document["rows"].as_array().expect("rows");
+    let drafts: Vec<(&str, &str, &str, Option<&str>)> = rows
+        .iter()
+        .filter(|row| row["reason"] == "draft")
+        .map(|row| {
+            (
+                row["draft"].as_str().expect("a draft row names its draft"),
+                row["draft_id"].as_str().expect("and its id"),
+                row["text"].as_str().expect("text"),
+                row.get("draft_of").map(|of| of.as_str().expect("a string")),
+            )
+        })
+        .collect();
+    let (item_ref, item_id) = (
+        format!("draft:{}", item_draft.number),
+        item_draft.id.to_string(),
+    );
+    let (amend_ref, amend_id) = (format!("draft:{}", amend.number), amend.id.to_string());
+    assert_eq!(
+        drafts,
+        [
+            (
+                item_ref.as_str(),
+                item_id.as_str(),
+                format!("{item_ref} · agy · FEAT · Split the parser").as_str(),
+                None
+            ),
+            (
+                amend_ref.as_str(),
+                amend_id.as_str(),
+                format!("{amend_ref} · @platform · amend W-PLT-1 · Tighten the wording.").as_str(),
+                Some("requirement")
+            ),
+        ],
+        "both drafts of the parked step: the item's first, then the requirement's"
+    );
+    let Outcome::Waiting(body) = &run.answer.outcome else {
+        panic!("a waiting answer: {:?}", run.answer);
+    };
+    assert!(
+        body.rows
+            .iter()
+            .all(|row| row.step_id == Some(ids::STEP_R2_PRD) || row.draft.is_none()),
+        "each draft row is on its proposing step"
+    );
     db.drop_db().await;
 }
 

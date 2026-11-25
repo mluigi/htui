@@ -1259,8 +1259,9 @@ pub fn waiting(
 
 /// A `draft` row's text (MOD-112 M5 D11): `draft:7 · <target slug> · <kind prefix, or "?" once
 /// the kind is deleted> · <title on one line>`. A requirement draft's (MOD-118 M4 D11) is
-/// `draft:9 · @<owner slug> · <what> · <why's first line>`, `<what>` being `new in <place>`,
-/// `amend <place>`, `withdraw <place>` or `split <place>`.
+/// `draft:9 · <owner slug> · <what> · <why's first line>`, `<what>` being `new in <place>`,
+/// `amend <place>`, `withdraw <place>` or `split <place>`; the owner of a workspace's own
+/// requirement is its scope row, whose slug is `@<workspace>`.
 fn draft_text(draft: &WaitingDraft) -> String {
     let title = draft.title.split_whitespace().collect::<Vec<_>>().join(" ");
     match &draft.subject {
@@ -1277,10 +1278,7 @@ fn draft_text(draft: &WaitingDraft) -> String {
                 RequirementDraftOp::Withdraw => format!("withdraw {place}"),
                 RequirementDraftOp::Split => format!("split {place}"),
             };
-            format!(
-                "{} · @{} · {what} · {title}",
-                draft.draft, draft.target_slug
-            )
+            format!("{} · {} · {what} · {title}", draft.draft, draft.target_slug)
         }
     }
 }
@@ -3538,7 +3536,7 @@ mod tests {
         let proposed = requirement_draft(
             (&item, &run, &live),
             9,
-            "platform",
+            "@platform",
             (RequirementDraftOp::Amend, "W-PLT-1"),
             ("Tighten the wording.", 30),
         );
@@ -3588,7 +3586,7 @@ mod tests {
             requirement_draft(
                 on,
                 3,
-                "platform",
+                "@platform",
                 (RequirementDraftOp::Split, "W-PLT-1"),
                 ("Per project", 3),
             ),
@@ -3602,8 +3600,8 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "draft:1 · @agy · new in DRV · Two words",
-                "draft:2 · @agy · withdraw R-DRV-3 · Gone",
+                "draft:1 · agy · new in DRV · Two words",
+                "draft:2 · agy · withdraw R-DRV-3 · Gone",
                 "draft:3 · @platform · split W-PLT-1 · Per project",
             ]
         );
@@ -3651,8 +3649,8 @@ mod tests {
             [
                 "draft:2 · htui · FIX · Second",
                 "draft:7 · htui · FEAT · Seventh",
-                "draft:3 · @htui · amend R-ENT-1 · Third",
-                "draft:6 · @htui · withdraw R-ENT-2 · Sixth",
+                "draft:3 · htui · amend R-ENT-1 · Third",
+                "draft:6 · htui · withdraw R-ENT-2 · Sixth",
             ]
         );
     }

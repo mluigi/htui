@@ -211,9 +211,17 @@ async fn answer_online(
     let permissions =
         crate::store_worker::permissions_or_unknown(pg.open_permissions(&scope).await)
             .map_err(read)?;
-    // MOD-112 M5 D11: the pending drafts, softened as the permissions are.
-    let drafts = crate::store_worker::drafts_or_none(DraftStore::pending_drafts(pg, &scope).await)
-        .map_err(read)?;
+    // MOD-112 M5 D11 and MOD-118 M4 D11: the pending item and requirement drafts, softened as the
+    // permissions are.
+    let mut drafts =
+        crate::store_worker::drafts_or_none(DraftStore::pending_drafts(pg, &scope).await)
+            .map_err(read)?;
+    drafts.extend(
+        crate::store_worker::drafts_or_none(
+            DraftStore::pending_requirement_drafts(pg, &scope).await,
+        )
+        .map_err(read)?,
+    );
     let view = htui_worker::waiting(
         &scope,
         active,
@@ -849,7 +857,8 @@ pub enum ReasonDoc {
     Interrupted,
     /// An open permission request.
     Permission,
-    /// A pending draft an agent proposed (MOD-112 M5 D11); the row names it in `draft`.
+    /// A pending draft an agent proposed (MOD-112 M5 D11), of an item or (MOD-118 M4 D11) of a
+    /// requirement; the row names it in `draft`, and `draft_of` says which.
     Draft,
 }
 
@@ -866,7 +875,7 @@ impl From<WaitingReason> for ReasonDoc {
             WaitingReason::Collect => Self::Collect,
             WaitingReason::Interrupted => Self::Interrupted,
             WaitingReason::Permission => Self::Permission,
-            WaitingReason::Draft(_) => Self::Draft,
+            WaitingReason::Draft(_) | WaitingReason::RequirementDraft(_) => Self::Draft,
         }
     }
 }
@@ -919,6 +928,10 @@ pub struct WaitingRowDoc {
     /// A `draft` row's draft id; absent on every other row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<DraftId>,
+    /// `requirement` on a requirement draft's `draft` row (MOD-118 M4 D11); absent on an item
+    /// draft's and on every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_of: Option<&'static str>,
     /// The reason's text.
     pub text: String,
     /// When the row began waiting, RFC 3339 UTC, whole seconds (A-11).
@@ -1256,9 +1269,10 @@ fn waiting_body(
 }
 
 fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> WaitingRowDoc {
-    let draft = match row.reason {
-        WaitingReason::Draft(draft) => Some(draft),
-        _ => None,
+    let (draft, draft_of) = match row.reason {
+        WaitingReason::Draft(draft) => (Some(draft), None),
+        WaitingReason::RequirementDraft(draft) => (Some(draft), Some("requirement")),
+        _ => (None, None),
     };
     WaitingRowDoc {
         reason: row.reason.into(),
@@ -1272,6 +1286,7 @@ fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Waiting
         step: (!row.step_label.is_empty()).then(|| row.step_label.clone()),
         draft: draft.map(|draft| draft.to_string()),
         draft_id: draft.map(|draft| draft.id),
+        draft_of,
         text: row.text.clone(),
         since: rfc3339(row.since),
         age_seconds: age_seconds(now, row.since),
@@ -1352,7 +1367,7 @@ mod tests {
         id: DraftId::from_uuid(Uuid::nil()),
     };
 
-    const EVERY_REASON: [WaitingReason; 10] = [
+    const EVERY_REASON: [WaitingReason; 11] = [
         WaitingReason::Gate,
         WaitingReason::JudgeFailed,
         WaitingReason::Selection,
@@ -1363,6 +1378,7 @@ mod tests {
         WaitingReason::Interrupted,
         WaitingReason::Permission,
         WaitingReason::Draft(DRAFT_1),
+        WaitingReason::RequirementDraft(DRAFT_1),
     ];
 
     fn now() -> DateTime<Utc> {
@@ -1675,6 +1691,58 @@ mod tests {
         let gate = serde_json::to_value(row_doc(&rows[0], now(), &keys())).expect("serialises");
         assert!(gate.get("draft").is_none(), "{gate}");
         assert!(gate.get("draft_id").is_none(), "{gate}");
+    }
+
+    /// MOD-118 M4 D11: a requirement draft row is a `draft` row, named by its reference and row id,
+    /// and says it is `draft_of` a requirement; the item draft's bytes carry no such key.
+    #[test]
+    fn a_requirement_draft_row_says_draft_of_requirement() {
+        let mut rows = nine_rows();
+        let mut proposed = rows.pop().expect("the draft row last");
+        proposed.reason = WaitingReason::RequirementDraft(DRAFT_1);
+        proposed.text = "draft:1 · @platform · amend W-PLT-1 · Tighten the wording".into();
+
+        let doc = serde_json::to_value(row_doc(&proposed, now(), &keys())).expect("serialises");
+        assert_eq!(doc["reason"], "draft");
+        assert_eq!(doc["draft"], "draft:1");
+        assert_eq!(doc["draft_id"], Uuid::nil().to_string());
+        assert_eq!(doc["draft_of"], "requirement");
+        assert_eq!(
+            doc["text"],
+            "draft:1 · @platform · amend W-PLT-1 · Tighten the wording"
+        );
+    }
+
+    /// MOD-118 M4 D11: an item draft row's JSON is the bytes it was before requirement drafts, and
+    /// no other row carries `draft_of` either.
+    #[test]
+    fn an_item_draft_row_s_json_is_unchanged() {
+        let rows = nine_rows();
+        let draft = rows.last().expect("the draft row last");
+        assert!(matches!(draft.reason, WaitingReason::Draft(_)));
+        let doc = serde_json::to_value(row_doc(draft, now(), &keys())).expect("serialises");
+        assert_eq!(
+            doc,
+            serde_json::json!({
+                "reason": "draft",
+                "item_key": "MOD-12",
+                "project": "htui",
+                "qualified_key": "htui:MOD-12",
+                "item_id": ItemId::from_uuid(Uuid::from_u128(0x109)),
+                "run_id": RunId::from_uuid(Uuid::from_u128(0x209)),
+                "step_id": StepId::from_uuid(Uuid::from_u128(0x309)),
+                "step": "implement 0.1",
+                "draft": "draft:1",
+                "draft_id": Uuid::nil().to_string(),
+                "text": "draft:1 · agy · FEAT · Split the parser",
+                "since": "2026-09-03T08:00:00Z",
+                "age_seconds": 3_600 * 16,
+            })
+        );
+        for other in &rows[..rows.len() - 1] {
+            let doc = serde_json::to_value(row_doc(other, now(), &keys())).expect("serialises");
+            assert!(doc.get("draft_of").is_none(), "{doc}");
+        }
     }
 
     #[test]

@@ -216,6 +216,14 @@ pub enum RevealTarget {
         /// The draft's reference, `draft:7`.
         key: String,
     },
+    /// MOD-118 M4 D12: a pending requirement draft, opened by the Workspaces tab's requirements
+    /// sub-tab as its review form, where a person accepts or rejects it.
+    RequirementDraft {
+        /// The draft.
+        draft: DraftRef,
+        /// The draft's reference, `draft:9`.
+        key: String,
+    },
 }
 
 impl RevealTarget {
@@ -226,7 +234,7 @@ impl RevealTarget {
             Self::Item { .. } | Self::Step { .. } | Self::CloseOut { .. } | Self::Draft { .. } => {
                 RevealKind::Item
             }
-            Self::Requirement { .. } => RevealKind::Requirement,
+            Self::Requirement { .. } | Self::RequirementDraft { .. } => RevealKind::Requirement,
         }
     }
 
@@ -238,7 +246,8 @@ impl RevealTarget {
             | Self::Step { key, .. }
             | Self::CloseOut { key, .. }
             | Self::Requirement { key, .. }
-            | Self::Draft { key, .. } => key,
+            | Self::Draft { key, .. }
+            | Self::RequirementDraft { key, .. } => key,
         }
     }
 }
@@ -307,6 +316,22 @@ mod tests {
         };
         assert_eq!(target.kind(), RevealKind::Item);
         assert_eq!(target.key(), "draft:7");
+    }
+
+    /// MOD-118 M4 D12: a requirement draft reveal is routed to the Workspaces tab, as a
+    /// requirement's is, and its key is the draft's reference.
+    #[test]
+    fn a_requirement_draft_target_routes_as_a_requirement() {
+        let draft = DraftRef {
+            number: 9,
+            id: htui_core::model::DraftId::new(),
+        };
+        let target = RevealTarget::RequirementDraft {
+            draft,
+            key: draft.to_string(),
+        };
+        assert_eq!(target.kind(), RevealKind::Requirement);
+        assert_eq!(target.key(), "draft:9");
     }
 
     /// MOD-135 M2 D7: a close-out reveal is routed to the Backlog, as an item's is, and its miss

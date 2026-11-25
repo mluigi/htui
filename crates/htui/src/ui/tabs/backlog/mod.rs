@@ -852,7 +852,9 @@ impl Tab for BacklogTab {
                 step,
             } => (*item, key, Some((*run, *step))),
             RevealTarget::CloseOut { item, key } => (*item, key, None),
-            RevealTarget::Requirement { .. } => return false,
+            RevealTarget::Requirement { .. } | RevealTarget::RequirementDraft { .. } => {
+                return false;
+            }
             // MOD-112 M5 D12: a draft is no row; it opens the item form, refused as any reveal
             // is while a field holds typed text.
             RevealTarget::Draft { draft, .. } => {
