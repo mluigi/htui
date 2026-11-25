@@ -1,15 +1,17 @@
 //! The tools store on Postgres (MOD-128 M1, plan D5-D8; `0056_bundle.sql`).
 //!
 //! `impl BundleStore for PgStore`, a child of `pg` as `component_kind.rs` is, and the seed every
-//! bootstrap runs (plan D5). The only Rust that names `bundle_entry`, `bundle_part` and
-//! `bundle_switch`: no table is mirrored, and no `ReadStore` or `WorkerStore` read sees them.
+//! bootstrap runs (plan D5). The only Rust that writes `bundle_entry`, `bundle_part` and
+//! `bundle_switch` (`pg/write.rs`'s owned-row refusals read `bundle_part`): no table is mirrored,
+//! and no `ReadStore` or `WorkerStore` read sees them.
 //!
 //! A seed reads the stored entries and every `mcp_server` row without a lock and computes
 //! [`seed_plan`]'s plan; only a plan that writes takes the transaction-scoped advisory lock, reads
 //! both again under it and writes the plan it recomputes there, in the plan's order. Two first
 //! connects therefore seed once, and a reconnect over a seeded database writes nothing and waits
-//! on nobody. The plan saw every server name under the lock, so a row it creates collides only
-//! with a person's create racing it, which a second pass then reports `blocked`.
+//! on nobody. The plan saw every server name under the lock, so a row it creates or renames
+//! collides only with a person's create racing it: the transaction rolls back and a second pass
+//! reports that part `blocked`.
 
 use htui_core::model::bundle::{SeedPlan, seed_plan, validate};
 use htui_core::model::{
@@ -130,8 +132,8 @@ fn violates(err: &sqlx::Error, constraint: &str) -> bool {
 }
 
 /// Writes `plan` in its order (`drop`, `insert_entries`, `update`, `create`,
-/// `raise_revisions`) on `conn`, inside the caller's transaction. `false` when a create lost its
-/// name to a person's create; the caller then rolls the transaction back.
+/// `raise_revisions`) on `conn`, inside the caller's transaction. `false` when a rename or a
+/// create lost its name to a person's create; the caller then rolls the transaction back.
 async fn write_plan(conn: &mut PgConnection, plan: &SeedPlan, actor: UserId) -> Result<bool> {
     for (entry, part, server) in &plan.drop {
         // The link first: `fk_bundle_part_server` restricts the row's delete while it stands, and
@@ -167,7 +169,7 @@ async fn write_plan(conn: &mut PgConnection, plan: &SeedPlan, actor: UserId) -> 
         .map_err(map_sqlx)?;
     }
     for (id, server) in &plan.update {
-        sqlx::query!(
+        let updated = sqlx::query!(
             "UPDATE mcp_server \
                 SET name = $2, description = $3, command = $4, args = $5, env = $6 \
               WHERE id = $1",
@@ -179,8 +181,13 @@ async fn write_plan(conn: &mut PgConnection, plan: &SeedPlan, actor: UserId) -> 
             Json(server.literal_env()) as _,
         )
         .execute(&mut *conn)
-        .await
-        .map_err(map_sqlx)?;
+        .await;
+        match updated {
+            Ok(_) => {}
+            // A person's create took the new name after the plan read it, as for a create below.
+            Err(err) if violates(&err, SERVER_NAME_KEY) => return Ok(false),
+            Err(err) => return Err(map_sqlx(err)),
+        }
     }
     if !plan.create.is_empty() {
         let known = sqlx::query_scalar!(
@@ -324,8 +331,8 @@ impl BundleStore for PgStore {
         if let Some(report) = self.seed_once(catalogue, actor).await? {
             return Ok(report);
         }
-        // A person's create took a name between the plan's read and its insert: the second pass
-        // sees the row and reports the part `blocked`.
+        // A person's create took a name between the plan's read and its rename or insert: the
+        // second pass sees the row and reports the part `blocked`.
         self.seed_once(catalogue, actor).await?.ok_or_else(|| {
             StoreError::Backend(
                 "tools catalogue seed: a server name was taken twice while seeding".to_owned(),

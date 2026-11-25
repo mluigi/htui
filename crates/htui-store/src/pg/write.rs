@@ -8421,8 +8421,9 @@ impl WriteStore for PgStore {
         Ok(server)
     }
 
-    /// `update_skill`'s order, which `MemStore` keeps: the row is read first (`NotFound`, then
-    /// `Stale` for a spent token, then the patch's refusal over the row with the patch applied),
+    /// `update_skill`'s order, which `MemStore` keeps: the row is read first (`NotFound`, then an
+    /// owned row's refusal, then `Stale` for a spent token, then the patch's refusal over the row
+    /// with the patch applied),
     /// then one `UPDATE ... WHERE id AND updated_at` writes the whole result. A write that loses
     /// to a concurrent edit matches no row and is re-read as `Stale`; a rename into a taken name
     /// is `mcp_server_name_key`'s `23505`. `trg_mcp_server_updated_at` stamps `updated_at`, an
@@ -8439,14 +8440,15 @@ impl WriteStore for PgStore {
                 id: id.to_string(),
             });
         };
-        if current.updated_at != expected {
-            return Ok(CasOutcome::Stale(current));
-        }
-        // MOD-128 M1 plan D7: an owned row's definition is the catalogue's.
+        // MOD-128 M1 plan D7: an owned row's definition is the catalogue's, never editable, so
+        // judged before the stamp.
         if bundle_owner(&self.pool, id).await?.is_some() {
             return Err(StoreError::Constraint(bundle_part_never_edits(
                 &current.name,
             )));
+        }
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
         }
         if let Some(refusal) = mcp_server_patch_refusal(&current, &patch) {
             return Err(StoreError::Constraint(refusal));
