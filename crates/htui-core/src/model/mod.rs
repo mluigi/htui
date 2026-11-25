@@ -113,6 +113,7 @@ pub mod queue;
 pub mod queue_settings;
 pub mod quota;
 pub mod reach;
+pub mod readiness;
 pub mod relay;
 pub mod requirement;
 pub mod run;
@@ -267,6 +268,9 @@ pub use quota::{
     QuotaSource, QuotaWindow, SkipReason, Spend, available, normalize,
 };
 pub use reach::{ReachProject, ReadReach};
+pub use readiness::{
+    Classified, DaemonOutcome, EntryStatus, Found, LlmSeen, Readiness, classify, llm_seen,
+};
 pub use relay::{
     ALREADY_ANSWERED, ALREADY_APPLIED, AnswerOutcome, AnswerRefusal, CancelRequest, EXECUTOR_GONE,
     FOLLOW_UP_ALREADY_QUEUED, FOLLOW_UP_CANCELLING, FOLLOW_UP_CHAT_RUN, FOLLOW_UP_EMPTY,
