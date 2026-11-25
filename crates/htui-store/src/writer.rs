@@ -2674,6 +2674,101 @@ impl htui_core::store::DraftStore for Writer {
             }
         }
     }
+
+    async fn propose_requirement_draft(
+        &self,
+        fence: StepFence,
+        new: htui_core::model::NewRequirementDraft,
+    ) -> Result<htui_core::model::StoredRequirementDraft> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::propose_requirement_draft(store, fence, new).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::propose_requirement_draft(pg, fence, new).await
+            }
+        }
+    }
+
+    async fn run_requirement_drafts(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<htui_core::model::StoredRequirementDraft>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::run_requirement_drafts(store, run).await
+            }
+            Self::Online(pg) => htui_core::store::DraftStore::run_requirement_drafts(pg, run).await,
+        }
+    }
+
+    async fn requirement_draft(
+        &self,
+        id: htui_core::model::DraftId,
+    ) -> Result<Option<htui_core::model::StoredRequirementDraft>> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::requirement_draft(store, id).await,
+            Self::Online(pg) => htui_core::store::DraftStore::requirement_draft(pg, id).await,
+        }
+    }
+
+    async fn pending_requirement_drafts(
+        &self,
+        scope: &Scope,
+    ) -> Result<Vec<htui_core::model::WaitingDraft>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::pending_requirement_drafts(store, scope).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::pending_requirement_drafts(pg, scope).await
+            }
+        }
+    }
+
+    async fn requirement_drafts_touching(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<Vec<htui_core::model::StoredRequirementDraft>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::requirement_drafts_touching(store, projects).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::requirement_drafts_touching(pg, projects).await
+            }
+        }
+    }
+
+    async fn accept_requirement_draft(
+        &self,
+        accept: htui_core::model::AcceptRequirementDraft,
+    ) -> Result<htui_core::model::AcceptedRequirementDraft> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::accept_requirement_draft(store, accept).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::accept_requirement_draft(pg, accept).await
+            }
+        }
+    }
+
+    async fn reject_requirement_draft(
+        &self,
+        id: htui_core::model::DraftId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> Result<htui_core::model::StoredRequirementDraft> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::reject_requirement_draft(store, id, by, reason).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::reject_requirement_draft(pg, id, by, reason).await
+            }
+        }
+    }
 }
 
 /// MOD-117 M1 plan D5: the component catalogue store, each method forwarded to its arm by path,

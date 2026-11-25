@@ -2265,16 +2265,16 @@ fn run_plan_insert_refused(err: sqlx::Error, plan: &NewRunPlan) -> StoreError {
 ///
 /// [`WriteStore::amend_requirement`] and [`WriteStore::withdraw_requirement`] differ only in these
 /// values, so both are [`revise_requirement`] with a different edit.
-struct RequirementEdit {
-    body: Option<String>,
-    rationale: Option<String>,
-    priority: Option<Priority>,
-    state: Option<RequirementState>,
-    author_id: UserId,
-    box_id: Option<BoxId>,
-    reason: String,
-    decided_by: ItemId,
-    kind: CitationKind,
+pub(super) struct RequirementEdit {
+    pub(super) body: Option<String>,
+    pub(super) rationale: Option<String>,
+    pub(super) priority: Option<Priority>,
+    pub(super) state: Option<RequirementState>,
+    pub(super) author_id: UserId,
+    pub(super) box_id: Option<BoxId>,
+    pub(super) reason: String,
+    pub(super) decided_by: ItemId,
+    pub(super) kind: CitationKind,
 }
 
 /// Mints a requirement: the refusals, the counter upsert, the row and revision 1 in one
@@ -2299,7 +2299,7 @@ struct RequirementEdit {
 /// out of reach ([`requirement_refines_outside_reach`]), a nested child in another area
 /// ([`requirement_child_area`]), a withdrawn parent ([`requirement_withdrawn`]), a duplicate
 /// id or a `created_by` / `box_id` that names no row.
-async fn mint_in(
+pub(super) async fn mint_in(
     conn: &mut PgConnection,
     area: RequirementAreaId,
     new: NewRequirement,
@@ -2498,7 +2498,28 @@ async fn revise_requirement(
     edit: RequirementEdit,
 ) -> Result<RequirementUpdate> {
     let mut tx = pool.begin().await.map_err(map_sqlx)?;
+    let update = revise_in(&mut tx, id, expected_version, edit).await?;
+    if matches!(update, RequirementUpdate::Updated(_)) {
+        tx.commit().await.map_err(map_sqlx)?;
+    }
+    Ok(update)
+}
 
+/// [`revise_requirement`]'s statements on the caller's transaction `conn`, without the commit
+/// (MOD-118 M4 D7): a requirement-draft accept revises in the same transaction that marks the
+/// draft. The caller commits on [`RequirementUpdate::Updated`] and drops `conn`'s transaction on
+/// anything else: a divergence or a refusal has written nothing, but the row lock it took is held
+/// until then.
+///
+/// # Errors
+///
+/// As [`revise_requirement`].
+pub(super) async fn revise_in(
+    conn: &mut PgConnection,
+    id: RequirementId,
+    expected_version: i32,
+    edit: RequirementEdit,
+) -> Result<RequirementUpdate> {
     let Some(head) = sqlx::query_as!(
         Requirement,
         r#"
@@ -2522,7 +2543,7 @@ async fn revise_requirement(
         "#,
         id.as_uuid(),
     )
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(map_sqlx)?
     else {
@@ -2552,7 +2573,7 @@ async fn revise_requirement(
             id.as_uuid(),
             expected_version,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(map_sqlx)?
         .ok_or_else(|| StoreError::NotFound {
@@ -2621,7 +2642,7 @@ async fn revise_requirement(
         edit.decided_by.as_uuid(),
         edit.kind.as_str(),
     )
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(map_sqlx)?;
 
@@ -2634,7 +2655,6 @@ async fn revise_requirement(
         )));
     };
 
-    tx.commit().await.map_err(map_sqlx)?;
     Ok(RequirementUpdate::Updated(updated))
 }
 

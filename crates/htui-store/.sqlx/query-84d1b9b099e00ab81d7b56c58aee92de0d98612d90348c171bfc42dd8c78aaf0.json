@@ -1,0 +1,124 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.draft_id  AS \"draft_id: DraftId\",\n                  p.position,\n                  p.area_id   AS \"area_id: RequirementAreaId\",\n                  a.project_id AS \"project_id: ProjectId\",\n                  a.code      AS area_code,\n                  p.body,\n                  p.rationale,\n                  p.priority  AS \"priority: Priority\",\n                  p.minted_id AS \"minted_id: RequirementId\"\n             FROM requirement_draft_part p\n             JOIN requirement_area a ON a.id = p.area_id\n            WHERE p.draft_id = ANY($1)\n            ORDER BY p.draft_id, p.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "draft_id: DraftId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft_part",
+            "name": "draft_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "position",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft_part",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "area_id: RequirementAreaId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft_part",
+            "name": "area_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_area",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "area_code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_area",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "body",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft_part",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "rationale",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft_part",
+            "name": "rationale"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "priority: Priority",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft_part",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "minted_id: RequirementId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft_part",
+            "name": "minted_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "84d1b9b099e00ab81d7b56c58aee92de0d98612d90348c171bfc42dd8c78aaf0"
+}

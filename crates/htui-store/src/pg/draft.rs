@@ -11,9 +11,11 @@
 
 use htui_core::model::item_spec::parse_title;
 use htui_core::model::{
-    AcceptDraft, AcceptedDraft, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN,
-    Draft, DraftId, DraftRef, DraftStatus, DraftSubject, ItemId, ItemKindId, LinkKind, NewDocument,
-    NewDraft, NewItem, ProjectId, RunId, RunStepCommit, Scope, StepId, UserId, WaitingDraft,
+    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CloseOutAccept,
+    CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus,
+    DraftSubject, ItemId, ItemKindId, LinkKind, NewDocument, NewDraft, NewItem,
+    NewRequirementDraft, ProjectId, RunId, RunStepCommit, Scope, StepId, StoredRequirementDraft,
+    UserId, WaitingDraft,
 };
 use htui_core::store::draft::draft_reason_refusal;
 use htui_core::store::{
@@ -24,6 +26,7 @@ use htui_core::store::{
 use uuid::Uuid;
 
 use super::PgStore;
+use super::requirement_draft;
 use super::write::{
     CLOSE_OUT_ATTEMPTS, advisory_xact_lock, key_share_item, mint_on, step_scope, upsert_link,
 };
@@ -563,5 +566,50 @@ impl DraftStore for PgStore {
                 Err(err) => return Err(map_sqlx(err)),
             }
         }
+    }
+
+    // -- MOD-118 M4: requirement drafts, in `requirement_draft.rs` so this impl stays one block.
+
+    async fn propose_requirement_draft(
+        &self,
+        fence: StepFence,
+        new: NewRequirementDraft,
+    ) -> Result<StoredRequirementDraft> {
+        requirement_draft::propose(self, fence, new).await
+    }
+
+    async fn run_requirement_drafts(&self, run: RunId) -> Result<Vec<StoredRequirementDraft>> {
+        requirement_draft::run_drafts(self, run).await
+    }
+
+    async fn requirement_draft(&self, id: DraftId) -> Result<Option<StoredRequirementDraft>> {
+        requirement_draft::get(self, id).await
+    }
+
+    async fn pending_requirement_drafts(&self, scope: &Scope) -> Result<Vec<WaitingDraft>> {
+        requirement_draft::pending(self, scope).await
+    }
+
+    async fn requirement_drafts_touching(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<Vec<StoredRequirementDraft>> {
+        requirement_draft::touching(self, projects).await
+    }
+
+    async fn accept_requirement_draft(
+        &self,
+        accept: AcceptRequirementDraft,
+    ) -> Result<AcceptedRequirementDraft> {
+        requirement_draft::accept(self, accept).await
+    }
+
+    async fn reject_requirement_draft(
+        &self,
+        id: DraftId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> Result<StoredRequirementDraft> {
+        requirement_draft::reject(self, id, by, reason).await
     }
 }

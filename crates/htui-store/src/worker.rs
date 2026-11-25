@@ -30,7 +30,9 @@ use htui_core::model::{
 };
 use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
-use htui_core::model::{CoverageRow, OwnerDocument, Requirement, RequirementFilter, RequirementId};
+use htui_core::model::{
+    CoverageRow, OwnerDocument, Requirement, RequirementArea, RequirementFilter, RequirementId,
+};
 use htui_core::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use htui_core::model::{
     ItemCitation, ItemFilter, MemoryEntryId, MemoryRevalidation, MemoryUpdate, ReadReach,
@@ -225,6 +227,9 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn owner_documents(&self, project: ProjectId) -> Result<Vec<OwnerDocument>> {
         ReadStore::owner_documents(self, project).await
+    }
+    async fn requirement_areas(&self, project: ProjectId) -> Result<Vec<RequirementArea>> {
+        ReadStore::requirement_areas(self, project).await
     }
     async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
         ReadStore::close_out_checklist(self, item).await
@@ -1034,6 +1039,9 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn owner_documents(&self, project: ProjectId) -> Result<Vec<OwnerDocument>> {
         ReadStore::owner_documents(self, project).await
+    }
+    async fn requirement_areas(&self, project: ProjectId) -> Result<Vec<RequirementArea>> {
+        ReadStore::requirement_areas(self, project).await
     }
     async fn close_out_checklist(&self, item: ItemId) -> Result<CloseOutChecklist> {
         ReadStore::close_out_checklist(self, item).await

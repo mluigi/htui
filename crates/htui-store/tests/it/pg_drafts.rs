@@ -7,14 +7,21 @@
 
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    AcceptDraft, CloseOutAccept, CloseOutFollowUps, DocumentId, DraftId, DraftStatus,
-    GraphSnapshot, ItemId, ItemKindId, NewDocument, NewDraft, NewItem, NewRun, NewRunStep,
-    ProjectId, RunId, RunMode, Scope, Status, StepId, StepRole,
+    AcceptDraft, AcceptRequirementDraft, CloseOutAccept, CloseOutFollowUps, DocumentId, DraftId,
+    DraftStatus, DraftSubject, GraphSnapshot, ItemId, ItemKindId, NewDocument, NewDraft, NewItem,
+    NewRequirement, NewRequirementDraft, NewRequirementDraftPart, NewRun, NewRunStep, Priority,
+    ProjectId, REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementAreaId, RequirementDraftOp,
+    RequirementDraftText, RequirementId, RunId, RunMode, Scope, Status, StepId, StepRole,
+    StoredRequirementDraft,
 };
 use htui_core::store::draft::conformance::{DRAFT_CASES, run_draft_case};
+use htui_core::store::draft::requirement_conformance::{
+    REQUIREMENT_DRAFT_CASES, run_requirement_draft_case,
+};
 use htui_core::store::{
     DraftStore, MemStore, ReadStore, StepFence, StoreError, WorkerStore, WriteStore,
-    draft_cap_reached, draft_decided, item_kind_not_in_project,
+    draft_cap_reached, draft_decided, item_kind_not_in_project, requirement_draft_cap_reached,
+    requirement_draft_stale, requirement_withdrawn,
 };
 use htui_store::Writer;
 use htui_store::identity::Identity;
@@ -24,6 +31,14 @@ use htui_store::testkit as common;
 /// A proposing step of a fresh, unleased run of `htui` `ANA-2` (the demo's `FEAT-1` holds a live
 /// run, so `create_run` would refuse it), with the snapshot of the demo's `RUN_4`.
 async fn proposer<S>(store: &S) -> (RunId, StepId)
+where
+    S: ReadStore + WriteStore,
+{
+    proposer_of(store, ids::HTUI_ANA_2).await
+}
+
+/// [`proposer`] for a run of `item`, an item of `htui` with no live run.
+async fn proposer_of<S>(store: &S, item: ItemId) -> (RunId, StepId)
 where
     S: ReadStore + WriteStore,
 {
@@ -40,7 +55,7 @@ where
         NewRun {
             id: RunId::new(),
             project_id: ids::PROJECT_HTUI,
-            item_id: ids::HTUI_ANA_2,
+            item_id: item,
             mode: RunMode::Manual,
             target_box_id: ids::BOX,
             executing_box_id: None,
@@ -777,4 +792,942 @@ async fn the_reason_is_capped_and_the_foreign_keys_indexed() {
         );
     }
     db.drop_db().await;
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-118 M4: requirement drafts (`htui_core::store::DraftStore`, plan D1-D8)
+// ------------------------------------------------------------------------------------------
+
+/// MOD-118 M4: every `REQUIREMENT_DRAFT_CASES` case against `PgStore`, each on a database of its
+/// own, as the item drafts' are: every case writes.
+#[tokio::test]
+async fn pg_store_requirement_draft_conformance() {
+    for name in REQUIREMENT_DRAFT_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return; // `common` printed the skip line already (plan D13).
+        };
+        println!("requirement draft case {name}");
+        run_requirement_draft_case(name, &db.store).await;
+        db.drop_db().await;
+    }
+}
+
+#[test]
+fn requirement_draft_case_list_matches_mem_store() {
+    assert_eq!(
+        REQUIREMENT_DRAFT_CASES.len(),
+        22,
+        "the count htui-core's draft_store pins for MemStore"
+    );
+}
+
+/// One part written in `area`.
+fn requirement_part(area: RequirementAreaId, body: &str) -> NewRequirementDraftPart {
+    NewRequirementDraftPart {
+        area_id: area,
+        body: body.to_owned(),
+        rationale: format!("because {body}"),
+        priority: Priority::Must,
+    }
+}
+
+/// A request of `op` from `step` under `project`: no target, no fields, no parts.
+fn bare_requirement_draft(
+    step: StepId,
+    op: RequirementDraftOp,
+    project: ProjectId,
+) -> NewRequirementDraft {
+    NewRequirementDraft {
+        id: DraftId::new(),
+        op,
+        project_id: project,
+        target_id: None,
+        base_version: None,
+        body: None,
+        rationale: None,
+        priority: None,
+        why: format!("why a {op} draft"),
+        parts: Vec::new(),
+        step,
+    }
+}
+
+/// A `new` under `htui`, its one part in `area`.
+fn new_requirement_draft(step: StepId, area: RequirementAreaId, body: &str) -> NewRequirementDraft {
+    NewRequirementDraft {
+        parts: vec![requirement_part(area, body)],
+        ..bare_requirement_draft(step, RequirementDraftOp::New, ids::PROJECT_HTUI)
+    }
+}
+
+/// An `amend` of `target` as the agent read it: a new body.
+fn amend_requirement_draft(step: StepId, target: &Requirement, body: &str) -> NewRequirementDraft {
+    NewRequirementDraft {
+        target_id: Some(target.id),
+        base_version: Some(target.version),
+        body: Some(body.to_owned()),
+        ..bare_requirement_draft(step, RequirementDraftOp::Amend, target.project_id)
+    }
+}
+
+/// A `split` of `target`, one part per `(area, body)`.
+fn split_requirement_draft(
+    step: StepId,
+    target: &Requirement,
+    parts: &[(RequirementAreaId, &str)],
+) -> NewRequirementDraft {
+    NewRequirementDraft {
+        target_id: Some(target.id),
+        parts: parts
+            .iter()
+            .map(|(area, body)| requirement_part(*area, body))
+            .collect(),
+        ..bare_requirement_draft(step, RequirementDraftOp::Split, target.project_id)
+    }
+}
+
+/// Every part of `draft` as an unedited acceptance of it sends them.
+fn parts_as_proposed(draft: &StoredRequirementDraft) -> Vec<RequirementDraftText> {
+    draft
+        .parts
+        .iter()
+        .map(|part| RequirementDraftText {
+            position: part.position,
+            body: part.body.clone(),
+            rationale: part.rationale.clone(),
+            priority: part.priority,
+        })
+        .collect()
+}
+
+/// An `amend` draft's one text as an unedited acceptance sends it: the head's fields overlaid
+/// with the draft's.
+fn amend_as_proposed(draft: &StoredRequirementDraft, head: &Requirement) -> RequirementDraftText {
+    RequirementDraftText {
+        position: 0,
+        body: draft.body.clone().unwrap_or_else(|| head.body.clone()),
+        rationale: draft
+            .rationale
+            .clone()
+            .unwrap_or_else(|| head.rationale.clone()),
+        priority: draft.priority.unwrap_or(head.priority),
+    }
+}
+
+/// `draft` accepted by the fixture user with `texts`.
+fn accept_requirement(
+    draft: &StoredRequirementDraft,
+    texts: Vec<RequirementDraftText>,
+) -> AcceptRequirementDraft {
+    AcceptRequirementDraft {
+        draft: draft.id,
+        decided_by: ids::USER,
+        box_id: Some(ids::BOX),
+        texts,
+    }
+}
+
+/// A requirement as it is stored now.
+async fn requirement_head(store: &impl WorkerStore, id: RequirementId) -> Requirement {
+    WorkerStore::requirement(store, id)
+        .await
+        .expect("read the requirement")
+        .expect("the requirement exists")
+}
+
+/// MOD-118 M4 D4: the `Writer` forwards every requirement-draft method to its arm, so both arms
+/// answer alike: a run's drafts, one draft, the pending list, the sub-tab's listing, an
+/// acceptance of a `new` and of an `amend`, and a rejection.
+#[tokio::test]
+async fn the_writer_forwards_requirement_drafts() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let scope = Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+    };
+    let mut seen = Vec::new();
+    for writer in [
+        Writer::Online(db.store.clone()),
+        Writer::Memory(MemStore::demo()),
+    ] {
+        let label = writer.label();
+        let (run, step) = proposer(&writer).await;
+        let fence = StepFence::Unleased;
+        let new = writer
+            .propose_requirement_draft(
+                fence,
+                new_requirement_draft(step, ids::AREA_ENT, "Every key is unique."),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{label}: propose a new: {err}"));
+        let ent_2 = requirement_head(&writer, ids::REQ_ENT_2).await;
+        let amend = writer
+            .propose_requirement_draft(
+                fence,
+                amend_requirement_draft(step, &ent_2, "A sharper body."),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{label}: propose an amend: {err}"));
+        let sto_1 = requirement_head(&writer, ids::REQ_STO_1).await;
+        let withdraw = writer
+            .propose_requirement_draft(
+                fence,
+                NewRequirementDraft {
+                    target_id: Some(sto_1.id),
+                    base_version: Some(sto_1.version),
+                    ..bare_requirement_draft(step, RequirementDraftOp::Withdraw, sto_1.project_id)
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{label}: propose a withdraw: {err}"));
+
+        assert_eq!(
+            writer.run_requirement_drafts(run).await.expect("run"),
+            vec![new.clone(), amend.clone(), withdraw.clone()],
+            "{label}: run_requirement_drafts"
+        );
+        assert_eq!(
+            writer.requirement_draft(new.id).await.expect("one"),
+            Some(new.clone()),
+            "{label}: requirement_draft"
+        );
+        let pending: Vec<_> = writer
+            .pending_requirement_drafts(&scope)
+            .await
+            .expect("pending")
+            .into_iter()
+            .filter(|row| row.run_id == run)
+            .map(|row| (row.draft, row.subject))
+            .collect();
+        assert_eq!(
+            pending,
+            vec![
+                (
+                    new.reference(),
+                    DraftSubject::Requirement {
+                        op: RequirementDraftOp::New,
+                        place: "ENT".to_owned()
+                    }
+                ),
+                (
+                    amend.reference(),
+                    DraftSubject::Requirement {
+                        op: RequirementDraftOp::Amend,
+                        place: ent_2.key.clone()
+                    }
+                ),
+                (
+                    withdraw.reference(),
+                    DraftSubject::Requirement {
+                        op: RequirementDraftOp::Withdraw,
+                        place: sto_1.key.clone()
+                    }
+                ),
+            ],
+            "{label}: pending_requirement_drafts"
+        );
+        let touching: Vec<_> = writer
+            .requirement_drafts_touching(&[ids::PROJECT_HTUI])
+            .await
+            .expect("touching")
+            .into_iter()
+            .filter(|row| row.run_id == run)
+            .map(|row| row.number)
+            .collect();
+        assert_eq!(
+            touching,
+            vec![new.number, amend.number, withdraw.number],
+            "{label}: requirement_drafts_touching"
+        );
+
+        let accepted_new = writer
+            .accept_requirement_draft(accept_requirement(&new, parts_as_proposed(&new)))
+            .await
+            .unwrap_or_else(|err| panic!("{label}: accept a new: {err}"));
+        let accepted_amend = writer
+            .accept_requirement_draft(accept_requirement(
+                &amend,
+                vec![amend_as_proposed(&amend, &ent_2)],
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{label}: accept an amend: {err}"));
+        let rejected = writer
+            .reject_requirement_draft(withdraw.id, ids::USER, Some("not this".to_owned()))
+            .await
+            .unwrap_or_else(|err| panic!("{label}: reject: {err}"));
+        assert_eq!(rejected.status, DraftStatus::Rejected, "{label}");
+        seen.push((
+            writer
+                .run_requirement_drafts(run)
+                .await
+                .expect("run_requirement_drafts")
+                .into_iter()
+                .map(|d| {
+                    (
+                        d.number,
+                        d.op,
+                        d.status,
+                        d.applied_version,
+                        d.reason,
+                        d.parts
+                            .iter()
+                            .map(|part| (part.body.clone(), part.minted_id.is_some()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            accepted_new
+                .minted
+                .iter()
+                .map(|row| (row.key.clone(), row.body.clone()))
+                .collect::<Vec<_>>(),
+            accepted_amend
+                .revised
+                .map(|row| (row.key, row.version, row.body)),
+        ));
+    }
+    assert_eq!(seen[0], seen[1], "both arms answer alike");
+    db.drop_db().await;
+}
+
+/// MOD-118 M4 D5: a base version the head has not reached is a stale draft on both arms, as a
+/// base the head has moved past is; the draft stays pending and nothing is revised. (Postgres'
+/// compare-and-set finds no revision at that version to answer as the ancestor; the accept words
+/// it as `MemStore` does.)
+#[tokio::test]
+async fn a_base_version_ahead_of_the_head_is_stale_on_both_arms() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    for writer in [
+        Writer::Online(db.store.clone()),
+        Writer::Memory(MemStore::demo()),
+    ] {
+        let label = writer.label();
+        let (_, step) = proposer(&writer).await;
+        let head = requirement_head(&writer, ids::REQ_ENT_2).await;
+        let ahead = NewRequirementDraft {
+            base_version: Some(head.version + 5),
+            ..amend_requirement_draft(step, &head, "From the future.")
+        };
+        let draft = writer
+            .propose_requirement_draft(StepFence::Unleased, ahead)
+            .await
+            .unwrap_or_else(|err| panic!("{label}: propose: {err}"));
+        let refused = writer
+            .accept_requirement_draft(accept_requirement(
+                &draft,
+                vec![amend_as_proposed(&draft, &head)],
+            ))
+            .await;
+        assert_eq!(
+            refused.map(|accepted| accepted.draft.number),
+            Err(StoreError::Constraint(requirement_draft_stale(
+                draft.reference(),
+                &head.key,
+                head.version + 5,
+                head.version
+            ))),
+            "{label}: the accept words a base ahead of the head as stale"
+        );
+        assert_eq!(
+            requirement_head(&writer, ids::REQ_ENT_2).await,
+            head,
+            "{label}: nothing was revised"
+        );
+        assert_eq!(
+            writer
+                .requirement_draft(draft.id)
+                .await
+                .expect("read the draft"),
+            Some(draft),
+            "{label}: the draft is still pending"
+        );
+    }
+    db.drop_db().await;
+}
+
+/// MOD-118 M4 D5: twenty-five requirement drafts of one run proposed at once; the run's advisory
+/// lock counts them one at a time, so exactly twenty land and the rest are refused with the cap.
+#[tokio::test]
+async fn the_requirement_draft_cap_holds_under_concurrent_proposals() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let (run, step) = proposer(store).await;
+    let answers = futures::future::join_all((0..25).map(|n| {
+        store.propose_requirement_draft(
+            StepFence::Unleased,
+            new_requirement_draft(step, ids::AREA_ENT, &format!("raced {n}")),
+        )
+    }))
+    .await;
+    let (admitted, refused): (Vec<_>, Vec<_>) = answers.into_iter().partition(Result::is_ok);
+    assert_eq!(
+        admitted.len(),
+        REQUIREMENT_DRAFTS_PER_RUN,
+        "exactly the cap lands"
+    );
+    for refusal in refused {
+        assert_eq!(
+            refusal.map(|draft| draft.number),
+            Err(StoreError::Constraint(requirement_draft_cap_reached())),
+            "the rest are refused with the cap"
+        );
+    }
+    assert_eq!(
+        store
+            .run_requirement_drafts(run)
+            .await
+            .expect("run_requirement_drafts")
+            .len(),
+        REQUIREMENT_DRAFTS_PER_RUN,
+        "the run holds exactly the cap"
+    );
+    db.drop_db().await;
+}
+
+/// Waits, polling from `pool`, until `n` backends of this database wait on a heavyweight lock (a
+/// row lock's transaction or tuple lock included).
+async fn lock_waiters_reach(pool: &sqlx::PgPool, n: i64) {
+    for _ in 0..400 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read pg_stat_activity");
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{n} backends never came to wait on a lock");
+}
+
+/// Two connected stores of `db`'s database, so two racers never wait on one pool.
+async fn two_racing_stores(db: &common::TestDb) -> [PgStore; 2] {
+    let mut stores = Vec::new();
+    for _ in 0..2 {
+        stores.push(
+            PgStore::connect(&db.url, &db.identity)
+                .await
+                .expect("a racing pool")
+                .store,
+        );
+    }
+    stores.try_into().expect("two stores")
+}
+
+/// MOD-118 M4 D7: the proposing item's close-out re-confirming the citation of requirement `C`
+/// races the accept of that item's own `amend` draft of `C`. The accept locks the draft, then the
+/// requirement `FOR UPDATE` (`revise_in`), and only its citation insert takes the item
+/// `FOR KEY SHARE`; the close-out share-locks the requirement before it locks the item
+/// `FOR UPDATE` (MOD-135 R1a). An accept that took the item first (as `accept_draft` does) would
+/// close a cycle with the close-out (`40P01`) whenever the close-out reached the requirement
+/// first. With the requirement first the two serialise: the close-out commits first (the item
+/// closed, the citation stamped), or the amend does and the close-out answers
+/// `reconfirm_saw_another_version`. The accept lands either way.
+///
+/// Rounds 0 and 1 fix the order: a third connection holds the requirement row `FOR UPDATE` while
+/// the first racer and then the second queue on it, and Postgres grants the row in queue order on
+/// release, so the close-out wins round 0 and the accept round 1 (round 0 is the order a wrong
+/// lock order deadlocks in). The other rounds release the pair together by a barrier. Twenty
+/// rounds, each on a fresh item and requirement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_out_and_an_amend_accept_of_its_draft_do_not_deadlock() {
+    use htui_core::model::{
+        AcceptedReconfirm, CitationKind, RequirementPatch, RequirementUpdate, Resolution, RunStatus,
+    };
+    use htui_core::store::traits::reconfirm_saw_another_version;
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let [closer, accepter] = two_racing_stores(&db).await;
+    let mut wins = [0_u32; 2];
+    for round in 0_u32..20 {
+        let item = db
+            .store
+            .mint_item(new_item(
+                ids::PROJECT_HTUI,
+                ids::KIND_HTUI_FEAT,
+                &format!("round {round}"),
+            ))
+            .await
+            .expect("mint the closing item")
+            .id;
+        let (run, step) = proposer_of(&db.store, item).await;
+        let cited = db
+            .store
+            .mint_requirement(
+                ids::AREA_ENT,
+                NewRequirement {
+                    id: RequirementId::new(),
+                    body: format!("round {round}"),
+                    rationale: String::new(),
+                    priority: Priority::Must,
+                    created_by: ids::USER,
+                    box_id: None,
+                    refines_id: None,
+                },
+            )
+            .await
+            .expect("mint the cited requirement");
+        db.store
+            .cite(item, cited.id, CitationKind::Addresses, None)
+            .await
+            .expect("cite it");
+        // Amended once by another item, so the citation is suspect at the version the close-out
+        // re-confirms.
+        let seen = match db
+            .store
+            .amend_requirement(
+                cited.id,
+                cited.version,
+                RequirementPatch {
+                    body: Some("amended first".to_owned()),
+                    rationale: None,
+                    priority: None,
+                    author_id: ids::USER,
+                    box_id: None,
+                    reason: "amended".to_owned(),
+                },
+                ids::HTUI_ANA_2,
+            )
+            .await
+            .expect("the first amend")
+        {
+            RequirementUpdate::Updated(head) => head,
+            other => panic!("round {round}: the first amend diverged: {other:?}"),
+        };
+        let draft = db
+            .store
+            .propose_requirement_draft(
+                StepFence::Unleased,
+                amend_requirement_draft(step, &seen, "amended by the draft"),
+            )
+            .await
+            .expect("propose the amend");
+        // The run is done only now: its step proposed while the run was queued.
+        assert!(
+            WriteStore::transition_run(
+                &db.store,
+                run,
+                RunStatus::Queued,
+                RunStatus::Running,
+                chrono::Utc::now()
+            )
+            .await
+            .expect("start the run"),
+            "round {round}: the run starts"
+        );
+        WriteStore::finish_run(&db.store, run, RunStatus::Done, None, chrono::Utc::now())
+            .await
+            .expect("finish the run, so `done` closes the item");
+        let close = CloseOutAccept {
+            resolution: Resolution::Done,
+            names: None,
+            reconfirm: vec![AcceptedReconfirm {
+                requirement: cited.id,
+                kind: CitationKind::Addresses,
+                version: seen.version,
+            }],
+        };
+        let summary = NewDocument {
+            id: DocumentId::new(),
+            item_id: item,
+            kind: "summary".to_owned(),
+            title: format!("round {round} summary"),
+            body: String::new(),
+            produced_by_step_id: None,
+            created_by: ids::USER,
+            created_at: chrono::Utc::now(),
+        };
+        let accept = accept_requirement(&draft, vec![amend_as_proposed(&draft, &seen)]);
+
+        let forced = match round {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        };
+        let holder = match forced {
+            Some(_) => {
+                let mut holder = db.pool.begin().await.expect("begin the lock holder");
+                sqlx::query("SELECT 1 FROM requirement WHERE id = $1 FOR UPDATE")
+                    .bind(cited.id.as_uuid())
+                    .execute(&mut *holder)
+                    .await
+                    .expect("hold the requirement row");
+                Some(holder)
+            }
+            None => None,
+        };
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(if forced.is_some() {
+            1
+        } else {
+            2
+        }));
+        let spawn_close = {
+            let (store, start) = (closer.clone(), std::sync::Arc::clone(&start));
+            let (close, summary) = (close.clone(), summary.clone());
+            move || {
+                tokio::spawn(async move {
+                    start.wait().await;
+                    WriteStore::close_out_accepted(&store, item, &close, summary, &[])
+                        .await
+                        .map(|_| ())
+                })
+            }
+        };
+        let spawn_accept = {
+            let (store, start) = (accepter.clone(), std::sync::Arc::clone(&start));
+            let accept = accept.clone();
+            move || {
+                tokio::spawn(async move {
+                    start.wait().await;
+                    store.accept_requirement_draft(accept).await
+                })
+            }
+        };
+        let (closing, accepting) = match forced {
+            None => (spawn_close(), spawn_accept()),
+            Some(true) => {
+                let closing = spawn_close();
+                lock_waiters_reach(&db.pool, 1).await;
+                let accepting = spawn_accept();
+                lock_waiters_reach(&db.pool, 2).await;
+                (closing, accepting)
+            }
+            Some(false) => {
+                let accepting = spawn_accept();
+                lock_waiters_reach(&db.pool, 1).await;
+                let closing = spawn_close();
+                lock_waiters_reach(&db.pool, 2).await;
+                (closing, accepting)
+            }
+        };
+        if let Some(holder) = holder {
+            holder.commit().await.expect("release the requirement row");
+        }
+        let closed = closing.await.expect("the close-out task completes");
+        let accepted = accepting.await.expect("the accept task completes");
+        assert!(
+            !is_deadlock(&closed) && !is_deadlock(&accepted),
+            "round {round}: no deadlock, got {closed:?} / {accepted:?}"
+        );
+        let accepted = accepted.unwrap_or_else(|err| panic!("round {round}: the accept: {err}"));
+        assert_eq!(
+            accepted.revised.as_ref().map(|row| row.version),
+            Some(seen.version + 1),
+            "round {round}: the amend lands at v + 1"
+        );
+        let row = ReadStore::item(&db.store, item)
+            .await
+            .expect("read the item")
+            .expect("the item exists");
+        let close_won = match &closed {
+            Ok(()) => {
+                assert_eq!(
+                    (row.status, row.resolution),
+                    (Status::Closed, Some(Resolution::Done)),
+                    "round {round}: the close-out closed the item"
+                );
+                wins[0] += 1;
+                true
+            }
+            Err(StoreError::Constraint(sentence)) => {
+                assert_eq!(
+                    *sentence,
+                    reconfirm_saw_another_version(
+                        &cited.key,
+                        CitationKind::Addresses,
+                        seen.version,
+                        seen.version + 1
+                    ),
+                    "round {round}: the close-out lost to the amend"
+                );
+                assert_eq!(
+                    (row.status, row.resolution),
+                    (Status::Open, None),
+                    "round {round}: a refused close-out leaves the item open"
+                );
+                wins[1] += 1;
+                false
+            }
+            Err(other) => panic!("round {round}: the close-out failed otherwise: {other:?}"),
+        };
+        if let Some(close_first) = forced {
+            assert_eq!(
+                close_won, close_first,
+                "round {round}: the racer that queued first on the row wins"
+            );
+        }
+        let citations = WorkerStore::item_requirements(&db.store, item)
+            .await
+            .expect("read the citations");
+        assert!(
+            citations.iter().any(|citation| {
+                citation.requirement.id == cited.id && citation.kind == CitationKind::Amends
+            }),
+            "round {round}: the accept cited the requirement as the proposing item's amend"
+        );
+    }
+    assert!(
+        wins.iter().all(|won| *won > 0),
+        "both orders were seen: {wins:?}"
+    );
+    closer.close().await;
+    accepter.close().await;
+    db.drop_db().await;
+}
+
+/// MOD-118 M4 D7: two accepts of one `split` draft at once. The draft's row lock orders them: one
+/// mints its parts, the other then reads the draft accepted and is refused, so the parent is
+/// refined by the two new rows once and the area's counter moved twice.
+#[tokio::test]
+async fn two_accepts_of_one_split_mint_once() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let (_, step) = proposer(store).await;
+    let parent = requirement_head(store, ids::REQ_PLT_1).await;
+    let refined = |rows: Vec<Requirement>| rows.len();
+    let before = refined(
+        ReadStore::requirement_refinements(store, parent.id)
+            .await
+            .expect("refinements"),
+    );
+    let draft = store
+        .propose_requirement_draft(
+            StepFence::Unleased,
+            split_requirement_draft(
+                step,
+                &parent,
+                &[
+                    (ids::AREA_DRV, "halt on request"),
+                    (ids::AREA_DRV, "resume"),
+                ],
+            ),
+        )
+        .await
+        .expect("propose the split");
+    let (a, b) = tokio::join!(
+        store.accept_requirement_draft(accept_requirement(&draft, parts_as_proposed(&draft))),
+        store.accept_requirement_draft(accept_requirement(&draft, parts_as_proposed(&draft))),
+    );
+    let (won, lost) = match (a, b) {
+        (Ok(won), Err(lost)) | (Err(lost), Ok(won)) => (won, lost),
+        other => panic!("exactly one acceptance wins, got {other:?}"),
+    };
+    assert_eq!(
+        lost,
+        StoreError::Constraint(draft_decided(draft.reference(), DraftStatus::Accepted)),
+        "the second acceptance reads the draft accepted"
+    );
+    assert_eq!(won.minted.len(), 2, "the winner minted both parts");
+    assert_eq!(
+        refined(
+            ReadStore::requirement_refinements(store, parent.id)
+                .await
+                .expect("refinements")
+        ),
+        before + 2,
+        "the parent gained exactly the two new rows"
+    );
+    let stored = store
+        .requirement_draft(draft.id)
+        .await
+        .expect("read the draft")
+        .expect("the draft is kept");
+    assert_eq!(
+        stored
+            .parts
+            .iter()
+            .map(|part| part.minted_id)
+            .collect::<Vec<_>>(),
+        won.minted
+            .iter()
+            .map(|row| Some(row.id))
+            .collect::<Vec<_>>(),
+        "each part names the requirement it minted"
+    );
+    db.drop_db().await;
+}
+
+/// MOD-118 M4 D7: a `split` accept races a withdraw of the parent it refines. The mint reads the
+/// parent `FOR SHARE` and the withdraw takes it `FOR UPDATE`, so the two serialise: the accept
+/// commits first (every part minted, then the withdraw lands), or the withdraw does and the accept
+/// is refused for the withdrawn parent with nothing minted. Never some of the parts, and never a
+/// deadlock. Rounds 0 and 1 fix the order as the close-out race's do (the accept first, then the
+/// withdraw first); the other six release the pair together by a barrier. Each round has a
+/// database of its own, since a requirement is withdrawn once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_accept_racing_a_parent_withdraw_mints_all_or_none() {
+    let mut wins = [0_u32; 2];
+    for round in 0_u32..8 {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return;
+        };
+        let [accepter, withdrawer] = two_racing_stores(&db).await;
+        let (_, step) = proposer(&db.store).await;
+        let parent = requirement_head(&db.store, ids::REQ_PLT_1).await;
+        let before = ReadStore::requirement_refinements(&db.store, parent.id)
+            .await
+            .expect("refinements")
+            .len();
+        let draft = db
+            .store
+            .propose_requirement_draft(
+                StepFence::Unleased,
+                split_requirement_draft(
+                    step,
+                    &parent,
+                    &[
+                        (ids::AREA_DRV, "halt on request"),
+                        (ids::AREA_DRV, "resume"),
+                        (ids::AREA_DRV, "report"),
+                    ],
+                ),
+            )
+            .await
+            .expect("propose the split");
+        let accept = accept_requirement(&draft, parts_as_proposed(&draft));
+
+        let forced = match round {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        };
+        let holder = match forced {
+            Some(_) => {
+                let mut holder = db.pool.begin().await.expect("begin the lock holder");
+                sqlx::query("SELECT 1 FROM requirement WHERE id = $1 FOR UPDATE")
+                    .bind(parent.id.as_uuid())
+                    .execute(&mut *holder)
+                    .await
+                    .expect("hold the parent row");
+                Some(holder)
+            }
+            None => None,
+        };
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(if forced.is_some() {
+            1
+        } else {
+            2
+        }));
+        let spawn_accept = {
+            let (store, start) = (accepter.clone(), std::sync::Arc::clone(&start));
+            let accept = accept.clone();
+            move || {
+                tokio::spawn(async move {
+                    start.wait().await;
+                    store.accept_requirement_draft(accept).await
+                })
+            }
+        };
+        let spawn_withdraw = {
+            let (store, start) = (withdrawer.clone(), std::sync::Arc::clone(&start));
+            let (id, version) = (parent.id, parent.version);
+            move || {
+                tokio::spawn(async move {
+                    start.wait().await;
+                    store
+                        .withdraw_requirement(
+                            id,
+                            version,
+                            ids::HTUI_ANA_2,
+                            ids::USER,
+                            Some(ids::BOX),
+                        )
+                        .await
+                })
+            }
+        };
+        let (accepting, withdrawing) = match forced {
+            None => (spawn_accept(), spawn_withdraw()),
+            Some(true) => {
+                let accepting = spawn_accept();
+                lock_waiters_reach(&db.pool, 1).await;
+                let withdrawing = spawn_withdraw();
+                lock_waiters_reach(&db.pool, 2).await;
+                (accepting, withdrawing)
+            }
+            Some(false) => {
+                let withdrawing = spawn_withdraw();
+                lock_waiters_reach(&db.pool, 1).await;
+                let accepting = spawn_accept();
+                lock_waiters_reach(&db.pool, 2).await;
+                (accepting, withdrawing)
+            }
+        };
+        if let Some(holder) = holder {
+            holder.commit().await.expect("release the parent row");
+        }
+        let accepted = accepting.await.expect("the accept task completes");
+        let withdrawn = withdrawing.await.expect("the withdraw task completes");
+        assert!(
+            !is_deadlock(&accepted) && !is_deadlock(&withdrawn),
+            "round {round}: no deadlock, got {accepted:?} / {withdrawn:?}"
+        );
+        assert!(
+            matches!(
+                withdrawn,
+                Ok(htui_core::model::RequirementUpdate::Updated(_))
+            ),
+            "round {round}: the withdraw lands, got {withdrawn:?}"
+        );
+        let refinements = ReadStore::requirement_refinements(&db.store, parent.id)
+            .await
+            .expect("refinements")
+            .len();
+        let stored = db
+            .store
+            .requirement_draft(draft.id)
+            .await
+            .expect("read the draft")
+            .expect("the draft is kept");
+        let accept_won = match accepted {
+            Ok(won) => {
+                assert_eq!(won.minted.len(), 3, "round {round}: every part is minted");
+                assert_eq!(refinements, before + 3, "round {round}: all three rows");
+                assert_eq!(stored.status, DraftStatus::Accepted, "round {round}");
+                wins[0] += 1;
+                true
+            }
+            Err(lost) => {
+                assert_eq!(
+                    lost,
+                    StoreError::Constraint(requirement_withdrawn(&parent.key)),
+                    "round {round}: the accept finds the parent withdrawn"
+                );
+                assert_eq!(refinements, before, "round {round}: no row is minted");
+                assert_eq!(stored.status, DraftStatus::Pending, "round {round}");
+                assert!(
+                    stored.parts.iter().all(|part| part.minted_id.is_none()),
+                    "round {round}: no part names a requirement"
+                );
+                wins[1] += 1;
+                false
+            }
+        };
+        if let Some(accept_first) = forced {
+            assert_eq!(
+                accept_won, accept_first,
+                "round {round}: the racer that queued first on the row wins"
+            );
+        }
+        accepter.close().await;
+        withdrawer.close().await;
+        db.drop_db().await;
+    }
+    assert!(
+        wins.iter().all(|won| *won > 0),
+        "both orders were seen: {wins:?}"
+    );
 }

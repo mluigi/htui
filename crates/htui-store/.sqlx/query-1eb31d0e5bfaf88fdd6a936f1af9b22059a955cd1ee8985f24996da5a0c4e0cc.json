@@ -1,0 +1,232 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id         AS \"id: DraftId\",\n                  d.number,\n                  d.op         AS \"op: RequirementDraftOp\",\n                  d.project_id AS \"project_id: ProjectId\",\n                  d.target_id  AS \"target_id: RequirementId\",\n                  d.base_version,\n                  d.body,\n                  d.rationale,\n                  d.priority   AS \"priority: Priority\",\n                  d.why,\n                  d.run_id     AS \"run_id: RunId\",\n                  d.step_id    AS \"step_id: StepId\",\n                  d.status     AS \"status: DraftStatus\",\n                  d.applied_version,\n                  d.decided_by AS \"decided_by: UserId\",\n                  d.decided_at,\n                  d.reason,\n                  d.created_at\n             FROM requirement_draft d\n            WHERE d.status = 'pending'\n              AND (d.project_id = ANY($1)\n                   OR EXISTS (SELECT 1\n                                FROM requirement_draft_part p\n                                JOIN requirement_area a ON a.id = p.area_id\n                               WHERE p.draft_id = d.id AND a.project_id = ANY($1)))\n            ORDER BY d.number",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: DraftId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "number",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "op: RequirementDraftOp",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "op"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "project_id: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "target_id: RequirementId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "target_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "base_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "base_version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "body",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "rationale",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "rationale"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "priority: Priority",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "priority"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "why",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "run_id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "step_id: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "status: DraftStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "applied_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "applied_version"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "decided_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "decided_by"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "decided_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "decided_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "1eb31d0e5bfaf88fdd6a936f1af9b22059a955cd1ee8985f24996da5a0c4e0cc"
+}
