@@ -117,10 +117,10 @@ use crate::store::traits::{
     document_needs_a_step, has_nul, illegal_move, invalid_area_code, invalid_persona_name,
     kind_not_narrowable, link_key, link_not_proposed_by_run, link_outside_reach,
     memory_entry_closed, memory_subject_taken, not_a_tool_name, note_needs_a_step,
-    queue_target_refusal, queue_token_refusal, references_no_row, requirement_child_area,
-    requirement_coverage_state, requirement_refines_outside_reach, requirement_withdrawn,
-    resolution_not_closable, rule_kind_unknown, self_link, step_writes_own_item,
-    withdrawn_requirement_cited,
+    queue_target_refusal, queue_token_refusal, references_no_row, requirement_batch_empty,
+    requirement_child_area, requirement_coverage_state, requirement_refines_outside_reach,
+    requirement_withdrawn, resolution_not_closable, rule_kind_unknown, self_link,
+    step_writes_own_item, withdrawn_requirement_cited,
 };
 use crate::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, box_bound_to_other_target, box_hostname_is_blank,
@@ -597,6 +597,10 @@ pub const CASES: &[&str] = &[
     "requirement_refinements_list_every_owner",
     "requirement_coverage_derives_from_splits",
     "workspace_delete_detaches_refining_requirements",
+    // MOD-118 M3: the batch mint, all or nothing (plan D1)
+    "requirement_batch_mints_a_split_in_one_go",
+    "requirement_batch_is_all_or_nothing",
+    "requirement_batch_splits_an_existing_workspace_requirement",
     // MOD-133 M1: integration records, their lease and readiness (plan D2, D4, D6, D7)
     "finish_done_writes_a_pending_integration_per_changed_non_local_repo",
     "finish_failed_or_cancelled_writes_no_integration",
@@ -1966,6 +1970,19 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "workspace_delete_detaches_refining_requirements" => {
             boxed(workspace_delete_detaches_refining_requirements, store).await;
+        }
+        "requirement_batch_mints_a_split_in_one_go" => {
+            boxed(requirement_batch_mints_a_split_in_one_go, store).await;
+        }
+        "requirement_batch_is_all_or_nothing" => {
+            boxed(requirement_batch_is_all_or_nothing, store).await;
+        }
+        "requirement_batch_splits_an_existing_workspace_requirement" => {
+            boxed(
+                requirement_batch_splits_an_existing_workspace_requirement,
+                store,
+            )
+            .await;
         }
         "finish_done_writes_a_pending_integration_per_changed_non_local_repo" => {
             boxed(
@@ -27085,6 +27102,319 @@ async fn workspace_delete_detaches_refining_requirements<S: WriteStore>(store: &
         (survivor.key.as_str(), survivor.number),
         ("R-ENT-3", Some(3)),
         "{CASE}: R-ENT-3 stays R-ENT-3"
+    );
+}
+
+// ---- MOD-118 M3: the batch mint, all or nothing (plan D1) ----------------------------------
+
+/// The ids of a batch, in batch order.
+fn batch_ids(batch: &[(RequirementAreaId, NewRequirement)]) -> Vec<RequirementId> {
+    batch.iter().map(|(_, new)| new.id).collect()
+}
+
+/// MOD-118 M3 D1: a split lands in one call: a new workspace head, then parts in two member
+/// projects refining it by its client-minted id and one nested under it in its own scope row,
+/// each keyed, numbered and revised exactly as a single mint would be.
+async fn requirement_batch_mints_a_split_in_one_go<S: WriteStore>(store: &S) {
+    const CASE: &str = "requirement_batch_mints_a_split_in_one_go";
+
+    let (orch, _) = platform_orch(store, CASE).await;
+    let cli = area_in(store, ids::PROJECT_AGY, "CLI", CASE).await;
+    let head = new_requirement("Every member runs the split.");
+    let batch = vec![
+        (orch, head.clone()),
+        (ids::AREA_ENT, refining("htui's part.", Some(head.id))),
+        (cli, refining("agy's part.", Some(head.id))),
+        (orch, refining("The workspace's own part.", Some(head.id))),
+    ];
+    let asked = batch_ids(&batch);
+
+    let rows = store.mint_requirements(batch).await.expect(CASE);
+    assert_eq!(
+        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        asked,
+        "{CASE}: the rows answer in batch order, each with its client-minted id"
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row.key.as_str(),
+                row.number,
+                row.child_number,
+                row.refines_id,
+                row.version,
+                row.state,
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("W-ORCH-2", Some(2), None, None, 1, RequirementState::Active),
+            (
+                "R-ENT-3",
+                Some(3),
+                None,
+                Some(head.id),
+                1,
+                RequirementState::Active
+            ),
+            (
+                "R-CLI-1",
+                Some(1),
+                None,
+                Some(head.id),
+                1,
+                RequirementState::Active
+            ),
+            (
+                "W-ORCH-2.1",
+                None,
+                Some(1),
+                Some(head.id),
+                1,
+                RequirementState::Active
+            ),
+        ],
+        "{CASE}: each element keyed as a single mint would key it"
+    );
+    for row in &rows {
+        assert_eq!(
+            store.requirement(row.id).await.expect(CASE).as_ref(),
+            Some(row),
+            "{CASE}: {} reads back as it was returned",
+            row.key
+        );
+        assert_eq!(
+            store
+                .requirement_revisions(row.id)
+                .await
+                .expect(CASE)
+                .map(|revisions| revisions
+                    .iter()
+                    .map(|revision| (revision.version, revision.reason.clone()))
+                    .collect::<Vec<_>>()),
+            Some(vec![(1, "created".to_owned())]),
+            "{CASE}: {} has its revision 1",
+            row.key
+        );
+    }
+    let mut refinements: Vec<String> = store
+        .requirement_refinements(head.id)
+        .await
+        .expect(CASE)
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    refinements.sort_unstable();
+    assert_eq!(
+        refinements,
+        ["R-CLI-1", "R-ENT-3", "W-ORCH-2.1"],
+        "{CASE}: the head lists every part of the split"
+    );
+
+    let next = store
+        .mint_requirement(orch, new_requirement("After the batch."))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        next.key, "W-ORCH-3",
+        "{CASE}: the batch left the area counter at its last number"
+    );
+}
+
+/// MOD-118 M3 D1: the first refusal of a batch aborts all of it, whatever element it falls on:
+/// no row and no revision of the batch reads back, no project's keys moved, and the next single
+/// mints take the numbers they would have taken before the batch.
+async fn requirement_batch_is_all_or_nothing<S: WriteStore>(store: &S) {
+    const CASE: &str = "requirement_batch_is_all_or_nothing";
+
+    let (orch, workspace) = platform_orch(store, CASE).await;
+    let cli = area_in(store, ids::PROJECT_AGY, "CLI", CASE).await;
+    let gfx = area_in(store, ids::PROJECT_VULKAN, "GFX", CASE).await;
+    store
+        .withdraw_requirement(
+            ids::REQ_ENT_2,
+            1,
+            ids::HTUI_ANA_2,
+            ids::USER,
+            Some(ids::BOX),
+        )
+        .await
+        .expect(CASE);
+
+    let projects = [
+        ids::PROJECT_HTUI,
+        ids::PROJECT_AGY,
+        ids::PROJECT_VULKAN,
+        ids::PROJECT_SCOPE_PLATFORM,
+    ];
+    let mut before = Vec::new();
+    for project in projects {
+        before.push(requirement_keys(store, project, CASE).await);
+    }
+
+    /// What a refused batch answers.
+    enum BatchRefusal {
+        Sentence(String),
+        UnknownArea,
+        AnyConstraint,
+    }
+    // A head and parts that move every kind of counter (the head's area, a member's area, a
+    // fresh area, the head's own child counter and an existing parent's), then the last element
+    // `last` builds from the head's id.
+    let batch_with = |last: &dyn Fn(RequirementId) -> (RequirementAreaId, NewRequirement)| {
+        let head = new_requirement("A head that never lands.");
+        let head_id = head.id;
+        vec![
+            (orch, head),
+            (ids::AREA_ENT, refining("htui's part.", Some(head_id))),
+            (cli, refining("agy's part.", Some(head_id))),
+            (orch, refining("Nested under the head.", Some(head_id))),
+            (orch, refining("Nested under W-ORCH-1.", Some(workspace.id))),
+            last(head_id),
+        ]
+    };
+
+    let cases = [
+        (
+            "a last element out of reach",
+            batch_with(&|head| (gfx, refining("Out of reach.", Some(head)))),
+            BatchRefusal::Sentence(requirement_refines_outside_reach("W-ORCH-2")),
+        ),
+        (
+            "a last element in an unknown area",
+            batch_with(&|_| (RequirementAreaId::new(), new_requirement("Nowhere."))),
+            BatchRefusal::UnknownArea,
+        ),
+        (
+            "a last element with an existing id",
+            batch_with(&|_| {
+                (
+                    ids::AREA_ENT,
+                    NewRequirement {
+                        id: ids::REQ_ENT_1,
+                        ..new_requirement("A duplicate.")
+                    },
+                )
+            }),
+            BatchRefusal::AnyConstraint,
+        ),
+        (
+            "a last element refining a withdrawn requirement",
+            batch_with(&|_| {
+                (
+                    ids::AREA_ENT,
+                    refining("Of a withdrawn one.", Some(ids::REQ_ENT_2)),
+                )
+            }),
+            BatchRefusal::Sentence(requirement_withdrawn("R-ENT-2")),
+        ),
+    ];
+    for (what, batch, refusal) in cases {
+        let fresh: Vec<RequirementId> = batch_ids(&batch)
+            .into_iter()
+            .filter(|id| *id != ids::REQ_ENT_1)
+            .collect();
+
+        let outcome = store.mint_requirements(batch).await;
+        match refusal {
+            BatchRefusal::Sentence(sentence) => refused_with(CASE, outcome, &sentence, what),
+            BatchRefusal::UnknownArea => not_found_on(CASE, outcome, "requirement_area", what),
+            BatchRefusal::AnyConstraint => assert!(
+                matches!(outcome, Err(StoreError::Constraint(_))),
+                "{CASE}: {what} is Constraint, got {outcome:?}"
+            ),
+        }
+
+        for id in fresh {
+            assert_eq!(
+                store.requirement(id).await.expect(CASE),
+                None,
+                "{CASE}: {what}: no row of the batch reads back"
+            );
+            assert_eq!(
+                store.requirement_revisions(id).await.expect(CASE),
+                Some(Vec::new()),
+                "{CASE}: {what}: nor any revision"
+            );
+        }
+        let mut after = Vec::new();
+        for project in projects {
+            after.push(requirement_keys(store, project, CASE).await);
+        }
+        assert_eq!(after, before, "{CASE}: {what}: no project's keys moved");
+    }
+
+    let mut next = Vec::new();
+    for (area, parent) in [
+        (orch, None),
+        (ids::AREA_ENT, None),
+        (cli, None),
+        (orch, Some(workspace.id)),
+    ] {
+        next.push(
+            store
+                .mint_requirement(area, refining("Next.", parent))
+                .await
+                .expect(CASE)
+                .key,
+        );
+    }
+    assert_eq!(
+        next,
+        ["W-ORCH-2", "R-ENT-3", "R-CLI-1", "W-ORCH-1.1"],
+        "{CASE}: no refused batch moved a counter"
+    );
+}
+
+/// MOD-118 M3 D1: a batch with no new head splits an existing workspace requirement across its
+/// members (M4's "split under an existing `W-`"); an empty batch is refused.
+async fn requirement_batch_splits_an_existing_workspace_requirement<S: WriteStore>(store: &S) {
+    const CASE: &str = "requirement_batch_splits_an_existing_workspace_requirement";
+
+    let (_, workspace) = platform_orch(store, CASE).await;
+    let cli = area_in(store, ids::PROJECT_AGY, "CLI", CASE).await;
+
+    let rows = store
+        .mint_requirements(vec![
+            (ids::AREA_ENT, refining("htui's share.", Some(workspace.id))),
+            (cli, refining("agy's share.", Some(workspace.id))),
+        ])
+        .await
+        .expect(CASE);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.key.as_str(), row.refines_id, row.version))
+            .collect::<Vec<_>>(),
+        vec![
+            ("R-ENT-3", Some(workspace.id), 1),
+            ("R-CLI-1", Some(workspace.id), 1),
+        ],
+        "{CASE}: each member's part keeps its own key and refines W-ORCH-1"
+    );
+    let mut refinements: Vec<String> = store
+        .requirement_refinements(workspace.id)
+        .await
+        .expect(CASE)
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    refinements.sort_unstable();
+    assert_eq!(
+        refinements,
+        ["R-CLI-1", "R-ENT-3"],
+        "{CASE}: W-ORCH-1 lists both parts"
+    );
+
+    let keys = requirement_keys(store, ids::PROJECT_HTUI, CASE).await;
+    refused_with(
+        CASE,
+        store.mint_requirements(Vec::new()).await,
+        &requirement_batch_empty(),
+        "an empty batch",
+    );
+    assert_eq!(
+        requirement_keys(store, ids::PROJECT_HTUI, CASE).await,
+        keys,
+        "{CASE}: an empty batch wrote nothing"
     );
 }
 

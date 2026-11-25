@@ -141,6 +141,13 @@ pub trait Tab {
     fn wants_mouse(&self) -> bool {
         false
     }
+    /// MOD-118 M3 D15: a tab-owned modal covers the panes: the shell's seam and pane gestures
+    /// stand aside. While `true`, `App::dispatch_mouse` hands every event to the tab (a press
+    /// on the modal's border may lie over a seam) and maps no wheel to the list's motion.
+    /// Defaulted to `false`, so no other tab changes.
+    fn covers_panes(&self) -> bool {
+        false
+    }
     /// A mouse event reached this tab (MOD-71 D4), only while [`wants_mouse`](Tab::wants_mouse)
     /// says so (the shell's own gestures, MOD-115 M2 §7, come first). `Consumed` asks for a redraw; `Pass` is the drop and costs nothing — no key table
     /// reads a mouse event. Defaulted to `Pass`, so no other tab changes.

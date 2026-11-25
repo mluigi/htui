@@ -1,0 +1,28 @@
+---
+source: crates/htui/tests/it/workspaces_requirement_new.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings       4 waiting ·  F1  keys
+╭─ Workspaces ─────────────────────────╮╭─ Platform ‹ components  requirements ╮
+│╭ new requirement · Platform ────────────────────────────────────────────────╮│
+││ describe › rewrite › review                                                ││
+││                                                                            ││
+││                                                                            ││
+││ # How to check                                                             ││
+││ - Pause from the Backlog                                                   ││
+││ - Pause from the Runs tab                                                  ││
+││ - Resume it                                                                ││
+││                                                                            ││
+││ # Open questions                                                           ││
+││ - Does a pause survive a restart?                                          ││
+││ - Who may pause?                                                           ││
+││                                                                            ││
+││ Refines ↑ W-PLT-1 A run can be stopped and resumed from any screen. · p …  ││
+││ area PLT · follows W-PLT-1                                                 ││
+││ priority must · m/l                                                        ││
+││                                                                            ││
+││ Splits · 2 of 2 kept · each refines the new one · Space keeps              ││
+││  [x] htui ENT The TUI offers a pause key.                                  ││
+││ ▌[x] agy DRV The driver pauses a session.                                  ││
+│╰ Enter create · e edit · r rewrite · j/k move · Esc back ───────────────────╯│
+╰──────────────────────────────────────╯╰─v graph · a area · N new · e amend …─╯

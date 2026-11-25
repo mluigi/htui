@@ -1,7 +1,7 @@
 //! The Workspaces tab's requirements sub-tab (MOD-118 M1, `R-TUI-14`): the selected entry's
 //! requirements as a tree with their coverage (D7, D8), the selected one's detail under it, and
-//! the four gated writes the Requirements tab had: a new area (`a`), a new requirement (`n`,
-//! nested under the selected one, D12), an amend (`e`) and a withdraw (`W`).
+//! the four gated writes the Requirements tab had: a new area (`a`), a new requirement (`N` or
+//! `n`, MOD-118 M3's modal, [`new`]), an amend (`e`) and a withdraw (`W`).
 //!
 //! [`RequirementsView`] is the Requirements tab's state machine moved here, not a `Tab`: the
 //! Workspaces tab holds one, hands it the entry its list has selected ([`RequirementsView::show`])
@@ -34,11 +34,12 @@ mod canvas;
 pub(crate) mod detail;
 pub(crate) mod forms;
 mod graph;
+pub(crate) mod new;
 mod tree;
 
 use core::cell::{Cell, RefCell};
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyEvent, MouseEvent};
 use htui_core::model::{
     ProjectId, ProjectRef, RequirementArea, RequirementId, RequirementState, Scope, WorkspaceId,
     WorkspaceSummary,
@@ -55,9 +56,10 @@ use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, is_plain, views};
 use crate::requirements::{
     BLANK_AREA_TITLE, BLANK_BODY, DECIDING_KEY_NEEDED, DETAIL_NAME, MINT_NAME, READ_NAME,
     REQUEST_NAMES, RequirementDetail, RequirementText, RequirementWrite, RequirementsSnapshot,
-    is_tab_write, mint_refused, not_the_maintainer,
+    is_tab_write, not_the_maintainer,
 };
-use crate::store_worker::{StoreReply, StoreRequest};
+use crate::store_worker::{REQUIREMENT_REWRITE, StoreReply, StoreRequest};
+use crate::ui::kit::compose::RewriteTurn;
 use crate::ui::kit::empty::{self, NextStep};
 use crate::ui::kit::filter::{self, Filter};
 use crate::ui::kit::list;
@@ -71,6 +73,7 @@ use crate::ui::{FieldOutcome, TextField, Theme};
 use canvas::{ANOTHER_WORKSPACE, GraphCanvas};
 use forms::{AreaForm, FormFocus, FormOutcome, FormTarget, RequirementForm, WithdrawForm};
 use graph::{GraphNode, Projection, Side};
+use new::{Cursor, ModalOutcome, Names, NewRequirementModal, SentBatch};
 pub(crate) use tree::Owner;
 use tree::{Fold, Look, Row};
 
@@ -122,8 +125,14 @@ const VIEW_SEPARATOR: char = '|';
 /// A write went out.
 const SAVING: &str = "saving\u{2026}";
 
-/// `n` with no row selected.
-const SELECT_AN_AREA: &str = "select an area first";
+/// The request name a `ChatCancel` fails under: the modal's rewrite turn follows it.
+const CHAT_CANCEL: &str = "chat_cancel";
+
+/// R3 D-L6: `n` before the first read answered.
+const STILL_LOADING: &str = "the requirements are still loading";
+
+/// R3 D-L2: the modal closed because the shown workspace changed under it.
+const DRAFT_CLOSED: &str = "the new requirement's draft was closed: the workspace changed";
 
 /// `e` or `W` on an area header.
 const SELECT_A_REQUIREMENT: &str = "select a requirement first";
@@ -135,7 +144,7 @@ const NOT_THE_REQUIREMENT_KEY: &str = "that is not the requirement's key";
 /// rest (MOD-115 M3 D-14).
 const HINT_WRITES: HintSpec = &[
     Hint::One(Act::RequirementsNewArea, "area"),
-    Hint::One(Act::New, "new"),
+    Hint::One(Act::RequirementsNew, "new"),
     Hint::One(Act::RequirementsAmend, "amend"),
     Hint::One(Act::RequirementsWithdraw, "withdraw"),
 ];
@@ -209,18 +218,6 @@ fn landed_unread(landed: &str, why: &str, cycle: Option<&str>) -> String {
     }
 }
 
-/// MOD-59 review M1: a mint's `Failed` may follow a COMMIT whose answer was lost, so the notice
-/// does not call it a refusal; the tree is re-read beside the form.
-fn mint_failed(why: &str, save: Option<&str>) -> String {
-    let hedge = format!(
-        "{why} \u{2014} it may have been written; the tree is being re-read, look for it there"
-    );
-    match save {
-        Some(save) => format!("{hedge} before {save}"),
-        None => format!("{hedge} first"),
-    }
-}
-
 /// A `RequirementsStale` over an open form: the text is kept and the token moved to the head.
 fn requirement_changed_elsewhere(head: i32, save: Option<&str>) -> String {
     let kept =
@@ -251,7 +248,7 @@ enum Mode {
     },
     /// `a`.
     NewArea(AreaForm),
-    /// `n` and `e`.
+    /// `e`.
     Requirement(RequirementForm),
     /// `W`.
     Withdraw(WithdrawForm),
@@ -294,6 +291,8 @@ pub(crate) struct RequirementsView {
     scope: Option<Scope>,
     /// The workspace's slug (`@<slug>` is its scope row's) and its projects, for sentences.
     labels: Option<(String, Vec<ProjectRef>)>,
+    /// MOD-118 M3: the workspace's name, the new-requirement modal's title and prompt.
+    name: String,
     /// Whose tree is drawn.
     owner: Option<Owner>,
     /// The last read of `scope`, or `None` before its first reply.
@@ -330,6 +329,15 @@ pub(crate) struct RequirementsView {
     view: View,
     /// MOD-118 M2 D4: the graph's canvas; borrowed mutably only by the render, which syncs it.
     graph: RefCell<GraphCanvas>,
+    /// MOD-118 M3: the new-requirement modal while it is open; it holds every key.
+    compose: Option<Box<NewRequirementModal>>,
+    /// R3 D-M1: a closed modal's rewrite not over: cancelled on the first `Ctx` that can (a
+    /// reply, a refresh) or, cancelled before its acceptance, on that acceptance. Fed the chat
+    /// replies whether or not a modal is open; the next modal takes it over (`adopt`), so at most
+    /// one of the two holds a turn.
+    orphan: Option<RewriteTurn>,
+    /// R3 D-L2: a closed modal's batch still in flight: its answer is said as a notice.
+    minting: Option<SentBatch>,
 }
 
 impl RequirementsView {
@@ -339,13 +347,43 @@ impl RequirementsView {
     pub(crate) fn show(&mut self, summary: &WorkspaceSummary, owner: Owner, ctx: &Ctx<'_>) -> bool {
         let scope = Scope::from_workspace(summary);
         self.labels = Some((summary.slug.clone(), summary.projects.clone()));
+        summary.name.clone_into(&mut self.name);
         if self.scope.as_ref() != Some(&scope) {
             let pending = (self.pending_reveal.take(), self.pending_row.take());
+            // R3 D-L2: the same workspace with other members keeps the modal (and the tree it
+            // was opened over, until the read lands); another one closes it, saying so.
+            let same = self
+                .scope
+                .as_ref()
+                .is_some_and(|held| held.workspace_id == scope.workspace_id);
+            let (compose, snapshot, notice) = match self.compose.take() {
+                Some(mut compose) if same => {
+                    compose.rename(self.names());
+                    (Some(compose), self.snapshot.take(), None)
+                }
+                Some(compose) => {
+                    let left = compose.close(ctx);
+                    if left.turn.is_some() {
+                        self.orphan = left.turn;
+                    }
+                    if left.batch.is_some() {
+                        self.minting = left.batch;
+                    }
+                    (None, None, Some(Notice::Info(DRAFT_CLOSED.to_owned())))
+                }
+                None => (None, None, None),
+            };
             // MOD-118 M2 D9: the view is the sub-tab's, kept as the labels are.
             *self = Self {
                 labels: self.labels.take(),
+                name: core::mem::take(&mut self.name),
                 view: self.view,
                 graph: core::mem::take(&mut self.graph),
+                orphan: self.orphan.take(),
+                minting: self.minting.take(),
+                compose,
+                snapshot,
+                notice,
                 ..Self::default()
             };
             (self.pending_reveal, self.pending_row) = pending;
@@ -388,21 +426,32 @@ impl RequirementsView {
         }
     }
 
-    /// Whether a form or the filter holds every key.
+    /// Whether a form, the filter or the new-requirement modal holds every key.
     pub(crate) const fn captures(&self) -> bool {
-        !matches!(self.mode, Mode::Browse)
+        self.compose.is_some() || !matches!(self.mode, Mode::Browse)
     }
 
-    /// Whether a form is open (new area, requirement, withdraw).
+    /// Whether a form is open (new area, requirement, withdraw) or the new-requirement modal:
+    /// either keeps its text, so a restore or a reveal moves nothing under it.
     pub(crate) const fn form_open(&self) -> bool {
-        matches!(
-            self.mode,
-            Mode::NewArea(_) | Mode::Requirement(_) | Mode::Withdraw(_)
-        )
+        self.compose.is_some()
+            || matches!(
+                self.mode,
+                Mode::NewArea(_) | Mode::Requirement(_) | Mode::Withdraw(_)
+            )
     }
 
-    /// The current mode's stack.
+    /// MOD-118 M3: whether the new-requirement modal is open (the tab draws it over its body and
+    /// hands it the mouse).
+    pub(crate) const fn composing(&self) -> bool {
+        self.compose.is_some()
+    }
+
+    /// The current mode's stack; the modal's while it is open.
     pub(crate) fn key_stack(&self) -> Stack<'static> {
+        if let Some(compose) = &self.compose {
+            return compose.key_stack();
+        }
         match &self.mode {
             Mode::Browse => views::WORKSPACES_REQUIREMENTS,
             Mode::Filter { .. } => views::CAPTURE,
@@ -683,12 +732,10 @@ impl RequirementsView {
         }
     }
 
-    /// `a`, `n`, `e` or `W`, checked in order: a write in flight; offline; not the maintainer;
-    /// in the graph, another owner's (or workspace's) card for `n`, `e` and `W` (M2 R1 F2); a
-    /// withdrawn requirement for a nested mint (R1 F5), an amend or a withdraw. None of these
-    /// sends anything. `a` needs no row; `n` on an area mints top-level in it and on a
-    /// requirement (or a link row under one, in the tree) nests under it (D12); `e` and `W` act
-    /// on the row's [`subject`](Self::subject).
+    /// `a`, `e` or `W`, checked in order: a write in flight; offline; not the maintainer; in the
+    /// graph, another owner's (or workspace's) card for `e` and `W` (M2 R1 F2); a withdrawn
+    /// requirement for an amend or a withdraw. None of these sends anything. `a` needs no row;
+    /// `e` and `W` act on the row's [`subject`](Self::subject).
     fn write_key(&mut self, act: Act, ctx: &Ctx<'_>) {
         let (Some(snapshot), Some(owner)) = (&self.snapshot, self.owner) else {
             return;
@@ -719,32 +766,6 @@ impl RequirementsView {
         }
         let mode = match (act, row) {
             (Act::RequirementsNewArea, _) => Mode::NewArea(AreaForm::new(project)),
-            (Act::New, None) => {
-                self.notice = Some(Notice::Info(SELECT_AN_AREA.to_owned()));
-                return;
-            }
-            (Act::New, Some(Row::Area(id))) => {
-                let Some(area) = tree::area(snapshot, id) else {
-                    return;
-                };
-                Mode::Requirement(RequirementForm::mint(project, id, area.code.clone()))
-            }
-            (Act::New, Some(row)) => {
-                let Some(parent) = self.subject(row).and_then(|id| snapshot.requirement(id)) else {
-                    return;
-                };
-                // R1 F5: nothing nests under a withdrawn requirement, as `e` and `W` refuse it.
-                if parent.state == RequirementState::Withdrawn {
-                    ctx.emit(Action::Error(requirement_withdrawn(&parent.key)));
-                    return;
-                }
-                Mode::Requirement(RequirementForm::mint_under(
-                    project,
-                    parent.area_id,
-                    parent.area_code.clone(),
-                    Some((parent.id, parent.key.clone())),
-                ))
-            }
             (Act::RequirementsAmend | Act::RequirementsWithdraw, Some(row)) => {
                 let Some(requirement) = self.subject(row).and_then(|id| snapshot.requirement(id))
                 else {
@@ -782,9 +803,179 @@ impl RequirementsView {
         self.mode = mode;
     }
 
-    /// A key: each mode resolves through its stack. A form or the filter captures every key but
-    /// the chords its stack passes.
+    /// MOD-118 M3 D10: `N` (or `n`) opens the new-requirement modal, in the tree and the graph
+    /// alike, refused first while a write is in flight and, in the graph, on another owner's (or
+    /// workspace's) card. Offline and not-the-maintainer are describe's refusals, not the key's:
+    /// the scope picker may move to a project the person maintains. The presets are the cursor's:
+    /// its entry, its [`subject`](Self::subject) and its area.
+    fn open_compose(&mut self, ctx: &Ctx<'_>) {
+        let (Some(snapshot), Some(owner)) = (&self.snapshot, self.owner) else {
+            // R3 D-L6: not silent before the first read.
+            self.notice = Some(match &self.unavailable {
+                Some(why) => Notice::Error(why.clone()),
+                None => Notice::Info(STILL_LOADING.to_owned()),
+            });
+            return;
+        };
+        if let Some(busy) = self.busy.or(self.minting.as_ref().map(|_| MINT_NAME)) {
+            self.notice = Some(Notice::Error(in_flight(busy)));
+            return;
+        }
+        if let Some(refusal) = self
+            .selected
+            .and_then(|row| self.another_owners_card(row, ctx))
+        {
+            self.notice = Some(Notice::Info(refusal));
+            return;
+        }
+        let requirement = self.cursor_subject();
+        let area = match self.selected {
+            Some(Row::Area(id)) => Some(id),
+            _ => requirement
+                .and_then(|id| snapshot.requirement(id))
+                .map(|row| row.area_id),
+        };
+        let mut compose = Box::new(NewRequirementModal::open(
+            snapshot,
+            owner,
+            Cursor { requirement, area },
+            self.names(),
+            ctx,
+        ));
+        // R3 D-M1: a closed modal's rewrite still waiting on its cancel is this one's to wait on.
+        if let Some(turn) = self.orphan.take() {
+            compose.adopt(turn);
+        }
+        self.compose = Some(compose);
+        self.notice = None;
+    }
+
+    /// The shown workspace's words, for the modal.
+    fn names(&self) -> Names {
+        let (slug, projects) = self.labels.clone().unwrap_or_default();
+        Names {
+            name: self.name.clone(),
+            slug,
+            projects,
+        }
+    }
+
+    /// R3 D-M1: the modal closes; a rewrite it leaves not over becomes the orphan, cancelled now
+    /// when it runs.
+    fn close_compose(&mut self, ctx: &mut Ctx<'_>) {
+        let Some(compose) = self.compose.take() else {
+            return;
+        };
+        let left = compose.close(ctx);
+        if left.turn.is_some() {
+            self.orphan = left.turn;
+        }
+        if left.batch.is_some() {
+            self.minting = left.batch;
+        }
+        self.tend_orphan(ctx);
+    }
+
+    /// R3 D-M1: a running orphan is cancelled; one over (or whose `ChatCancel` went) is dropped.
+    fn tend_orphan(&mut self, ctx: &mut Ctx<'_>) {
+        if let Some(turn) = self.orphan.as_mut().filter(|turn| turn.is_running()) {
+            turn.cancel(ctx);
+        }
+        self.orphan = self
+            .orphan
+            .take()
+            .filter(|turn| turn.is_running() || turn.awaits_cancel());
+    }
+
+    /// R3 D-M1: whether the chat replies are this view's: a modal is open, or a closed one's
+    /// rewrite still waits on its cancel.
+    pub(crate) const fn follows_turn(&self) -> bool {
+        self.compose.is_some() || self.orphan.is_some()
+    }
+
+    /// MOD-118 M3 D18: the batch landed. The modal closes; the notice names the head and its
+    /// split; the view lands on the head through [`reveal`](Self::reveal), whose owner the tab's
+    /// list selects (`landed`). A re-read that failed lands on nothing and says so.
+    fn created(
+        &mut self,
+        id: RequirementId,
+        key: &str,
+        split: &[String],
+        reread: Result<&RequirementsSnapshot, &str>,
+        ctx: &mut Ctx<'_>,
+    ) {
+        self.close_compose(ctx);
+        let landed = if split.is_empty() {
+            format!("created {key}")
+        } else {
+            format!("created {key} \u{b7} split into {}", split.join(", "))
+        };
+        match reread {
+            Ok(snapshot) => {
+                if self.is_ours(snapshot) {
+                    self.snapshot = Some(snapshot.clone());
+                    self.recovered();
+                }
+                self.notice = Some(Notice::Info(landed));
+                if let Revealed::Landed(owner) = self.reveal(id, key, ctx) {
+                    self.landed = Some(owner);
+                }
+            }
+            Err(why) => {
+                if self.snapshot.is_none() {
+                    self.unavailable = Some(why.to_owned());
+                }
+                let cycle = ctx
+                    .keys()
+                    .label(views::WORKSPACES_REQUIREMENTS, Act::PaneNextSubtab);
+                self.notice = Some(Notice::Error(landed_unread(&landed, why, cycle.as_deref())));
+            }
+        }
+    }
+
+    /// MOD-118 M3: a refresh tick, the modal's rewrite timeout.
+    pub(crate) fn on_refresh(&mut self, ctx: &mut Ctx<'_>) {
+        if let (Some(compose), Some(snapshot)) = (&mut self.compose, &self.snapshot) {
+            compose.on_refresh(snapshot, ctx);
+        }
+        self.tend_orphan(ctx);
+    }
+
+    /// MOD-118 M3 D15: a mouse event while the modal is open: its border drag.
+    pub(crate) fn on_mouse(&mut self, mouse: MouseEvent, ctx: &mut Ctx<'_>) -> Handled {
+        match &mut self.compose {
+            Some(compose) => compose.on_mouse(mouse, ctx),
+            None => Handled::Pass,
+        }
+    }
+
+    /// MOD-118 M3 D15: mouse capture went off while the modal may hold a drag.
+    pub(crate) fn on_mouse_lost(&mut self) {
+        if let Some(compose) = &mut self.compose {
+            compose.on_mouse_lost();
+        }
+    }
+
+    /// MOD-118 M3: the open modal over the tab's whole body `area`.
+    pub(crate) fn render_compose(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+        if let (Some(compose), Some(snapshot)) = (&self.compose, &self.snapshot) {
+            compose.render(frame, area, snapshot, ctx);
+        }
+    }
+
+    /// A key: the new-requirement modal's while it is open; else each mode resolves through its
+    /// stack. A form or the filter captures every key but the chords its stack passes.
     pub(crate) fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
+        if let (Some(compose), Some(snapshot)) = (&mut self.compose, &self.snapshot) {
+            return match compose.on_key(key, snapshot, ctx) {
+                ModalOutcome::Stay | ModalOutcome::Created(..) => Handled::Consumed,
+                ModalOutcome::Pass => Handled::Pass,
+                ModalOutcome::Close => {
+                    self.close_compose(ctx);
+                    Handled::Consumed
+                }
+            };
+        }
         match self.mode {
             Mode::Browse => self.on_browse_key(key, ctx),
             Mode::Filter { .. } => self.on_filter_pressed(key, ctx.pressed(&key), ctx),
@@ -856,10 +1047,10 @@ impl RequirementsView {
                     self.filter.clear();
                     self.reselect(ctx);
                 }
-                Act::RequirementsNewArea
-                | Act::New
-                | Act::RequirementsAmend
-                | Act::RequirementsWithdraw => self.write_key(act, ctx),
+                Act::RequirementsNew => self.open_compose(ctx),
+                Act::RequirementsNewArea | Act::RequirementsAmend | Act::RequirementsWithdraw => {
+                    self.write_key(act, ctx);
+                }
                 _ => continue,
             }
             return Handled::Consumed;
@@ -982,20 +1173,6 @@ impl RequirementsView {
                 let rationale = RequirementText::new(form.rationale.text());
                 let priority = form.priority;
                 let request = match &form.target {
-                    FormTarget::Mint {
-                        project,
-                        area,
-                        refines,
-                        ..
-                    } => StoreRequest::MintRequirement {
-                        scope,
-                        project: *project,
-                        area: *area,
-                        body: RequirementText::new(body),
-                        rationale,
-                        priority,
-                        refines: refines.as_ref().map(|(id, _)| *id),
-                    },
                     FormTarget::Amend {
                         id,
                         expected_version,
@@ -1087,7 +1264,7 @@ impl RequirementsView {
         }
         let (landed, row) = match outcome {
             RequirementWrite::Area { id, code } => (format!("added area {code}"), Row::Area(*id)),
-            RequirementWrite::Minted { id, key } => {
+            RequirementWrite::Minted { id, key, .. } => {
                 (format!("minted {key}"), Row::Requirement(*id))
             }
             RequirementWrite::Amended { id, key, version } => (
@@ -1215,28 +1392,6 @@ impl RequirementsView {
         }
     }
 
-    /// Whether a mint's `Failed` is a refusal the worker gave before the insert (R1 F5: a nested
-    /// mint's named by its parent's key and area code).
-    fn mint_refused(&self, message: &str) -> bool {
-        let Mode::Requirement(RequirementForm {
-            target:
-                FormTarget::Mint {
-                    project,
-                    area,
-                    code,
-                    refines,
-                },
-            ..
-        }) = &self.mode
-        else {
-            return false;
-        };
-        let parent = refines
-            .as_ref()
-            .map(|(_, key)| (key.as_str(), code.as_str()));
-        mint_refused(message, &self.label(*project), *area, parent)
-    }
-
     /// A `RequirementsStale` over the write in flight (the old tab's `stale`).
     fn stale(&mut self, keys: &Keys) {
         if self.busy.take().is_none() {
@@ -1296,8 +1451,13 @@ impl RequirementsView {
             .is_some_and(|scope| snapshot.is_for(scope))
     }
 
-    /// A reply (the old tab's `on_reply`): a read for another workspace is ignored.
+    /// A reply (the old tab's `on_reply`): a read for another workspace is ignored. While the
+    /// new-requirement modal is open its rewrite turn's frames and its batch's answer are its
+    /// (MOD-118 M3 D18).
     pub(crate) fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
+        if self.compose_reply(reply, ctx) {
+            return;
+        }
         match reply {
             StoreReply::Requirements(snapshot) => {
                 if !self.is_ours(snapshot) {
@@ -1362,20 +1522,105 @@ impl RequirementsView {
                 if is_tab_write(request) && self.busy == Some(*request) =>
             {
                 self.busy = None;
-                if *request == MINT_NAME && !self.mint_refused(message) {
-                    let save = ctx.keys().label(views::REQUIREMENTS_FORM, Act::FormSave);
-                    self.notice = Some(Notice::Error(mint_failed(message, save.as_deref())));
-                    self.read(ctx);
-                } else {
-                    self.notice = Some(Notice::Error(message.clone()));
-                }
+                self.notice = Some(Notice::Error(message.clone()));
             }
             _ => {}
         }
     }
 
-    /// A bracketed paste into the filter or the open form's focused field.
+    /// The open modal's replies: the rewrite turn's frames (and its or its cancel's refusal), and
+    /// while its batch is in flight the batch's answer: `Created` closes it and lands (D18), a
+    /// refusal or the hedge is said on its review. `true` when the reply was the modal's alone.
+    fn compose_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) -> bool {
+        let (Some(compose), Some(snapshot)) = (&mut self.compose, &self.snapshot) else {
+            return self.leftover_reply(reply, ctx);
+        };
+        match reply {
+            StoreReply::ChatAccepted { .. } | StoreReply::Chat(_) => {
+                compose.on_reply(reply, snapshot, ctx);
+                true
+            }
+            StoreReply::Failed { request, .. }
+                if *request == REQUIREMENT_REWRITE || *request == CHAT_CANCEL =>
+            {
+                compose.on_reply(reply, snapshot, ctx);
+                true
+            }
+            StoreReply::Failed { request, .. } if *request == MINT_NAME && compose.busy() => {
+                compose.on_reply(reply, snapshot, ctx);
+                true
+            }
+            StoreReply::RequirementWritten {
+                snapshot: reread,
+                outcome: RequirementWrite::Minted { split, .. },
+            } if compose.busy() => {
+                let ModalOutcome::Created(id, key) = compose.on_reply(reply, snapshot, ctx) else {
+                    return true;
+                };
+                let reread = match reread {
+                    Ok(snapshot) => Ok(&**snapshot),
+                    Err(why) => Err(why.as_str()),
+                };
+                let split = split.clone();
+                self.created(id, &key, &split, reread, ctx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// R3 D-M1, D-L2: with no modal open, what a closed one left: its rewrite's frames (and its or
+    /// its cancel's refusal) go to the orphan, which sends its `ChatCancel` on the acceptance; its
+    /// batch's answer is said as a notice. `true` when the reply was the orphan's alone.
+    fn leftover_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) -> bool {
+        let chat = match reply {
+            StoreReply::ChatAccepted { .. } | StoreReply::Chat(_) => true,
+            StoreReply::Failed { request, .. } => {
+                *request == REQUIREMENT_REWRITE || *request == CHAT_CANCEL
+            }
+            _ => false,
+        };
+        if chat && let Some(turn) = &mut self.orphan {
+            let _ = turn.on_reply(reply, ctx);
+            self.tend_orphan(ctx);
+            return true;
+        }
+        let Some(batch) = &self.minting else {
+            return false;
+        };
+        match reply {
+            StoreReply::RequirementWritten {
+                outcome: RequirementWrite::Minted { key, split, .. },
+                ..
+            } => {
+                self.notice = Some(Notice::Info(if split.is_empty() {
+                    format!("created {key}")
+                } else {
+                    format!("created {key} \u{b7} split into {}", split.join(", "))
+                }));
+                self.minting = None;
+                // The read it carries is the generic path's (another workspace's is ignored).
+                false
+            }
+            StoreReply::Failed { request, message } if *request == MINT_NAME => {
+                self.notice = Some(Notice::Error(if batch.refused(message) {
+                    message.clone()
+                } else {
+                    new::mint_hedged_elsewhere(message, batch.len())
+                }));
+                self.minting = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A bracketed paste into the modal, the filter or the open form's focused field.
     pub(crate) fn on_paste(&mut self, text: &str) -> Handled {
+        if let Some(compose) = &mut self.compose {
+            compose.on_paste(text);
+            return Handled::Consumed;
+        }
         match &mut self.mode {
             Mode::Browse => return Handled::Pass,
             Mode::Filter { field } => {
@@ -1502,6 +1747,11 @@ impl RequirementsView {
     /// cursor on it, its detail read. Not held: remembered and read for (the tab has shown the
     /// open workspace first), decided on arrival.
     pub(crate) fn reveal(&mut self, id: RequirementId, key: &str, ctx: &Ctx<'_>) -> Revealed {
+        // R3 D-L1: said on the modal's own line, not on the pane it covers.
+        if let Some(compose) = &mut self.compose {
+            compose.refuse(CLOSE_THE_FIELD_FIRST);
+            return Revealed::Refused;
+        }
         match self.mode {
             Mode::Browse => {}
             Mode::Filter { .. } => self.mode = Mode::Browse,
@@ -1546,6 +1796,11 @@ impl RequirementsView {
 
     /// Whether a form is open, with the notice saying why a reveal did not move.
     pub(crate) fn refuse_over_form(&mut self) -> bool {
+        // R3 D-L1: the modal says it on its own line, which closes with it.
+        if let Some(compose) = &mut self.compose {
+            compose.refuse(CLOSE_THE_FIELD_FIRST);
+            return true;
+        }
         if self.form_open() {
             self.notice = Some(Notice::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
             return true;
@@ -1562,7 +1817,10 @@ impl RequirementsView {
     pub(crate) fn keys_line(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
         let stack = self.key_stack();
         let line = match &self.mode {
+            // MOD-118 M3: under the modal the panes are drawn as browsing, the modal's keys on
+            // its own border.
             Mode::Browse => {
+                let stack = views::WORKSPACES_REQUIREMENTS;
                 let writes = if self.writes_allowed() {
                     theme.base
                 } else {
@@ -1839,11 +2097,6 @@ impl RequirementsView {
         let title = match &self.mode {
             Mode::NewArea(form) => format!("New area in {}", self.label(form.project)),
             Mode::Requirement(form) => match &form.target {
-                FormTarget::Mint {
-                    refines: Some((_, key)),
-                    ..
-                } => format!("New requirement under {key}"),
-                FormTarget::Mint { code, .. } => format!("New requirement in {code}"),
                 FormTarget::Amend {
                     key,
                     expected_version,
@@ -1934,13 +2187,18 @@ pub(crate) mod tests {
     use super::{HINT_WRITES, Mode, Notice, Owner, RequirementsView, Revealed, Row, SAVING, View};
     use crate::app::{Action, Ctx, Emit, Handled, RevealTarget, TopBarState};
     use crate::keys::{Keys, views};
+    use crate::requirements::MINT_NAME;
     use crate::requirements::{
-        self, READ_NAME, RequirementWrite, RequirementsSnapshot, not_the_maintainer,
+        self, READ_NAME, Refines, RequirementDraft, RequirementWrite, RequirementsSnapshot,
+        not_the_maintainer,
     };
-    use crate::store_worker::{Origin, StoreReply, StoreRequest};
+    use crate::store_worker::{
+        NO_LIGHT_MODEL, Origin, REQUIREMENT_REWRITE, StoreReply, StoreRequest,
+    };
     use crate::ui::TextField;
     use crate::ui::Theme;
     use crate::ui::shell::PaneId;
+    use crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST;
     use crate::ui::tabs::workspaces::WorkspacesTab;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use htui_core::fixtures::ids;
@@ -2097,17 +2355,53 @@ pub(crate) mod tests {
         snapshot
     }
 
-    /// Opens the mint form on the selected row, types `body` and saves: the mint in flight.
-    fn mint(bench: &Bench, view: &mut RequirementsView, body: &str) -> &'static str {
+    /// MOD-118 M3: `n` opens the new-requirement modal on the cursor, `body` is typed and sent
+    /// for a rewrite the light model is not set for (D9), and `Enter` sends the review as typed:
+    /// the batch it sent, in flight.
+    fn create(bench: &Bench, view: &mut RequirementsView, body: &str) -> Vec<RequirementDraft> {
         bench.key(view, KeyCode::Char('n'));
+        assert!(view.composing(), "the modal opened");
         bench.typed(view, body);
-        save(bench, view);
+        bench.key(view, KeyCode::Enter);
         let sent = bench.emit.take();
-        let sent = requests(&sent);
-        let [request @ StoreRequest::MintRequirement { .. }] = sent.as_slice() else {
-            panic!("the mint went out: {sent:?}")
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::RequirementRewrite { .. }]
+            ),
+            "the rewrite went out: {sent:?}"
+        );
+        bench.reply(
+            view,
+            &StoreReply::Failed {
+                request: REQUIREMENT_REWRITE,
+                message: NO_LIGHT_MODEL.to_owned(),
+            },
+        );
+        bench.key(view, KeyCode::Enter);
+        let sent = bench.emit.take();
+        let [StoreRequest::MintRequirements { batch, .. }] = requests(&sent)[..] else {
+            panic!("the batch went out: {sent:?}")
         };
-        request.name()
+        batch.clone()
+    }
+
+    /// [`create`]: the batch's request name.
+    fn mint(bench: &Bench, view: &mut RequirementsView, body: &str) -> &'static str {
+        create(bench, view, body);
+        MINT_NAME
+    }
+
+    /// The open modal's head body on its review.
+    fn draft(view: &RequirementsView) -> Option<&str> {
+        view.compose
+            .as_ref()
+            .and_then(|compose| compose.head_body())
+    }
+
+    /// The open modal's own line.
+    fn modal_said(view: &RequirementsView) -> Option<&str> {
+        view.compose.as_ref().and_then(|compose| compose.said())
     }
 
     /// Opens the amend form on R-ENT-1, appends to its body, names ANA-2 and saves.
@@ -2125,14 +2419,6 @@ pub(crate) mod tests {
             panic!("the amend went out: {sent:?}")
         };
         request.name()
-    }
-
-    /// The open form's body, or `None` when no requirement form is open.
-    fn draft(view: &RequirementsView) -> Option<&str> {
-        match &view.mode {
-            Mode::Requirement(form) => Some(form.body.text()),
-            _ => None,
-        }
     }
 
     /// Typing the filter reads nothing and leaves the cursor; `Enter` re-selects onto a visible
@@ -2165,7 +2451,7 @@ pub(crate) mod tests {
         let (mut snapshot, bench) = bench().await;
         snapshot.writable = false;
         let mut view = bench.view(snapshot);
-        for code in ['a', 'n', 'e', 'W'] {
+        for code in ['a', 'e', 'W'] {
             assert_eq!(bench.key(&mut view, KeyCode::Char(code)), Handled::Consumed);
             let actions = bench.emit.take();
             assert!(requests(&actions).is_empty(), "`{code}` sent {actions:?}");
@@ -2181,7 +2467,7 @@ pub(crate) mod tests {
             entry.maintainer = entry.project_id != ids::PROJECT_HTUI;
         }
         let mut view = bench.view(snapshot);
-        for code in ['a', 'n', 'e', 'W'] {
+        for code in ['a', 'e', 'W'] {
             bench.key(&mut view, KeyCode::Char(code));
             let actions = bench.emit.take();
             assert!(requests(&actions).is_empty(), "`{code}` sent {actions:?}");
@@ -2228,12 +2514,29 @@ pub(crate) mod tests {
         bench.key(&mut view, KeyCode::Esc);
         assert_eq!(view.key_stack(), views::WORKSPACES_REQUIREMENTS);
 
-        bench.key(&mut view, KeyCode::Char('n'));
+        bench.key(&mut view, KeyCode::Char('e'));
         assert_eq!(view.key_stack(), views::REQUIREMENTS_FORM);
         for code in [KeyCode::Char('q'), KeyCode::Char('3'), KeyCode::Tab] {
             assert_eq!(bench.key(&mut view, code), Handled::Consumed, "{code:?}");
         }
         bench.key(&mut view, KeyCode::Esc);
+        assert_eq!(view.key_stack(), views::WORKSPACES_REQUIREMENTS);
+
+        // MOD-118 M3: the new-requirement modal holds every key but the chords it passes.
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert_eq!(view.key_stack(), views::COMPOSE_DESCRIBE);
+        for code in [KeyCode::Char('q'), KeyCode::Char('3'), KeyCode::Tab] {
+            assert_eq!(bench.key(&mut view, code), Handled::Consumed, "{code:?}");
+        }
+        assert_eq!(
+            bench.key(&mut view, KeyCode::F(1)),
+            Handled::Pass,
+            "`F1` passes"
+        );
+        bench.key(&mut view, KeyCode::Esc);
+        assert_eq!(view.key_stack(), views::COMPOSE_DISCARD, "`q3` was typed");
+        bench.key(&mut view, KeyCode::Char('y'));
+        assert!(!view.composing());
         assert_eq!(view.key_stack(), views::WORKSPACES_REQUIREMENTS);
 
         bench.key(&mut view, KeyCode::Char('W'));
@@ -2492,8 +2795,11 @@ pub(crate) mod tests {
             &mut view,
             &StoreReply::Requirements(Box::new(landed.clone())),
         );
-        assert_eq!(view.busy, Some(name), "a read never lands the mint");
-        assert!(matches!(view.mode, Mode::Requirement(_)), "the form stays");
+        assert_eq!(name, MINT_NAME);
+        assert!(
+            view.compose.as_ref().is_some_and(|compose| compose.busy()),
+            "a read never lands the batch"
+        );
         bench.reply(
             &mut view,
             &StoreReply::RequirementWritten {
@@ -2501,13 +2807,21 @@ pub(crate) mod tests {
                 outcome: RequirementWrite::Minted {
                     id,
                     key: "R-ENT-3".to_owned(),
+                    split: Vec::new(),
                 },
             },
         );
-        assert_eq!(view.busy, None);
-        assert!(matches!(view.mode, Mode::Browse), "the form closed");
-        assert_eq!(view.notice, Some(Notice::Info("minted R-ENT-3".to_owned())));
+        assert!(!view.composing(), "the modal closed");
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info("created R-ENT-3".to_owned()))
+        );
         assert_eq!(view.selected, Some(Row::Requirement(id)));
+        assert_eq!(
+            view.take_landed(),
+            Some(Owner::Project(ids::PROJECT_HTUI)),
+            "the tab selects the head's entry"
+        );
     }
 
     /// MOD-59 H-10: a `RequirementWritten` for another write is a read (deciding a pending
@@ -2521,6 +2835,7 @@ pub(crate) mod tests {
         let minted = RequirementWrite::Minted {
             id: RequirementId::new(),
             key: "R-ENT-3".to_owned(),
+            split: Vec::new(),
         };
         bench.reply(
             &mut view,
@@ -2587,10 +2902,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// MOD-59 review M1: a mint's `Failed` hedges, re-reads the shown workspace's tree and
-    /// keeps the draft; a refusal given before the insert is plain.
+    /// MOD-59 review M1, MOD-118 M3 D12: a batch's `Failed` hedges, re-reads the shown
+    /// workspace's tree and keeps the review; a refusal given before the insert is plain.
     #[tokio::test]
-    async fn a_failed_mint_rereads_the_tree_and_keeps_the_draft() {
+    async fn a_failed_batch_rereads_the_tree_and_keeps_the_review() {
         let (snapshot, bench) = bench().await;
         let mut view = bench.view(snapshot.clone());
         let name = mint(&bench, &mut view, "Never written.");
@@ -2601,13 +2916,11 @@ pub(crate) mod tests {
                 message: "store unreachable: reset".to_owned(),
             },
         );
-        assert_eq!(view.busy, None);
         assert!(
-            matches!(&view.notice, Some(Notice::Error(text))
-                if text.starts_with("store unreachable: reset \u{2014} it may have been written")
-                    && text.contains("Ctrl+s")),
+            modal_said(&view).is_some_and(|text| text
+                .starts_with("store unreachable: reset \u{2014} the requirement may have been")),
             "{:?}",
-            view.notice
+            modal_said(&view)
         );
         assert_eq!(draft(&view), Some("Never written."));
         let sent = bench.emit.take();
@@ -2633,14 +2946,14 @@ pub(crate) mod tests {
                     message: message.clone(),
                 },
             );
-            assert_eq!(view.notice, Some(Notice::Error(message.clone())));
+            assert_eq!(modal_said(&view), Some(message.as_str()));
             assert!(requests(&bench.emit.take()).is_empty(), "{message}");
         }
     }
 
-    /// MOD-59 D5 (ported from the removed tab, MOD-118 M1 T5): a mint whose re-read failed has
-    /// landed all the same. The form closes, the notice says it landed and that the tree is the
-    /// one held, and nothing more is read: no re-check of the mint, and no detail of a row the
+    /// MOD-59 D5 (ported from the removed tab, MOD-118 M1 T5): a batch whose re-read failed has
+    /// landed all the same. The modal closes, the notice says it landed and that the tree is the
+    /// one held, and nothing more is read: no re-check of the batch, and no detail of a row the
     /// tree does not hold yet.
     #[tokio::test]
     async fn a_mint_whose_reread_failed_lands_and_reads_nothing_more() {
@@ -2655,14 +2968,16 @@ pub(crate) mod tests {
                 outcome: RequirementWrite::Minted {
                     id: RequirementId::new(),
                     key: "R-ENT-1.1".to_owned(),
+                    split: vec!["R-DRV-2".to_owned()],
                 },
             },
         );
-        assert_eq!(view.busy, None);
-        assert!(matches!(view.mode, Mode::Browse), "the form closed");
+        assert!(!view.composing(), "the modal closed");
         assert!(
             matches!(&view.notice, Some(Notice::Error(text))
-                if text.starts_with("minted R-ENT-1.1 \u{2014} the re-read failed")
+                if text.starts_with(
+                    "created R-ENT-1.1 \u{b7} split into R-DRV-2 \u{2014} the re-read failed"
+                )
                     && text.ends_with("store unreachable: gone")),
             "{:?}",
             view.notice
@@ -2738,14 +3053,12 @@ pub(crate) mod tests {
     /// failed names the sub-tab cycle, which reads again on the way back (R1 F8).
     #[test]
     fn a_rebound_save_key_is_named_by_a_requirements_hedge() {
-        use super::{landed_unread, mint_failed, requirement_changed_elsewhere};
+        use super::{landed_unread, requirement_changed_elsewhere};
         use crate::keys::{Act, load_str};
         let keys = load_str("version = 1\n[form]\nsave = \"f2\"\n").expect("loads");
         let save = keys.label(views::REQUIREMENTS_FORM, Act::FormSave);
         assert_eq!(save.as_deref(), Some("F2"));
-        assert!(mint_failed("boom", save.as_deref()).ends_with("look for it there before F2"));
         assert!(requirement_changed_elsewhere(4, save.as_deref()).ends_with("F2 saves over it"));
-        assert!(mint_failed("boom", None).ends_with("look for it there first"));
         assert_eq!(
             landed_unread("saved", "gone", None),
             "saved \u{2014} the re-read failed: gone"
@@ -2803,42 +3116,97 @@ pub(crate) mod tests {
         );
     }
 
-    /// D12: `n` on a requirement row opens a form nested under it; on an area, top-level.
+    /// MOD-118 M3 D10: `n` opens the modal in the tree and in the graph alike, its scope the
+    /// cursor's entry and its parent the cursor's requirement, [`subject`](RequirementsView::subject)
+    /// of the row: in the tree a link row's anchor (`↑ from` and `⇢`), in the graph an own card's
+    /// requirement (a requirement card, an item card's covered one).
     #[tokio::test]
-    async fn n_on_a_requirement_row_opens_a_nested_form() {
+    async fn n_opens_the_modal_in_the_tree_and_in_the_graph() {
         let (snapshot, bench) = bench().await;
-        let mut view = bench.view(snapshot.clone());
-        view.owner = Some(Owner::Project(ids::PROJECT_AGY));
-        view.selected = Some(Row::Requirement(ids::REQ_DRV_1));
-        bench.key(&mut view, KeyCode::Char('n'));
-        bench.typed(&mut view, "A third way.");
-        save(&bench, &mut view);
-        let sent = bench.emit.take();
-        assert!(
-            matches!(
-                requests(&sent).as_slice(),
-                [StoreRequest::MintRequirement { project, area, refines: Some(parent), .. }]
-                    if *project == ids::PROJECT_AGY
-                        && *area == ids::AREA_DRV
-                        && *parent == ids::REQ_DRV_1
+        let from = Row::From {
+            child: ids::REQ_DRV_1,
+            parent: ids::REQ_PLT_1,
+        };
+        let split = Row::Split {
+            parent: ids::REQ_PLT_1,
+            child: ids::REQ_DRV_1,
+        };
+        let scope_row = snapshot
+            .workspace
+            .as_ref()
+            .expect("Platform's scope row")
+            .project_id;
+        let cases = [
+            // The tree: a requirement, then the link rows' anchors.
+            (
+                View::Tree,
+                Owner::Project(ids::PROJECT_AGY),
+                Row::Requirement(ids::REQ_DRV_1),
+                ids::PROJECT_AGY,
+                ids::AREA_DRV,
+                ids::REQ_DRV_1,
             ),
-            "{sent:?}"
-        );
+            (
+                View::Tree,
+                Owner::Project(ids::PROJECT_AGY),
+                from,
+                ids::PROJECT_AGY,
+                ids::AREA_DRV,
+                ids::REQ_DRV_1,
+            ),
+            (
+                View::Tree,
+                Owner::Workspace,
+                split,
+                scope_row,
+                ids::AREA_PLT,
+                ids::REQ_PLT_1,
+            ),
+            // The graph: an own requirement card, and an item card's covered requirement.
+            (
+                View::Graph,
+                Owner::Project(ids::PROJECT_AGY),
+                Row::Requirement(ids::REQ_DRV_1),
+                ids::PROJECT_AGY,
+                ids::AREA_DRV,
+                ids::REQ_DRV_1,
+            ),
+            (
+                View::Graph,
+                Owner::Project(ids::PROJECT_AGY),
+                FIX_1_ROW,
+                ids::PROJECT_AGY,
+                ids::AREA_DRV,
+                ids::REQ_DRV_1_1,
+            ),
+        ];
+        for (shown, owner, row, project, area, parent) in cases {
+            let mut view = bench.view(snapshot.clone());
+            view.owner = Some(owner);
+            view.selected = Some(row);
+            view.view = shown;
+            let batch = create(&bench, &mut view, "A third way.");
+            assert!(
+                matches!(
+                    batch.as_slice(),
+                    [RequirementDraft { project: p, area: a, refines: Refines::Existing(r), .. }]
+                        if *p == project && *a == area && *r == parent
+                ),
+                "{shown:?} {row:?}: {batch:?}"
+            );
+        }
 
+        // On an area row: top-level in it.
         let mut view = bench.view(snapshot);
         view.owner = Some(Owner::Project(ids::PROJECT_AGY));
         view.selected = Some(Row::Area(ids::AREA_DRV));
-        bench.key(&mut view, KeyCode::Char('n'));
-        bench.typed(&mut view, "Top.");
-        save(&bench, &mut view);
-        let sent = bench.emit.take();
+        let batch = create(&bench, &mut view, "Top.");
         assert!(
             matches!(
-                requests(&sent).as_slice(),
-                [StoreRequest::MintRequirement { area, refines: None, .. }]
-                    if *area == ids::AREA_DRV
+                batch.as_slice(),
+                [RequirementDraft { area, refines: Refines::None, .. }] if *area == ids::AREA_DRV
             ),
-            "{sent:?}"
+            "{batch:?}"
         );
     }
 
@@ -3065,9 +3433,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// MOD-59 re-review L2 (the Requirements tab's, ported): a mint refused before its insert is
-    /// a plain refusal: the message as the store gave it, the draft kept, no re-read. R1 F5: so
-    /// are a nested mint's three refusals (MOD-149 D4), named by the parent it nests under.
+    /// MOD-59 re-review L2 (the Requirements tab's, ported): a batch refused before its insert is
+    /// a plain refusal on the modal's review: the message as the store gave it, the review kept,
+    /// no re-read. R1 F5: so are a nested head's three refusals (MOD-149 D4), named by the parent
+    /// it nests under.
     #[tokio::test]
     async fn a_mint_refused_before_its_insert_is_a_plain_refusal() {
         use htui_core::store::{requirement_child_area, requirement_refines_outside_reach};
@@ -3105,25 +3474,292 @@ pub(crate) mod tests {
                     message: message.clone(),
                 },
             );
-            assert_eq!(view.busy, None, "{message}");
-            assert_eq!(view.notice, Some(Notice::Error(message.clone())));
+            assert!(
+                view.compose.as_ref().is_some_and(|compose| !compose.busy()),
+                "{message}"
+            );
+            assert_eq!(modal_said(&view), Some(message.as_str()));
             assert_eq!(draft(&view), Some("Never written."), "{message}");
             let sent = bench.emit.take();
             assert!(requests(&sent).is_empty(), "{message}: {sent:?}");
         }
     }
 
-    /// R1 F5: `n` on a withdrawn requirement is refused here, as `e` and `W` are: nothing nests
-    /// under it and nothing is sent.
+    /// R1 F5, MOD-118 M3 D10: nothing nests under a withdrawn requirement: `n` on one opens the
+    /// modal with no parent preset (a withdrawn row is never an allowed parent).
     #[tokio::test]
-    async fn n_on_a_withdrawn_requirement_is_refused_here() {
+    async fn n_on_a_withdrawn_requirement_nests_nothing_under_it() {
         let (snapshot, bench) = bench().await;
         let mut view = bench.view(with_ent_1(snapshot, 2, RequirementState::Withdrawn));
-        bench.key(&mut view, KeyCode::Char('n'));
+        let batch = create(&bench, &mut view, "Beside it.");
+        assert!(
+            matches!(
+                batch.as_slice(),
+                [RequirementDraft { refines: Refines::None, area, .. }] if *area == ids::AREA_ENT
+            ),
+            "{batch:?}"
+        );
+    }
+
+    /// `accepted` for `step`.
+    fn accepted(step_id: htui_core::model::StepId) -> StoreReply {
+        use htui_agent::driver::DriverCaps;
+        StoreReply::ChatAccepted {
+            step_id,
+            session_ref: None,
+            caps: DriverCaps {
+                permission_requests: false,
+                edit_proposals: false,
+                plans: false,
+                thoughts: false,
+                follow_up_in_session: false,
+                resume: false,
+                usage: false,
+                usage_mid_turn: false,
+                authenticate: false,
+                mcp_stdio: false,
+                mcp_http: false,
+            },
+            prompts: false,
+        }
+    }
+
+    /// `n`, `body`, `Enter` (the rewrite out, not accepted yet), then `Esc`: stopped before its
+    /// acceptance, the review as typed.
+    fn stop_before_acceptance(bench: &Bench, view: &mut RequirementsView, body: &str) {
+        bench.key(view, KeyCode::Char('n'));
+        bench.typed(view, body);
+        bench.key(view, KeyCode::Enter);
         let sent = bench.emit.take();
-        assert_eq!(errors(&sent), [requirement_withdrawn("R-ENT-1").as_str()]);
-        assert!(requests(&sent).is_empty(), "{sent:?}");
-        assert!(matches!(view.mode, Mode::Browse), "no form opened");
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::RequirementRewrite { .. }]
+            ),
+            "{sent:?}"
+        );
+        bench.key(view, KeyCode::Esc);
+        assert!(view.composing());
+    }
+
+    /// R3 D-M1 (a): a rewrite stopped before its acceptance and its modal closed (discarded, or
+    /// `Enter` creating the review) is cancelled on the acceptance all the same: exactly one
+    /// `ChatCancel`, and nothing left waiting.
+    #[tokio::test]
+    async fn a_closed_modal_s_stopped_rewrite_is_cancelled_on_acceptance() {
+        use htui_core::model::StepId;
+        for close in ["discard", "create"] {
+            let (snapshot, bench) = bench().await;
+            let mut view = bench.view(snapshot);
+            stop_before_acceptance(&bench, &mut view, "Never rewritten.");
+            if close == "discard" {
+                bench.key(&mut view, KeyCode::Esc);
+                bench.key(&mut view, KeyCode::Esc);
+                bench.key(&mut view, KeyCode::Char('y'));
+            } else {
+                bench.key(&mut view, KeyCode::Enter);
+                let sent = bench.emit.take();
+                let [StoreRequest::MintRequirements { .. }] = requests(&sent)[..] else {
+                    panic!("{close}: the batch went out: {sent:?}")
+                };
+                bench.reply(
+                    &mut view,
+                    &StoreReply::RequirementWritten {
+                        snapshot: Err("store unreachable: gone".to_owned()),
+                        outcome: RequirementWrite::Minted {
+                            id: RequirementId::new(),
+                            key: "R-ENT-3".to_owned(),
+                            split: Vec::new(),
+                        },
+                    },
+                );
+            }
+            assert!(!view.composing(), "{close}: the modal closed");
+            assert!(view.follows_turn(), "{close}: the turn is still followed");
+            assert!(
+                bench.emit.take().is_empty(),
+                "{close}: nothing to cancel yet"
+            );
+            let step = StepId::new();
+            bench.reply(&mut view, &accepted(step));
+            let sent = bench.emit.take();
+            assert!(
+                matches!(
+                    requests(&sent).as_slice(),
+                    [StoreRequest::ChatCancel { step_id }] if *step_id == step
+                ),
+                "{close}: {sent:?}"
+            );
+            assert!(!view.follows_turn(), "{close}: nothing left waiting");
+            bench.reply(&mut view, &accepted(StepId::new()));
+            assert!(bench.emit.take().is_empty(), "{close}: one cancel");
+        }
+    }
+
+    /// R3 D-M1 (b): a modal opened while a closed one's rewrite waits on its cancel takes it
+    /// over: its own rewrite is held until that acceptance, then goes after the cancel.
+    #[tokio::test]
+    async fn a_new_modal_waits_on_the_closed_one_s_cancel() {
+        use htui_core::model::StepId;
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        stop_before_acceptance(&bench, &mut view, "First.");
+        bench.key(&mut view, KeyCode::Esc);
+        bench.key(&mut view, KeyCode::Esc);
+        bench.key(&mut view, KeyCode::Char('y'));
+        assert!(!view.composing());
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert!(view.orphan.is_none(), "the new modal took it over");
+        bench.typed(&mut view, "Second.");
+        bench.key(&mut view, KeyCode::Enter);
+        assert!(bench.emit.take().is_empty(), "held");
+        let step = StepId::new();
+        bench.reply(&mut view, &accepted(step));
+        let sent = bench.emit.take();
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::ChatCancel { step_id }, StoreRequest::RequirementRewrite { .. }]
+                    if *step_id == step
+            ),
+            "{sent:?}"
+        );
+    }
+
+    /// R3 D-L2: the same workspace with another member list keeps the modal and its draft;
+    /// another workspace closes it, says so, cancels its running rewrite at the first reply, and
+    /// a batch it had in flight still lands with its notice.
+    #[tokio::test]
+    async fn a_view_reset_keeps_or_closes_the_modal() {
+        use htui_core::model::StepId;
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot.clone());
+        bench.key(&mut view, KeyCode::Char('n'));
+        bench.typed(&mut view, "Kept.");
+        let mut fewer = bench.summary.clone();
+        fewer
+            .projects
+            .retain(|project| project.project_id != ids::PROJECT_AGY);
+        assert!(
+            view.show(&fewer, Owner::Workspace, &bench.ctx()),
+            "read again"
+        );
+        let _ = bench.emit.take();
+        assert!(view.composing(), "same workspace: the modal stays");
+        bench.typed(&mut view, " Still.");
+        assert_eq!(
+            view.compose
+                .as_ref()
+                .map(|compose| format!("{compose:?}").contains("describe_len: 12")),
+            Some(true),
+            "the draft is kept: {:?}",
+            view.compose
+        );
+
+        // Another workspace, a rewrite running: closed, said, cancelled on the first reply.
+        bench.key(&mut view, KeyCode::Enter);
+        let _ = bench.emit.take();
+        let mut other = bench.summary.clone();
+        other.workspace_id = htui_core::model::WorkspaceId::new();
+        view.show(&other, Owner::Workspace, &bench.ctx());
+        let _ = bench.emit.take();
+        assert!(!view.composing());
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info(super::DRAFT_CLOSED.to_owned()))
+        );
+        let step = StepId::new();
+        bench.reply(&mut view, &accepted(step));
+        let sent = bench.emit.take();
+        assert!(
+            matches!(
+                requests(&sent).as_slice(),
+                [StoreRequest::ChatCancel { step_id }] if *step_id == step
+            ),
+            "{sent:?}"
+        );
+        assert!(!view.follows_turn());
+
+        // A batch in flight lands with its notice after its modal closed.
+        let mut view = bench.view(snapshot.clone());
+        mint(&bench, &mut view, "In flight.");
+        view.show(&other, Owner::Workspace, &bench.ctx());
+        let _ = bench.emit.take();
+        view.snapshot = Some(snapshot);
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert_eq!(
+            view.notice,
+            Some(Notice::Error(super::in_flight(MINT_NAME))),
+            "one batch at a time"
+        );
+        bench.reply(
+            &mut view,
+            &StoreReply::RequirementWritten {
+                snapshot: Err("store unreachable: gone".to_owned()),
+                outcome: RequirementWrite::Minted {
+                    id: RequirementId::new(),
+                    key: "R-ENT-3".to_owned(),
+                    split: Vec::new(),
+                },
+            },
+        );
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info("created R-ENT-3".to_owned()))
+        );
+    }
+
+    /// R3 D-L1: a reveal refused over the modal is said on the modal's own line, not under it,
+    /// and closes with it. D-L6: `n` before the first read says the requirements still load.
+    #[tokio::test]
+    async fn a_refused_reveal_is_said_on_the_modal_and_n_before_a_read_says_so() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert_eq!(
+            view.reveal(ids::REQ_STO_1, "R-STO-1", &bench.ctx()),
+            Revealed::Refused
+        );
+        assert_eq!(modal_said(&view), Some(CLOSE_THE_FIELD_FIRST));
+        assert_eq!(view.notice, None, "not on the pane it covers");
+        assert!(view.refuse_over_form());
+        assert_eq!(view.notice, None);
+        bench.key(&mut view, KeyCode::Esc);
+        assert!(!view.composing());
+        assert_eq!(view.notice, None, "nothing left behind");
+
+        let mut view = bench.view(view.snapshot.clone().expect("held"));
+        view.snapshot = None;
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert!(!view.composing());
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info(super::STILL_LOADING.to_owned()))
+        );
+    }
+
+    /// MOD-118 M3 D10: a write in flight refuses `n` before the modal opens; with the modal
+    /// open a reveal or a restore moves nothing under it.
+    #[tokio::test]
+    async fn n_is_refused_in_flight_and_the_modal_holds_its_place() {
+        let (snapshot, bench) = bench().await;
+        let mut view = bench.view(snapshot);
+        let name = amend(&bench, &mut view);
+        bench.key(&mut view, KeyCode::Esc);
+        view.mode = Mode::Browse;
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert!(!view.composing());
+        assert_eq!(view.notice, Some(Notice::Error(super::in_flight(name))));
+        view.busy = None;
+        bench.key(&mut view, KeyCode::Char('n'));
+        assert!(view.composing());
+        assert!(view.captures() && view.form_open());
+        assert_eq!(
+            view.reveal(ids::REQ_STO_1, "R-STO-1", &bench.ctx()),
+            Revealed::Refused
+        );
+        assert!(!view.restore_row("area:x", &bench.ctx()));
+        assert!(view.composing(), "the modal stays");
     }
 
     /// MOD-39 review #1 (the Requirements tab's, ported): a stale answer moves the head, so the
@@ -3368,7 +4004,7 @@ pub(crate) mod tests {
             .to_string();
         assert_eq!(
             line,
-            "v graph \u{b7} a area \u{b7} n new \u{b7} e amend \u{b7} W withdraw \u{b7} Enter go to \u{b7} / filter \u{b7} j/k move \u{b7} h/l sub-tab"
+            "v graph \u{b7} a area \u{b7} N new \u{b7} e amend \u{b7} W withdraw \u{b7} Enter go to \u{b7} / filter \u{b7} j/k move \u{b7} h/l sub-tab"
         );
     }
 

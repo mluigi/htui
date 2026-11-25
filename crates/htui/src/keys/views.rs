@@ -1434,10 +1434,11 @@ pub const WORKSPACES_BROWSE: Stack<'static> = Stack::new(&[
 ]);
 
 /// The Workspaces tab's requirements sub-tab (MOD-118 M1 D11): the tree's verbs first (`Enter`
-/// goes to what a link row names, then `a`, `e`, `W`, `/`, and MOD-118 M2 D8's `v` between the
-/// tree and the graph), `n` and `Esc`, then the workspace verbs the overview sub-tab has but its
-/// edit and delete (`e` amends here, `d` is unbound), then the list, pane, layout, history and
-/// global layers of [`WORKSPACES_BROWSE`]. No `reload`: its `r` is `workspaces.resume`'s, and the
+/// goes to what a link row names, then `a`, `e`, `W`, `/`, MOD-118 M2 D8's `v` between the tree
+/// and the graph, and MOD-118 M3 D16's `N`/`n`, the new-requirement modal), `Esc`, then the
+/// workspace verbs the overview sub-tab has but its edit and delete (`e` amends here, `d` is
+/// unbound) and its new (`N` is the new requirement here), then the list, pane, layout, history
+/// and global layers of [`WORKSPACES_BROWSE`]. No `reload`: its `r` is `workspaces.resume`'s, and the
 /// sub-tab re-reads on activation and on an entry change. The sub-tab's own layers come before the
 /// workspace verbs (R1 F3): where a key file gives one of each the same chord, the sub-tab's act
 /// keeps it here ([`MERGED`]).
@@ -1451,16 +1452,16 @@ pub const WORKSPACES_REQUIREMENTS: Stack<'static> = Stack::new(&[
             Act::RequirementsWithdraw,
             Act::RequirementsFilter,
             Act::RequirementsToggleView,
+            Act::RequirementsNew,
         ],
     ),
-    Layer::only(Context::Common, &[Act::New, Act::Back]),
+    Layer::only(Context::Common, &[Act::Back]),
     Layer::only(
         Context::Workspaces,
         &[
             Act::WorkspacesOpen,
             Act::WorkspacesStop,
             Act::WorkspacesResume,
-            Act::WorkspacesNew,
             Act::WorkspacesTarget,
         ],
     ),
@@ -1688,6 +1689,109 @@ pub const HIERARCHY_PICKER: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
+/// The compose modal while describing (MOD-118 M3 D16, `ui::kit::compose`): the arrows pick the
+/// scope (they shadow the field's line moves), `tab` is the talk-it-through slot, the size keys
+/// resize; the field types the rest, submits on `field.submit` and closes on `field.cancel`. No
+/// `global` pane key nor `layout` key reaches it (`MODAL`), so the `ctrl` arrows are the modal's.
+pub const COMPOSE_DESCRIBE: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Compose,
+        &[
+            Act::ComposeScopePrev,
+            Act::ComposeScopeNext,
+            Act::ComposeTalk,
+            Act::ComposeGrowWidth,
+            Act::ComposeShrinkWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeShrinkHeight,
+            Act::ComposeMaximise,
+        ],
+    ),
+    FIELD,
+    MODAL,
+]);
+
+/// The compose modal while the rewrite runs (MOD-118 M3 D16): `esc` stops it (the text is
+/// reviewed as typed), the size keys resize.
+pub const COMPOSE_REWRITING: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Compose,
+        &[
+            Act::ComposeCancel,
+            Act::ComposeGrowWidth,
+            Act::ComposeShrinkWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeShrinkHeight,
+            Act::ComposeMaximise,
+        ],
+    ),
+    MODAL,
+]);
+
+/// The compose modal editing a review row's text (MOD-118 M3 D16): a text area, so `enter`
+/// breaks the line, `form.save` keeps the edit and `field.cancel` drops it; the size keys
+/// resize.
+pub const COMPOSE_EDIT: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Compose,
+        &[
+            Act::ComposeGrowWidth,
+            Act::ComposeShrinkWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeShrinkHeight,
+            Act::ComposeMaximise,
+        ],
+    ),
+    FIELD,
+    FORM_SAVE,
+    MODAL,
+]);
+
+/// The compose modal's discard question (MOD-118 M3 D17): "discard this draft?", or "rewrite
+/// again and drop your edits?"; `y` yes, `n`/`esc` no. View-led, as [`WORKSPACES_CONFIRM`] is.
+pub const COMPOSE_DISCARD: Stack<'static> = Stack::new(&[
+    Layer::view(Context::Compose, &[]),
+    Layer::only(Context::Confirm, &[Act::ConfirmYes, Act::ConfirmNo]),
+    MODAL,
+]);
+
+/// The new-requirement modal's review (MOD-118 M3 D16, `workspaces/requirements/new.rs`): the
+/// subject's verbs (`Enter` creates, `e` edits the row's text, `r` rewrites again, `p` the
+/// parent, `a` the area, `Space` keeps or drops a proposed project requirement, `Esc` back to the
+/// description, `Tab` the talk-it-through slot) and the size keys, the priority's `m`/`l`, the
+/// rows' `j`/`k` and the pane scroll. `MODAL`, so no `layout` or `global` pane key meets the
+/// `ctrl` arrows.
+pub const COMPOSE_REQUIREMENT_REVIEW: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::Compose,
+        &[
+            Act::ComposeCreate,
+            Act::ComposeEdit,
+            Act::ComposeRewrite,
+            Act::ComposeRefines,
+            Act::ComposeArea,
+            Act::ComposeKeep,
+            Act::ComposeCancel,
+            Act::ComposeTalk,
+            Act::ComposeGrowWidth,
+            Act::ComposeShrinkWidth,
+            Act::ComposeGrowHeight,
+            Act::ComposeShrinkHeight,
+            Act::ComposeMaximise,
+        ],
+    ),
+    Layer::only(
+        Context::Requirements,
+        &[
+            Act::RequirementsPriorityMust,
+            Act::RequirementsPriorityLater,
+        ],
+    ),
+    LIST,
+    PANE_SCROLL,
+    MODAL,
+]);
+
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1761,6 +1865,7 @@ mod tests {
         source!("ui/tabs/skills/agent_help.rs"),
         source!("ui/tabs/workspaces/requirements/mod.rs"),
         source!("ui/tabs/workspaces/requirements/forms.rs"),
+        source!("ui/tabs/workspaces/requirements/new.rs"),
         source!("ui/tabs/backlog/mod.rs"),
         source!("ui/tabs/backlog/filter.rs"),
         source!("ui/tabs/backlog/item_form.rs"),
@@ -1782,6 +1887,7 @@ mod tests {
         source!("ui/tabs/workspaces/components.rs"),
         source!("ui/tabs/workspaces/wizard.rs"),
         source!("ui/shell/activity.rs"),
+        source!("ui/kit/compose.rs"),
     ];
 
     /// Act sites beside [`VIEWS`] (MOD-67 M6 D7): files that handle a view stack's acts without
@@ -1816,6 +1922,9 @@ mod tests {
     /// The kit's pane scroll (MOD-115 M4 T0): `Scroll::apply` handles the `pane` scroll acts of
     /// the Body sub-tab, which hands them over without naming them.
     const SCROLL_RS: &str = "ui/kit/scroll.rs";
+    /// The compose kit (MOD-118 M3 D13): it names the compose stacks the subject's stages take
+    /// and handles their size acts and verbs (`compose::verb`) for the subject's review.
+    const COMPOSE_RS: &str = "ui/kit/compose.rs";
 
     /// MOD-115 M2 Task 0: acts a view stack offers whose sites a later task writes: the leave
     /// dialog's (Task 4), the choice, answer and Requirements priority keys (Task 5, the former
@@ -1973,6 +2082,11 @@ mod tests {
         QUEUE_OVERLAY,
         HIERARCHY_PICKER,
         LEAVE,
+        COMPOSE_DESCRIBE,
+        COMPOSE_REWRITING,
+        COMPOSE_EDIT,
+        COMPOSE_DISCARD,
+        COMPOSE_REQUIREMENT_REVIEW,
     ];
 
     /// The files a stack's acts are handled in beside the files that name it (MOD-67 M6 R1
@@ -2014,6 +2128,7 @@ mod tests {
         ("HIERARCHY_PICKER", &[PATH_PICKER_RS]),
         ("RUNS_PICK", &[RUN_ON_RS]),
         ("RUNS_CONFIRM", &[CHECKLIST_RS]),
+        ("COMPOSE_REQUIREMENT_REVIEW", &[COMPOSE_RS]),
     ];
 
     /// `source`'s production code: up to its test module, its comment lines dropped, so a name
@@ -2054,6 +2169,80 @@ mod tests {
 
     fn resolve(stack: Stack<'_>, spec: &str) -> Vec<Act> {
         Keys::compiled().actions(stack, chord(spec))
+    }
+
+    /// MOD-118 M3 D16: the compose modal's stacks. Describing, the arrows pick the scope ahead of
+    /// the field's line moves, `tab` talks, the `ctrl` arrows and `f11` size the modal (no pane
+    /// or layout key below) and `enter` submits the field; editing, `enter` is the text area's
+    /// and `ctrl-s` keeps the edit; the discard question answers `y`, and `esc` says no.
+    #[test]
+    fn the_compose_stacks_resolve_their_keys() {
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "up"),
+            [Act::ComposeScopePrev, Act::FieldLineUp]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "down"),
+            [Act::ComposeScopeNext, Act::FieldLineDown]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-right"),
+            [Act::ComposeGrowWidth]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-left"),
+            [Act::ComposeShrinkWidth]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-down"),
+            [Act::ComposeGrowHeight]
+        );
+        assert_eq!(
+            resolve(COMPOSE_DESCRIBE, "ctrl-up"),
+            [Act::ComposeShrinkHeight]
+        );
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "f11"), [Act::ComposeMaximise]);
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "tab"), [Act::ComposeTalk]);
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "enter"), [Act::FieldSubmit]);
+        assert_eq!(resolve(COMPOSE_DESCRIBE, "esc"), [Act::FieldCancel]);
+        assert_eq!(resolve(COMPOSE_REWRITING, "esc"), [Act::ComposeCancel]);
+        assert_eq!(resolve(COMPOSE_REWRITING, "f11"), [Act::ComposeMaximise]);
+        assert_eq!(resolve(COMPOSE_REWRITING, "r"), []);
+        assert_eq!(resolve(COMPOSE_EDIT, "enter"), [Act::FieldSubmit]);
+        assert_eq!(resolve(COMPOSE_EDIT, "ctrl-s"), [Act::FormSave]);
+        assert_eq!(resolve(COMPOSE_EDIT, "esc"), [Act::FieldCancel]);
+        assert_eq!(resolve(COMPOSE_EDIT, "ctrl-up"), [Act::ComposeShrinkHeight]);
+        assert_eq!(resolve(COMPOSE_DISCARD, "y"), [Act::ConfirmYes]);
+        assert_eq!(resolve(COMPOSE_DISCARD, "n"), [Act::ConfirmNo]);
+        assert_eq!(resolve(COMPOSE_DISCARD, "esc"), [Act::ConfirmNo]);
+        // MOD-118 M3 T5: the new-requirement review.
+        let review = COMPOSE_REQUIREMENT_REVIEW;
+        assert_eq!(resolve(review, "space"), [Act::ComposeKeep]);
+        assert_eq!(resolve(review, "p"), [Act::ComposeRefines]);
+        assert_eq!(resolve(review, "a"), [Act::ComposeArea]);
+        assert_eq!(resolve(review, "e"), [Act::ComposeEdit]);
+        assert_eq!(resolve(review, "r"), [Act::ComposeRewrite]);
+        assert_eq!(resolve(review, "enter"), [Act::ComposeCreate]);
+        assert_eq!(resolve(review, "esc"), [Act::ComposeCancel]);
+        assert_eq!(resolve(review, "tab"), [Act::ComposeTalk]);
+        assert_eq!(resolve(review, "m"), [Act::RequirementsPriorityMust]);
+        assert_eq!(resolve(review, "l"), [Act::RequirementsPriorityLater]);
+        assert_eq!(resolve(review, "j"), [Act::ListDown]);
+        assert_eq!(resolve(review, "k"), [Act::ListUp]);
+        assert_eq!(resolve(review, "ctrl-right"), [Act::ComposeGrowWidth]);
+        assert_eq!(resolve(review, "f11"), [Act::ComposeMaximise]);
+        for stack in [
+            COMPOSE_DESCRIBE,
+            COMPOSE_REWRITING,
+            COMPOSE_EDIT,
+            COMPOSE_DISCARD,
+            COMPOSE_REQUIREMENT_REVIEW,
+        ] {
+            assert!(stack.captures_text() == (stack == COMPOSE_DESCRIBE || stack == COMPOSE_EDIT));
+            for spec in ["ctrl-pgdn", "alt-left", "<", "z"] {
+                assert_eq!(resolve(stack, spec), [], "{spec}");
+            }
+        }
     }
 
     /// MOD-166 M3 D7: the memory pane's four new acts are rebound through `[settings.memory]`,
@@ -2616,7 +2805,10 @@ mod tests {
             resolve(WORKSPACES_REQUIREMENTS, "v"),
             [Act::RequirementsToggleView]
         );
-        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "n"), [Act::New]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "n"),
+            [Act::RequirementsNew]
+        );
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "l"), [Act::PaneNextSubtab]);
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "h"), [Act::PanePrevSubtab]);
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "o"), [Act::WorkspacesOpen]);
@@ -2625,7 +2817,10 @@ mod tests {
             [Act::WorkspacesResume]
         );
         assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "s"), [Act::WorkspacesStop]);
-        assert_eq!(resolve(WORKSPACES_REQUIREMENTS, "N"), [Act::WorkspacesNew]);
+        assert_eq!(
+            resolve(WORKSPACES_REQUIREMENTS, "N"),
+            [Act::RequirementsNew]
+        );
         assert_eq!(
             resolve(WORKSPACES_REQUIREMENTS, "T"),
             [Act::WorkspacesTarget]
@@ -2838,8 +3033,8 @@ mod tests {
             .collect();
         // A widget's owner whose host names the stack: the Requirements forms (the tab picks
         // `REQUIREMENTS_FORM`/`REQUIREMENTS_WITHDRAW`), the Agents forms (the section picks
-        // `AGENTS_FORM`, MOD-115 M3 D7) and the directory picker's go-to field (Hierarchy puts it
-        // on `CAPTURE`).
+        // `AGENTS_FORM`, MOD-115 M3 D7), the directory picker's go-to field (Hierarchy puts it
+        // on `CAPTURE`) and the new-requirement modal (the compose kit picks its stage's).
         const HOSTED: &[(&str, &str)] = &[
             (
                 "ui/tabs/settings/agents/form.rs",
@@ -2850,6 +3045,9 @@ mod tests {
                 "ui/tabs/workspaces/requirements/mod.rs",
             ),
             (PATH_PICKER_RS, "ui/tabs/settings/hierarchy.rs"),
+            // MOD-118 M3: the new-requirement modal's describe field and edit area ride the
+            // compose kit's stages (`compose::stack`).
+            ("ui/tabs/workspaces/requirements/new.rs", COMPOSE_RS),
         ];
         let sources: Vec<(&str, String)> = VIEWS
             .iter()
@@ -2939,6 +3137,8 @@ mod tests {
                 "BACKLOG_FILTER",
                 "ITEM_FORM",
                 "WORKSPACES_FORM",
+                "COMPOSE_DESCRIBE",
+                "COMPOSE_EDIT",
             ]
         );
         for &(phrase, stack) in DECLARED {
@@ -3034,7 +3234,9 @@ mod tests {
         // MOD-118 M1 D11: the Workspaces requirements sub-tab's, 120; T5: the Requirements
         // tab's browse stack went with the tab, 119.
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 122.
-        assert_eq!(views.len(), 122);
+        // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 126.
+        // MOD-118 M3 T5: the new-requirement modal's review, 127.
+        assert_eq!(views.len(), 127);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");
@@ -3177,10 +3379,11 @@ mod tests {
     #[test]
     fn every_act_is_offered_by_a_stack_and_handled_by_a_view() {
         for spec in CATALOGUE {
+            let offered = DECLARED
+                .iter()
+                .any(|(_, stack)| stack.view_admits(spec.context, spec.act));
             assert!(
-                DECLARED
-                    .iter()
-                    .any(|(_, stack)| stack.view_admits(spec.context, spec.act)),
+                offered,
                 "no declared stack offers [{}] {}",
                 spec.context.table(),
                 spec.name

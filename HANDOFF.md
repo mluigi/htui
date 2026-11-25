@@ -811,16 +811,32 @@ items it follows are done.
   every frame, a restore in the graph opens tree folds, a row-less tree place does not record the view. Gate on
   `a0d5e467`: 11,109/11,110, the one failure `cache::the_spawned_refresher_passes_and_follows_the_scope` (known load
   flake, passed alone; no htui-store change), slow sweep, Postgres and Qdrant ran.
+  **Phase 3 landed (hr/MOD-118, 2026-11-25, `7fe8221d..fd3303ae`):** the new-requirement modal
+  (`.claude/plans/mod-118-m3-requirement-modal.plan.md`, fact-checked at `2c73105c`). `N`/`n` (`requirements.new`,
+  catalogue 293) on the sub-tab, tree or graph, opens the shared compose kit (`ui/kit/compose.rs`: `[compose]`, 15
+  acts; `Ctrl ←→↑↓`, border drag and `F11`, one size saved under `compose`, never the maximised one, floor 60×16):
+  describe with a scope picker → one light-model help turn (`StoreRequest::RequirementRewrite`, phase
+  `requirement_rewrite`, 60 refresh ticks) answering a JSON block htui renders as `# Must`/`# How to check`/`# Open
+  questions` with a guessed parent, area and per-project splits → review (`p`, `a`, `e`, `r`, `m`/`l`, `Space` keeps a
+  split) → `Enter` sends `MintRequirements`, which `WriteStore::mint_requirements` lands in one transaction or not at
+  all (conformance 460, two Pg race tests); no light model, failure, timeout or an unreadable reply reviews the text as
+  typed. `Tab` is MOD-119's talk-it-through slot (a notice); the field form no longer mints, amend stays. Review R1
+  (4 areas, 4 mediums, about 25 lows) applied in `1f9e7551..fd3303ae`: the maximised size is never saved and a saved
+  size is floored; a rewrite abandoned before acceptance is still cancelled (orphan turn, held re-rewrite); the review
+  keeps the cursor on screen; an out-of-reach split part is refused before any claim. Lows accepted: the timeout counts
+  only the active tab's ticks; specs claimed before a store refusal stay claimed (as the single mint); the
+  batch-vs-withdraw race test may be one-sided. Gate on `fd3303ae`: 11,498/11,499, the one failure
+  `cache::the_spawned_refresher_passes_and_follows_the_scope` (known load flake, passed alone), Postgres and Qdrant ran.
   **To finish:**
-  1. `/handoff-run MOD-118` resumes at M3.
-  2. Fact-check each plan against the merged tree before its lane: M3 (modal; batch mint is the foundation), then M4
-     (drafts, reviewed through M3's modal and M1's forms; keep or drop split parts). The pins the plans quote have
-     moved: the key catalogue is 277 (`requirements.toggle_view` is position 275, `workspaces.start_stop` 276), `DECLARED` 126 (was 120), and M4's
-     migration is `0056` or later (main holds `0053_target_image_digest`, `0054_component_catalogue`,
-     `0055_workspace_components`).
-  3. Each milestone gets its gate, the reviewer and one fix round.
-  4. Owed on the host: the graph on real workspaces at the maintainer's terminal sizes (dotted edges and the cursor
-     border in a real terminal at 80 columns), and the merged-tree gate.
+  1. `/handoff-run MOD-118` resumes at M4 (`.claude/plans/mod-118-m4-requirement-drafts.plan.md`, drafted, not
+     fact-checked): fact-check it against the merged tree first. Its pins have moved: the key catalogue is 293
+     (`requirements.new` at 292), `Context::ALL` 59, `DECLARED` 134, view stacks 127, conformance `CASES` 460, and its
+     migration is `0056` or later; drafts are reviewed through M3's modal (`requirements/new.rs`, the compose kit).
+  2. M4 gets its gate, the reviewer and one fix round, then the item's close-out.
+  3. Owed on the host: the graph on real workspaces at the maintainer's terminal sizes (dotted edges and the cursor
+     border at 80 columns); one rewrite with the real `light_model` (the JSON followed, 60 s enough for a cold CLI
+     start); `requirement_rewrite` chat runs absent from every search hit and transcript read (`R-ID-6`); a batch
+     deadlock (`40P01`) read as an ordinary failed write; and the merged-tree gate.
 - [ ] **MOD-119 - Backlog redesign: list options, new-item modal, run setup** (from the UI redesign
   review, `docs/ui-redesign-findings-2026-10-15.md` §4.2, §4.2a). `R-TUI-2`, `R-TUI-3`, `R-TUI-17`, `R-ORCH-15`, `R-ORCH-1`. IDE
   proportions (list about 24%); `h` shows or hides done items, `g` cycles grouping (project, kind,

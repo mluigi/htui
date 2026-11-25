@@ -127,7 +127,7 @@ use htui_core::store::{
     item_not_in_project, lease_ttl_micros, legal_move, new_persona_refusal, new_skill_refusal,
     not_a_fanout_candidate, not_a_terminal_status, persona_is_bound, persona_patch_refusal,
     phase_name_refusal, prompt_template_key, prompt_template_refusal, queue_target_refusal,
-    queue_token_refusal, references_no_row, requirement_child_area,
+    queue_token_refusal, references_no_row, requirement_batch_empty, requirement_child_area,
     requirement_refines_outside_reach, requirement_withdrawn, resolution_not_closable,
     row_names_another_phase, row_names_another_step, run_is_terminal, run_step_refusal,
     skill_body_refusal, skill_patch_refusal, skill_version_key, startable, step_is_not_promotable,
@@ -2245,6 +2245,208 @@ struct RequirementEdit {
     reason: String,
     decided_by: ItemId,
     kind: CitationKind,
+}
+
+/// Mints a requirement: the refusals, the counter upsert, the row and revision 1 in one
+/// transaction (MOD-149 D5; MOD-38 plan D8's single statement before it).
+///
+/// Every refusal is decided before a counter moves, in MOD-149 D4's order: the area (joined
+/// to its project, which says whether the key is `W-`), then with `refines_id` the parent
+/// (found; in reach, nested in its own project or across owners from a workspace's scope row
+/// the project is a member of; in its own area when nested; not withdrawn). The parent is
+/// read `FOR SHARE`, so a withdraw cannot slip between that check and the insert. A nested
+/// row takes its `child_number` from `requirement_child_counter` and no `number`; any other
+/// takes its `number` from `requirement_key_counter`. The key is assembled here with
+/// [`Requirement::top_level_key`] / [`Requirement::child_key`] and written explicitly.
+///
+/// A refusal from an insert (`23503` on `created_by` / `box_id`, `23505` on the id) drops the
+/// transaction, counter upsert included, so no number is burned.
+///
+/// # Errors
+///
+/// [`StoreError::NotFound`] `{ entity: "requirement_area" }` for an unknown area and
+/// `{ entity: "requirement" }` for an unknown parent; [`StoreError::Constraint`] for a parent
+/// out of reach ([`requirement_refines_outside_reach`]), a nested child in another area
+/// ([`requirement_child_area`]), a withdrawn parent ([`requirement_withdrawn`]), a duplicate
+/// id or a `created_by` / `box_id` that names no row.
+async fn mint_in(
+    conn: &mut PgConnection,
+    area: RequirementAreaId,
+    new: NewRequirement,
+) -> Result<Requirement> {
+    let Some(area_row) = sqlx::query!(
+        r#"
+            SELECT a.project_id AS "project_id: ProjectId",
+                   a.code,
+                   p.owner_workspace_id IS NOT NULL AS "scope_row!"
+              FROM requirement_area a
+              JOIN project p ON p.id = a.project_id
+             WHERE a.id = $1
+            "#,
+        area.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    else {
+        return Err(StoreError::NotFound {
+            entity: "requirement_area",
+            id: area.to_string(),
+        });
+    };
+
+    // `Some((parent id, parent key))` nests the row; `None` keeps it top-level, with or
+    // without a cross-owner `refines_id`.
+    let mut nested_under = None;
+    if let Some(parent_id) = new.refines_id {
+        let Some(parent) = sqlx::query!(
+            r#"
+                SELECT project_id AS "project_id: ProjectId",
+                       area_id    AS "area_id: RequirementAreaId",
+                       area_code,
+                       key        AS "key!",
+                       state      AS "state: RequirementState"
+                  FROM requirement WHERE id = $1 FOR SHARE
+                "#,
+            parent_id.as_uuid(),
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx)?
+        else {
+            return Err(StoreError::NotFound {
+                entity: "requirement",
+                id: parent_id.to_string(),
+            });
+        };
+        let nested = parent.project_id == area_row.project_id;
+        let reaches = nested
+            || (!area_row.scope_row
+                && sqlx::query_scalar!(
+                    r#"
+                        SELECT EXISTS (
+                            SELECT 1 FROM project t
+                              JOIN workspace_project wp ON wp.workspace_id = t.owner_workspace_id
+                             WHERE t.id = $1 AND wp.project_id = $2
+                        ) AS "reaches!"
+                        "#,
+                    parent.project_id.as_uuid(),
+                    area_row.project_id.as_uuid(),
+                )
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx)?);
+        if !reaches {
+            return Err(StoreError::Constraint(requirement_refines_outside_reach(
+                &parent.key,
+            )));
+        }
+        if nested && parent.area_id != area {
+            return Err(StoreError::Constraint(requirement_child_area(
+                &parent.key,
+                &parent.area_code,
+            )));
+        }
+        if parent.state == RequirementState::Withdrawn {
+            return Err(StoreError::Constraint(requirement_withdrawn(&parent.key)));
+        }
+        if nested {
+            nested_under = Some((parent_id, parent.key));
+        }
+    }
+
+    let (number, child_number, key) = if let Some((parent_id, parent_key)) = nested_under {
+        let child = sqlx::query_scalar!(
+            "INSERT INTO requirement_child_counter (parent_id, last_value) VALUES ($1, 1)
+                 ON CONFLICT (parent_id)
+                 DO UPDATE SET last_value = requirement_child_counter.last_value + 1
+                 RETURNING last_value",
+            parent_id.as_uuid(),
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+        (
+            None,
+            Some(child),
+            Requirement::child_key(&parent_key, child),
+        )
+    } else {
+        let number = sqlx::query_scalar!(
+            "INSERT INTO requirement_key_counter (area_id, last_value) VALUES ($1, 1)
+                 ON CONFLICT (area_id)
+                 DO UPDATE SET last_value = requirement_key_counter.last_value + 1
+                 RETURNING last_value",
+            area.as_uuid(),
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+        (
+            Some(number),
+            None,
+            Requirement::top_level_key(area_row.scope_row, &area_row.code, number),
+        )
+    };
+
+    let minted = sqlx::query_as!(
+        Requirement,
+        r#"
+            INSERT INTO requirement (id, project_id, area_id, area_code, number, key, refines_id,
+                                     child_number, body, rationale, priority, created_by)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            RETURNING id         AS "id: RequirementId",
+                      project_id AS "project_id: ProjectId",
+                      area_id    AS "area_id: RequirementAreaId",
+                      area_code,
+                      number,
+                      key        AS "key!",
+                      refines_id AS "refines_id: RequirementId",
+                      child_number,
+                      body,
+                      rationale,
+                      priority   AS "priority: Priority",
+                      state      AS "state: RequirementState",
+                      version,
+                      created_by AS "created_by: UserId",
+                      created_at,
+                      updated_at
+            "#,
+        new.id.as_uuid(),
+        area_row.project_id.as_uuid(),
+        area.as_uuid(),
+        area_row.code,
+        number,
+        key,
+        new.refines_id.map(RequirementId::as_uuid),
+        child_number,
+        new.body,
+        new.rationale,
+        new.priority.as_str(),
+        new.created_by.as_uuid(),
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+
+    sqlx::query!(
+        "INSERT INTO requirement_revision (requirement_id, version, body, rationale, priority,
+                                               state, author_id, box_id, reason)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'created')",
+        minted.id.as_uuid(),
+        minted.version,
+        minted.body,
+        minted.rationale,
+        minted.priority.as_str(),
+        minted.state.as_str(),
+        new.created_by.as_uuid(),
+        new.box_id.map(BoxId::as_uuid),
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+
+    Ok(minted)
 }
 
 /// The compare-and-set of an amend or a withdraw, one transaction (plan D9, PRD D3).
@@ -13572,207 +13774,46 @@ impl WriteStore for PgStore {
         .map_err(map_sqlx)
     }
 
-    /// Mints a requirement: the refusals, the counter upsert, the row and revision 1 in one
-    /// transaction (MOD-149 D5; MOD-38 plan D8's single statement before it).
-    ///
-    /// Every refusal is decided before a counter moves, in MOD-149 D4's order: the area (joined
-    /// to its project, which says whether the key is `W-`), then with `refines_id` the parent
-    /// (found; in reach, nested in its own project or across owners from a workspace's scope row
-    /// the project is a member of; in its own area when nested; not withdrawn). The parent is
-    /// read `FOR SHARE`, so a withdraw cannot slip between that check and the insert. A nested
-    /// row takes its `child_number` from `requirement_child_counter` and no `number`; any other
-    /// takes its `number` from `requirement_key_counter`. The key is assembled here with
-    /// [`Requirement::top_level_key`] / [`Requirement::child_key`] and written explicitly.
-    ///
-    /// A refusal from an insert (`23503` on `created_by` / `box_id`, `23505` on the id) drops the
-    /// transaction, counter upsert included, so no number is burned.
+    /// Mints a requirement in one transaction: `mint_in` between a begin and a commit.
     ///
     /// # Errors
     ///
-    /// [`StoreError::NotFound`] `{ entity: "requirement_area" }` for an unknown area and
-    /// `{ entity: "requirement" }` for an unknown parent; [`StoreError::Constraint`] for a parent
-    /// out of reach ([`requirement_refines_outside_reach`]), a nested child in another area
-    /// ([`requirement_child_area`]), a withdrawn parent ([`requirement_withdrawn`]), a duplicate
-    /// id or a `created_by` / `box_id` that names no row.
+    /// `mint_in`'s: [`StoreError::NotFound`] for an unknown area or parent,
+    /// [`StoreError::Constraint`] for a parent out of reach, a nested child in another area, a
+    /// withdrawn parent, a duplicate id or a `created_by` / `box_id` that names no row.
     async fn mint_requirement(
         &self,
         area: RequirementAreaId,
         new: NewRequirement,
     ) -> Result<Requirement> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let minted = mint_in(&mut tx, area, new).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(minted)
+    }
 
-        let Some(area_row) = sqlx::query!(
-            r#"
-            SELECT a.project_id AS "project_id: ProjectId",
-                   a.code,
-                   p.owner_workspace_id IS NOT NULL AS "scope_row!"
-              FROM requirement_area a
-              JOIN project p ON p.id = a.project_id
-             WHERE a.id = $1
-            "#,
-            area.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        else {
-            return Err(StoreError::NotFound {
-                entity: "requirement_area",
-                id: area.to_string(),
-            });
-        };
-
-        // `Some((parent id, parent key))` nests the row; `None` keeps it top-level, with or
-        // without a cross-owner `refines_id`.
-        let mut nested_under = None;
-        if let Some(parent_id) = new.refines_id {
-            let Some(parent) = sqlx::query!(
-                r#"
-                SELECT project_id AS "project_id: ProjectId",
-                       area_id    AS "area_id: RequirementAreaId",
-                       area_code,
-                       key        AS "key!",
-                       state      AS "state: RequirementState"
-                  FROM requirement WHERE id = $1 FOR SHARE
-                "#,
-                parent_id.as_uuid(),
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-            else {
-                return Err(StoreError::NotFound {
-                    entity: "requirement",
-                    id: parent_id.to_string(),
-                });
-            };
-            let nested = parent.project_id == area_row.project_id;
-            let reaches = nested
-                || (!area_row.scope_row
-                    && sqlx::query_scalar!(
-                        r#"
-                        SELECT EXISTS (
-                            SELECT 1 FROM project t
-                              JOIN workspace_project wp ON wp.workspace_id = t.owner_workspace_id
-                             WHERE t.id = $1 AND wp.project_id = $2
-                        ) AS "reaches!"
-                        "#,
-                        parent.project_id.as_uuid(),
-                        area_row.project_id.as_uuid(),
-                    )
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(map_sqlx)?);
-            if !reaches {
-                return Err(StoreError::Constraint(requirement_refines_outside_reach(
-                    &parent.key,
-                )));
-            }
-            if nested && parent.area_id != area {
-                return Err(StoreError::Constraint(requirement_child_area(
-                    &parent.key,
-                    &parent.area_code,
-                )));
-            }
-            if parent.state == RequirementState::Withdrawn {
-                return Err(StoreError::Constraint(requirement_withdrawn(&parent.key)));
-            }
-            if nested {
-                nested_under = Some((parent_id, parent.key));
-            }
+    /// MOD-118 M3 D1: `mint_in` per element, in batch order, in one transaction. The first
+    /// refusal returns before the commit, so the dropped transaction takes every row, revision
+    /// and counter of the batch with it. A later element's `FOR SHARE` read of a parent minted
+    /// earlier in the batch sees it, the same transaction having written it; counter rows are
+    /// locked in batch order (D3).
+    ///
+    /// # Errors
+    ///
+    /// `mint_in`'s, for the first element refused; [`StoreError::Constraint`]
+    /// ([`requirement_batch_empty`]) for an empty batch.
+    async fn mint_requirements(
+        &self,
+        batch: Vec<(RequirementAreaId, NewRequirement)>,
+    ) -> Result<Vec<Requirement>> {
+        if batch.is_empty() {
+            return Err(StoreError::Constraint(requirement_batch_empty()));
         }
-
-        let (number, child_number, key) = if let Some((parent_id, parent_key)) = nested_under {
-            let child = sqlx::query_scalar!(
-                "INSERT INTO requirement_child_counter (parent_id, last_value) VALUES ($1, 1)
-                 ON CONFLICT (parent_id)
-                 DO UPDATE SET last_value = requirement_child_counter.last_value + 1
-                 RETURNING last_value",
-                parent_id.as_uuid(),
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            (
-                None,
-                Some(child),
-                Requirement::child_key(&parent_key, child),
-            )
-        } else {
-            let number = sqlx::query_scalar!(
-                "INSERT INTO requirement_key_counter (area_id, last_value) VALUES ($1, 1)
-                 ON CONFLICT (area_id)
-                 DO UPDATE SET last_value = requirement_key_counter.last_value + 1
-                 RETURNING last_value",
-                area.as_uuid(),
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            (
-                Some(number),
-                None,
-                Requirement::top_level_key(area_row.scope_row, &area_row.code, number),
-            )
-        };
-
-        let minted = sqlx::query_as!(
-            Requirement,
-            r#"
-            INSERT INTO requirement (id, project_id, area_id, area_code, number, key, refines_id,
-                                     child_number, body, rationale, priority, created_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            RETURNING id         AS "id: RequirementId",
-                      project_id AS "project_id: ProjectId",
-                      area_id    AS "area_id: RequirementAreaId",
-                      area_code,
-                      number,
-                      key        AS "key!",
-                      refines_id AS "refines_id: RequirementId",
-                      child_number,
-                      body,
-                      rationale,
-                      priority   AS "priority: Priority",
-                      state      AS "state: RequirementState",
-                      version,
-                      created_by AS "created_by: UserId",
-                      created_at,
-                      updated_at
-            "#,
-            new.id.as_uuid(),
-            area_row.project_id.as_uuid(),
-            area.as_uuid(),
-            area_row.code,
-            number,
-            key,
-            new.refines_id.map(RequirementId::as_uuid),
-            child_number,
-            new.body,
-            new.rationale,
-            new.priority.as_str(),
-            new.created_by.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query!(
-            "INSERT INTO requirement_revision (requirement_id, version, body, rationale, priority,
-                                               state, author_id, box_id, reason)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'created')",
-            minted.id.as_uuid(),
-            minted.version,
-            minted.body,
-            minted.rationale,
-            minted.priority.as_str(),
-            minted.state.as_str(),
-            new.created_by.as_uuid(),
-            new.box_id.map(BoxId::as_uuid),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut minted = Vec::with_capacity(batch.len());
+        for (area, new) in batch {
+            minted.push(mint_in(&mut tx, area, new).await?);
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(minted)
     }

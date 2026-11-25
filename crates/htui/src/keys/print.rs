@@ -204,8 +204,30 @@ close = []  # close; Esc always"#;
             ),
             "{printed}"
         );
+        // MOD-118 M3 D16: `[compose]` follows `[answer]`, last.
         assert!(
             printed.ends_with(
+                "[compose]\n\
+                               scope_prev    = [\"up\"]          # previous scope\n\
+                               scope_next    = [\"down\"]        # next scope\n\
+                               talk          = [\"tab\"]         # talk it through\n\
+                               grow_width    = [\"ctrl-right\"]  # wider\n\
+                               shrink_width  = [\"ctrl-left\"]   # narrower\n\
+                               grow_height   = [\"ctrl-down\"]   # taller\n\
+                               shrink_height = [\"ctrl-up\"]     # shorter\n\
+                               maximise      = [\"f11\"]         # maximise\n\
+                               rewrite       = [\"r\"]           # rewrite\n\
+                               edit          = [\"e\"]           # edit\n\
+                               refines       = [\"p\"]           # refines\n\
+                               area          = [\"a\"]           # area\n\
+                               keep          = [\"space\"]       # keep/drop\n\
+                               create        = [\"enter\"]       # create\n\
+                               cancel        = []              # cancel; Esc always\n"
+            ),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(
                 "[answer]\n\
                        option_1 = [\"1\"]  # answer\n\
                        option_2 = [\"2\"]  # answer\n\
@@ -215,7 +237,9 @@ close = []  # close; Esc always"#;
                        option_6 = [\"6\"]  # answer\n\
                        option_7 = [\"7\"]  # answer\n\
                        option_8 = [\"8\"]  # answer\n\
-                       option_9 = [\"9\"]  # answer\n"
+                       option_9 = [\"9\"]  # answer\n\
+                       \n\
+                       [compose]\n"
             ),
             "{printed}"
         );

@@ -9,8 +9,9 @@
 //! focuses it (`tab`): the tree takes `j`/`k` and `Enter` there.
 //!
 //! The writes the removed Requirements tab pinned on `htui` (MOD-39 T3: the gate's refusal
-//! words, a mint, an amend, a withdraw and a new area landing, a stale amend keeping its form) are
-//! pinned here on the sub-tab since MOD-118 M1 T5. A direct write goes into the same `MemStore`
+//! words, an amend, a withdraw and a new area landing, a stale amend keeping its form) are pinned
+//! here on the sub-tab since MOD-118 M1 T5; a new requirement is MOD-118 M3's modal
+//! (`workspaces_requirement_new.rs`). A direct write goes into the same `MemStore`
 //! through a clone (`MemStore` shares its state across clones). `MemStore` stamps a write with the
 //! wall clock, so a frame that shows a revision written here goes through [`STAMP_FILTER`] before
 //! it is compared.
@@ -26,8 +27,8 @@ use htui::ui::tabs::{BacklogTab, WorkspacesTab};
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::{self, ids};
 use htui_core::model::{
-    AppUser, Priority, Requirement, RequirementFilter, RequirementId, RequirementPatch,
-    RequirementState, RequirementUpdate, UserId,
+    AppUser, Requirement, RequirementFilter, RequirementId, RequirementPatch, RequirementState,
+    RequirementUpdate, UserId,
 };
 use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
 use htui_store::{Backend, CacheStore, PgStore};
@@ -543,10 +544,10 @@ async fn offline_the_coverage_is_marked_from_the_mirror() {
     insta::assert_snapshot!("offline_80", frame);
 }
 
-/// D12: from the sub-tab `a` adds an area, `n` on it mints top-level, `n` on a requirement nests
-/// under it, `e` amends with a deciding item and `W` withdraws once the key is typed back.
+/// D12: from the sub-tab `a` adds an area, `e` amends with a deciding item and `W` withdraws once
+/// the key is typed back (a new requirement is the modal's, `workspaces_requirement_new.rs`).
 #[tokio::test]
-async fn area_new_nested_amend_and_withdraw_work_from_the_sub_tab() {
+async fn area_amend_and_withdraw_work_from_the_sub_tab() {
     let store = MemStore::demo();
     let mut harness = agy_tree(store.clone(), 120).await;
 
@@ -559,26 +560,6 @@ async fn area_new_nested_amend_and_withdraw_work_from_the_sub_tab() {
     let frame = harness.render();
     assert!(frame.contains("added area TST"), "{frame}");
     assert!(tree_cursor(&frame).contains("TST Testing"), "{frame}");
-
-    harness.key("n");
-    assert!(harness.render().contains("New requirement in TST"));
-    type_text(&mut harness, "Tests run on every change.");
-    harness.key("ctrl-s");
-    harness.drive_to_end().await;
-    assert!(harness.render().contains("minted R-TST-1"));
-
-    select(&mut harness, "R-DRV-1").await;
-    harness.key("n");
-    assert!(harness.render().contains("New requirement under R-DRV-1"));
-    type_text(&mut harness, "A third way to halt.");
-    harness.key("ctrl-s");
-    harness.drive_to_end().await;
-    let frame = harness.render();
-    assert!(frame.contains("minted R-DRV-1.3"), "{frame}");
-    assert!(
-        frame.contains("\u{2514}\u{2500} \u{25cb} R-DRV-1.3"),
-        "nested last: {frame}"
-    );
 
     select(&mut harness, "R-DRV-1").await;
     harness.key("e");
@@ -612,8 +593,6 @@ async fn area_new_nested_amend_and_withdraw_work_from_the_sub_tab() {
             .find(|row| row.key == key)
             .unwrap_or_else(|| panic!("{key}: {rows:?}"))
     };
-    assert_eq!(row("R-TST-1").refines_id, None);
-    assert_eq!(row("R-DRV-1.3").refines_id, Some(ids::REQ_DRV_1));
     assert_eq!(row("R-DRV-1").version, 2);
     assert!(row("R-DRV-1").body.ends_with(" Again."));
     assert_eq!(row("R-DRV-1.2").state, RequirementState::Withdrawn);
@@ -680,15 +659,12 @@ async fn a_non_maintainer_is_answered_and_nothing_is_written() {
     let store = stranger_first();
     let before = htui_requirements(&store).await;
     let mut harness = htui_tree(store.clone()).await;
-    harness.key("n");
+    harness.key("a");
     harness.drive_to_end().await;
     let frame = harness.render();
     let header = frame.lines().next().unwrap_or_default();
     assert!(header.contains(&not_the_maintainer("htui")), "{frame}");
-    assert!(
-        !frame.contains("New requirement"),
-        "no form opened: {frame}"
-    );
+    assert!(!frame.contains("New area"), "no form opened: {frame}");
     assert_eq!(
         htui_requirements(&store).await,
         before,
@@ -709,38 +685,6 @@ async fn the_suspect_marker_fits_an_80_column_terminal() {
         .find(|line| line.contains("ANA-1"))
         .unwrap_or_else(|| panic!("ANA-1's citation is drawn:\n{frame}"));
     assert!(row.contains("! suspect"), "{frame}");
-}
-
-/// `n` on an area row mints the area's next key; the minted row is selected.
-#[tokio::test]
-async fn n_on_an_area_mints_the_next_key_in_it() {
-    let store = MemStore::demo();
-    let mut harness = htui_tree(store.clone()).await;
-    harness.key("g");
-    harness.drive_to_end().await;
-    assert!(tree_cursor(&harness.render()).contains("ENT"));
-    harness.key("n");
-    let frame = harness.render();
-    assert!(frame.contains("New requirement in ENT"), "{frame}");
-    type_text(&mut harness, "Every item has a title.");
-    harness.key("tab");
-    type_text(&mut harness, "Titles are what people read.");
-    harness.key("ctrl-s");
-    harness.drive_to_end().await;
-    let frame = harness.render();
-    assert!(frame.contains("minted R-ENT-3"), "{frame}");
-    assert!(
-        detail_of(&frame, "R-ENT-3"),
-        "the minted row is selected: {frame}"
-    );
-    let minted = htui_requirement(&store, "R-ENT-3").await;
-    assert_eq!(minted.body, "Every item has a title.");
-    assert_eq!(minted.rationale, "Titles are what people read.");
-    assert_eq!(minted.priority, Priority::Must);
-    assert_eq!(minted.refines_id, None);
-    insta::with_settings!({ filters => vec![STAMP_FILTER] }, {
-        insta::assert_snapshot!("minted", frame);
-    });
 }
 
 /// `e` amends the selected requirement with a deciding item; the detail shows the new version.
@@ -962,25 +906,23 @@ async fn a_rebound_amend_amends_and_e_is_inert() {
     assert!(frame.contains("Amend R-ENT-1 (v2)"), "{frame}");
 }
 
-/// MOD-67 M4 (the Requirements tab's, ported): a rebound `form.save` saves a mint, the form's
-/// hint names it, and `ctrl-s` no longer saves.
+/// MOD-67 M4 (the Requirements tab's, ported): a rebound `form.save` saves a new area, the
+/// form's hint names it, and `ctrl-s` no longer saves.
 #[tokio::test]
 async fn a_rebound_save_saves_a_requirements_draft() {
     let mut harness = htui_tree_with_keys("version = 1\n[form]\nsave = \"f2\"\n").await;
-    harness.key("g");
-    harness.key("n");
-    type_text(&mut harness, "Every item has a title.");
+    harness.key("a");
+    type_text(&mut harness, "UI");
+    harness.key("tab");
+    type_text(&mut harness, "Interface");
     let frame = harness.render();
     assert!(frame.contains("F2 save"), "{frame}");
     harness.key("ctrl-s");
     assert_eq!(harness.queued(), 0, "`ctrl-s` sends nothing");
-    assert!(
-        harness.render().contains("Every item has a title."),
-        "the draft is kept"
-    );
+    assert!(harness.render().contains("Interface"), "the draft is kept");
     harness.key("f2");
     harness.drive_to_end().await;
-    assert!(harness.render().contains("minted R-ENT-3"));
+    assert!(harness.render().contains("added area UI"));
 }
 
 /// MOD-67 M4 (the Requirements tab's, ported): `F1` opens the `?` box over a form and closes it;
@@ -988,8 +930,8 @@ async fn a_rebound_save_saves_a_requirements_draft() {
 #[tokio::test]
 async fn f1_opens_help_from_a_form_and_the_form_stays() {
     let mut harness = htui_tree(MemStore::demo()).await;
-    harness.key("g");
-    harness.key("n");
+    harness.key("a");
+    harness.key("tab");
     type_text(&mut harness, "hello");
     harness.key("f1");
     assert!(harness.app().help_visible, "`F1` opens the box");
@@ -999,7 +941,7 @@ async fn f1_opens_help_from_a_form_and_the_form_stays() {
     harness.key("f1");
     assert!(!harness.app().help_visible, "`F1` closes it");
     let frame = harness.render();
-    assert!(frame.contains("New requirement in ENT"), "{frame}");
+    assert!(frame.contains("New area in htui"), "{frame}");
     assert!(frame.contains("hello"), "{frame}");
 }
 
@@ -1008,11 +950,12 @@ async fn f1_opens_help_from_a_form_and_the_form_stays() {
 #[tokio::test]
 async fn a_write_in_flight_swallows_keys_but_save_says_so() {
     let mut harness = htui_tree(MemStore::demo()).await;
-    harness.key("g");
-    harness.key("n");
+    harness.key("a");
+    type_text(&mut harness, "UI");
+    harness.key("tab");
     type_text(&mut harness, "Body");
     harness.key("ctrl-s");
-    assert_eq!(harness.queued(), 1, "the mint is in flight");
+    assert_eq!(harness.queued(), 1, "the area is in flight");
     harness.key("x");
     let frame = harness.render();
     assert!(!frame.contains("Bodyx"), "`x` was swallowed: {frame}");

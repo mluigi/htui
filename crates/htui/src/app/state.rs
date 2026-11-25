@@ -1,6 +1,6 @@
 //! The shell's state: [`App`], the [`Ctx`] handed to views, and the top bar's projection.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem::Discriminant;
 
 use htui_core::model::{InBackground, ProjectRef, Scope, WorkspaceId, WorkspaceRunCounts};
@@ -137,6 +137,9 @@ pub struct Ctx<'a> {
     /// holds its keys, so [`Ctx::pane_focus`] focuses no pane; `false` at every site but the
     /// active tab's render.
     covered: bool,
+    /// MOD-118 M3 D14: the modal sizes the shell keeps (`UiState.modals`, keyed by the modal's
+    /// name); `None` at every site but a tab's own (`App::call_tab`, the active tab's render).
+    modals: Option<&'a BTreeMap<String, (u16, u16)>>,
 }
 
 /// What a list + detail tab claimed in one frame (MOD-115 M2 B5): the region it split and the
@@ -247,6 +250,7 @@ impl<'a> Ctx<'a> {
             claim: None,
             pressed: None,
             covered: false,
+            modals: None,
         }
     }
 
@@ -395,6 +399,21 @@ impl<'a> Ctx<'a> {
     #[must_use]
     pub const fn open_edit(&self) -> Option<&'a str> {
         self.open_edit
+    }
+
+    /// This context with the modal sizes the shell keeps (MOD-118 M3 D14). Only the shell calls
+    /// it, where it builds a tab's context.
+    #[must_use]
+    pub const fn with_modals(mut self, modals: &'a BTreeMap<String, (u16, u16)>) -> Self {
+        self.modals = Some(modals);
+        self
+    }
+
+    /// The saved size of the modal `name` (MOD-118 M3 D14, `R-TUI-12`), as `(width, height)`;
+    /// `None` when none was saved or the context carries no sizes (a bench, an overlay).
+    #[must_use]
+    pub fn modal_size(&self, name: &str) -> Option<(u16, u16)> {
+        self.modals.and_then(|modals| modals.get(name).copied())
     }
 
     /// Lends this context the cell [`claim_editor_area`](Self::claim_editor_area) writes. Only
@@ -831,7 +850,8 @@ impl App {
             let tab = tabs.by_id_mut(id)?;
             let view = TabView::of(&*tab, focus, ui, *last_claim);
             let mut ctx = Ctx::new(scope, projects, top_bar, keys, theme, origin.clone(), emit)
-                .with_tab_view(view);
+                .with_tab_view(view)
+                .with_modals(&ui.modals);
             call(tab, &mut ctx)
         };
         self.drain(&origin);
@@ -1413,15 +1433,18 @@ impl App {
         let Some(id) = self.tabs.active_id() else {
             return;
         };
+        // MOD-118 M3 D15: a tab-owned modal over the panes takes every event: a press on its
+        // border may lie over a seam, and the wheel is the modal's, not the list's motion.
+        let covered = self.tabs.active().is_some_and(Tab::covers_panes);
         // MOD-115 M2 §7: the shell's own gestures first: a seam drag, a click that focuses a
         // pane (still handed on, the Runs flow takes clicks).
-        if self.shell_mouse(id, mouse) {
+        if !covered && self.shell_mouse(id, mouse) {
             self.dirty = true;
             return;
         }
         // Only a tab whose own gesture wants the mouse is handed it (MOD-71 D4). For the others
         // the wheel over a pane is the keymap's list motion there (MD8).
-        if !self.tabs.active().is_some_and(Tab::wants_mouse) {
+        if !covered && !self.tabs.active().is_some_and(Tab::wants_mouse) {
             if let Some(key) = self.wheel_key(id, mouse) {
                 self.dispatch_key(key);
             }
@@ -1776,6 +1799,7 @@ impl App {
             Some(tab) => {
                 let ctx = self
                     .tab_ctx(tab)
+                    .with_modals(&self.ui.modals)
                     .with_editor_area(&self.editor_area)
                     .with_pane_claim(&self.pane_claim)
                     .with_covered(!self.overlays.is_empty() || self.editor_visible());
@@ -4187,5 +4211,144 @@ pub(crate) mod shell_tests {
                 app.history.peek_back().map(|loc| &loc.label)
             );
         }
+    }
+
+    /// MOD-118 M3 D14: `SaveModalSize` keeps the size in the UI state and saves it at once; a
+    /// restart over the same store hands it back to the tab through `Ctx::modal_size`.
+    #[test]
+    fn save_modal_size_lands_in_the_ui_state_file() {
+        use crate::ui::state_file::UiStore;
+
+        let store = UiStore::memory();
+        let mut app = split_app();
+        app.ui_store = store.clone();
+        assert_eq!(
+            app.call_tab(SPLIT, |_, ctx| ctx.modal_size("compose")),
+            Some(None),
+            "nothing saved yet"
+        );
+        app.update(crate::app::Action::SaveModalSize {
+            name: "compose",
+            size: (100, 30),
+        });
+        assert_eq!(
+            store.load().state.modals.get("compose"),
+            Some(&(100, 30)),
+            "saved the moment it changes"
+        );
+
+        let mut again = split_app();
+        again.apply_ui_state(store.load().state);
+        again.ui_store = store;
+        assert_eq!(
+            again.call_tab(SPLIT, |_, ctx| ctx.modal_size("compose")),
+            Some(Some((100, 30)))
+        );
+        assert_eq!(
+            again.call_tab(SPLIT, |_, ctx| ctx.modal_size("other")),
+            Some(None)
+        );
+        // The active tab's render reads the sizes too.
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut drawn = App::new(tx);
+        drawn.apply_ui_state(again.ui.clone());
+        drawn.register_tab(Box::new(Covering {
+            inner: SplitTab::new(SPLIT, "Backlog"),
+            mice: std::rc::Rc::default(),
+            sized: std::rc::Rc::clone(&seen),
+        }));
+        let _ = draw(&mut drawn, 100, 30);
+        assert_eq!(seen.get(), Some((100, 30)), "the render's context has them");
+    }
+
+    /// A list + detail tab with a modal open over its panes (MOD-118 M3 D15): it wants the
+    /// mouse and covers its panes, records the mouse events it is handed, and notes the
+    /// `compose` size its render's context carries.
+    struct Covering {
+        inner: SplitTab,
+        mice: std::rc::Rc<std::cell::RefCell<Vec<crossterm::event::MouseEventKind>>>,
+        sized: std::rc::Rc<std::cell::Cell<Option<(u16, u16)>>>,
+    }
+
+    impl Tab for Covering {
+        fn id(&self) -> TabId {
+            self.inner.id()
+        }
+        fn title(&self) -> &str {
+            self.inner.title()
+        }
+        fn wants_requests(&self, scope: &Scope) -> Vec<StoreRequest> {
+            self.inner.wants_requests(scope)
+        }
+        fn on_scope_change(&mut self, scope: &Scope) {
+            self.inner.on_scope_change(scope);
+        }
+        fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
+            self.inner.on_key(key, ctx)
+        }
+        fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
+            self.inner.on_reply(reply, ctx);
+        }
+        fn render(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
+            self.sized.set(ctx.modal_size("compose"));
+            self.inner.render(frame, area, ctx);
+        }
+        fn panes(&self) -> Panes {
+            self.inner.panes()
+        }
+        fn wants_mouse(&self) -> bool {
+            true
+        }
+        fn covers_panes(&self) -> bool {
+            true
+        }
+        fn on_mouse(&mut self, mouse: crossterm::event::MouseEvent, _ctx: &mut Ctx<'_>) -> Handled {
+            self.mice.borrow_mut().push(mouse.kind);
+            Handled::Consumed
+        }
+    }
+
+    /// MOD-118 M3 D15: while a tab's modal covers its panes, a press on a seam is the tab's (the
+    /// modal's border may lie over it): no seam drag starts, no pane takes the focus, and the
+    /// wheel is the tab's too, not the list's motion.
+    #[test]
+    fn a_tab_that_covers_its_panes_gets_the_press_on_a_seam() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let mice = std::rc::Rc::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(tx);
+        app.about_visible = false;
+        app.register_tab(Box::new(Covering {
+            inner: SplitTab::new(SPLIT, "Backlog"),
+            mice: std::rc::Rc::clone(&mice),
+            sized: std::rc::Rc::default(),
+        }));
+        let _ = draw(&mut app, 100, 30);
+        let (_, areas) = claim(&app);
+        let list = areas.list.expect("shown");
+        let (x, y) = (list.right() - 1, list.y + 4);
+        down(&mut app, x, y);
+        drag_to(&mut app, x + 10, y);
+        up(&mut app, x + 10, y);
+        down(&mut app, areas.detail.x + 5, areas.detail.y + 3);
+        mouse(&mut app, MouseEventKind::ScrollDown, list.x + 2, list.y + 2);
+        let _ = draw(&mut app, 100, 30);
+        let (_, after) = claim(&app);
+        assert_eq!(after.list, areas.list, "no seam moved");
+        assert!(app.drag.is_none(), "no seam drag");
+        assert_eq!(focused(&app), PaneId::List, "no pane took the focus");
+        assert_eq!(
+            *mice.borrow(),
+            [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Drag(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::ScrollDown,
+            ],
+            "the tab had every event"
+        );
     }
 }

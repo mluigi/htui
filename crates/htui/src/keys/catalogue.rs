@@ -44,8 +44,8 @@
 
 use Context::{
     Activity, Answer, Backlog, BacklogDocs, BacklogFilter, BacklogGraph, BacklogItem, BacklogNotes,
-    BacklogPrompt, BacklogReqs, BacklogRuns, Chat, Choice, Common, Concepts, Confirm, Editor,
-    Field, Form, Global, GraphEditor, GraphEditorLinks, History, Layout, Leave, List, Logs,
+    BacklogPrompt, BacklogReqs, BacklogRuns, Chat, Choice, Common, Compose, Concepts, Confirm,
+    Editor, Field, Form, Global, GraphEditor, GraphEditorLinks, History, Layout, Leave, List, Logs,
     Overlay, Pane, Picker, Queue, Requirements, Settings, SettingsAgents, SettingsBoxes,
     SettingsCatalogue, SettingsConnection, SettingsDocuments, SettingsHierarchy, SettingsKinds,
     SettingsMemory, SettingsPersonas, SettingsQdrant, SettingsSecrets, SettingsTargets, Skills,
@@ -189,6 +189,10 @@ pub enum Context {
     Choice,
     /// `[answer]`: a parked request's numbered options (MOD-115 M2 D7), in Runs and in Chat.
     Answer,
+    /// `[compose]`: the compose modal (MOD-118 M3 D16), the shared kit a new requirement (and,
+    /// with MOD-119, a new item) is described, rewritten and reviewed in: its size keys, the
+    /// scope picker and the review's verbs.
+    Compose,
 }
 
 impl Context {
@@ -253,6 +257,7 @@ impl Context {
         Self::Field,
         Self::Choice,
         Self::Answer,
+        Self::Compose,
     ];
 
     /// The TOML table name: `global`, `overlay`, `list`, ..., `settings.agents`, `concepts`.
@@ -317,6 +322,7 @@ impl Context {
             Self::Field => "field",
             Self::Choice => "choice",
             Self::Answer => "answer",
+            Self::Compose => "compose",
         }
     }
 
@@ -383,6 +389,7 @@ impl Context {
             Self::Field => "Text field",
             Self::Choice => "Choice",
             Self::Answer => "Answer",
+            Self::Compose => "New item / requirement",
         }
     }
 
@@ -437,6 +444,7 @@ impl Context {
                 | Self::Queue
                 | Self::Picker
                 | Self::Leave
+                | Self::Compose
         )
     }
 
@@ -654,6 +662,40 @@ pub enum Act {
     /// `workspaces.start_stop`: start the selected component's instance on this box, or stop it
     /// when it runs (MOD-117 M3 D14).
     WorkspacesStartStop,
+    /// `compose.scope_prev`: the compose modal's previous scope while describing (MOD-118 M3
+    /// D16).
+    ComposeScopePrev,
+    /// `compose.scope_next`: the compose modal's next scope while describing.
+    ComposeScopeNext,
+    /// `compose.talk`: talk the draft through (MOD-119's slot; M3 answers with a notice).
+    ComposeTalk,
+    /// `compose.grow_width`: the compose modal four columns wider.
+    ComposeGrowWidth,
+    /// `compose.shrink_width`: the compose modal four columns narrower.
+    ComposeShrinkWidth,
+    /// `compose.grow_height`: the compose modal two rows taller.
+    ComposeGrowHeight,
+    /// `compose.shrink_height`: the compose modal two rows shorter.
+    ComposeShrinkHeight,
+    /// `compose.maximise`: the compose modal over the whole tab body, and back.
+    ComposeMaximise,
+    /// `compose.rewrite`: rewrite the description again, from the review.
+    ComposeRewrite,
+    /// `compose.edit`: edit the review's selected text.
+    ComposeEdit,
+    /// `compose.refines`: the next allowed parent the draft refines.
+    ComposeRefines,
+    /// `compose.area`: the next area for the draft.
+    ComposeArea,
+    /// `compose.keep`: keep or drop the selected proposal.
+    ComposeKeep,
+    /// `compose.create`: create everything kept.
+    ComposeCreate,
+    /// `compose.cancel`: stop the rewrite, or go back from the review to the description.
+    ComposeCancel,
+    /// `requirements.new`: open the new-requirement modal over the requirements sub-tab (MOD-118
+    /// M3 D16).
+    RequirementsNew,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
     /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
@@ -2205,6 +2247,15 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["v"],
         "tree / graph",
     ),
+    // MOD-118 M3 D16: workspaces/requirements/mod.rs, `N` (and `n`) opens the new-requirement
+    // modal (`requirements/new.rs`).
+    row(
+        Act::RequirementsNew,
+        Requirements,
+        "new",
+        &["N", "n"],
+        "new requirement",
+    ),
     // MOD-115 M2 D7: requirements/forms.rs:325-333, the priority's `m`/`l` (once `FIXED`).
     row(
         Act::RequirementsPriorityMust,
@@ -2839,6 +2890,74 @@ pub static CATALOGUE: &[ActionSpec] = &[
     row(Act::AnswerOption7, Answer, "option_7", &["7"], "answer").since(2),
     row(Act::AnswerOption8, Answer, "option_8", &["8"], "answer").since(2),
     row(Act::AnswerOption9, Answer, "option_9", &["9"], "answer").since(2),
+    // [compose]: MOD-118 M3 D16, the compose modal (`ui/kit/compose.rs`) and its subjects. The
+    // scope picker's arrows, `tab` and the size keys work while describing, beside the text
+    // field (capture rows); describe submits with `field.submit` and closes with
+    // `field.cancel`. Every compose stack ends `MODAL`, so the pane and layout keys never meet
+    // the `ctrl` arrows.
+    capture_row(
+        Act::ComposeScopePrev,
+        Compose,
+        "scope_prev",
+        &["up"],
+        "previous scope",
+    ),
+    capture_row(
+        Act::ComposeScopeNext,
+        Compose,
+        "scope_next",
+        &["down"],
+        "next scope",
+    ),
+    capture_row(
+        Act::ComposeTalk,
+        Compose,
+        "talk",
+        &["tab"],
+        "talk it through",
+    ),
+    capture_row(
+        Act::ComposeGrowWidth,
+        Compose,
+        "grow_width",
+        &["ctrl-right"],
+        "wider",
+    ),
+    capture_row(
+        Act::ComposeShrinkWidth,
+        Compose,
+        "shrink_width",
+        &["ctrl-left"],
+        "narrower",
+    ),
+    capture_row(
+        Act::ComposeGrowHeight,
+        Compose,
+        "grow_height",
+        &["ctrl-down"],
+        "taller",
+    ),
+    capture_row(
+        Act::ComposeShrinkHeight,
+        Compose,
+        "shrink_height",
+        &["ctrl-up"],
+        "shorter",
+    ),
+    capture_row(
+        Act::ComposeMaximise,
+        Compose,
+        "maximise",
+        &["f11"],
+        "maximise",
+    ),
+    row(Act::ComposeRewrite, Compose, "rewrite", &["r"], "rewrite"),
+    row(Act::ComposeEdit, Compose, "edit", &["e"], "edit"),
+    row(Act::ComposeRefines, Compose, "refines", &["p"], "refines"),
+    row(Act::ComposeArea, Compose, "area", &["a"], "area"),
+    row(Act::ComposeKeep, Compose, "keep", &["space"], "keep/drop"),
+    row(Act::ComposeCreate, Compose, "create", &["enter"], "create"),
+    row(Act::ComposeCancel, Compose, "cancel", &["esc"], "cancel"),
 ];
 
 /// Extra default chords a view adds to a shared act, on top of whatever the shared row resolves
@@ -2942,6 +3061,9 @@ pub static SHADOWING: &[(Act, Act)] = &[
     // agent_help.rs:328: the help prompt's arrows pick the agent.
     (Act::SkillsHelpPrevAgent, Act::FieldLineUp),
     (Act::SkillsHelpNextAgent, Act::FieldLineDown),
+    // MOD-118 M3 D16: the compose modal's description arrows pick the scope, as agent help's do.
+    (Act::ComposeScopePrev, Act::FieldLineUp),
+    (Act::ComposeScopeNext, Act::FieldLineDown),
 ];
 
 /// The version-1 defaults of every row M2 changed (MOD-115 M2 D8): each `since: 2` row that
@@ -3071,6 +3193,7 @@ mod tests {
             Context::Field => 55,
             Context::Choice => 56,
             Context::Answer => 57,
+            Context::Compose => 58,
         }
     }
 
@@ -3080,7 +3203,8 @@ mod tests {
         // MOD-116 M1 D10: `workspaces` took the retired `switcher`'s place, still 56.
         // MOD-117 M1 D14: `settings.catalogue`, after `settings.logging`, 57.
         // MOD-44 M3 P43: `settings.targets`, after `settings.catalogue`, 58.
-        assert_eq!(Context::ALL.len(), 58);
+        // MOD-118 M3 D16: `compose`, after `answer`, 59.
+        assert_eq!(Context::ALL.len(), 59);
         for (index, context) in Context::ALL.iter().enumerate() {
             assert_eq!(
                 context_position(*context),
@@ -3398,6 +3522,22 @@ mod tests {
         Act::TargetsRetire,
         Act::RequirementsToggleView,
         Act::WorkspacesStartStop,
+        Act::ComposeScopePrev,
+        Act::ComposeScopeNext,
+        Act::ComposeTalk,
+        Act::ComposeGrowWidth,
+        Act::ComposeShrinkWidth,
+        Act::ComposeGrowHeight,
+        Act::ComposeShrinkHeight,
+        Act::ComposeMaximise,
+        Act::ComposeRewrite,
+        Act::ComposeEdit,
+        Act::ComposeRefines,
+        Act::ComposeArea,
+        Act::ComposeKeep,
+        Act::ComposeCreate,
+        Act::ComposeCancel,
+        Act::RequirementsNew,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3681,6 +3821,22 @@ mod tests {
             Act::TargetsRetire => 274,
             Act::RequirementsToggleView => 275,
             Act::WorkspacesStartStop => 276,
+            Act::ComposeScopePrev => 277,
+            Act::ComposeScopeNext => 278,
+            Act::ComposeTalk => 279,
+            Act::ComposeGrowWidth => 280,
+            Act::ComposeShrinkWidth => 281,
+            Act::ComposeGrowHeight => 282,
+            Act::ComposeShrinkHeight => 283,
+            Act::ComposeMaximise => 284,
+            Act::ComposeRewrite => 285,
+            Act::ComposeEdit => 286,
+            Act::ComposeRefines => 287,
+            Act::ComposeArea => 288,
+            Act::ComposeKeep => 289,
+            Act::ComposeCreate => 290,
+            Act::ComposeCancel => 291,
+            Act::RequirementsNew => 292,
         }
     }
 
@@ -3809,7 +3965,8 @@ mod tests {
         // MOD-44 M3 P43: settings.targets, 275.
         // MOD-118 M2 D8: `requirements.toggle_view`, 276.
         // MOD-117 M3 D14: `workspaces.start_stop`, 277.
-        assert_eq!(CATALOGUE.len(), 277);
+        // MOD-118 M3 D16: the compose modal's fifteen, 292; `requirements.new`, 293.
+        assert_eq!(CATALOGUE.len(), 293);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {
@@ -4165,6 +4322,7 @@ mod tests {
             (Context::Field, "field", "Text field"),
             (Context::Choice, "choice", "Choice"),
             (Context::Answer, "answer", "Answer"),
+            (Context::Compose, "compose", "New item / requirement"),
         ];
         assert_eq!(table.len(), Context::ALL.len());
         for (context, name, heading) in table {
@@ -4236,6 +4394,8 @@ mod tests {
         // contexts are neither views nor shared (B1: `history.back` would clash with the shared
         // `common.back` name).
         assert!(Context::Leave.is_view() && !Context::Leave.is_shared());
+        // MOD-118 M3 D16: the compose modal is a view.
+        assert!(Context::Compose.is_view() && !Context::Compose.is_shared());
         for context in [
             Context::Layout,
             Context::History,
@@ -4328,6 +4488,16 @@ mod tests {
                 Act::FieldPageDown,
                 // MOD-112 M5 D12: the item form's reject, offered while its fields capture.
                 Act::DraftReject,
+                // MOD-118 M3 D16: the compose modal's scope arrows, talk and size keys, offered
+                // while describing.
+                Act::ComposeScopePrev,
+                Act::ComposeScopeNext,
+                Act::ComposeTalk,
+                Act::ComposeGrowWidth,
+                Act::ComposeShrinkWidth,
+                Act::ComposeGrowHeight,
+                Act::ComposeShrinkHeight,
+                Act::ComposeMaximise,
             ])
         );
     }

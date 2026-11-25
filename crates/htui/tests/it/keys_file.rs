@@ -252,7 +252,8 @@ mod binary {
                      skills.templates, skills.attach, skills.help, requirements, backlog, \
                      backlog.body, backlog.runs, backlog.graph, backlog.docs, backlog.notes, \
                      backlog.prompt, backlog.reqs, backlog.filter_form, backlog.item, chat, \
-                     logs, activity, queue, picker, layout, history, leave, field, choice, answer"
+                     logs, activity, queue, picker, layout, history, leave, field, choice, answer, \
+                     compose"
                         .to_owned(),
                     "12: [global] quitt: no such action; [global] has quit, next_tab, prev_tab, \
                      select_tab_1, select_tab_2, select_tab_3, select_tab_4, select_tab_5, \
@@ -867,7 +868,15 @@ mod loaded_before_the_requirements_sub_tab {
                 Act::RequirementsNewArea,
             ),
             ("[workspaces]\nopen = \"/\"\n", "/", Act::RequirementsFilter),
-            ("[workspaces]\nstop = \"n\"\n", "n", Act::New),
+            // MOD-118 M3 D16: `n` is `requirements.new` on the sub-tab, a view act.
+            ("[workspaces]\nstop = \"n\"\n", "n", Act::RequirementsNew),
+            // MOD-118 M3 D16: `n` moved from `common.new` into `[requirements]`, so a file giving
+            // it to the filter takes it from `requirements.new`, which keeps `N`.
+            (
+                "[requirements]\nfilter = \"n\"\n",
+                "n",
+                Act::RequirementsFilter,
+            ),
             (
                 "[requirements]\nwithdraw = \"o\"\n",
                 "o",
@@ -939,7 +948,6 @@ mod loaded_before_the_requirements_sub_tab {
     fn a_clash_that_met_before_the_merge_is_still_refused() {
         for file in [
             "[requirements]\nwithdraw = \"x\"\namend = \"x\"\n",
-            "[requirements]\nfilter = \"n\"\n",
             "[requirements]\namend = \"j\"\n",
             "[workspaces]\nopen = \"j\"\n",
             "[workspaces]\nuse = \"j\"\n",

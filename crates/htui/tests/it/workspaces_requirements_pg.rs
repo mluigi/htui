@@ -14,11 +14,14 @@
 //! is set, like every other Postgres-backed suite.
 #![cfg(feature = "testkit")]
 
-use htui::requirements::{RequirementText, RequirementsSnapshot, not_the_maintainer};
+use htui::requirements::{
+    Refines, RequirementDraft, RequirementText, RequirementWrite, RequirementsSnapshot,
+    not_the_maintainer,
+};
 use htui::store_worker::{self, StoreReply, StoreRequest};
 use htui_core::fixtures::ids;
-use htui_core::model::{Priority, ProjectId, RequirementFilter, Scope, UserId};
-use htui_core::store::{CasOutcome, ReadStore as _, WriteStore as _};
+use htui_core::model::{Priority, ProjectId, RequirementAreaId, RequirementFilter, Scope, UserId};
+use htui_core::store::{CasOutcome, ReadStore as _, WriteStore as _, requirement_child_area};
 use htui_store::{Backend, CacheStore, PgStore, testkit};
 
 /// The database, the mirror (and the directory it lives in) and the backend over both.
@@ -94,6 +97,31 @@ fn versions(snapshot: &RequirementsSnapshot, project: ProjectId) -> Vec<(String,
         .collect()
 }
 
+/// A one-element batch mint of `draft` (MOD-118 M3 D12).
+fn one(scope: &Scope, draft: RequirementDraft) -> StoreRequest {
+    StoreRequest::MintRequirements {
+        scope: scope.clone(),
+        batch: vec![draft],
+    }
+}
+
+/// A draft with an empty rationale, priority `Must`.
+fn draft(
+    project: ProjectId,
+    area: RequirementAreaId,
+    body: &str,
+    refines: Refines,
+) -> RequirementDraft {
+    RequirementDraft {
+        project,
+        area,
+        body: RequirementText::new(body),
+        rationale: RequirementText::new(""),
+        priority: Priority::Must,
+        refines,
+    }
+}
+
 /// An amend of `R-ENT-1` at `expected`, decided by `ANA-2`.
 fn amend(scope: &Scope, expected: i32) -> StoreRequest {
     StoreRequest::AmendRequirement {
@@ -115,15 +143,17 @@ async fn mint_amend_and_a_stale_amend_on_postgres() {
     let scope = stack.platform().await;
     let backend = &stack.backend;
 
-    let mint = StoreRequest::MintRequirement {
-        scope: scope.clone(),
-        project: ids::PROJECT_HTUI,
-        area: ids::AREA_ENT,
-        body: RequirementText::new("Every item has a title."),
-        rationale: RequirementText::new("Titles are what people read."),
-        priority: Priority::Later,
-        refines: None,
-    };
+    let mint = one(
+        &scope,
+        RequirementDraft {
+            project: ids::PROJECT_HTUI,
+            area: ids::AREA_ENT,
+            body: RequirementText::new("Every item has a title."),
+            rationale: RequirementText::new("Titles are what people read."),
+            priority: Priority::Later,
+            refines: Refines::None,
+        },
+    );
     let snapshot = applied(store_worker::serve(backend, &mint).await);
     let minted = snapshot
         .project(ids::PROJECT_HTUI)
@@ -138,15 +168,17 @@ async fn mint_amend_and_a_stale_amend_on_postgres() {
 
     // R1 F10 (MOD-118 M1 D12): a nested mint under `R-DRV-1` continues its child counter, which
     // the fixture left at 2.
-    let nested = StoreRequest::MintRequirement {
-        scope: scope.clone(),
-        project: ids::PROJECT_AGY,
-        area: ids::AREA_DRV,
-        body: RequirementText::new("A third way to halt."),
-        rationale: RequirementText::new(""),
-        priority: Priority::Must,
-        refines: Some(ids::REQ_DRV_1),
-    };
+    let nested = one(
+        &scope,
+        RequirementDraft {
+            project: ids::PROJECT_AGY,
+            area: ids::AREA_DRV,
+            body: RequirementText::new("A third way to halt."),
+            rationale: RequirementText::new(""),
+            priority: Priority::Must,
+            refines: Refines::Existing(ids::REQ_DRV_1),
+        },
+    );
     let snapshot = applied(store_worker::serve(backend, &nested).await);
     let child = snapshot
         .project(ids::PROJECT_AGY)
@@ -248,18 +280,20 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
         .requirements(ids::PROJECT_HTUI, &RequirementFilter::default())
         .await
         .expect("the server's requirements");
-    let mint = StoreRequest::MintRequirement {
-        scope: scope.clone(),
-        project: ids::PROJECT_HTUI,
-        area: ids::AREA_ENT,
-        body: RequirementText::new("Refused."),
-        rationale: RequirementText::new(""),
-        priority: Priority::Must,
-        refines: None,
-    };
+    let mint = one(
+        &scope,
+        RequirementDraft {
+            project: ids::PROJECT_HTUI,
+            area: ids::AREA_ENT,
+            body: RequirementText::new("Refused."),
+            rationale: RequirementText::new(""),
+            priority: Priority::Must,
+            refines: Refines::None,
+        },
+    );
     match store_worker::serve(backend, &mint).await {
         StoreReply::Failed { request, message } => {
-            assert_eq!(request, "mint_requirement");
+            assert_eq!(request, "mint_requirements");
             assert!(message.contains(&not_the_maintainer("htui")), "{message}");
         }
         other => panic!("a non-owner's mint answered {other:?}"),
@@ -280,6 +314,145 @@ async fn the_first_write_claims_agy_and_a_non_owner_is_refused_on_postgres() {
             "the read says read-only too"
         ),
         other => panic!("the read answered {other:?}"),
+    }
+
+    stack.finish().await;
+}
+
+/// MOD-118 M3 D12: a workspace requirement and its project parts land in one transaction on
+/// Postgres, the parts under the head; a batch the store refuses mid-way leaves no row and moves
+/// no counter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_lands_whole_on_postgres() {
+    let Some(stack) = Stack::new("requirements-pg-split").await else {
+        return;
+    };
+    let scope = stack.platform().await;
+    let backend = &stack.backend;
+
+    let split = StoreRequest::MintRequirements {
+        scope: scope.clone(),
+        batch: vec![
+            draft(
+                ids::PROJECT_SCOPE_PLATFORM,
+                ids::AREA_PLT,
+                "Every tool halts cleanly.",
+                Refines::None,
+            ),
+            draft(
+                ids::PROJECT_HTUI,
+                ids::AREA_ENT,
+                "htui halts cleanly.",
+                Refines::Earlier(0),
+            ),
+            draft(
+                ids::PROJECT_AGY,
+                ids::AREA_DRV,
+                "agy halts cleanly.",
+                Refines::Earlier(0),
+            ),
+        ],
+    };
+    let (snapshot, head) = match store_worker::serve(backend, &split).await {
+        StoreReply::RequirementWritten {
+            snapshot: Ok(snapshot),
+            outcome: RequirementWrite::Minted { id, key, split },
+        } => {
+            assert_eq!(key, "W-PLT-2");
+            assert_eq!(split, ["R-ENT-3", "R-DRV-2"]);
+            (*snapshot, id)
+        }
+        other => panic!("the split answered {other:?}"),
+    };
+    let refining: Vec<&str> = snapshot
+        .refinements(head)
+        .map(|row| row.key.as_str())
+        .collect();
+    assert_eq!(refining, ["R-ENT-3", "R-DRV-2"], "the parts under the head");
+    for id in std::iter::once(head).chain(snapshot.refinements(head).map(|row| row.id)) {
+        let revisions = stack
+            .db
+            .store
+            .requirement_revisions(id)
+            .await
+            .expect("the server's revisions")
+            .expect("Postgres holds revisions");
+        assert_eq!(revisions.len(), 1, "each row lands at revision 1");
+    }
+
+    // A second `htui` part, in `STO`, cannot nest under the first, in `ENT` (MOD-149 D4): the
+    // store refuses it inside the mint, and the head and the first part are rolled back with it.
+    // (A part out of the head's reach is refused before the store's call since M3 R1 B-L1.)
+    let refused = StoreRequest::MintRequirements {
+        scope: scope.clone(),
+        batch: vec![
+            draft(
+                ids::PROJECT_SCOPE_PLATFORM,
+                ids::AREA_PLT,
+                "Head.",
+                Refines::None,
+            ),
+            draft(
+                ids::PROJECT_HTUI,
+                ids::AREA_ENT,
+                "Part.",
+                Refines::Earlier(0),
+            ),
+            draft(
+                ids::PROJECT_HTUI,
+                ids::AREA_STO,
+                "Nested in another area.",
+                Refines::Earlier(1),
+            ),
+        ],
+    };
+    match store_worker::serve(backend, &refused).await {
+        StoreReply::Failed { request, message } => {
+            assert_eq!(request, "mint_requirements");
+            assert!(
+                message.contains(&requirement_child_area("R-ENT-4", "ENT")),
+                "{message}"
+            );
+        }
+        other => panic!("a part nested in another area answered {other:?}"),
+    }
+    let scope_row = stack
+        .db
+        .store
+        .requirements(ids::PROJECT_SCOPE_PLATFORM, &RequirementFilter::default())
+        .await
+        .expect("the server's requirements");
+    let keys: Vec<&str> = scope_row.iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["W-PLT-1", "W-PLT-1.1", "W-PLT-2"],
+        "no head left behind"
+    );
+    let htui = stack
+        .db
+        .store
+        .requirements(ids::PROJECT_HTUI, &RequirementFilter::default())
+        .await
+        .expect("the server's requirements");
+    assert!(
+        htui.iter().all(|row| row.key != "R-ENT-4"),
+        "no part left behind"
+    );
+    let next = one(
+        &scope,
+        draft(
+            ids::PROJECT_SCOPE_PLATFORM,
+            ids::AREA_PLT,
+            "Next.",
+            Refines::None,
+        ),
+    );
+    match store_worker::serve(backend, &next).await {
+        StoreReply::RequirementWritten {
+            outcome: RequirementWrite::Minted { key, .. },
+            ..
+        } => assert_eq!(key, "W-PLT-3", "the refused batch moved no counter"),
+        other => panic!("the next mint answered {other:?}"),
     }
 
     stack.finish().await;

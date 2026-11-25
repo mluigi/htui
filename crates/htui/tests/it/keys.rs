@@ -725,7 +725,7 @@ async fn a_kitty_ctrl_capital_is_the_ctrl_chord() {
 enum TextAreaEditor {
     Library,
     Templates,
-    RequirementsMint,
+    RequirementsAmend,
     BoxesQuirks,
     PersonasBody,
 }
@@ -734,7 +734,7 @@ impl TextAreaEditor {
     const ALL: [Self; 5] = [
         Self::Library,
         Self::Templates,
-        Self::RequirementsMint,
+        Self::RequirementsAmend,
         Self::BoxesQuirks,
         Self::PersonasBody,
     ];
@@ -786,7 +786,7 @@ async fn open_text_area_editor(editor: TextAreaEditor, keys: Option<&str>) -> Ha
             }
             harness.key("e");
         }
-        TextAreaEditor::RequirementsMint => {
+        TextAreaEditor::RequirementsAmend => {
             register_all(harness.app());
             harness.settle().await;
             harness.key("w");
@@ -798,7 +798,9 @@ async fn open_text_area_editor(editor: TextAreaEditor, keys: Option<&str>) -> Ha
             harness.key("o");
             harness.settle().await;
             // MOD-117 + MOD-118 M1 T5: the requirements sub-tab (two `l` past components), `htui`
-            // two rows down, its tree focused; `n` on its first area row mints top-level.
+            // two rows down, its tree focused. MOD-118 M3: a new requirement is the modal's, so the
+            // sub-tab's `TextArea` editor is the amend's: `e` on `R-ENT-1`, its deciding item
+            // named first so a save sends, then back to the body.
             harness.key("l");
             harness.key("l");
             for _ in 0..2 {
@@ -808,7 +810,16 @@ async fn open_text_area_editor(editor: TextAreaEditor, keys: Option<&str>) -> Ha
             let _ = harness.render();
             harness.key("tab");
             harness.settle().await;
-            harness.key("n");
+            harness.key("e");
+            for _ in 0..3 {
+                harness.key("tab");
+            }
+            for c in "ANA-2".chars() {
+                harness.key(&c.to_string());
+            }
+            for _ in 0..3 {
+                harness.key("backtab");
+            }
         }
         TextAreaEditor::BoxesQuirks | TextAreaEditor::PersonasBody => {
             let (section, open): (Box<dyn SettingsSection>, &str) = match editor {

@@ -141,11 +141,12 @@ use crate::store::traits::{
     parent_cycle, parent_too_deep, persona_is_bound, persona_patch_refusal, phase_name_refusal,
     project_settings_not_an_object, prompt_template_key, prompt_template_refusal,
     queue_target_refusal, queue_token_refusal, reaped_note, reconfirm_saw_another_version,
-    references_no_row, requirement_withdrawn, resolution_not_closable, row_names_another_phase,
-    row_names_another_step, run_is_terminal, second_canonical, second_parent, self_link,
-    skill_body_refusal, skill_patch_refusal, skill_version_key, startable, step_document_refusal,
-    step_is_not_promotable, step_note_refusal, step_slot_is_taken, step_writes_own_item,
-    summary_names_another_item, winner_is_not_settled, withdrawn_requirement_cited,
+    references_no_row, requirement_batch_empty, requirement_withdrawn, resolution_not_closable,
+    row_names_another_phase, row_names_another_step, run_is_terminal, second_canonical,
+    second_parent, self_link, skill_body_refusal, skill_patch_refusal, skill_version_key,
+    startable, step_document_refusal, step_is_not_promotable, step_note_refusal,
+    step_slot_is_taken, step_writes_own_item, summary_names_another_item, winner_is_not_settled,
+    withdrawn_requirement_cited,
 };
 use crate::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, TARGET_USER_DEFAULT, target_in_use, target_user_graph,
@@ -11018,6 +11019,9 @@ impl State {
     /// [`State::mint`] does for an item. Every refusal runs before a counter moves, in MOD-149
     /// D4's order: the area, then the refined parent (found, in reach, same area when nested, not
     /// withdrawn), then the row's own references.
+    ///
+    /// [`State::mint_requirements`] restores what this changes on a refused batch: a field this
+    /// changes must join that list.
     fn mint_requirement(
         &mut self,
         area: RequirementAreaId,
@@ -11131,6 +11135,38 @@ impl State {
         });
         self.requirements.insert(row.id, row.clone());
         Ok(row)
+    }
+
+    /// MOD-118 M3 D1: [`State::mint_requirement`] per element, in order, under the one lock, all
+    /// or nothing. What a mint touches (the requirements, both counters and the revision log) is
+    /// saved first and put back on the first refusal, so a refused batch leaves no row, revision
+    /// or counter behind, as Postgres's rolled-back transaction does.
+    fn mint_requirements(
+        &mut self,
+        batch: Vec<(RequirementAreaId, NewRequirement)>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Requirement>> {
+        if batch.is_empty() {
+            return Err(StoreError::Constraint(requirement_batch_empty()));
+        }
+        let requirements = self.requirements.clone();
+        let key_counter = self.requirement_key_counter.clone();
+        let child_counter = self.requirement_child_counter.clone();
+        let revisions = self.requirement_revisions.len();
+        let mut minted = Vec::with_capacity(batch.len());
+        for (area, new) in batch {
+            match self.mint_requirement(area, new, now) {
+                Ok(row) => minted.push(row),
+                Err(refused) => {
+                    self.requirements = requirements;
+                    self.requirement_key_counter = key_counter;
+                    self.requirement_child_counter = child_counter;
+                    self.requirement_revisions.truncate(revisions);
+                    return Err(refused);
+                }
+            }
+        }
+        Ok(minted)
     }
 
     /// The amend and the withdraw, which differ only in the citation the deciding item gets: a
@@ -15534,6 +15570,14 @@ impl WriteStore for MemStore {
     ) -> Result<Requirement> {
         let now = self.now();
         self.write(|state| state.mint_requirement(area, new, now))
+    }
+
+    async fn mint_requirements(
+        &self,
+        batch: Vec<(RequirementAreaId, NewRequirement)>,
+    ) -> Result<Vec<Requirement>> {
+        let now = self.now();
+        self.write(|state| state.mint_requirements(batch, now))
     }
 
     async fn amend_requirement(
@@ -20615,6 +20659,86 @@ mod tests {
                  project"
             );
         });
+    }
+
+    /// MOD-118 M3 D1: a batch refused on its last element leaves `State` as it found it: the
+    /// requirements, both counters and the revision log, though earlier elements had moved each
+    /// of them before the refusal.
+    #[tokio::test]
+    async fn a_refused_batch_leaves_the_revisions_and_counters_as_they_were() {
+        let store = MemStore::demo();
+        let snapshot = |store: &MemStore| {
+            store.read(|state| {
+                let mut requirements: Vec<_> = state.requirements.values().cloned().collect();
+                requirements.sort_by_key(|row| row.id);
+                (
+                    requirements,
+                    state.requirement_key_counter.clone(),
+                    state.requirement_child_counter.clone(),
+                    state.requirement_revisions.len(),
+                )
+            })
+        };
+        let new = |body: &str, refines_id: Option<RequirementId>| NewRequirement {
+            id: RequirementId::new(),
+            body: body.to_owned(),
+            rationale: String::new(),
+            priority: Priority::Must,
+            created_by: ids::USER,
+            box_id: None,
+            refines_id,
+        };
+        let before = snapshot(&store);
+
+        let head = new("A new top-level requirement.", None);
+        let head_id = head.id;
+        let refused = store
+            .mint_requirements(vec![
+                (ids::AREA_ENT, head),
+                (
+                    ids::AREA_ENT,
+                    new("Nested under the new one.", Some(head_id)),
+                ),
+                (
+                    ids::AREA_ENT,
+                    new("Nested under R-ENT-1.", Some(ids::REQ_ENT_1)),
+                ),
+                (RequirementAreaId::new(), new("In no area.", None)),
+            ])
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(StoreError::NotFound {
+                    entity: "requirement_area",
+                    ..
+                })
+            ),
+            "the unknown area refuses the batch, got {refused:?}"
+        );
+        assert_eq!(
+            snapshot(&store),
+            before,
+            "no row, counter or revision of the refused batch survives"
+        );
+
+        let landed = store
+            .mint_requirements(vec![(ids::AREA_ENT, new("After the refusal.", None))])
+            .await
+            .expect("a batch of one lands");
+        assert_eq!(
+            landed
+                .iter()
+                .map(|row| row.key.as_str())
+                .collect::<Vec<_>>(),
+            ["R-ENT-3"],
+            "the refused batch burned no number"
+        );
+        assert_eq!(
+            store.read(|state| state.requirement_revisions.len()),
+            before.3 + 1,
+            "and the one that landed wrote its revision 1"
+        );
     }
 
     /// MOD-38 blueprint §4.4: a revision in a surviving project that names a deleted item as its

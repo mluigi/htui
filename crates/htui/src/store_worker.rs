@@ -30,10 +30,10 @@ use htui_core::model::{
     ItemSummary, KeyQualifier, LinkGraph, LiveView, McpServerId, McpServerPatch, NewFollowUp,
     NewPersona, Note, PermissionId, Persona, PersonaId, PersonaPatch, PhaseId, PhasePatch,
     Priority, ProjectId, ProjectPatch, ProjectRef, ProjectType, RelayView, RepoId, RepoPatch,
-    RequirementAreaId, RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent,
-    SkillId, SkillPatch, SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode,
-    TIMESTAMPTZ_DIGITS, ToolCallCount, WaitingPermission, WorkspaceId, WorkspacePatch,
-    WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
+    RequirementId, RunCommandId, RunStatus, RunSummary, Scope, SessionEvent, SkillId, SkillPatch,
+    SpecChanges, StepGraphId, StepGraphPatch, StepId, StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount,
+    WaitingPermission, WorkspaceId, WorkspacePatch, WorkspaceRunCounts, WorkspaceStop,
+    WorkspaceSummary,
 };
 use htui_core::model::{
     CatalogueUpdateReport, ComponentCatalogueState, ComponentId, ComponentKind, ComponentKindId,
@@ -83,7 +83,8 @@ use crate::prompt_settings::{self, SettingsSnapshot};
 use crate::queue_overview;
 use crate::queue_settings::{self, QueueSettingsSnapshot};
 use crate::requirements::{
-    self, ItemCitations, RequirementDetail, RequirementText, RequirementWrite, RequirementsSnapshot,
+    self, ItemCitations, RequirementDetail, RequirementDraft, RequirementText, RequirementWrite,
+    RequirementsSnapshot,
 };
 use crate::run_worker::{LiveChats, RunRuntime, RunServed, TuiRuns as _};
 use crate::secrets_settings::{self, IdentityEntry, Redacted, SecretCheck, SecretsSnapshot};
@@ -153,6 +154,14 @@ pub const PROMOTION_NEEDS_CHAT: &str = "promotion needs the chat runtime";
 
 /// MOD-55: the help request's name, shared by the runtime and the editors.
 pub const EDIT_HELP: &str = "edit_help";
+
+/// MOD-118 M3 D4: the rewrite request's name, shared by the runtime and the new-requirement modal.
+pub const REQUIREMENT_REWRITE: &str = "requirement_rewrite";
+
+/// MOD-118 M3 D4: what a [`StoreRequest::RequirementRewrite`] is answered with when no light model
+/// is set (or its value does not resolve); nothing is started.
+pub const NO_LIGHT_MODEL: &str =
+    "no light model is set (Settings \u{203a} Prompt \u{203a} Light model)";
 
 /// Who asked, and therefore who the reply is addressed to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -303,6 +312,16 @@ pub enum StoreRequest {
         agent_id: AgentId,
         /// What is edited, the body and the request. Its `Debug` is lengths only (H-11).
         prompt: htui_core::prompt::edit_help::HelpPrompt,
+    },
+    /// MOD-118 M3 D4: one light-model turn rewriting a new requirement's description; MOD-55's
+    /// help path with the `light_model` setting's agent and model. Answered as `EditHelp` is;
+    /// `Failed` with [`NO_LIGHT_MODEL`] when none is set, nothing started. The run's step is
+    /// `requirement_rewrite`.
+    RequirementRewrite {
+        /// The run's project: the scope's (a workspace's scope row, or the member project).
+        project_id: ProjectId,
+        /// The description and what it may name. Its `Debug` is lengths only.
+        prompt: htui_core::prompt::requirement_rewrite::RewritePrompt,
     },
     /// Probe every enabled registry row on this box and write `agent_box` (MOD-2 D53, `R-AGT-6`).
     ///
@@ -1525,24 +1544,17 @@ pub enum StoreRequest {
         /// The title as typed; the worker trims it.
         title: String,
     },
-    /// `mint_requirement`, gated. The worker mints the id and fills `created_by` and `box_id`.
-    /// Answered with [`StoreReply::RequirementWritten`] when it applied (MOD-59).
-    MintRequirement {
+    /// `mint_requirements` (MOD-118 M3 D12): one or more requirements in one transaction, gated
+    /// on every project the batch names. The worker refuses an empty batch, a blank body, an area
+    /// not of its project and an `Earlier` index not before its element, then reads every
+    /// project's spec and refuses a foreign owner before claiming any unowned one; it mints the
+    /// ids and fills `created_by` and `box_id`. Answered with [`StoreReply::RequirementWritten`]
+    /// when it applied (MOD-59), its `Minted` naming the first row and the others' keys.
+    MintRequirements {
         /// The scope the reply re-reads.
         scope: Scope,
-        /// The area's project: the one the gate checks (MOD-39 blueprint F-7).
-        project: ProjectId,
-        /// The area the requirement is minted in; must be one of `project`'s.
-        area: RequirementAreaId,
-        /// The body.
-        body: RequirementText,
-        /// The rationale.
-        rationale: RequirementText,
-        /// The priority.
-        priority: Priority,
-        /// MOD-118 M1 D12: the requirement it nests under (`NewRequirement::refines_id`); `None`
-        /// mints top-level in `area`.
-        refines: Option<RequirementId>,
+        /// The elements, in the order they are minted.
+        batch: Vec<RequirementDraft>,
     },
     /// `amend_requirement` at `expected_version`, gated; `deciding` is the typed item key (plan
     /// P6). Answered with [`StoreReply::RequirementWritten`] when it applied (MOD-59),
@@ -1904,6 +1916,7 @@ impl StoreRequest {
             Self::ChatCancel { .. } => "chat_cancel",
             Self::ChatFollow { .. } => "chat_follow",
             Self::EditHelp { .. } => EDIT_HELP,
+            Self::RequirementRewrite { .. } => REQUIREMENT_REWRITE,
             Self::ProbeAgents => "probe_agents",
             Self::ProbeBox => "probe_box",
             Self::ProbeTarget(_) => crate::agent_worker::PROBE_TARGET,
@@ -2090,7 +2103,7 @@ impl StoreRequest {
             Self::RequirementDetail(..) => "requirement_detail",
             Self::ItemRequirements(..) => "item_requirements",
             Self::CreateRequirementArea { .. } => "create_requirement_area",
-            Self::MintRequirement { .. } => "mint_requirement",
+            Self::MintRequirements { .. } => "mint_requirements",
             Self::AmendRequirement { .. } => "amend_requirement",
             Self::WithdrawRequirement { .. } => "withdraw_requirement",
             Self::CiteRequirement { .. } => "cite_requirement",
@@ -3415,12 +3428,13 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             step_id: *step,
             events: backend.step_events(*step).await?,
         },
-        // The six chat requests (MOD-55's help among them) need the worker loop's own state (the
-        // live sessions), and the three probes (MOD-44 M3's target probe among them), the
-        // preview, the three install requests, MOD-179's two tool install ones and its
+        // The seven chat requests (MOD-55's help and MOD-118's rewrite among them) need the
+        // worker loop's own state (the live sessions), and the three probes (MOD-44 M3's target
+        // probe among them), the preview, the three install requests, MOD-179's two tool install
+        // ones and its
         // latest-version read, MOD-21's four login ones, MOD-22's delivery, MOD-66's tool-paths
         // write, MOD-10 M4's provider and scope checks and MOD-117's catalogue update (it reads
-        // the network) need the runtime that owns their tasks (or its cache), so all twenty-five
+        // the network) need the runtime that owns their tasks (or its cache), so all twenty-six
         // are served ahead of this function, exactly as `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
@@ -3431,6 +3445,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::ChatCancel { .. }
         | StoreRequest::ChatFollow { .. }
         | StoreRequest::EditHelp { .. }
+        | StoreRequest::RequirementRewrite { .. }
         | StoreRequest::ProbeAgents
         | StoreRequest::ProbeBox
         | StoreRequest::ProbeTarget(_)
@@ -3496,7 +3511,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::DeletePhase { .. }
         | StoreRequest::GraphBody(..)
         | StoreRequest::GraphEditorSettings => catalogue::serve(backend, request).await?,
-        // The three prompt settings requests, or-ed for the same reason the twenty-five above are:
+        // The three prompt settings requests, or-ed for the same reason the twenty-six above are:
         // a guard does not count towards exhaustivity in a wildcard-free `match`, so `_ if …`
         // would be an E0004 here (MOD-15 M3 plan F-12, M5 plan F-13).
         StoreRequest::PromptSettings(..)
@@ -3648,7 +3663,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::RequirementDetail(..)
         | StoreRequest::ItemRequirements(..)
         | StoreRequest::CreateRequirementArea { .. }
-        | StoreRequest::MintRequirement { .. }
+        | StoreRequest::MintRequirements { .. }
         | StoreRequest::AmendRequirement { .. }
         | StoreRequest::WithdrawRequirement { .. }
         | StoreRequest::CiteRequirement { .. }
@@ -4899,6 +4914,7 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::ChatCancel { .. }
                         | StoreRequest::ChatFollow { .. }
                         | StoreRequest::EditHelp { .. }
+                        | StoreRequest::RequirementRewrite { .. }
                         | StoreRequest::ProbeAgents
                         | StoreRequest::ProbeBox
                         | StoreRequest::ProbeTarget(_)
@@ -9623,6 +9639,71 @@ mod tests {
                 assert_eq!(message, "no agent runtime in this build");
             }
             other => panic!("a help with no runtime is refused, not served: {other:?}"),
+        }
+    }
+
+    /// MOD-118 M3 D4: a rewrite request whose description is a sentinel.
+    fn requirement_rewrite_request() -> StoreRequest {
+        use htui_core::prompt::requirement_rewrite::{RewritePrompt, RewriteScope};
+        StoreRequest::RequirementRewrite {
+            project_id: ids::PROJECT_HTUI,
+            prompt: RewritePrompt {
+                description: "DESCRIPTION-SENTINEL-5c1f".to_owned(),
+                scope: RewriteScope::Project {
+                    slug: "htui".to_owned(),
+                },
+                parents: Vec::new(),
+                areas: Vec::new(),
+                members: Vec::new(),
+            },
+        }
+    }
+
+    /// MOD-118 M3 D4: the rewrite's name and its no-light-model sentence are the shared
+    /// constants the modal matches on.
+    #[test]
+    fn a_requirement_rewrite_request_is_named_requirement_rewrite() {
+        assert_eq!(REQUIREMENT_REWRITE, "requirement_rewrite");
+        assert_eq!(requirement_rewrite_request().name(), REQUIREMENT_REWRITE);
+        assert_eq!(
+            NO_LIGHT_MODEL,
+            "no light model is set (Settings \u{203a} Prompt \u{203a} Light model)"
+        );
+    }
+
+    /// MOD-118 M3 D6: the description may hold a secret, so neither the request's `Debug` nor
+    /// its envelope's prints it.
+    #[test]
+    fn a_requirement_rewrite_request_debugs_without_its_description() {
+        let request = requirement_rewrite_request();
+        let envelope = RequestEnvelope {
+            seq: 7,
+            origin: Origin::App,
+            request: request.clone(),
+        };
+        for shown in [
+            format!("{request:?}"),
+            format!("{request:#?}"),
+            format!("{envelope:?}"),
+            format!("{envelope:#?}"),
+        ] {
+            assert!(shown.contains("RequirementRewrite"), "{shown}");
+            assert!(
+                !shown.contains("DESCRIPTION-SENTINEL"),
+                "the description leaked: {shown}"
+            );
+        }
+    }
+
+    /// MOD-118 M3 D4: a build with no agent runtime refuses a rewrite by name, exactly once.
+    #[tokio::test]
+    async fn requirement_rewrite_without_a_runtime_is_refused_by_name() {
+        match serve(&demo(), &requirement_rewrite_request()).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, REQUIREMENT_REWRITE);
+                assert_eq!(message, NO_AGENT_RUNTIME);
+            }
+            other => panic!("a rewrite with no runtime is refused, not served: {other:?}"),
         }
     }
 

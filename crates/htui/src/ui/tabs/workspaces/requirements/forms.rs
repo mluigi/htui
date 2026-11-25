@@ -1,6 +1,6 @@
 //! The requirements sub-tab's forms (MOD-39 plan P11, the Requirements tab's moved): a new area,
-//! a new or amended requirement, and a withdraw that ends with the requirement's key typed back,
-//! the close-out pattern.
+//! an amended requirement, and a withdraw that ends with the requirement's key typed back, the
+//! close-out pattern. A new requirement is MOD-118 M3's modal (`new.rs`).
 //!
 //! `TextField` carries the one-line fields (area code and title, the deciding item's key) and
 //! `TextArea`, reused as it is, the body and the rationale. `TextArea` breaks the line on `Enter`,
@@ -17,7 +17,7 @@
 //! `theme.accent`), the priority a choice (`‹ must ›`), and each form's rule the help under the
 //! field it is about.
 
-use htui_core::model::{Priority, ProjectId, RequirementAreaId, RequirementId};
+use htui_core::model::{Priority, ProjectId, RequirementId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -156,21 +156,9 @@ impl AreaForm {
     }
 }
 
-/// What a requirement form saves.
+/// What a requirement form saves (MOD-118 M3: a new requirement is the modal's, so an amend).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FormTarget {
-    /// `n`: a new requirement in an area (`MintRequirement`).
-    Mint {
-        /// The area's project: the one the gate checks.
-        project: ProjectId,
-        /// The area.
-        area: RequirementAreaId,
-        /// The area's code, for the pane title.
-        code: String,
-        /// MOD-118 M1 D12: the requirement a nested mint refines, and its key for the title;
-        /// `None` for a top-level mint.
-        refines: Option<(RequirementId, String)>,
-    },
     /// `e`: an amend (`AmendRequirement`).
     Amend {
         /// The requirement.
@@ -183,7 +171,7 @@ pub(crate) enum FormTarget {
     },
 }
 
-/// `n` and `e`: body, rationale, priority and, for an amend, the deciding item's key.
+/// `e`: body, rationale, priority and the deciding item's key.
 pub(crate) struct RequirementForm {
     /// What `Ctrl+S` writes.
     pub(crate) target: FormTarget,
@@ -193,7 +181,7 @@ pub(crate) struct RequirementForm {
     pub(crate) rationale: TextArea,
     /// `m` must, `l` later.
     pub(crate) priority: Priority,
-    /// The deciding item's key (amend only).
+    /// The deciding item's key.
     pub(crate) deciding: TextField,
     /// Which field has the keys.
     pub(crate) focus: FormFocus,
@@ -222,39 +210,11 @@ pub(crate) enum FormFocus {
     Rationale,
     /// The priority toggle.
     Priority,
-    /// The deciding item's key; an amend only.
+    /// The deciding item's key.
     Deciding,
 }
 
 impl RequirementForm {
-    /// A blank mint form, on the body; `must` until toggled.
-    pub(crate) fn mint(project: ProjectId, area: RequirementAreaId, code: String) -> Self {
-        Self::mint_under(project, area, code, None)
-    }
-
-    /// MOD-118 M1 D12: a blank mint form nested under `refines` (its id and key) when given, in
-    /// its area; top-level otherwise.
-    pub(crate) fn mint_under(
-        project: ProjectId,
-        area: RequirementAreaId,
-        code: String,
-        refines: Option<(RequirementId, String)>,
-    ) -> Self {
-        Self {
-            target: FormTarget::Mint {
-                project,
-                area,
-                code,
-                refines,
-            },
-            body: TextArea::new(),
-            rationale: TextArea::new(),
-            priority: Priority::Must,
-            deciding: TextField::new(),
-            focus: FormFocus::Body,
-        }
-    }
-
     /// An amend form prefilled from the requirement as the snapshot shows it, on the body.
     pub(crate) fn amend(
         id: RequirementId,
@@ -278,23 +238,14 @@ impl RequirementForm {
         }
     }
 
-    /// Whether this form amends (and so has a deciding field).
-    pub(crate) const fn amends(&self) -> bool {
-        matches!(self.target, FormTarget::Amend { .. })
-    }
-
     /// The fields in `Tab` order.
-    fn order(&self) -> &'static [FormFocus] {
-        if self.amends() {
-            &[
-                FormFocus::Body,
-                FormFocus::Rationale,
-                FormFocus::Priority,
-                FormFocus::Deciding,
-            ]
-        } else {
-            &[FormFocus::Body, FormFocus::Rationale, FormFocus::Priority]
-        }
+    const fn order(&self) -> &'static [FormFocus] {
+        &[
+            FormFocus::Body,
+            FormFocus::Rationale,
+            FormFocus::Priority,
+            FormFocus::Deciding,
+        ]
     }
 
     /// The next (`forward`) or previous field, wrapping (`form.next_field`, `form.prev_field`).
@@ -410,11 +361,11 @@ impl RequirementForm {
 
     /// Draws the form into the pane's inner `area`: the body and the rationale (stacked
     /// `TextArea`s, each label over its text across the form's width, two thirds and a third of
-    /// the rows the one-line fields leave), the priority as a choice and,
-    /// for an amend, the deciding item; `accent` marks the focused field (`ctx.accent()`). Only
-    /// the priority is not typed into, so it alone is banded whole (the kit's browsing marker).
+    /// the rows the one-line fields leave), the priority as a choice and the deciding item;
+    /// `accent` marks the focused field (`ctx.accent()`). Only the priority is not typed into, so
+    /// it alone is banded whole (the kit's browsing marker).
     pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, accent: Style, theme: &Theme) {
-        let deciding = u16::from(self.amends());
+        let deciding = 1;
         // MOD-115 M3 RV3 (review M2): the text areas are stacked, the label on a row of its own
         // and the text across the form's width under it. Repair: the two label rows are taken
         // out with the one-line fields' before the text rows are split, so a short pane still
@@ -436,7 +387,7 @@ impl RequirementForm {
             lines.resize(usize::from(rows), Line::default());
             Value::Lines(lines)
         };
-        let mut form = shared
+        let form = shared
             .field(Field::new("body", text(&self.body, body.height, FormFocus::Body)).stacked())
             .field(
                 Field::new(
@@ -448,10 +399,8 @@ impl RequirementForm {
             .field(Field::new(
                 "priority",
                 Value::Choice(label::priority(self.priority)),
-            ));
-        if self.amends() {
-            form = form.field(Field::new("deciding item", Value::Text(&self.deciding)));
-        }
+            ))
+            .field(Field::new("deciding item", Value::Text(&self.deciding)));
         let focus = self
             .order()
             .iter()
@@ -601,19 +550,21 @@ fn body_lines(body: &str, theme: &Theme) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
-    use htui_core::model::{Priority, ProjectId, RequirementAreaId};
+    use htui_core::model::{Priority, RequirementId};
 
     use super::{FormFocus, FormOutcome, RequirementForm, body_lines};
     use crate::keys::{Act, KeyChord, Keys, load_str, views};
     use crate::ui::Theme;
 
     fn on_priority(priority: Priority) -> RequirementForm {
-        let mut form = RequirementForm::mint(
-            ProjectId::new(),
-            RequirementAreaId::new(),
-            "AREA".to_owned(),
+        let mut form = RequirementForm::amend(
+            RequirementId::new(),
+            "R-AREA-1".to_owned(),
+            1,
+            "",
+            "",
+            priority,
         );
-        form.priority = priority;
         form.focus = FormFocus::Priority;
         form
     }

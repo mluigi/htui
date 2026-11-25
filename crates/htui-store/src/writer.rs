@@ -2093,6 +2093,16 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn mint_requirements(
+        &self,
+        batch: Vec<(RequirementAreaId, NewRequirement)>,
+    ) -> Result<Vec<Requirement>> {
+        match self {
+            Self::Memory(store) => store.mint_requirements(batch).await,
+            Self::Online(pg) => pg.mint_requirements(batch).await,
+        }
+    }
+
     async fn amend_requirement(
         &self,
         id: RequirementId,
