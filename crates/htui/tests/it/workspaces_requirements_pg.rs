@@ -21,9 +21,7 @@ use htui::requirements::{
 use htui::store_worker::{self, StoreReply, StoreRequest};
 use htui_core::fixtures::ids;
 use htui_core::model::{Priority, ProjectId, RequirementAreaId, RequirementFilter, Scope, UserId};
-use htui_core::store::{
-    CasOutcome, ReadStore as _, WriteStore as _, requirement_refines_outside_reach,
-};
+use htui_core::store::{CasOutcome, ReadStore as _, WriteStore as _, requirement_child_area};
 use htui_store::{Backend, CacheStore, PgStore, testkit};
 
 /// The database, the mirror (and the directory it lives in) and the backend over both.
@@ -382,25 +380,9 @@ async fn a_split_lands_whole_on_postgres() {
         assert_eq!(revisions.len(), 1, "each row lands at revision 1");
     }
 
-    // `vulkan-tutorials` is outside Platform: its part cannot refine the head, and the head is
-    // rolled back with it.
-    let gfx = match store_worker::serve(
-        backend,
-        &StoreRequest::CreateRequirementArea {
-            scope: scope.clone(),
-            project: ids::PROJECT_VULKAN,
-            code: "GFX".to_owned(),
-            title: "Graphics".to_owned(),
-        },
-    )
-    .await
-    {
-        StoreReply::RequirementWritten {
-            outcome: RequirementWrite::Area { id, .. },
-            ..
-        } => id,
-        other => panic!("the area create answered {other:?}"),
-    };
+    // A second `htui` part, in `STO`, cannot nest under the first, in `ENT` (MOD-149 D4): the
+    // store refuses it inside the mint, and the head and the first part are rolled back with it.
+    // (A part out of the head's reach is refused before the store's call since M3 R1 B-L1.)
     let refused = StoreRequest::MintRequirements {
         scope: scope.clone(),
         batch: vec![
@@ -411,10 +393,16 @@ async fn a_split_lands_whole_on_postgres() {
                 Refines::None,
             ),
             draft(
-                ids::PROJECT_VULKAN,
-                gfx,
-                "Out of reach.",
+                ids::PROJECT_HTUI,
+                ids::AREA_ENT,
+                "Part.",
                 Refines::Earlier(0),
+            ),
+            draft(
+                ids::PROJECT_HTUI,
+                ids::AREA_STO,
+                "Nested in another area.",
+                Refines::Earlier(1),
             ),
         ],
     };
@@ -422,11 +410,11 @@ async fn a_split_lands_whole_on_postgres() {
         StoreReply::Failed { request, message } => {
             assert_eq!(request, "mint_requirements");
             assert!(
-                message.contains(&requirement_refines_outside_reach("W-PLT-3")),
+                message.contains(&requirement_child_area("R-ENT-4", "ENT")),
                 "{message}"
             );
         }
-        other => panic!("an out-of-reach part answered {other:?}"),
+        other => panic!("a part nested in another area answered {other:?}"),
     }
     let scope_row = stack
         .db
@@ -439,6 +427,16 @@ async fn a_split_lands_whole_on_postgres() {
         keys,
         ["W-PLT-1", "W-PLT-1.1", "W-PLT-2"],
         "no head left behind"
+    );
+    let htui = stack
+        .db
+        .store
+        .requirements(ids::PROJECT_HTUI, &RequirementFilter::default())
+        .await
+        .expect("the server's requirements");
+    assert!(
+        htui.iter().all(|row| row.key != "R-ENT-4"),
+        "no part left behind"
     );
     let next = one(
         &scope,

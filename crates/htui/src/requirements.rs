@@ -366,10 +366,18 @@ pub enum Refines {
     Earlier(usize),
 }
 
-/// An `Earlier` index that is not before its element (MOD-118 M3 D12).
+/// An `Earlier` index that is not before its element (MOD-118 M3 D12). `index` is the element's
+/// own position (M3 R1 B-L4), so [`mint_refused`] recognises it whatever index it gave.
 #[must_use]
 pub fn refines_a_later_element(index: usize) -> String {
-    format!("a batch element can refine only an earlier one, not element {index}")
+    format!("batch element {index} can refine only an element before it")
+}
+
+/// An `Earlier` link out of MOD-149 D4's reach (M3 R1 B-L1): the element at `index` cannot refine
+/// the earlier one it names, whose freshly minted key no sentence could name before the insert.
+#[must_use]
+pub fn part_out_of_reach_of_earlier(index: usize) -> String {
+    format!("batch element {index} is out of reach of the element it refines")
 }
 
 /// One element of a batch mint as [`mint_refused`] reads it: the project's slug, the area, and
@@ -379,10 +387,10 @@ pub type MintPart<'a> = (&'a str, RequirementAreaId, Option<(&'a str, &'a str)>)
 /// MOD-59 re-review L2: whether `message`, a batch mint's `Failed` as the worker renders it, is
 /// one of the refusals [`serve`] gives before the insert, so nothing was written: offline, an
 /// empty batch, a blank body, an area that is not its project's, an `Earlier` index not before its
-/// element, or not the maintainer. Each is rendered from the error `serve` builds, so the two
-/// cannot drift apart. Anything else may follow a COMMIT whose answer was lost, and the view keeps
-/// hedging it. That includes a read failed on the way to the insert, whose sentence is the
-/// insert's own.
+/// element or out of reach, or not the maintainer. Each is rendered from the error `serve`
+/// builds, so the two cannot drift apart. Anything else may follow a COMMIT whose answer was lost,
+/// and the view keeps hedging it. That includes a read failed on the way to the insert, whose
+/// sentence is the insert's own.
 ///
 /// `parts` holds one `(project, area, parent)` per element of the batch (MOD-118 M3 D12):
 /// `project` is the slug the gate names and `parent` the key and area code of the requirement the
@@ -406,8 +414,13 @@ pub fn mint_refused(message: &str, parts: &[MintPart<'_>]) -> bool {
         .into_iter()
         .chain(nested)
     });
-    let later =
-        (0..parts.len()).map(|index| StoreError::Constraint(refines_a_later_element(index)));
+    let later = (0..parts.len()).flat_map(|index| {
+        [
+            refines_a_later_element(index),
+            part_out_of_reach_of_earlier(index),
+        ]
+        .map(StoreError::Constraint)
+    });
     [
         offline(),
         blank_body(),
@@ -806,9 +819,11 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 .await?
                 .into_iter()
                 .map(|row| (row.id, row.key));
-            // The store answers one row per element, and the batch is not empty.
+            // The store answers one row per element, and the batch is not empty. No row after a
+            // COMMIT is the store's fault, not a refusal: `mint_refused` does not know it, so the
+            // view hedges (M3 R1 B-L3).
             let Some((id, key)) = rows.next() else {
-                return Err(StoreError::Constraint(requirement_batch_empty()));
+                return Err(batch_answered_no_row());
             };
             let landed = RequirementWrite::Minted {
                 id,
@@ -947,8 +962,13 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
 /// order (a blank body, an area not of its project, an `Earlier` index not before its element);
 /// then every distinct project's spec is read, and a project someone else owns refuses the batch
 /// before any spec is claimed; only then are the unowned ones claimed (MOD-39 blueprint F-9), so a
-/// refused batch claims nothing. The ids are minted here and an `Earlier` index becomes that
-/// element's id.
+/// batch refused up to here claims nothing. An `Earlier` link is also checked against MOD-149
+/// D4's reach before any claim (M3 R1 B-L1); the store checks it again, for a race. The ids are
+/// minted here and an `Earlier` index becomes that element's id.
+///
+/// M3 R1 B-L2: the claims are written before the store's call, outside its transaction, so a
+/// refusal inside it (a parent of another area, withdrawn by a race) mints nothing but leaves the
+/// unowned specs claimed, as the single mint always has.
 async fn mint_batch(
     backend: &Backend,
     writer: &Writer,
@@ -974,10 +994,16 @@ async fn mint_batch(
         if !projects[at].1.contains(&draft.area) {
             return Err(area_not_found(draft.area));
         }
-        if let Refines::Earlier(earlier) = draft.refines
-            && earlier >= index
-        {
-            return Err(StoreError::Constraint(refines_a_later_element(earlier)));
+        if let Refines::Earlier(earlier) = draft.refines {
+            if earlier >= index {
+                return Err(StoreError::Constraint(refines_a_later_element(index)));
+            }
+            let parent = batch[earlier].project;
+            if parent != draft.project
+                && !refinement_reaches(backend, writer, parent, draft.project).await?
+            {
+                return Err(StoreError::Constraint(part_out_of_reach_of_earlier(index)));
+            }
         }
     }
     let me = backend.this_user().await?;
@@ -1023,6 +1049,41 @@ async fn mint_batch(
         })
         .collect();
     writer.mint_requirements(elements).await
+}
+
+/// MOD-149 D4's cross-owner reach, read before any claim (M3 R1 B-L1): `child` is a plain project
+/// and `parent` the scope row of a workspace `child` is a member of. The nested case (one
+/// project) is the caller's; a row that is gone reaches nothing.
+async fn refinement_reaches(
+    backend: &Backend,
+    writer: &Writer,
+    parent: ProjectId,
+    child: ProjectId,
+) -> Result<bool> {
+    let Some(child_row) = backend.project(child).await? else {
+        return Ok(false);
+    };
+    if child_row.owner_workspace_id.is_some() {
+        return Ok(false);
+    }
+    let Some(workspace) = backend
+        .project(parent)
+        .await?
+        .and_then(|row| row.owner_workspace_id)
+    else {
+        return Ok(false);
+    };
+    Ok(writer
+        .workspace_projects(workspace)
+        .await?
+        .iter()
+        .any(|link| link.project_id == child))
+}
+
+/// A batch mint the store answered with no row (M3 R1 B-L3): not a refusal, since a COMMIT may
+/// have happened.
+fn batch_answered_no_row() -> StoreError {
+    StoreError::Backend("the store answered no row for a batch mint".to_owned())
 }
 
 /// The writer, or the refusal every requirement write answers offline.
@@ -1222,10 +1283,11 @@ mod tests {
     use super::{
         BLANK_AREA_TITLE, BLANK_BODY, CITATIONS_NAME, DECIDING_KEY_NEEDED, DETAIL_NAME,
         ItemCitations, READ_NAME, REQUEST_NAMES, Refines, RequirementDetail, RequirementDraft,
-        RequirementText, RequirementWrite, RequirementsSnapshot, decision_citation_not_cited,
-        decision_citation_stays, gate_after_read, is_citation_write, is_tab_write, matches_filter,
-        mint_refused, no_deciding_item, not_the_maintainer, refines_a_later_element,
-        requirement_of_another_project, serve, written,
+        RequirementText, RequirementWrite, RequirementsSnapshot, batch_answered_no_row,
+        decision_citation_not_cited, decision_citation_stays, gate_after_read, is_citation_write,
+        is_tab_write, matches_filter, mint_refused, no_deciding_item, not_the_maintainer,
+        part_out_of_reach_of_earlier, refines_a_later_element, requirement_of_another_project,
+        serve, written,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use chrono::TimeDelta;
@@ -1237,8 +1299,8 @@ mod tests {
     };
     use htui_core::store::{
         MemStore, ReadStore as _, StoreError, WriteStore as _, already_exists, invalid_area_code,
-        requirement_batch_empty, requirement_coverage_state, requirement_refines_outside_reach,
-        requirement_withdrawn,
+        requirement_batch_empty, requirement_child_area, requirement_coverage_state,
+        requirement_refines_outside_reach, requirement_withdrawn,
     };
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE};
 
@@ -1977,6 +2039,12 @@ mod tests {
     /// The demo with `agy`'s spec owned by a stranger created after the fixture's user, so this
     /// user is still `ids::USER` and maintains `htui` and the scope row only.
     async fn agy_maintained_by_a_stranger() -> Backend {
+        maintained_by_a_stranger(ids::PROJECT_AGY).await
+    }
+
+    /// The demo with `project`'s spec owned by a stranger created after the fixture's user, so
+    /// this user is still `ids::USER`.
+    async fn maintained_by_a_stranger(project: ProjectId) -> Backend {
         let mut data = fixtures::demo_data();
         let at = data
             .users
@@ -1994,7 +2062,7 @@ mod tests {
             updated_at: at,
         });
         data.requirement_specs.push(RequirementSpec {
-            project_id: ids::PROJECT_AGY,
+            project_id: project,
             owner_id: stranger,
             preamble: String::new(),
             version: 1,
@@ -2129,11 +2197,13 @@ mod tests {
                 Refines::Earlier(earlier),
             )
         };
+        // M3 R1 B-L4: the sentence names the element's own position, which `mint_refused`
+        // recognises from the parts whatever index the element gave.
         let cases = [
             (vec![part(0)], 0, "itself, alone"),
             (vec![head(), part(1)], 1, "itself"),
-            (vec![head(), part(2), head()], 2, "a later element"),
-            (vec![head(), part(7)], 7, "past the batch"),
+            (vec![head(), part(2), head()], 1, "a later element"),
+            (vec![head(), part(7)], 1, "past the batch"),
         ];
         for (drafts, index, why) in cases {
             let reply = serve(&backend, &batch(&scope, drafts)).await;
@@ -2162,25 +2232,138 @@ mod tests {
         assert_eq!(read(&backend, &scope).await, before);
     }
 
-    /// MOD-118 M3 D1: a store refusal of a later element rolls the batch back: a part in
-    /// `vulkan-tutorials`, outside Platform, cannot refine the head, and the head is not left
-    /// behind, nor its number used.
-    #[tokio::test]
-    async fn a_store_refusal_mid_batch_leaves_nothing() {
-        let backend = demo();
-        let scope = platform_scope(&backend).await;
+    /// `vulkan-tutorials` gets an area, `GFX`: a project outside Platform.
+    async fn vulkan_area(backend: &Backend, scope: &Scope) -> RequirementAreaId {
         let Ok(StoreReply::RequirementWritten {
-            outcome: RequirementWrite::Area { id: gfx, .. },
+            outcome: RequirementWrite::Area { id, .. },
             ..
         }) = serve(
-            &backend,
-            &create_area(&scope, ids::PROJECT_VULKAN, "GFX", "Graphics"),
+            backend,
+            &create_area(scope, ids::PROJECT_VULKAN, "GFX", "Graphics"),
         )
         .await
         else {
             panic!("vulkan-tutorials gets an area")
         };
+        id
+    }
+
+    /// M3 R1 B-L1: a part out of reach of the earlier element it refines (`vulkan-tutorials` is
+    /// not in Platform) is refused before any spec is claimed, naming the part's position, and
+    /// `mint_refused` knows nothing was written.
+    #[tokio::test]
+    async fn a_part_out_of_reach_of_an_earlier_element_is_refused_before_any_claim() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let gfx = vulkan_area(&backend, &scope).await;
         let before = read(&backend, &scope).await;
+        assert_eq!(
+            before.workspace.as_ref().expect("a scope row").spec,
+            None,
+            "the scope row starts unclaimed"
+        );
+        let request = batch(
+            &scope,
+            vec![
+                draft(
+                    ids::PROJECT_SCOPE_PLATFORM,
+                    ids::AREA_PLT,
+                    "Head.",
+                    Refines::None,
+                ),
+                draft(
+                    ids::PROJECT_HTUI,
+                    ids::AREA_ENT,
+                    "In reach.",
+                    Refines::Earlier(0),
+                ),
+                draft(
+                    ids::PROJECT_VULKAN,
+                    gfx,
+                    "Out of reach.",
+                    Refines::Earlier(0),
+                ),
+            ],
+        );
+
+        let reply = serve(&backend, &request).await;
+
+        let refusal = StoreError::Constraint(part_out_of_reach_of_earlier(2));
+        assert_eq!(reply.err(), Some(refusal.clone()));
+        assert_eq!(
+            read(&backend, &scope).await,
+            before,
+            "nothing is minted or claimed"
+        );
+        assert_eq!(
+            backend
+                .requirements(ids::PROJECT_VULKAN, &RequirementFilter::default())
+                .await
+                .expect("a memory read"),
+            Vec::new()
+        );
+        let parts = [
+            ("@platform", ids::AREA_PLT, None),
+            ("htui", ids::AREA_ENT, None),
+            ("vulkan-tutorials", gfx, None),
+        ];
+        assert!(mint_refused(&refusal.to_string(), &parts));
+        assert!(
+            !mint_refused(&refusal.to_string(), &parts[..2]),
+            "it names the third element"
+        );
+    }
+
+    /// M3 R1 B-L1: a member's part refining the scope row's head is in reach, and a scope-row
+    /// part refining a member's element is not (MOD-149 D4: only a scope row reaches across).
+    #[tokio::test]
+    async fn an_earlier_link_reaches_only_from_the_scope_row_to_a_member() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let before = read(&backend, &scope).await;
+
+        let reply = serve(
+            &backend,
+            &batch(
+                &scope,
+                vec![
+                    draft(ids::PROJECT_HTUI, ids::AREA_ENT, "Member.", Refines::None),
+                    draft(
+                        ids::PROJECT_SCOPE_PLATFORM,
+                        ids::AREA_PLT,
+                        "Scope row under a member.",
+                        Refines::Earlier(0),
+                    ),
+                ],
+            ),
+        )
+        .await;
+
+        assert_eq!(
+            reply.err(),
+            Some(StoreError::Constraint(part_out_of_reach_of_earlier(1)))
+        );
+        assert_eq!(
+            read(&backend, &scope).await,
+            before,
+            "nothing is minted or claimed"
+        );
+    }
+
+    /// MOD-118 M3 D1: a store refusal of a later element rolls the mint back: a second `htui`
+    /// part, in `STO`, cannot nest under the first, in `ENT` (MOD-149 D4), and neither the head
+    /// nor a part is left behind, nor a number used. M3 R1 B-L2: the specs claimed before the
+    /// store's call stay claimed, as the single mint's do: here the scope row's.
+    #[tokio::test]
+    async fn a_store_refusal_mid_batch_mints_nothing() {
+        let backend = demo();
+        let scope = platform_scope(&backend).await;
+        let before = read(&backend, &scope).await;
+        assert_eq!(
+            before.workspace.as_ref().expect("a scope row").spec,
+            None,
+            "the scope row starts unclaimed"
+        );
 
         let reply = serve(
             &backend,
@@ -2194,10 +2377,16 @@ mod tests {
                         Refines::None,
                     ),
                     draft(
-                        ids::PROJECT_VULKAN,
-                        gfx,
-                        "Out of reach.",
+                        ids::PROJECT_HTUI,
+                        ids::AREA_ENT,
+                        "Part.",
                         Refines::Earlier(0),
+                    ),
+                    draft(
+                        ids::PROJECT_HTUI,
+                        ids::AREA_STO,
+                        "Nested in another area.",
+                        Refines::Earlier(1),
                     ),
                 ],
             ),
@@ -2206,27 +2395,27 @@ mod tests {
 
         assert_eq!(
             reply.err(),
-            Some(StoreError::Constraint(requirement_refines_outside_reach(
-                "W-PLT-2"
+            Some(StoreError::Constraint(requirement_child_area(
+                "R-ENT-3", "ENT"
             )))
         );
         let after = read(&backend, &scope).await;
-        let held: Vec<&str> = after
-            .workspace
-            .as_ref()
-            .expect("a scope row")
+        let workspace = after.workspace.as_ref().expect("a scope row");
+        let held: Vec<&str> = workspace
             .requirements
             .iter()
             .map(|row| row.key.as_str())
             .collect();
         assert_eq!(held, ["W-PLT-1", "W-PLT-1.1"], "no head is left behind");
         assert_eq!(
-            backend
-                .requirements(ids::PROJECT_VULKAN, &RequirementFilter::default())
-                .await
-                .expect("a memory read"),
-            Vec::new(),
+            keys(&after, ids::PROJECT_HTUI),
+            keys(&before, ids::PROJECT_HTUI),
             "no part either"
+        );
+        assert_eq!(
+            workspace.spec.as_ref().map(|spec| spec.owner_id),
+            Some(ids::USER),
+            "the claim made before the store's call stays"
         );
         let next = serve(
             &backend,
@@ -3100,6 +3289,10 @@ mod tests {
         let backend = demo();
         let scope = platform_scope(&backend).await;
         let foreign = agy_maintained_by_a_stranger().await;
+        // M3 R1 B-L4: the worker names the scope row by its slug, `@platform`.
+        let foreign_scope_row = maintained_by_a_stranger(ids::PROJECT_SCOPE_PLATFORM).await;
+        let vulkan = demo();
+        let gfx = vulkan_area(&vulkan, &scope).await;
         let head = || {
             draft(
                 ids::PROJECT_SCOPE_PLATFORM,
@@ -3108,8 +3301,11 @@ mod tests {
                 Refines::None,
             )
         };
+        let part =
+            |project, area, earlier| draft(project, area, "Part.", Refines::Earlier(earlier));
+        // `(why, backend, drafts, parts, whether the head alone recognises the refusal)`.
         let cases = [
-            ("an empty batch", &backend, Vec::new(), Vec::new()),
+            ("an empty batch", &backend, Vec::new(), Vec::new(), false),
             (
                 "a blank body in a part",
                 &backend,
@@ -3118,63 +3314,73 @@ mod tests {
                     draft(ids::PROJECT_HTUI, ids::AREA_ENT, " ", Refines::Earlier(0)),
                 ],
                 vec![
-                    ("platform", ids::AREA_PLT, None),
+                    ("@platform", ids::AREA_PLT, None),
                     ("htui", ids::AREA_ENT, None),
                 ],
+                true,
             ),
             (
                 "a part's area of another project",
                 &backend,
+                vec![head(), part(ids::PROJECT_AGY, ids::AREA_ENT, 0)],
                 vec![
-                    head(),
-                    draft(
-                        ids::PROJECT_AGY,
-                        ids::AREA_ENT,
-                        "Part.",
-                        Refines::Earlier(0),
-                    ),
-                ],
-                vec![
-                    ("platform", ids::AREA_PLT, None),
+                    ("@platform", ids::AREA_PLT, None),
                     ("agy", ids::AREA_ENT, None),
                 ],
+                false,
             ),
             (
                 "an index not before its element",
                 &backend,
+                vec![head(), part(ids::PROJECT_HTUI, ids::AREA_ENT, 1)],
                 vec![
-                    head(),
-                    draft(
-                        ids::PROJECT_HTUI,
-                        ids::AREA_ENT,
-                        "Part.",
-                        Refines::Earlier(1),
-                    ),
-                ],
-                vec![
-                    ("platform", ids::AREA_PLT, None),
+                    ("@platform", ids::AREA_PLT, None),
                     ("htui", ids::AREA_ENT, None),
                 ],
+                false,
+            ),
+            (
+                "an index past the batch",
+                &backend,
+                vec![head(), part(ids::PROJECT_HTUI, ids::AREA_ENT, 7)],
+                vec![
+                    ("@platform", ids::AREA_PLT, None),
+                    ("htui", ids::AREA_ENT, None),
+                ],
+                false,
+            ),
+            (
+                "a part out of reach of the element it refines",
+                &vulkan,
+                vec![head(), part(ids::PROJECT_VULKAN, gfx, 0)],
+                vec![
+                    ("@platform", ids::AREA_PLT, None),
+                    ("vulkan-tutorials", gfx, None),
+                ],
+                false,
             ),
             (
                 "a part's project maintained by someone else",
                 &foreign,
+                vec![head(), part(ids::PROJECT_AGY, ids::AREA_DRV, 0)],
                 vec![
-                    head(),
-                    draft(
-                        ids::PROJECT_AGY,
-                        ids::AREA_DRV,
-                        "Part.",
-                        Refines::Earlier(0),
-                    ),
-                ],
-                vec![
-                    ("platform", ids::AREA_PLT, None),
+                    ("@platform", ids::AREA_PLT, None),
                     ("agy", ids::AREA_DRV, None),
                 ],
+                false,
+            ),
+            (
+                "the scope row maintained by someone else",
+                &foreign_scope_row,
+                vec![head(), part(ids::PROJECT_AGY, ids::AREA_DRV, 0)],
+                vec![
+                    ("@platform", ids::AREA_PLT, None),
+                    ("agy", ids::AREA_DRV, None),
+                ],
+                true,
             ),
         ];
-        for (why, backend, drafts, parts) in cases {
+        for (why, backend, drafts, parts, names_head) in cases {
             let request = batch(&scope, drafts);
             let StoreReply::Failed {
                 request: name,
@@ -3185,17 +3391,21 @@ mod tests {
             };
             assert_eq!(name, "mint_requirements");
             assert!(mint_refused(&message, &parts), "{why}: {message}");
-            // A blank body names no element; the other part refusals name the part.
-            if let [head, _] = parts.as_slice()
-                && message != super::blank_body().to_string()
-            {
-                assert!(
-                    !mint_refused(&message, &[*head]),
-                    "{why}: the head alone does not name it"
+            // A part's refusal names the part, so the head alone does not recognise it.
+            if let [head, _] = parts.as_slice() {
+                assert_eq!(
+                    mint_refused(&message, &[*head]),
+                    names_head,
+                    "{why}: {message}"
                 );
             }
         }
 
+        // M3 R1 B-L3: a batch the store answered with no row may have committed.
+        assert!(!mint_refused(
+            &batch_answered_no_row().to_string(),
+            &[("@platform", ids::AREA_PLT, None)]
+        ));
         assert!(!mint_refused(
             "store unreachable: connection reset",
             &[("htui", ids::AREA_ENT, None)]
