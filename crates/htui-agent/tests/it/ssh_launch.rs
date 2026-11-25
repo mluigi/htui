@@ -1514,3 +1514,864 @@ fn the_sentences_name_what_they_refuse_escaped() {
     assert!(!ssh_env_name_refused("A\u{1b}").contains('\u{1b}'));
     assert!(ssh_staged_file_refused("/x\n", "why").contains("why"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// MOD-131 M3 T4 (plan P40, P41): the container hop, over the fake ssh and the fake docker
+// ---------------------------------------------------------------------------------------------
+
+/// A launcher whose sessions run in a run's container on the remote (`ContainerHop`): the fake
+/// ssh's host `h` has the fake docker on its `PATH`, the run's container `htui-run-<run>` made
+/// by the fake docker's `run -d` with the run's `.htui` bound at `REMOTE_SESSION_DIR`, and the
+/// fake helper standing in for `HELPER_PATH` in it.
+///
+/// The fake container's `/tmp` is this box's: its pid directory, `/tmp/pids-htui-run-<run>`,
+/// lands in this box's `/tmp` (a real container keeps it inside), and is removed on drop.
+mod hop {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    use htui_agent::docker::container::REMOTE_SESSION_DIR;
+    use htui_agent::docker::testkit::FakeDocker;
+    use htui_agent::docker::{
+        HELPER_PATH, RUN_ROOT, container_gone, docker_failed, program_not_found, run_name,
+    };
+    use htui_agent::launch::StopSignal;
+    use htui_agent::placement::{LaunchDecorator, RelayLink, Wrapped, spawn_wrapped};
+    use htui_agent::shell::quote;
+    use htui_agent::ssh::cli::SshCli;
+    use htui_agent::ssh::launch::{
+        ContainerHop, LiveTokens, SSH_KILL_SCRIPT, SSH_SESSION_WRAPPER, SSH_SIGNAL_SCRIPT,
+        SshLauncher, SweepMode, sweep_command, sweep_command_in, sweep_mark_command,
+    };
+    use htui_agent::ssh::remote_docker::remote_docker_command;
+    use htui_agent::ssh::testkit::{FAKE_HELPER, FakeSsh, write_fake_helper};
+    use htui_agent::ssh::{
+        ssh_docker_daemon_unreachable, ssh_docker_no_cli, ssh_docker_permission_denied,
+        ssh_link_lost, ssh_relay_not_open, ssh_unreachable, ssh_workdir_missing,
+    };
+    use htui_core::model::RunId;
+    use uuid::Uuid;
+
+    use super::{
+        HOST, await_file, await_group_gone, dest, finish, launch, running_in_group, sh,
+        sigkill_client, strings, token_of,
+    };
+
+    const IMAGE: &str = "example/dev:1";
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SID: &str = "0123456789ab";
+
+    struct HopRig {
+        scratch: tempfile::TempDir,
+        ssh: FakeSsh,
+        docker: FakeDocker,
+        run: RunId,
+        tokens: Arc<LiveTokens>,
+        relay: PathBuf,
+        local: PathBuf,
+        hop: ContainerHop,
+    }
+
+    impl Drop for HopRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.hop.pid_dir);
+        }
+    }
+
+    impl HopRig {
+        fn new() -> Self {
+            let scratch = tempfile::Builder::new()
+                .prefix("s")
+                .tempdir_in("/tmp")
+                .expect("scratch");
+            let ssh = FakeSsh::new(scratch.path());
+            let docker = FakeDocker::new(scratch.path().join("d"));
+            docker.add_image(IMAGE, DIGEST);
+            docker.helper(FAKE_HELPER);
+            ssh.docker(HOST, &docker.program());
+            let local = scratch.path().join("l");
+            std::fs::create_dir_all(&local).expect("the client's directory");
+            let run = RunId::from_uuid(Uuid::new_v4());
+            let rig = Self {
+                relay: scratch.path().join("relay.sock"),
+                scratch,
+                ssh,
+                docker,
+                run,
+                tokens: Arc::new(LiveTokens::default()),
+                local,
+                hop: ContainerHop::of(run),
+            };
+            std::fs::create_dir_all(rig.dir_path()).expect("the run's .htui");
+            // The helper the host keeps; a hop's session never names it.
+            let _ = write_fake_helper(&rig.home().join(".cache/htui/bin"));
+            let out = rig.docker_raw(&[
+                "run",
+                "-d",
+                "--name",
+                &rig.ctr(),
+                "--mount",
+                &format!("type=bind,src={},dst={REMOTE_SESSION_DIR}", rig.dir()),
+                IMAGE,
+            ]);
+            assert!(out.status.success(), "{out:?}");
+            rig
+        }
+
+        fn ctr(&self) -> String {
+            run_name(self.run)
+        }
+
+        fn home(&self) -> PathBuf {
+            self.ssh.home(HOST)
+        }
+
+        /// The container's `HOME`, where the fake helper keeps the preambles.
+        fn ctr_home(&self) -> PathBuf {
+            self.docker.container_dir(&self.ctr()).join("home/htui")
+        }
+
+        fn cli(&self) -> SshCli {
+            SshCli::at(self.ssh.program()).with_control_dir(self.scratch.path().join("c"))
+        }
+
+        fn dir_path(&self) -> PathBuf {
+            self.home()
+                .join("htui-runs")
+                .join(self.run.to_string())
+                .join(".htui")
+        }
+
+        fn dir(&self) -> String {
+            self.dir_path().to_str().expect("utf-8").to_owned()
+        }
+
+        fn bare(&self) -> SshLauncher {
+            SshLauncher::new(
+                self.cli(),
+                dest(),
+                self.run,
+                self.dir(),
+                format!("{}/.cache/htui/bin/htui", self.home().display()),
+                self.local.clone(),
+                Arc::clone(&self.tokens),
+            )
+        }
+
+        /// A launcher into the run's container, its sessions forwarding to this box's relay and
+        /// linking `<REMOTE_SESSION_DIR>/<SID>.addr` to it.
+        fn launcher(&self) -> SshLauncher {
+            self.bare()
+                .with_relay(Some(self.relay.clone()))
+                .with_address(format!("{REMOTE_SESSION_DIR}/{SID}.addr"))
+                .with_hop(Some(self.hop.clone()))
+        }
+
+        fn pid_file(&self, token: &str) -> PathBuf {
+            Path::new(&self.hop.pid_dir).join(format!("htui-exec-{token}.pid"))
+        }
+
+        /// The host-side socket of `token`'s forward.
+        fn sock(&self, token: &str) -> PathBuf {
+            self.dir_path().join(format!("{token}.sock"))
+        }
+
+        async fn group(&self, token: &str) -> u32 {
+            let deadline = tokio::time::Instant::now() + super::WINDOW;
+            loop {
+                if let Some(pid) = std::fs::read_to_string(self.pid_file(token))
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                {
+                    return pid;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the wrapper never recorded its group; ssh: {:?} docker: {:?}",
+                    self.ssh.calls(),
+                    self.docker.calls()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        fn preambles(&self) -> Vec<String> {
+            (0..)
+                .map(|n| {
+                    self.ctr_home()
+                        .join(format!(".htui-test-preamble-{n}.json"))
+                })
+                .map_while(|path| std::fs::read_to_string(path).ok())
+                .collect()
+        }
+
+        /// `command` run by the fake ssh on `HOST` through the master options.
+        fn raw(&self, command: &str) -> std::process::Output {
+            Command::new(self.ssh.program())
+                .args(self.cli().exec_argv(&dest(), &[], command))
+                .stdin(Stdio::null())
+                .output()
+                .expect("the fake ssh runs")
+        }
+
+        /// `words`, a command string of quoted words, run in the container through the remote
+        /// docker CLI: `docker exec <ctr> <words>`, each word its own docker argument.
+        fn in_container(&self, words: &str) -> std::process::Output {
+            let docker = remote_docker_command(&strings(&["exec", &self.ctr()]));
+            self.raw(&format!("{docker} {words}"))
+        }
+
+        fn docker_raw(&self, args: &[&str]) -> std::process::Output {
+            Command::new(self.docker.program())
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run the fake docker")
+        }
+
+        /// The fake docker's `exec` calls, in order.
+        fn execs(&self) -> Vec<Vec<String>> {
+            self.docker
+                .calls()
+                .into_iter()
+                .filter(|call| call.first().map(String::as_str) == Some("exec"))
+                .collect()
+        }
+    }
+
+    /// A group started by hand as a wrapper in the container records one, its pid file at
+    /// `path`.
+    fn recorded_at(path: &Path) -> (std::process::Child, u32) {
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("the pid directory");
+        let child = Command::new("setsid")
+            .args(["sh", "-c", r#"echo $$ >"$0"; exec sleep 1000"#])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("setsid");
+        let group = child.id();
+        let deadline = std::time::Instant::now() + super::WINDOW;
+        while std::fs::read_to_string(path)
+            .map(|text| text.trim() != group.to_string())
+            .unwrap_or(true)
+        {
+            assert!(std::time::Instant::now() < deadline, "never recorded");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        (child, group)
+    }
+
+    #[test]
+    fn a_hop_is_the_runs_container_its_pid_directory_and_the_session_directory() {
+        let run = RunId::from_uuid(Uuid::from_u128(0x42));
+        let hop = ContainerHop::of(run);
+        assert_eq!(hop.container, run_name(run));
+        assert_eq!(hop.pid_dir, format!("/tmp/pids-{}", run_name(run)));
+        assert_eq!(hop.sock_dir, REMOTE_SESSION_DIR);
+    }
+
+    #[tokio::test]
+    async fn a_hop_sessions_argv_and_its_exec_in_the_container() {
+        let rig = HopRig::new();
+        let wrapped = rig
+            .launcher()
+            .wrap(&sh("cat >/dev/null"), Path::new("w"), true)
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let args = wrapped.local.args.clone();
+        let pairs: Vec<(&str, &str)> = args
+            .windows(2)
+            .map(|pair| (pair[0].as_str(), pair[1].as_str()))
+            .collect();
+        assert!(pairs.contains(&("-o", "ControlMaster=no")), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-n"), "{args:?}");
+        let forwards: Vec<&String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| *flag == "-R")
+            .map(|(_, spec)| spec)
+            .collect();
+        assert_eq!(
+            forwards,
+            [&format!(
+                "{}/{token}.sock:{}",
+                rig.dir(),
+                rig.relay.display()
+            )]
+        );
+        let command = args.last().expect("a command string").clone();
+        assert!(
+            command.starts_with(&remote_docker_command(&[])),
+            "{command}"
+        );
+        let syntax = Command::new("sh")
+            .args(["-n", "-c", &command])
+            .output()
+            .expect("sh -n");
+        assert!(
+            syntax.status.success(),
+            "{}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+
+        let _ = finish(spawn_wrapped(wrapped).await.expect("spawn")).await;
+        let mut want = strings(&[
+            "exec",
+            "-i",
+            "-w",
+            &format!("{RUN_ROOT}/w"),
+            &rig.ctr(),
+            "sh",
+            "-c",
+            SSH_SESSION_WRAPPER,
+            "htui-session",
+            &token,
+            &rig.hop.pid_dir,
+            ".",
+            HELPER_PATH,
+            "target-session",
+            "--",
+        ]);
+        want.extend(strings(&["sh", "-c", "cat >/dev/null"]));
+        assert_eq!(rig.execs(), [want]);
+        assert!(
+            rig.docker.container_dir(&rig.ctr()).join("htui/w").is_dir(),
+            "docker's -w is the container's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hop_command_keeps_the_master_and_names_no_helper() {
+        let rig = HopRig::new();
+        let wrapped = rig
+            .launcher()
+            .wrap(&sh("pwd"), Path::new("w"), false)
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let args = wrapped.local.args.clone();
+        let pairs: Vec<(&str, &str)> = args
+            .windows(2)
+            .map(|pair| (pair[0].as_str(), pair[1].as_str()))
+            .collect();
+        assert!(pairs.contains(&("-o", "ControlMaster=auto")), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "-n"), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "-R"), "{args:?}");
+        assert!(wrapped.preamble.is_none());
+        let command = args.last().expect("command").clone();
+        assert!(!command.contains("target-session"), "{command}");
+
+        let mut spawned = htui_agent::launch::spawn(&wrapped.local, &wrapped.local_cwd)
+            .await
+            .expect("spawn")
+            .with_remote(Arc::clone(&wrapped.remote));
+        let out = spawned.read_stdout_to_end().await.expect("stdout");
+        assert!(spawned.wait().await.expect("wait").success());
+        let there = rig.docker.container_dir(&rig.ctr()).join("htui/w");
+        assert_eq!(
+            std::fs::canonicalize(out.trim_end()).expect("pwd"),
+            std::fs::canonicalize(there).expect("the container's w")
+        );
+        let want = strings(&[
+            "exec",
+            "-w",
+            &format!("{RUN_ROOT}/w"),
+            &rig.ctr(),
+            "sh",
+            "-c",
+            SSH_SESSION_WRAPPER,
+            "htui-session",
+            &token,
+            &rig.hop.pid_dir,
+            ".",
+            "sh",
+            "-c",
+            "pwd",
+        ]);
+        assert_eq!(rig.execs(), [want]);
+    }
+
+    #[tokio::test]
+    async fn no_value_rides_on_a_hops_argument() {
+        let rig = HopRig::new();
+        let own = htui_core::secret::HTUI_OWN_ENV[0];
+        let launch = launch(
+            "sh",
+            &["-c", "cat >/dev/null"],
+            &[("SECRET", "v4lu3"), (own, "0wn-s3cret")],
+            &["HTUI_T4_GONE"],
+        );
+        let wrapped = rig
+            .launcher()
+            .wrap(&launch, Path::new("."), true)
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let preamble = wrapped.preamble.clone().expect("a session has a preamble");
+        assert_eq!(preamble.env.keys().collect::<Vec<_>>(), ["SECRET"]);
+        assert_eq!(preamble.unset, ["HTUI_T4_GONE"]);
+        assert_eq!(
+            preamble.link,
+            Some(RelayLink {
+                address: format!("{REMOTE_SESSION_DIR}/{SID}.addr"),
+                socket: format!("{REMOTE_SESSION_DIR}/{token}.sock"),
+            })
+        );
+        let _ = finish(spawn_wrapped(wrapped).await.expect("spawn")).await;
+
+        for log in [
+            rig.ssh.root().join("calls.log"),
+            rig.docker.root().join("calls.log"),
+        ] {
+            let log =
+                String::from_utf8_lossy(&std::fs::read(&log).expect("calls.log")).into_owned();
+            assert!(!log.contains("v4lu3"), "{log}");
+            assert!(!log.contains("0wn-s3cret"), "{log}");
+        }
+        let preambles = rig.preambles();
+        assert_eq!(preambles.len(), 1, "{preambles:?}");
+        assert!(preambles[0].contains("SECRET"), "{}", preambles[0]);
+        assert!(preambles[0].contains("v4lu3"), "{}", preambles[0]);
+        assert!(!preambles[0].contains(own), "{}", preambles[0]);
+        assert!(
+            preambles[0].contains(&format!("{REMOTE_SESSION_DIR}/{token}.sock")),
+            "{}",
+            preambles[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hops_group_is_recorded_in_the_containers_pid_directory() {
+        let rig = HopRig::new();
+        let wrapped = rig
+            .launcher()
+            .wrap(&sh("sleep 1000"), Path::new("."), true)
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let mut spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let group = rig.group(&token).await;
+        assert!(!running_in_group(group).is_empty());
+        assert!(
+            !rig.dir_path()
+                .join(format!("htui-exec-{token}.pid"))
+                .exists(),
+            "not under the host's .htui"
+        );
+        assert!(
+            !rig.home()
+                .join(".cache/htui/run")
+                .join(format!("htui-exec-{token}.pid"))
+                .exists(),
+            "not under SSH_PID_DIR"
+        );
+        spawned.kill_tree().await.expect("kill");
+        let _ = spawned.wait().await;
+        await_group_gone(group).await;
+        assert!(
+            !rig.pid_file(&token).exists(),
+            "the kill removed the pid file"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_reaches_the_agent_in_the_container() {
+        let rig = HopRig::new();
+        let got = rig.ctr_home().join("got-int");
+        let wrapped = rig
+            .launcher()
+            .wrap(
+                &sh(
+                    r#"trap 'echo int >"$HOME/got-int"; exit 0' INT; while :; do sleep 0.05; done"#,
+                ),
+                Path::new("."),
+                true,
+            )
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let mut spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let group = rig.group(&token).await;
+
+        spawned.signal(StopSignal::Interrupt).expect("signal");
+        await_file(&got).await;
+        let want = strings(&[
+            "exec",
+            &rig.ctr(),
+            "sh",
+            "-c",
+            SSH_SIGNAL_SCRIPT,
+            "htui-signal",
+            &token,
+            "INT",
+            &rig.hop.pid_dir,
+        ]);
+        assert!(rig.execs().contains(&want), "{:?}", rig.execs());
+        spawned.kill_tree().await.ok();
+        let _ = spawned.wait().await;
+        await_group_gone(group).await;
+    }
+
+    #[tokio::test]
+    async fn a_hops_kill_leaves_no_process_of_the_group_and_removes_the_host_socket() {
+        let rig = HopRig::new();
+        let wrapped = rig
+            .launcher()
+            .wrap(&sh("sleep 1000 & sleep 1000; wait"), Path::new("."), true)
+            .expect("wrap");
+        let token = token_of(&wrapped);
+        let remote = Arc::clone(&wrapped.remote);
+        let spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let group = rig.group(&token).await;
+        let sock = rig.sock(&token);
+        assert!(
+            sock.symlink_metadata().is_ok(),
+            "the forward's socket is there"
+        );
+        sigkill_client(&spawned);
+
+        remote.kill().await.expect("kill");
+        await_group_gone(group).await;
+        assert!(
+            sock.symlink_metadata().is_err(),
+            "the kill removed the socket"
+        );
+        assert!(
+            !rig.pid_file(&token).exists(),
+            "the kill removed the pid file"
+        );
+        let want = strings(&[
+            "exec",
+            &rig.ctr(),
+            "sh",
+            "-c",
+            SSH_KILL_SCRIPT,
+            "htui-kill",
+            &token,
+            &rig.hop.pid_dir,
+        ]);
+        assert!(rig.execs().contains(&want), "{:?}", rig.execs());
+        drop(spawned);
+    }
+
+    #[tokio::test]
+    async fn a_hops_next_turn_kills_a_dead_turns_group_in_the_container_first() {
+        let rig = HopRig::new();
+        let launcher = rig.launcher();
+        let wrapped = launcher
+            .wrap(&sh("sleep 1000"), Path::new("."), true)
+            .expect("wrap");
+        let old = token_of(&wrapped);
+        let spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let group = rig.group(&old).await;
+        let sock = rig.sock(&old);
+        sigkill_client(&spawned);
+        drop(spawned);
+        assert!(!running_in_group(group).is_empty(), "the container runs on");
+        assert!(
+            sock.symlink_metadata().is_ok(),
+            "the dead turn's socket stays"
+        );
+
+        let wrapped = launcher
+            .wrap(&sh("echo next"), Path::new("."), true)
+            .expect("wrap");
+        let command = wrapped.local.args.last().expect("command").clone();
+        let kill = format!(
+            "{} >/dev/null 2>&1; rm -f -- {}; ",
+            remote_docker_command(&strings(&[
+                "exec",
+                &rig.ctr(),
+                "sh",
+                "-c",
+                SSH_KILL_SCRIPT,
+                "htui-kill",
+                &old,
+                &rig.hop.pid_dir,
+            ])),
+            quote(&sock.display().to_string())
+        );
+        assert!(command.starts_with(&kill), "{command}");
+        let (out, _) = finish(spawn_wrapped(wrapped).await.expect("spawn")).await;
+        assert_eq!(out, "next\n");
+        await_group_gone(group).await;
+        assert!(sock.symlink_metadata().is_err(), "its socket is removed");
+
+        let wrapped = launcher
+            .wrap(&sh("true"), Path::new("."), true)
+            .expect("wrap");
+        let command = wrapped.local.args.last().expect("command");
+        assert!(!command.contains(&old), "{command}");
+    }
+
+    #[test]
+    fn sweep_command_passes_its_directory_as_the_socket_directory() {
+        let live = strings(&["bbbbbbbbbbbb"]);
+        for mode in [SweepMode::Keep("0123456789abcdef"), SweepMode::Remove] {
+            assert_eq!(
+                sweep_command("/r/.htui", mode, &live),
+                sweep_command_in("/r/.htui", "/r/.htui", mode, &live)
+            );
+        }
+        let removed = sweep_command("/r/.htui", SweepMode::Remove, &[]);
+        assert!(removed.ends_with(" /r/.htui /r/.htui remove"), "{removed}");
+        let inside = sweep_command_in(
+            "/tmp/pids-x",
+            REMOTE_SESSION_DIR,
+            SweepMode::Keep("m"),
+            &live,
+        );
+        assert!(
+            inside.ends_with(&format!(
+                " /tmp/pids-x {REMOTE_SESSION_DIR} keep m bbbbbbbbbbbb"
+            )),
+            "{inside}"
+        );
+    }
+
+    /// P41: the open's sweep inside the container: its mark in the pid directory, then the sweep,
+    /// which kills a dead group and removes its socket under `REMOTE_SESSION_DIR` (the host's
+    /// `.htui` through the bind), and spares a live token and a pid file newer than the mark.
+    #[tokio::test]
+    async fn the_sweep_in_the_container_kills_dead_groups_and_removes_their_sockets() {
+        let rig = HopRig::new();
+        let (a, dead) = recorded_at(&rig.pid_file("aaaaaaaaaaaa"));
+        super::backdate(&rig.pid_file("aaaaaaaaaaaa"));
+        std::fs::write(rig.sock("aaaaaaaaaaaa"), "").expect("a stale socket");
+        let (b, live) = recorded_at(&rig.pid_file("bbbbbbbbbbbb"));
+        super::backdate(&rig.pid_file("bbbbbbbbbbbb"));
+        std::fs::write(rig.sock("bbbbbbbbbbbb"), "").expect("a live socket");
+
+        let mark = "0123456789abcdef";
+        let out = rig.in_container(&format!(
+            "sh -c {}",
+            quote(&sweep_mark_command(&rig.hop.pid_dir, mark))
+        ));
+        assert!(out.status.success(), "{out:?}");
+        let made = Path::new(&rig.hop.pid_dir).join(format!(".sweep-{mark}"));
+        assert!(made.is_file(), "the mark is in the pid directory");
+        let (c, newer) = recorded_at(&rig.pid_file("cccccccccccc"));
+        std::fs::write(rig.sock("cccccccccccc"), "").expect("a newer socket");
+
+        let out = rig.in_container(&sweep_command_in(
+            &rig.hop.pid_dir,
+            REMOTE_SESSION_DIR,
+            SweepMode::Keep(mark),
+            &strings(&["bbbbbbbbbbbb"]),
+        ));
+        assert!(
+            out.status.success(),
+            "{:?}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!made.exists(), "the sweep removed its mark");
+        await_group_gone(dead).await;
+        assert!(
+            rig.sock("aaaaaaaaaaaa").symlink_metadata().is_err(),
+            "the dead token's socket is removed through the bind"
+        );
+        assert!(!running_in_group(live).is_empty(), "a live token survives");
+        assert!(rig.sock("bbbbbbbbbbbb").exists());
+        assert!(
+            !running_in_group(newer).is_empty(),
+            "a newer pid file survives"
+        );
+        assert!(rig.sock("cccccccccccc").exists());
+
+        // Remove mode, as a release would run it: every group, every socket.
+        let out = rig.in_container(&sweep_command_in(
+            &rig.hop.pid_dir,
+            REMOTE_SESSION_DIR,
+            SweepMode::Remove,
+            &[],
+        ));
+        assert!(out.status.success(), "{out:?}");
+        await_group_gone(live).await;
+        await_group_gone(newer).await;
+        assert!(rig.sock("bbbbbbbbbbbb").symlink_metadata().is_err());
+        assert!(rig.sock("cccccccccccc").symlink_metadata().is_err());
+        super::reap(vec![a, b, c]);
+    }
+
+    #[test]
+    fn a_hop_describes_its_container_and_classifies_ssh_then_docker() {
+        let rig = HopRig::new();
+        let launcher = rig.launcher();
+        let ctr = rig.ctr();
+        assert_eq!(
+            launcher.describe(),
+            format!("container {ctr} on h over ssh")
+        );
+        assert_eq!(launcher.relay_missing(), ssh_relay_not_open(&dest()));
+        let classify = |code: i32, stderr: &str| launcher.classify(Some(code), stderr);
+
+        assert_eq!(
+            classify(255, "ssh: connect to host h port 22: Connection refused\n"),
+            Some(ssh_unreachable(
+                &dest(),
+                "ssh: connect to host h port 22: Connection refused"
+            ))
+        );
+        assert_eq!(
+            classify(255, "htui-exec: started\nsome words\n"),
+            Some(ssh_link_lost(&dest()))
+        );
+        assert_eq!(
+            classify(127, "htui-exec: docker: not found\nhtui-exec: exit 127\n"),
+            Some(ssh_docker_no_cli(&dest()))
+        );
+        assert_eq!(
+            classify(
+                1,
+                "Cannot connect to the Docker daemon at unix:///x.sock.\nhtui-exec: exit 1\n"
+            ),
+            Some(ssh_docker_daemon_unreachable(
+                &dest(),
+                "Cannot connect to the Docker daemon at unix:///x.sock."
+            ))
+        );
+        assert_eq!(
+            classify(
+                1,
+                "permission denied while trying to connect to the Docker daemon socket\nhtui-exec: exit 1\n"
+            ),
+            Some(ssh_docker_permission_denied(&dest()))
+        );
+        assert_eq!(
+            classify(
+                1,
+                &format!(
+                    "Error response from daemon: No such container: {ctr}\nhtui-exec: exit 1\n"
+                )
+            ),
+            Some(container_gone(&ctr))
+        );
+        assert_eq!(
+            classify(127, "htui-exec: agent: not found\nhtui-exec: exit 127\n"),
+            Some(program_not_found("agent", &ctr))
+        );
+        let chdir = "OCI runtime exec failed: exec failed: unable to start container process: \
+                     chdir to cwd (\"/htui/x\") set in config.json failed: no such file or \
+                     directory: unknown";
+        let missing = classify(126, &format!("{chdir}\nhtui-exec: exit 126\n"));
+        assert_eq!(
+            missing,
+            Some(docker_failed(&format!("exec in container {ctr}"), chdir))
+        );
+        assert_ne!(missing, Some(ssh_workdir_missing(&dest(), "/htui/x")));
+        assert_eq!(
+            classify(
+                3,
+                "htui-exec: started\nthe agent's own\nhtui-exec: exit 3\nhtui-exec: exit 3\n"
+            ),
+            None
+        );
+        assert_eq!(
+            classify(
+                255,
+                "htui-exec: started\nsaid\nhtui-exec: exit 255\nhtui-exec: exit 255\n"
+            ),
+            None
+        );
+        assert_eq!(launcher.classify(Some(0), ""), None);
+    }
+
+    /// The rows through the real fake: a program not in the container, and a container gone.
+    #[tokio::test]
+    async fn a_hops_failures_classify_as_dockers() {
+        let rig = HopRig::new();
+        let launcher = rig.launcher();
+        let wrapped = launcher
+            .wrap(
+                &launch("htui-t4-no-such-program", &[], &[], &[]),
+                Path::new("."),
+                false,
+            )
+            .expect("wrap");
+        let mut spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let status = spawned.wait().await.expect("wait");
+        let stderr = spawned.stderr_tail().join("\n");
+        assert_eq!(
+            launcher.classify(status.code(), &stderr),
+            Some(program_not_found("htui-t4-no-such-program", &rig.ctr())),
+            "{status:?} {stderr}"
+        );
+
+        let out = rig.docker_raw(&["rm", "-f", &rig.ctr()]);
+        assert!(out.status.success(), "{out:?}");
+        let wrapped = launcher
+            .wrap(&sh("true"), Path::new("."), true)
+            .expect("wrap");
+        let mut spawned = spawn_wrapped(wrapped).await.expect("spawn");
+        let status = spawned.wait().await.expect("wait");
+        let stderr = spawned.stderr_tail().join("\n");
+        assert_eq!(
+            launcher.classify(status.code(), &stderr),
+            Some(container_gone(&rig.ctr())),
+            "{status:?} {stderr}"
+        );
+    }
+
+    /// Without a hop every argv, command string and preamble is M2's, byte for byte.
+    #[test]
+    fn without_a_hop_the_launch_is_m2s() {
+        let rig = HopRig::new();
+        let launch = launch("agent", &["--acp"], &[("SECRET", "v")], &["GONE"]);
+        let address = format!("{}/{SID}.addr", rig.dir());
+        let m2 = rig
+            .bare()
+            .with_relay(Some(rig.relay.clone()))
+            .with_address(address.clone());
+        let none = rig
+            .bare()
+            .with_relay(Some(rig.relay.clone()))
+            .with_address(address)
+            .with_hop(None);
+        // The token is fresh per launch: each is read off its own launch and set aside.
+        let fixed = |wrapped: &Wrapped| {
+            let token = token_of(wrapped);
+            let args: Vec<String> = wrapped
+                .local
+                .args
+                .iter()
+                .map(|arg| arg.replace(&token, "TOKEN"))
+                .collect();
+            let preamble = wrapped.preamble.clone().map(|mut preamble| {
+                if let Some(link) = &mut preamble.link {
+                    link.socket = link.socket.replace(&token, "TOKEN");
+                }
+                preamble
+            });
+            (
+                wrapped.local.command.clone(),
+                args,
+                wrapped.local_cwd.clone(),
+                preamble,
+            )
+        };
+        // Every launch is held, so no later one kills an earlier one's group first.
+        let mut held = Vec::new();
+        for (cwd, stdin) in [("w", true), ("/abs", true), ("w", false)] {
+            let launch = if stdin { launch.clone() } else { sh("true") };
+            let one = m2.wrap(&launch, Path::new(cwd), stdin).expect("wrap");
+            let two = none.wrap(&launch, Path::new(cwd), stdin).expect("wrap");
+            assert_eq!(fixed(&one), fixed(&two), "{cwd} {stdin}");
+            assert!(
+                one.local
+                    .args
+                    .last()
+                    .is_some_and(|command| command
+                        .starts_with(&format!("sh -c {}", quote(SSH_SESSION_WRAPPER)))),
+                "{:?}",
+                one.local.args
+            );
+            held.extend([one, two]);
+        }
+        drop(held);
+        assert_eq!(m2.describe(), "h over ssh");
+        assert_eq!(none.describe(), "h over ssh");
+        assert_eq!(
+            none.classify(Some(126), "htui-exec: cannot enter /nowhere\n"),
+            Some(ssh_workdir_missing(&dest(), "/nowhere"))
+        );
+    }
+}
