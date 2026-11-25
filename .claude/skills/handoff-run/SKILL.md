@@ -52,6 +52,8 @@ model only after the maintainer agrees: a silent fallback would spoil the compar
 - `scripts/hr-mint` (repo root, Linux) — the leased mint; P0 mints through it whenever `scripts/hr-mint --leasing`
   exits 0 (always in a sandbox; on the host once `scripts/hr up` has been used). User guide: `docs/hr-sandbox.md`
 - `scripts/task-lane.js` — the Workflow-tool script for the implementation phase (step 4); its header documents `args`
+- `references/engine-agy.md` and `scripts/task_lane.py` — agy only (see Engines): the agy mechanics per step, and the
+  `run_workflow` twin of `task-lane.js` (same `args`, prompts and control flow; models are agy tiers)
 - `scripts/token-usage.py` — token usage per item, stage, task and model from the session transcripts (on demand; not part of close-out)
 - `scripts/validate-workflow-docs.sh` / `.ps1` — structural validator, run at close-out
 - Law: `.claude/rules/workflow-docs.md` (auto-loads when workflow docs are touched)
@@ -74,6 +76,15 @@ shell — `uname -s` reporting `MINGW*`/`MSYS*`/`CYGWIN*` — and
 `pwsh` call site with a bash one and make every later commit pay the difference. Override only for a
 deliberate twin-parity check: `WORKFLOW_ALLOW_SH_ON_WINDOWS=1`. The twins stay behaviourally
 identical — the refusal is about which one this platform pays for, not which one is correct.
+
+## Engines
+
+One skill, two engines. Under Claude Code (the default; `HR_ENGINE` unset) everything below applies as written.
+Under agy (`HR_ENGINE=agy`, which `scripts/hr attach --agy` sets, or a session that has `invoke_subagent` and no
+`Agent` tool) read `references/engine-agy.md` before step 1. Every rule, question stop, artifact and the review
+gate stay as written; only the mechanics change: `Agent` becomes `invoke_subagent`, the Workflow tool with
+`task-lane.js` becomes `run_workflow` with `scripts/task_lane.py`, stage models are agy tiers, and the reviewer is
+a headless Neon High `agy` process. There is no second copy of this skill.
 
 ## Flow
 
