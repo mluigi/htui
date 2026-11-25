@@ -2468,8 +2468,9 @@ pub enum StoreReply {
     BundleSwitched {
         /// Which project.
         project: ProjectId,
-        /// Its switches as they are now.
-        switches: Vec<htui_core::model::BundleSwitch>,
+        /// Its switches as they are now; or, when only the re-read failed, its `StoreError`
+        /// rendered through `Display` (MOD-128 M1 R1c). The switch landed either way.
+        switches: Result<Vec<htui_core::model::BundleSwitch>, String>,
     },
     /// The library after an import, and what happened to every file it touched
     /// ([`StoreRequest::ImportSkills`], MOD-9 import plan D97). One variant and not two: a file

@@ -11,7 +11,7 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs     
 │   Graphify · off · default ·…││roles           reader, excerpt · mandatory reader                ┃
 │     mcp · off · follows its …││install         gortex                                            ┃
 │     binary · off · follows i…││languages       c, cpp, csharp, go, java, javascript, markdown,   ┃
-│   Headroom · off · default ·…││python, rust, shell, sql, toml, typescript, yaml                  ┃
+│   Headroom · off · default ·…││                python, rust, shell, sql, toml, typescript, yaml  ┃
 │     mcp · off · follows its …││version         0.64.11 to below 0.65.0                           ┃
 │     binary · off · follows i…││preset          readonly,-ask                                     ┃
 │   Serena · off · default · r…││excerpt         gortex context -f json                            ┃
@@ -30,4 +30,4 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs     
 │                              ││  get_dependencies                                                │
 │                              ││  get_dependents                                                  │
 │                              ││  get_file_summary                                                │
-╰─j/k · Space switch …─────────╯╰──────────────────────────────────────────────────────────────────╯
+╰─Space switch · p project─────╯╰──────────────────────────────────────────────────────────────────╯

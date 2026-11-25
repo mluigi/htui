@@ -12,7 +12,8 @@
 //! `mcp_server` part, storing only a deviation from the default
 //! ([`stored_switch`](htui_core::model::bundle::stored_switch)), through
 //! [`StoreRequest::SetBundleSwitch`]; the [`StoreReply::BundleSwitched`] answer replaces that
-//! project's switches. An observed part (a daemon, a binary) follows its entry and takes no
+//! project's switches, or, when only its re-read failed, keeps the rows held and says so. An
+//! observed part (a daemon, a binary) follows its entry and takes no
 //! switch. `skills.tools_project` cycles the scope's projects. Probe and install status are the
 //! next milestone's; this view names none. The view holds no store handle (`R-NF-3`).
 //!
@@ -22,17 +23,19 @@
 use core::cell::Cell;
 
 use htui_core::model::bundle::{
-    BundleCatalogue, BundleDefault, BundleEntry, BundlePart, BundlePartKind, Effective,
-    EffectiveEntry, StateSource, bundled, effective, stored_switch,
+    BundleCatalogue, BundleEntry, BundlePart, BundlePartKind, Effective, EffectiveEntry,
+    StateSource, bundled, effective, entry_default, stored_switch,
 };
 use htui_core::model::{BundleSwitch, ProjectId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::library::{NOTICE_LINES, Notice, SAVING, SCROLL_HINT, in_flight, in_scope};
+use super::library::{
+    NOTICE_LINES, Notice, SAVING, SCROLL_HINT, in_flight, in_scope, landed_unread,
+};
 use super::{Detail, DetailPane, render_detail, view_chips};
 use crate::app::{Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
@@ -74,6 +77,16 @@ const ENTRY_OFF: &str = "its entry is off: switch the entry on first";
 /// What the record says in place of the next milestone's probe and install status.
 const NEXT_MILESTONE: &str = "install and readiness: next milestone";
 
+/// A switch that landed although its re-read failed, before the re-read's sentence.
+const SWITCHED: &str = "switched";
+
+/// A record field's label column: the label padded to 15 cells, then a space.
+const LABEL_WIDTH: usize = 16;
+
+/// The narrowest value column a field pre-wraps to; below it the value runs on one line and
+/// the pane's own wrap takes it.
+const MIN_VALUE_WIDTH: usize = 8;
+
 /// Every Browse key, the shell's activity pane's hint.
 const BROWSE_HINT: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, ""),
@@ -81,8 +94,9 @@ const BROWSE_HINT: HintSpec = &[
     Hint::One(Act::SkillsToolsProject, "project"),
 ];
 
-/// The list pane's keys while browsing.
-const LIST_HINT: HintSpec = BROWSE_HINT;
+/// The list pane's keys while browsing: the view's own acts, not the motion keys, so both fit
+/// the 32-cell list pane.
+const LIST_HINT: HintSpec = DETAIL_HINT;
 
 /// The record pane's keys while browsing.
 const DETAIL_HINT: HintSpec = &[
@@ -292,9 +306,10 @@ impl ToolsView {
                 ..
             }
             | StoreReply::SkillsStale { snapshot, .. } => self.take(snapshot, ctx),
-            StoreReply::BundleSwitched { project, switches } => {
-                self.switched(*project, switches);
-            }
+            StoreReply::BundleSwitched { project, switches } => match switches {
+                Ok(switches) => self.switched(*project, switches),
+                Err(why) => self.switched_unread(why, ctx.keys()),
+            },
             StoreReply::Failed { request, message } if *request == READ_NAME => {
                 self.unavailable = Some(message.clone());
             }
@@ -338,8 +353,27 @@ impl ToolsView {
         if !bundles.projects.iter().any(|row| row.project == project) {
             return;
         }
+        // The held rows are by project id (`BundleSnapshot::switches`): the project's go where
+        // its rows were, before every later project's.
         bundles.switches.retain(|row| row.project != project);
-        bundles.switches.extend(switches.iter().cloned());
+        let at = bundles
+            .switches
+            .partition_point(|row| row.project < project);
+        bundles.switches.splice(at..at, switches.iter().cloned());
+    }
+
+    /// The switch in flight landed but its re-read failed (MOD-59 D5): the rows held stay, and
+    /// the notice says the switch landed, that the re-read failed and which key reloads.
+    fn switched_unread(&mut self, why: &str, keys: &Keys) {
+        if self.busy != Some(BUNDLE_REQUEST_NAMES[0]) {
+            return;
+        }
+        self.busy = None;
+        self.notice = Some(Notice::Error(landed_unread(
+            SWITCHED,
+            why,
+            keys.label(views::TOOLS_BROWSE, Act::Reload).as_deref(),
+        )));
     }
 
     // --- keys ----------------------------------------------------------------------------------
@@ -388,7 +422,7 @@ impl ToolsView {
         };
         let (enabled, part) = match row.part {
             None => {
-                let default = entry.entry.default == BundleDefault::Coding && project.coding;
+                let default = entry_default(entry.entry, project.coding);
                 (stored_switch(default, !entry.state.on), None)
             }
             Some(key) => {
@@ -628,7 +662,8 @@ impl ToolsView {
         leads: bool,
         ctx: &Ctx<'_>,
     ) {
-        let (title, detail) = self.detail(ctx.theme);
+        let width = usize::from(KitPane::inner(area).width);
+        let (title, detail) = self.detail(ctx.theme, width);
         let pane = DetailPane {
             title: &title,
             focus,
@@ -644,8 +679,8 @@ impl ToolsView {
     }
 
     /// The record pane's title (the chosen project) and what it shows: a refusal, the empty
-    /// state, or the cursor row's record.
-    fn detail(&self, theme: &Theme) -> (String, Detail<'_>) {
+    /// state, or the cursor row's record, its fields wrapped to the pane's `width` cells.
+    fn detail(&self, theme: &Theme, width: usize) -> (String, Detail<'_>) {
         if let Some(why) = &self.unavailable {
             return (
                 String::new(),
@@ -683,9 +718,9 @@ impl ToolsView {
             {
                 Some(part) => {
                     let linked = self.linked(entry.key, &part.part.key);
-                    part_record(&mut lines, entry, part, linked, theme);
+                    part_record(&mut lines, entry, part, linked, width, theme);
                 }
-                None => entry_record(&mut lines, entry, theme),
+                None => entry_record(&mut lines, entry, width, theme),
             }
         }
         (title, Detail::Lines(lines))
@@ -727,12 +762,31 @@ fn part_row(
     }
 }
 
-/// A label and its value, the label padded so the values line up.
-fn field(label: &str, value: String, theme: &Theme) -> Line<'static> {
-    Line::from(vec![
-        ratatui::text::Span::styled(format!("{label:<15} "), theme.dim),
-        ratatui::text::Span::styled(value, theme.base),
-    ])
+/// A label and its value, the label padded so the values line up. A value wider than what the
+/// `width`-cell pane leaves beside the label wraps under its own column, not back to the
+/// label's; a pane too narrow for a value column leaves it on one line, for the pane's wrap.
+fn field(label: &str, value: String, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let label = Span::styled(format!("{label:<pad$} ", pad = LABEL_WIDTH - 1), theme.dim);
+    let value_width = width.saturating_sub(LABEL_WIDTH);
+    let rows = if value_width < MIN_VALUE_WIDTH {
+        Vec::new()
+    } else {
+        wrapped(&value, value_width)
+    };
+    if rows.len() <= 1 {
+        return vec![Line::from(vec![label, Span::styled(value, theme.base)])];
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let lead = if index == 0 {
+                label.clone()
+            } else {
+                Span::raw(" ".repeat(LABEL_WIDTH))
+            };
+            Line::from(vec![lead, Span::styled(row, theme.base)])
+        })
+        .collect()
 }
 
 /// The record's first line: what is shown and its state.
@@ -747,7 +801,12 @@ fn header(text: String, theme: &Theme) -> Line<'static> {
 
 /// An entry's record: its description, install key, languages, version range, preset, excerpt
 /// command and hygiene, its tool counts, then the tools by name (they scroll).
-fn entry_record(lines: &mut Vec<Line<'static>>, entry: &EffectiveEntry<'_>, theme: &Theme) {
+fn entry_record(
+    lines: &mut Vec<Line<'static>>,
+    entry: &EffectiveEntry<'_>,
+    width: usize,
+    theme: &Theme,
+) {
     let def = entry.entry;
     lines.push(header(
         format!("{} \u{b7} {}", def.name, state_text(entry.state, true)),
@@ -761,11 +820,12 @@ fn entry_record(lines: &mut Vec<Line<'static>>, entry: &EffectiveEntry<'_>, them
     if def.mandatory_reader {
         roles.push_str(" \u{b7} mandatory reader");
     }
-    lines.push(field("roles", roles, theme));
+    lines.extend(field("roles", roles, width, theme));
     let none = || "none".to_owned();
-    lines.push(field(
+    lines.extend(field(
         "install",
         def.install.clone().unwrap_or_else(none),
+        width,
         theme,
     ));
     let languages = if def.languages.is_empty() {
@@ -773,18 +833,20 @@ fn entry_record(lines: &mut Vec<Line<'static>>, entry: &EffectiveEntry<'_>, them
     } else {
         def.languages.join(", ")
     };
-    lines.push(field("languages", languages, theme));
-    lines.push(field("version", version_text(def), theme));
-    lines.push(field(
+    lines.extend(field("languages", languages, width, theme));
+    lines.extend(field("version", version_text(def), width, theme));
+    lines.extend(field(
         "preset",
         def.preset.clone().unwrap_or_else(none),
+        width,
         theme,
     ));
-    lines.push(field(
+    lines.extend(field(
         "excerpt",
         def.excerpt.as_ref().map_or_else(none, |excerpt| {
             command_line(&excerpt.command, &excerpt.args)
         }),
+        width,
         theme,
     ));
     let mut hygiene = Vec::new();
@@ -799,13 +861,19 @@ fn entry_record(lines: &mut Vec<Line<'static>>, entry: &EffectiveEntry<'_>, them
     } else {
         hygiene.join(" \u{b7} ")
     };
-    lines.push(field("hygiene", hygiene, theme));
-    lines.push(field(
+    lines.extend(field("hygiene", hygiene, width, theme));
+    lines.extend(field(
         "expected tools",
         def.expected_tools.len().to_string(),
+        width,
         theme,
     ));
-    lines.push(field("edit tools", def.edit_tools.len().to_string(), theme));
+    lines.extend(field(
+        "edit tools",
+        def.edit_tools.len().to_string(),
+        width,
+        theme,
+    ));
     lines.push(Line::default());
     lines.push(Line::styled(NEXT_MILESTONE, theme.dim));
     for (label, names) in [
@@ -832,6 +900,7 @@ fn part_record(
     entry: &EffectiveEntry<'_>,
     part: &htui_core::model::bundle::EffectivePart<'_>,
     linked: bool,
+    width: usize,
     theme: &Theme,
 ) {
     lines.push(header(
@@ -848,17 +917,23 @@ fn part_record(
     match &part.part.kind {
         BundlePartKind::McpServer { server } => {
             if !server.description.is_empty() {
-                lines.push(field("description", server.description.clone(), theme));
+                lines.extend(field(
+                    "description",
+                    server.description.clone(),
+                    width,
+                    theme,
+                ));
             }
-            lines.push(field(
+            lines.extend(field(
                 "command",
                 command_line(&server.command, &server.args),
+                width,
                 theme,
             ));
             if !server.env.is_empty() {
-                lines.push(field("env", pairs_text(&server.env), theme));
+                lines.extend(field("env", pairs_text(&server.env), width, theme));
             }
-            lines.push(field("part of", entry.key.to_owned(), theme));
+            lines.extend(field("part of", entry.key.to_owned(), width, theme));
             if !linked {
                 lines.push(Line::default());
                 lines.push(Line::styled(not_linked(&server.name), theme.warning));
@@ -868,7 +943,7 @@ fn part_record(
             lines.push(Line::styled(OBSERVED, theme.dim));
         }
         BundlePartKind::Binary { probe } => {
-            lines.push(field("probe", probe.clone(), theme));
+            lines.extend(field("probe", probe.clone(), width, theme));
             lines.push(Line::styled(OBSERVED, theme.dim));
         }
     }
@@ -1129,7 +1204,7 @@ mod tests {
             );
         }
         assert!(row_texts(&view)[0].starts_with("  Gortex \u{b7} off \u{b7} default \u{b7}"));
-        let (title, _) = view.detail(&bench.theme);
+        let (title, _) = view.detail(&bench.theme, 80);
         assert_eq!(title, "for notes (research)");
     }
 
@@ -1156,7 +1231,7 @@ mod tests {
         view.on_reply(
             &StoreReply::BundleSwitched {
                 project: ids::PROJECT_HTUI,
-                switches: vec![switch(ids::PROJECT_HTUI, "gortex", None, false)],
+                switches: Ok(vec![switch(ids::PROJECT_HTUI, "gortex", None, false)]),
             },
             &mut bench.ctx(),
         );
@@ -1170,7 +1245,7 @@ mod tests {
         view.on_reply(
             &StoreReply::BundleSwitched {
                 project: ids::PROJECT_HTUI,
-                switches: Vec::new(),
+                switches: Ok(Vec::new()),
             },
             &mut bench.ctx(),
         );
@@ -1186,7 +1261,7 @@ mod tests {
         view.on_reply(
             &StoreReply::BundleSwitched {
                 project: ids::PROJECT_HTUI,
-                switches: vec![switch(ids::PROJECT_HTUI, "graphify", None, true)],
+                switches: Ok(vec![switch(ids::PROJECT_HTUI, "graphify", None, true)]),
             },
             &mut bench.ctx(),
         );
@@ -1261,13 +1336,13 @@ mod tests {
             ),
             &bench,
         );
-        assert_eq!(view.detail(&bench.theme).0, "for htui (software)");
+        assert_eq!(view.detail(&bench.theme, 80).0, "for htui (software)");
         assert!(row_texts(&view)[0].contains("off \u{b7} switched"));
         assert_eq!(
             press(&mut view, &bench, KeyCode::Char('p')),
             Handled::Consumed
         );
-        assert_eq!(view.detail(&bench.theme).0, "for agy (software)");
+        assert_eq!(view.detail(&bench.theme, 80).0, "for agy (software)");
         assert!(row_texts(&view)[0].contains("on \u{b7} default for coding"));
         press(&mut view, &bench, KeyCode::Char(' '));
         assert_eq!(
@@ -1276,7 +1351,182 @@ mod tests {
         );
         view.busy = None;
         press(&mut view, &bench, KeyCode::Char('p'));
-        assert_eq!(view.detail(&bench.theme).0, "for htui (software)");
+        assert_eq!(view.detail(&bench.theme, 80).0, "for htui (software)");
+    }
+
+    /// MOD-59 D5 for a switch (MOD-128 M1 R1c): a switch that landed although its re-read failed
+    /// frees the write, keeps the rows the view held, and says the switch landed and the re-read
+    /// failed, with the key that reloads.
+    #[test]
+    fn a_switch_whose_reread_failed_keeps_the_rows_and_says_so() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let held = vec![switch(ids::PROJECT_HTUI, "serena", None, true)];
+        let mut view = view(
+            snapshot(vec![project(ids::PROJECT_HTUI, "htui", true)], held.clone()),
+            &bench,
+        );
+        press(&mut view, &bench, KeyCode::Char(' '));
+        assert_eq!(
+            bench.sent(),
+            [set(ids::PROJECT_HTUI, "gortex", None, Some(false))]
+        );
+        let before = row_texts(&view);
+        view.on_reply(
+            &StoreReply::BundleSwitched {
+                project: ids::PROJECT_HTUI,
+                switches: Err("store unreachable: gone".to_owned()),
+            },
+            &mut bench.ctx(),
+        );
+        assert_eq!(view.busy, None, "the write is no longer in flight");
+        assert_eq!(
+            view.snapshot.as_ref().map(|s| s.bundles.switches.clone()),
+            Some(held),
+            "the rows held are kept"
+        );
+        assert_eq!(row_texts(&view), before);
+        assert_eq!(
+            view.notice,
+            Some(Notice::Error(
+                "switched \u{2014} the re-read failed, r reloads: store unreachable: gone"
+                    .to_owned()
+            ))
+        );
+        // The next switch goes out.
+        press(&mut view, &bench, KeyCode::Char(' '));
+        assert_eq!(bench.sent().len(), 1);
+    }
+
+    /// `BundleSnapshot::switches`' order (by project id, entry, then part) holds after a reply:
+    /// the project's re-read rows go where that project's rows were, not at the end.
+    #[test]
+    fn a_switch_reply_keeps_the_switches_in_project_order() {
+        let (low, high) = if ids::PROJECT_HTUI < ids::PROJECT_AGY {
+            (ids::PROJECT_HTUI, ids::PROJECT_AGY)
+        } else {
+            (ids::PROJECT_AGY, ids::PROJECT_HTUI)
+        };
+        let bench = Bench::new(vec![ids::PROJECT_HTUI, ids::PROJECT_AGY]);
+        let mut view = view(
+            snapshot(
+                vec![
+                    project(ids::PROJECT_HTUI, "htui", true),
+                    project(ids::PROJECT_AGY, "agy", true),
+                ],
+                vec![
+                    switch(low, "gortex", None, false),
+                    switch(high, "serena", None, true),
+                ],
+            ),
+            &bench,
+        );
+        let switches = |view: &ToolsView| {
+            view.snapshot
+                .as_ref()
+                .map(|s| s.bundles.switches.clone())
+                .unwrap_or_default()
+        };
+        view.on_reply(
+            &StoreReply::BundleSwitched {
+                project: low,
+                switches: Ok(vec![
+                    switch(low, "gortex", None, false),
+                    switch(low, "graphify", None, true),
+                ]),
+            },
+            &mut bench.ctx(),
+        );
+        assert_eq!(
+            switches(&view),
+            [
+                switch(low, "gortex", None, false),
+                switch(low, "graphify", None, true),
+                switch(high, "serena", None, true),
+            ]
+        );
+        view.on_reply(
+            &StoreReply::BundleSwitched {
+                project: high,
+                switches: Ok(vec![switch(high, "headroom", None, true)]),
+            },
+            &mut bench.ctx(),
+        );
+        view.on_reply(
+            &StoreReply::BundleSwitched {
+                project: low,
+                switches: Ok(Vec::new()),
+            },
+            &mut bench.ctx(),
+        );
+        assert_eq!(switches(&view), [switch(high, "headroom", None, true)]);
+        view.on_reply(
+            &StoreReply::BundleSwitched {
+                project: low,
+                switches: Ok(vec![switch(low, "serena", None, true)]),
+            },
+            &mut bench.ctx(),
+        );
+        assert_eq!(
+            switches(&view),
+            [
+                switch(low, "serena", None, true),
+                switch(high, "headroom", None, true),
+            ]
+        );
+    }
+
+    /// Plan D8: a part's own off survives its entry switched off and on again, so a part toggle
+    /// under an entry switched off is refused rather than stored where it would not show.
+    #[test]
+    fn a_part_under_an_entry_switched_off_is_refused() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let mut view = view(
+            snapshot(
+                vec![project(ids::PROJECT_HTUI, "htui", true)],
+                vec![switch(ids::PROJECT_HTUI, "gortex", None, false)],
+            ),
+            &bench,
+        );
+        press(&mut view, &bench, KeyCode::Char('j'));
+        press(&mut view, &bench, KeyCode::Char(' '));
+        assert_eq!(view.notice, Some(Notice::Info(ENTRY_OFF.to_owned())));
+        assert!(bench.sent().is_empty());
+    }
+
+    /// A long value wraps under its own column, not back to the label's.
+    #[test]
+    fn a_long_field_wraps_under_its_value() {
+        let theme = Theme::default();
+        let text =
+            |lines: &[Line<'_>]| -> Vec<String> { lines.iter().map(ToString::to_string).collect() };
+        let lines = field(
+            "languages",
+            "c, cpp, csharp, go, java, javascript".to_owned(),
+            32,
+            &theme,
+        );
+        assert_eq!(
+            text(&lines),
+            [
+                "languages       c, cpp, csharp,",
+                "                go, java,",
+                "                javascript",
+            ]
+        );
+        assert!(lines.iter().all(|line| line.width() <= 32));
+        assert_eq!(
+            text(&field("install", "gortex".to_owned(), 32, &theme)),
+            ["install         gortex"]
+        );
+        assert_eq!(
+            text(&field("install", String::new(), 32, &theme)),
+            ["install         "]
+        );
+        // Too narrow for a value column: one line, the pane's wrap takes it.
+        assert_eq!(
+            text(&field("install", "gortex binary".to_owned(), 18, &theme)),
+            ["install         gortex binary"]
+        );
     }
 
     /// Plan D11: with no project in the scope the view says the switches are per project, shows
@@ -1285,7 +1535,7 @@ mod tests {
     fn with_no_project_the_defaults_show_and_nothing_toggles() {
         let bench = Bench::new(Vec::new());
         let mut view = view(snapshot(Vec::new(), Vec::new()), &bench);
-        assert_eq!(view.detail(&bench.theme).0, NO_PROJECT_TITLE);
+        assert_eq!(view.detail(&bench.theme, 80).0, NO_PROJECT_TITLE);
         press(&mut view, &bench, KeyCode::Char('p'));
         press(&mut view, &bench, KeyCode::Char(' '));
         assert!(bench.sent().is_empty());

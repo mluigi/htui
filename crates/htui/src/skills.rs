@@ -69,7 +69,8 @@ pub struct SkillsSnapshot {
 pub struct BundleSnapshot {
     /// The stored entries in key byte order, each with its `mcp_server` links.
     pub entries: Vec<StoredBundle>,
-    /// The scope projects' switches, by project, entry, then part with the entry's own first.
+    /// The scope projects' switches, by project id, entry, then part with the entry's own first
+    /// (`BundleStore::bundle_switches`' order).
     pub switches: Vec<BundleSwitch>,
     /// One per id of `scope.project_ids`, in that order.
     pub projects: Vec<BundleProject>,
@@ -709,7 +710,8 @@ impl SkillWrite {
 /// import never answers `SkillsStale`.
 ///
 /// [`StoreRequest::SetBundleSwitch`] (MOD-128 M1 plan D11) answers [`StoreReply::BundleSwitched`]
-/// with the project's switches re-read, not a snapshot; a store `Constraint` is `Ok(Failed)`
+/// with the project's switches re-read (or the re-read's failure: the switch landed either way),
+/// not a snapshot; a store `Constraint` is `Ok(Failed)`
 /// carrying its sentence bare (B-11), and offline it is refused with `DATABASE_UNREACHABLE`.
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
     match request {
@@ -1023,10 +1025,8 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 }
                 Err(other) => return Err(other),
             }
-            Ok(StoreReply::BundleSwitched {
-                project: *project,
-                switches: writer.bundle_switches(&[*project]).await?,
-            })
+            let reread = writer.bundle_switches(&[*project]).await;
+            Ok(bundle_switched(*project, reread))
         }
         StoreRequest::ImportSkills { scope, paths } => {
             // The filesystem is read here and not in the view (`R-NF-3`): the walk is unbounded
@@ -1161,13 +1161,22 @@ fn written(reread: Result<SkillsSnapshot>, outcome: SkillWrite) -> StoreReply {
     }
 }
 
+/// [`written`] for a switch (MOD-128 M1 R1c): the switch landed, whatever `project`'s re-read
+/// came to; a failed re-read travels as its `StoreError` rendered through `Display`.
+fn bundle_switched(project: ProjectId, reread: Result<Vec<BundleSwitch>>) -> StoreReply {
+    StoreReply::BundleSwitched {
+        project,
+        switches: reread.map_err(|err| err.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         BUNDLE_REQUEST_NAMES, COMMAND_REQUEST_NAMES, CommandDraft, CommandWrite,
         ENV_PRESET_REQUEST_NAMES, EnvPresetDraft, EnvPresetWrite, MCP_REQUEST_NAMES,
         McpServerDraft, McpServerWrite, READ_NAME, REQUEST_NAMES, SkillWrite, SkillsSnapshot,
-        StaleWhat, coding_of, serve, written,
+        StaleWhat, bundle_switched, coding_of, serve, written,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use crate::templates::TemplateBody;
@@ -2769,8 +2778,40 @@ mod tests {
     /// The project and switches of a `BundleSwitched` reply, or a panic naming what came back.
     async fn switched(backend: &Backend, request: &StoreRequest) -> (ProjectId, Vec<BundleSwitch>) {
         match serve(backend, request).await {
-            Ok(StoreReply::BundleSwitched { project, switches }) => (project, switches),
+            Ok(StoreReply::BundleSwitched {
+                project,
+                switches: Ok(switches),
+            }) => (project, switches),
             other => panic!("{} answered {other:?}", request.name()),
+        }
+    }
+
+    /// MOD-59 D5 for a switch (MOD-128 M1 R1c): a re-read that fails after the switch landed
+    /// still answers `BundleSwitched`, the failure rendered as `Failed` would render it. `MemStore`
+    /// cannot fail a read inside one `serve`, so the mapping is pinned here.
+    #[test]
+    fn a_switch_reread_that_fails_still_answers_switched() {
+        let reply = bundle_switched(
+            ids::PROJECT_HTUI,
+            Err(StoreError::Unreachable("gone".to_owned())),
+        );
+        match reply {
+            StoreReply::BundleSwitched {
+                project,
+                switches: Err(message),
+            } => {
+                assert_eq!(project, ids::PROJECT_HTUI);
+                assert_eq!(message, "store unreachable: gone");
+            }
+            other => panic!("a landed switch answers `BundleSwitched`, not {other:?}"),
+        }
+        let rows = vec![switch(ids::PROJECT_HTUI, "gortex", None, false)];
+        match bundle_switched(ids::PROJECT_HTUI, Ok(rows.clone())) {
+            StoreReply::BundleSwitched {
+                project,
+                switches: Ok(switches),
+            } => assert_eq!((project, switches), (ids::PROJECT_HTUI, rows)),
+            other => panic!("a re-read switch answers its rows, not {other:?}"),
         }
     }
 
