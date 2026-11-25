@@ -1867,6 +1867,202 @@ EOF
 }
 
 # ---------------------------------------------------------------------------------------------
+# attach --agy (TOOL-19 T2)
+
+AGY_SETTINGS='{"orchestrator":{"planner":"gemini-4-neon-medium","executor":"gemini-4-hydrogen-high"}}'
+
+# agy_tail SETTINGS — the last lines of an `attach --agy` session argv, one argument per line.
+agy_tail() {
+    printf '%s\n' -e HR_ENGINE=agy dev agy --dangerously-skip-permissions --model 'Orchestrator (Neon)' \
+        --settings "$1"
+}
+
+@test "54. attach --agy: gortex guard first, then agy as orchestrator with HR_ENGINE=agy; headroom never wraps it" {
+    mk_run MOD-5
+    mk_run MOD-4 --headroom
+    hr_fake_agy
+    : >"$HR_TEST_DOCKER_LOG"
+    HR_MODELS=implementer=sonnet HR_TEST_DOCKER_RUNNING=hr-mod-5 run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(session_argv | tail -n 11)" == "$(printf '%s\n' -e HR_MODELS; agy_tail "$AGY_SETTINGS")" ]]
+    grep -qxF 'exit 0 hr-gortex' "$HR_TEST_DOCKER_LOG"
+    [[ "$(grep -nx 'exit 0 hr-gortex' "$HR_TEST_DOCKER_LOG" | cut -d: -f1)" -lt "$(grep -n 'dev agy --dangerously' "$HR_TEST_DOCKER_LOG" | cut -d: -f1)" ]]
+    ! grep -qF 'dev claude' "$HR_TEST_DOCKER_LOG" || false
+    # The sync check ran on the host repo.
+    [[ "$(cat "$BATS_TEST_TMPDIR/sync.args")" == "--dry-run --project $HR_HOST_REPO" ]]
+
+    # A stopped run is started after the checks, then agy.
+    : >"$HR_TEST_DOCKER_LOG"
+    run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 0 ]]
+    grep -qxF "compose -p hr-mod-5 -f $HR_COMPOSE_FILE up -d --wait" "$HR_TEST_DOCKER_LOG"
+    [[ "$(session_argv | tail -n 9)" == "$(agy_tail "$AGY_SETTINGS")" ]]
+
+    # headroom=1: agy directly, never the headroom guard.
+    : >"$HR_TEST_DOCKER_LOG"
+    HR_TEST_DOCKER_RUNNING=hr-mod-4 run --separate-stderr "$HR" attach MOD-4 --agy </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(session_argv | tail -n 9)" == "$(agy_tail "$AGY_SETTINGS")" ]]
+    ! grep -qF 'readyz' "$HR_TEST_DOCKER_LOG" || false
+    ! grep -qF 'hr-headroom' "$HR_TEST_DOCKER_LOG" || false
+}
+
+@test "55. attach --agy preflight: out of sync -> 1 with the fix; no sync script -> 2; sync fails -> 3; no agy -> 2; nothing started" {
+    mk_run MOD-5
+    hr_fake_agy
+    hr_agy_sync outofsync
+    : >"$HR_TEST_DOCKER_LOG"
+    run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 1 ]]
+    [[ "$stderr" == *"agy config is out of sync with ~/.claude (python3 -I $HR_AGY_SYNC --project $HR_HOST_REPO to fix):"* ]]
+    [[ "$stderr" == *'update /fake/home/.gemini/config/rules/a.md'* ]]
+    [[ "$stderr" == *'mcp: remove sigmap'* ]]
+    [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+
+    hr_agy_sync fail
+    run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 3 ]]
+    [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+
+    # The default sync path is under ~/.gemini/claude-sync (the fake home has none).
+    unset HR_AGY_SYNC
+    run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *"agy config sync not found at $HOME/.gemini/claude-sync/sync.py"* ]]
+    HR_AGY_SYNC="$BATS_TEST_TMPDIR/nope.py" run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *"agy config sync not found at $BATS_TEST_TMPDIR/nope.py"* ]]
+    [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+
+    # In sync, but no agy on the sandbox PATH.
+    export HR_AGY_SYNC="$BATS_TEST_TMPDIR/sync.py"
+    hr_agy_sync insync
+    mkdir -p "$BATS_TEST_TMPDIR/no-agy"
+    HR_MISE_PATH="$BATS_TEST_TMPDIR/no-agy" run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *'mise install agy'* ]]
+    [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+}
+
+@test "56. HR_AGY_ORCHESTRATOR replaces the orchestrator value; anything but a JSON object -> 2 before compose" {
+    mk_run MOD-5
+    hr_fake_agy
+    : >"$HR_TEST_DOCKER_LOG"
+    HR_AGY_ORCHESTRATOR='{"planner": "gemini-4-neon-high", "executor": "gemini-4-hydrogen-high"}' \
+        HR_TEST_DOCKER_RUNNING=hr-mod-5 run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(session_argv | tail -n 9)" == "$(agy_tail '{"orchestrator":{"planner":"gemini-4-neon-high","executor":"gemini-4-hydrogen-high"}}')" ]]
+
+    local bad
+    for bad in 5 '"x"' '[1]' '{"planner":' null; do
+        : >"$HR_TEST_DOCKER_LOG"
+        HR_AGY_ORCHESTRATOR="$bad" run --separate-stderr "$HR" attach MOD-5 --agy </dev/null
+        [[ $status -eq 2 ]]
+        [[ "$stderr" == *'HR_AGY_ORCHESTRATOR'* ]]
+        [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+    done
+}
+
+@test "57. attach --agy --shell: the --shell session plus HR_ENGINE=agy; --agy --api-key -> 2" {
+    mk_run MOD-5
+    mk_run MOD-4 --headroom
+    hr_fake_agy
+    : >"$HR_TEST_DOCKER_LOG"
+    HR_TEST_DOCKER_RUNNING=hr-mod-5 run --separate-stderr "$HR" attach MOD-5 --agy --shell </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(session_argv | tail -n 5)" == "$(printf '%s\n' -e HR_ENGINE=agy dev bash -l)" ]]
+    ! grep -qF 'hr-gortex' "$HR_TEST_DOCKER_LOG" || false
+
+    # headroom=1: the shell goes through the headroom guard as --shell does.
+    : >"$HR_TEST_DOCKER_LOG"
+    HR_TEST_DOCKER_RUNNING=hr-mod-4 run --separate-stderr "$HR" attach MOD-4 --shell --agy </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(session_argv | tail -n 1)" == shell ]]
+    grep -qE -- ' -e HR_ENGINE=agy dev bash -c ' "$HR_TEST_DOCKER_LOG"
+
+    : >"$HR_TEST_DOCKER_LOG"
+    ANTHROPIC_API_KEY=sk-fake run --separate-stderr "$HR" attach MOD-5 --agy --api-key </dev/null
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *'Usage'* ]]
+    [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+}
+
+@test "58. plain attach: the argv is pinned and the agy preflight never runs" {
+    mk_run MOD-5
+    export HR_AGY_SYNC="$BATS_TEST_TMPDIR/sync.py"
+    hr_agy_sync fail
+    export HR_AGY_ORCHESTRATOR=5
+    : >"$HR_TEST_DOCKER_LOG"
+    HR_TEST_DOCKER_RUNNING=hr-mod-5 run --separate-stderr "$HR" attach MOD-5 </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(session_argv)" == "$(printf '%s\n' compose -p hr-mod-5 -f "$HR_COMPOSE_FILE" exec -T -e TERM -e COLORTERM \
+        dev claude --dangerously-skip-permissions)" ]]
+    [[ ! -e "$BATS_TEST_TMPDIR/sync.args" ]]
+    ! grep -qF 'HR_ENGINE' "$HR_TEST_DOCKER_LOG" "$HR_TEST_DOCKER_LOG.env" || false
+
+    HR_TEST_DOCKER_RUNNING=hr-mod-5 run --separate-stderr "$HR" attach MOD-5 --shell </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(session_argv)" == "$(printf '%s\n' compose -p hr-mod-5 -f "$HR_COMPOSE_FILE" exec -T -e TERM -e COLORTERM \
+        dev bash -l)" ]]
+    [[ ! -e "$BATS_TEST_TMPDIR/sync.args" ]]
+}
+
+@test "59. the gum menu asks claude/agy/shell after the run; a direct attach never asks" {
+    mk_run MOD-5
+    hr_fake_agy
+    local gb="$BATS_TEST_TMPDIR/gumbin"
+    mkdir -p "$gb"
+    cat >"$gb/gum" <<'GUM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GUM_LOG"
+case "$*" in
+    *'/handoff-run sandboxes'*) echo attach ;;
+    *'Attach to which run?'*) echo MOD-5 ;;
+    *' claude agy shell') echo "$GUM_ENGINE" ;;
+    *) exit 1 ;;
+esac
+GUM
+    chmod +x "$gb/gum"
+    export GUM_LOG="$BATS_TEST_TMPDIR/gum.log"
+    local engine
+    for engine in agy claude shell; do
+        : >"$HR_TEST_DOCKER_LOG"
+        : >"$GUM_LOG"
+        GUM_ENGINE=$engine PATH="$gb:$PATH" HR_INTERACTIVE=1 HR_TEST_DOCKER_RUNNING=hr-mod-5 \
+            run --separate-stderr "$HR" </dev/null
+        [[ $status -eq 0 ]]
+        [[ "$(sed -n 3p "$GUM_LOG")" == *' claude agy shell' ]]
+        case "$engine" in
+            agy) [[ "$(session_argv | tail -n 9)" == "$(agy_tail "$AGY_SETTINGS")" ]] ;;
+            claude) [[ "$(session_argv | tail -n 3)" == "$(printf '%s\n' dev claude --dangerously-skip-permissions)" ]] ;;
+            shell) [[ "$(session_argv | tail -n 3)" == "$(printf '%s\n' dev bash -l)" ]] ;;
+        esac
+    done
+
+    : >"$GUM_LOG"
+    PATH="$gb:$PATH" HR_INTERACTIVE=1 HR_TEST_DOCKER_RUNNING=hr-mod-5 run --separate-stderr "$HR" attach MOD-5 </dev/null
+    [[ $status -eq 0 ]]
+    [[ ! -s "$GUM_LOG" ]]
+    [[ "$(session_argv | tail -n 3)" == "$(printf '%s\n' dev claude --dangerously-skip-permissions)" ]]
+    # An attach without ITEM picks the run, but never the engine.
+    : >"$GUM_LOG"
+    PATH="$gb:$PATH" HR_INTERACTIVE=1 HR_TEST_DOCKER_RUNNING=hr-mod-5 run --separate-stderr "$HR" attach </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(cat "$GUM_LOG")" != *'claude agy shell'* ]]
+}
+
+@test "60. usage and the header name --agy, HR_AGY_ORCHESTRATOR and HR_AGY_SYNC" {
+    run --separate-stderr "$HR" --help
+    [[ $status -eq 0 ]]
+    [[ "$output" == *'attach [ITEM] [--agy]'* ]]
+    [[ "$output" == *'HR_AGY_ORCHESTRATOR'* && "$output" == *'HR_AGY_SYNC'* ]]
+    local head
+    head="$(sed -n '1,/^set -/p' "$HR")"
+    [[ "$head" == *'attach [ITEM] [--agy]'* ]]
+    [[ "$head" == *'HR_AGY_ORCHESTRATOR'* && "$head" == *'HR_AGY_SYNC'* ]]
+}
+
+# ---------------------------------------------------------------------------------------------
 # Docker (real image and daemon; fixture host repo; run once: bats --filter-tags docker tests/hr/hr.bats)
 
 # bats test_tags=docker

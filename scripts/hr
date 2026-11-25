@@ -8,7 +8,7 @@
 #   scripts/hr                                   # gum menu (terminal only)
 #   scripts/hr build
 #   scripts/hr up [ITEM] [--ssd] [--from REF] [--cpus N] [--headroom|--no-headroom] [--yes]
-#   scripts/hr attach [ITEM] [--shell] [--api-key]
+#   scripts/hr attach [ITEM] [--agy] [--shell] [--api-key]
 #   scripts/hr ls [--tsv]
 #   scripts/hr collect ITEM [--merge] [--force] [--yes]
 #   scripts/hr down ITEM [--purge] [--force] [--yes]
@@ -29,6 +29,9 @@
 #   HR_INTERACTIVE  auto (default: stdin and stdout are terminals) | 1 | 0
 #   HR_NO_GUM=1   behave as if gum were not installed
 #   HR_MODELS     /handoff-run stage models for the session attach starts, e.g. implementer=sonnet (forwarded by name)
+#   HR_AGY_ORCHESTRATOR  `attach --agy`: the value of agy's `orchestrator` setting, a JSON object
+#                 (default {"planner":"gemini-4-neon-medium","executor":"gemini-4-hydrogen-high"})
+#   HR_AGY_SYNC   `attach --agy`: the agy config sync checked first (default ~/.gemini/claude-sync/sync.py)
 # Everything scripts/hr exports to compose is the env contract in the header of
 # docker/hr/compose.hr.yaml (blueprint §T1).
 #
@@ -106,11 +109,13 @@ usage() {
 Usage: scripts/hr                       (gum menu; terminal only)
        scripts/hr build
        scripts/hr up [ITEM] [--ssd] [--from REF] [--cpus N] [--headroom|--no-headroom] [--yes]
-       scripts/hr attach [ITEM] [--shell] [--api-key]
+       scripts/hr attach [ITEM] [--agy] [--shell] [--api-key]
        scripts/hr ls [--tsv]
        scripts/hr collect ITEM [--merge] [--force] [--yes]
        scripts/hr down ITEM [--purge] [--force] [--yes]
        scripts/hr gc [--yes]
+attach --agy starts agy as orchestrator instead of claude; HR_AGY_ORCHESTRATOR (a JSON object)
+overrides its orchestrator setting, HR_AGY_SYNC the agy config sync it checks first.
 User guide: docs/hr-sandbox.md
 EOF
 }
@@ -1038,10 +1043,49 @@ if ! ready; then
 fi
 exit 0'
 
+# The value of agy's `orchestrator` setting for `attach --agy` (TOOL-19 S4): planner and executor
+# model IDs, effort included. HR_AGY_ORCHESTRATOR replaces it.
+AGY_ORCHESTRATOR='{"planner":"gemini-4-neon-medium","executor":"gemini-4-hydrogen-high"}'
+
+# agy_settings — the --settings JSON for `attach --agy` on stdout; exit 2 when HR_AGY_ORCHESTRATOR
+# is not a JSON object.
+agy_settings() {
+    local v="${HR_AGY_ORCHESTRATOR:-$AGY_ORCHESTRATOR}"
+    python3 -I -c 'import json, sys
+try:
+    o = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(2)
+if not isinstance(o, dict):
+    sys.exit(2)
+print(json.dumps({"orchestrator": o}, separators=(",", ":")))' "$v" \
+        || die 2 "HR_AGY_ORCHESTRATOR is not a JSON object: ${v//[[:cntrl:]]/}"
+}
+
+# agy_preflight — `attach --agy` only, before anything starts a container: agy is on the sandbox
+# PATH, and the host's agy config is in sync with ~/.claude (the run sees ~/.gemini/config
+# read-only, so a stale one cannot be fixed from inside). After load_run.
+agy_preflight() {
+    local sync="${HR_AGY_SYNC:-$HOME/.gemini/claude-sync/sync.py}" d out found=0
+    local -a dirs
+    IFS=: read -ra dirs <<<"$HR_MISE_PATH"
+    for d in "${dirs[@]}"; do
+        [[ -f "$d/agy" && -x "$d/agy" ]] && { found=1; break; }
+    done
+    [[ "$found" -eq 1 ]] || die 2 "agy not found on HR_MISE_PATH ($HR_MISE_PATH): mise install agy (or set HR_MISE_PATH)"
+    [[ -f "$sync" ]] || die 2 "agy config sync not found at $sync"
+    out="$(python3 -I "$sync" --dry-run --project "$HOST")" \
+        || die 3 "agy config sync check failed: python3 -I $sync --dry-run --project $HOST"
+    out="$(no_ctl <<<"$out")"
+    [[ "${out%%$'\n'*}" == 'already in sync' ]] \
+        || die 1 "agy config is out of sync with ~/.claude (python3 -I $sync --project $HOST to fix):"$'\n'"$out"
+}
+
 cmd_attach() {
-    local item='' shell=0 apikey=0
+    local item='' shell=0 apikey=0 agy=0 settings=''
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --agy) agy=1; shift ;;
             --shell) shell=1; shift ;;
             --api-key) apikey=1; shift ;;
             -h | --help) usage; exit 0 ;;
@@ -1049,11 +1093,26 @@ cmd_attach() {
             *) [[ -z "$item" ]] || usage_die "attach takes one ITEM"; item="$1"; shift ;;
         esac
     done
+    # --api-key is Anthropic's key; agy logs in with the shared ~/.gemini/antigravity-cli login.
+    [[ "$agy" -eq 1 && "$apikey" -eq 1 ]] && usage_die "--agy and --api-key conflict"
     if [[ -z "$item" ]]; then
         item="$(pick_run "Attach to which run?")" || exit $?
+        # Reached from the bare menu: the session is chosen there too (a direct attach never asks).
+        if [[ "$MENU" -eq 1 ]]; then
+            case "$(gum choose --header "Which session?" claude agy shell)" in
+                claude) ;;
+                agy) agy=1 ;;
+                shell) shell=1 ;;
+                *) die 1 "nothing chosen" ;;
+            esac
+        fi
     fi
     item="$(norm_item "$item")" || exit $?
+    if [[ "$agy" -eq 1 ]]; then
+        settings="$(agy_settings)" || exit $?
+    fi
     load_run "$item" 1
+    [[ "$agy" -eq 1 ]] && agy_preflight
     if ! dev_running; then
         # Runs made before the cargo-empty file existed; and `docker volume prune --all` may have
         # dropped the external cargo volume (both idempotent).
@@ -1080,10 +1139,18 @@ cmd_attach() {
     fi
     # /handoff-run reads HR_MODELS (stage=model pairs) to staff its stages; unset means the repo's defaults.
     [[ -z "${HR_MODELS:-}" ]] || envs+=(-e HR_MODELS)
+    # The skill reads HR_ENGINE to pick its mechanics; absent = claude (a Claude session sets nothing).
+    [[ "$agy" -eq 1 ]] && envs+=(-e HR_ENGINE=agy)
     if [[ "$shell" -ne 1 ]]; then
         local -a genv=()
         [[ -z "${HR_GORTEX_WAIT:-}" ]] || genv=(-e HR_GORTEX_WAIT)
         "${COMPOSE[@]}" exec "${tty[@]}" "${genv[@]}" dev bash -c "$GORTEX_GUARD" hr-gortex || true
+    fi
+    # agy: --model and --settings are session-only (never saved). Headroom proxies Anthropic only, so
+    # its guard never wraps agy, even in a headroom=1 run.
+    if [[ "$agy" -eq 1 && "$shell" -ne 1 ]]; then
+        exec "${COMPOSE[@]}" exec "${tty[@]}" "${envs[@]}" dev agy --dangerously-skip-permissions \
+            --model "Orchestrator (Neon)" --settings "$settings"
     fi
     if [[ "${RUN[headroom]:-0}" == 1 ]]; then
         local mode=claude
@@ -1506,6 +1573,7 @@ cmd_gc() {
 # ---- main ----
 
 VERBS=(build up attach ls collect down gc)
+MENU=0   # 1 when the verb was chosen in the bare gum menu
 
 main() {
     [[ "${HR_SANDBOX:-}" == 1 ]] && die 2 "scripts/hr is host-only; this shell is inside a sandbox (HR_SANDBOX=1)"
@@ -1515,6 +1583,7 @@ main() {
         interactive || usage_die
         need_gum
         verb="$(gum choose --header "scripts/hr — /handoff-run sandboxes" "${VERBS[@]}")" || exit 1
+        MENU=1
     fi
     case "$verb" in
         up | attach | ls | collect | down | gc)

@@ -21,7 +21,8 @@ hr_clear_env() {
         HR_GIT_EMAIL HR_HOME HR_UID HR_GID HR_STATE_HOST HR_MISE_PATH HR_INTERACTIVE HR_DOCKER \
         HR_ROOT HR_SSD_ROOT HR_RUNS HR_HOST_REPO XDG_CONFIG_HOME GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
         GIT_CONFIG_GLOBAL HR_TEST_DOCKER_IMAGE HR_TEST_DOCKER_RUNNING HR_TEST_DOCKER_FAIL_UP \
-        HR_TEST_DOCKER_RUN HR_TEST_DOCKER_VOLUMES HR_CLAUDE_PROJECT HR_CLAUDE_MASK HR_AGY_DIR
+        HR_TEST_DOCKER_RUN HR_TEST_DOCKER_VOLUMES HR_CLAUDE_PROJECT HR_CLAUDE_MASK HR_AGY_DIR \
+        HR_AGY_SYNC HR_AGY_ORCHESTRATOR HR_ENGINE HR_MODELS
 }
 
 # Per-test baseline for the non-Docker cases.
@@ -143,6 +144,8 @@ case "$1 ${2:-}" in
 esac
 if [[ "$1" == compose ]]; then
     env | grep -E '^(HR_[A-Z_]*|TERM|COLORTERM)=' | sort >"$HR_TEST_DOCKER_LOG.env"
+    # The last `compose exec` (the session attach starts), one argument per line.
+    [[ " $* " == *" exec "* ]] && printf '%s\n' "$@" >"$HR_TEST_DOCKER_LOG.argv"
     proj='' prev=''
     for a in "$@"; do
         [[ "$prev" == -p ]] && proj="$a"
@@ -161,6 +164,39 @@ exit 0
 EOF
     chmod +x "$HR_DOCKER"
 }
+
+# hr_fake_agy — agy for `attach --agy` (TOOL-19 T2): an executable `agy` in a fake mise dir put
+# on HR_MISE_PATH, and a stub claude-sync (HR_AGY_SYNC) that reports "in sync" and logs its argv to
+# $BATS_TEST_TMPDIR/sync.args. hr_agy_sync MODE switches it: insync | outofsync | fail.
+hr_fake_agy() {
+    local d="$BATS_TEST_TMPDIR/mise-agy"
+    mkdir -p "$d"
+    printf '#!/bin/sh\nexit 0\n' >"$d/agy"
+    chmod +x "$d/agy"
+    export HR_MISE_PATH="$d:/usr/bin"
+    export HR_AGY_SYNC="$BATS_TEST_TMPDIR/sync.py"
+    hr_agy_sync insync
+}
+
+hr_agy_sync() {
+    local body
+    case "$1" in
+        insync) body='print("already in sync")' ;;
+        outofsync) body='print("update /fake/home/.gemini/config/rules/a.md")
+print("mcp: remove sigmap")
+print("(dry run: nothing written)")' ;;
+        fail) body='sys.exit(3)' ;;
+    esac
+    cat >"$HR_AGY_SYNC" <<EOF
+import sys
+with open("$BATS_TEST_TMPDIR/sync.args", "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+$body
+EOF
+}
+
+# session_argv — the argv of the last `compose exec` (the session), one argument per line.
+session_argv() { cat "$HR_TEST_DOCKER_LOG.argv"; }
 
 # docker_log — the stub's call log.
 docker_log() { cat "$HR_TEST_DOCKER_LOG"; }
