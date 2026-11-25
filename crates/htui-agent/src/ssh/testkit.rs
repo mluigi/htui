@@ -8,7 +8,7 @@
 //!   files land in its `.cache/htui/run`); `hosts/<host>/tmp`: its `TMPDIR`, where what a command
 //!   string names under `/tmp/htui-` lands (the probe's forwarded socket, a kill script's default
 //!   pid directory), so each host keeps its own; `hosts/<host>/bin`: first on its `PATH` (the
-//!   `uname` shim of [`FakeSsh::platform`]);
+//!   `uname` shim of [`FakeSsh::platform`], the `docker` shim of [`FakeSsh::docker`]);
 //! - `fail/<host>`: a one-shot failure, its exit code on the first line and its stderr after;
 //! - `unreachable/<host>`: every call exits 255 with `ssh: connect to host <h> port <p>:
 //!   Connection refused`;
@@ -287,6 +287,21 @@ printf '%s\n' "$words"
         std::fs::create_dir_all(self.home(host)).expect("the host's home");
         std::fs::create_dir_all(self.tmp(host)).expect("the host's tmp");
         write_executable::write_executable(&self.host_dir(host).join("bin").join("uname"), script);
+    }
+
+    /// `host`'s `docker` is `program` (MOD-131 plan P47): `hosts/<host>/bin/docker`, a script
+    /// that `exec`s it with the same arguments. Not a symlink: the fake docker finds its state
+    /// from its own path (`$0`).
+    pub fn docker(&self, host: &str, program: &Path) {
+        std::fs::create_dir_all(self.home(host)).expect("the host's home");
+        std::fs::create_dir_all(self.tmp(host)).expect("the host's tmp");
+        write_executable::write_executable(
+            &self.host_dir(host).join("bin").join("docker"),
+            format!(
+                "#!/bin/sh\nexec {} \"$@\"\n",
+                quote(&program.display().to_string())
+            ),
+        );
     }
 
     fn host_dir(&self, host: &str) -> PathBuf {

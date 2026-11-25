@@ -1,5 +1,7 @@
 //! The `docker` client on this box: located, run under the shared supervision, and its own
-//! failures told apart from a command's answer (MOD-44 plan P6, P7).
+//! failures told apart from a command's answer (MOD-44 plan P6, P7). Since MOD-131 M3 (plan P38)
+//! it may be a remote machine's `docker` instead, reached through this box's `ssh`
+//! ([`DockerCli::over_ssh`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -13,6 +15,9 @@ use super::{
 };
 use crate::launch::ToolProbe;
 use crate::probe::ProbeEnv;
+use crate::ssh::cli::SshCli;
+use crate::ssh::remote_docker::{classify_transport, remote_docker_command};
+use crate::ssh::{SshDest, no_ssh_cli, ssh_docker_compose_refused};
 use crate::target_channel::supervise::{Sink, open_stdin, spawn_supervised, supervise};
 use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo, started};
 
@@ -20,20 +25,28 @@ use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, StdinFrom, Stdou
 pub use crate::target_channel::{STARTED, strip_started};
 
 /// How the docker client says it reached no daemon, after an optional `docker: `.
-const DAEMON_DOWN: [&str; 3] = [
+pub(crate) const DAEMON_DOWN: [&str; 3] = [
     "Cannot connect to the Docker daemon",
     "error during connect",
     "failed to connect to the docker API",
 ];
 
-/// The docker CLI at one path.
+/// The docker CLI at one path, on this box or (since MOD-131 M3) on a remote machine reached by
+/// ssh.
 ///
 /// The client inherits this process's environment minus `htui_core::secret::HTUI_OWN_ENV`: it
 /// reads `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG` and `HOME` for its own configuration.
 /// `docker exec` passes nothing of it into a container unless `-e NAME` asks.
+///
+/// Over ssh ([`over_ssh`](Self::over_ssh)), every call is this box's `ssh` client running the
+/// remote login's `docker` under
+/// [`REMOTE_DOCKER_WRAPPER`](crate::ssh::remote_docker::REMOTE_DOCKER_WRAPPER), through the
+/// shared master: the ssh client inherits this process's environment minus `HTUI_OWN_ENV`, and
+/// the remote `docker` the login's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerCli {
     program: PathBuf,
+    via: Option<Box<(SshCli, SshDest)>>,
 }
 
 impl DockerCli {
@@ -42,7 +55,24 @@ impl DockerCli {
     pub fn at(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            via: None,
         }
+    }
+
+    /// The `docker` on `dest`'s login `PATH`, reached through `ssh` (MOD-131 plan P35, P38): its
+    /// [`program`](Self::program) is `docker`, the remote's.
+    #[must_use]
+    pub fn over_ssh(ssh: SshCli, dest: SshDest) -> Self {
+        Self {
+            program: PathBuf::from("docker"),
+            via: Some(Box::new((ssh, dest))),
+        }
+    }
+
+    /// The destination a client [`over_ssh`](Self::over_ssh) reaches; `None` on this box.
+    #[must_use]
+    pub fn remote(&self) -> Option<&SshDest> {
+        self.via.as_deref().map(|(_, dest)| dest)
     }
 
     /// `docker` on `env`'s `PATH`, found by the box probe's own resolver. A `docker` shim that
@@ -110,8 +140,11 @@ impl DockerCli {
     /// neither the call nor the inherited environment can hand them on. A value in `env` (a
     /// component's password) never reaches the argv.
     ///
+    /// Over ssh it is refused before anything spawns: a run's components start only on this box.
+    ///
     /// # Errors
-    /// [`ChannelError::Unreachable`] with [`no_docker_cli`] when the client cannot start;
+    /// [`ChannelError::Unreachable`] with [`no_docker_cli`] when the client cannot start, or
+    /// with [`ssh_docker_compose_refused`] over ssh;
     /// [`ChannelError::TimedOut`] past `timeout` (the client's process group is killed).
     pub async fn run_in(
         &self,
@@ -122,6 +155,9 @@ impl DockerCli {
         strip: &[String],
         timeout: Duration,
     ) -> Result<ExecOutput, ChannelError> {
+        if let Some(dest) = self.remote() {
+            return Err(ChannelError::Unreachable(ssh_docker_compose_refused(dest)));
+        }
         let spec = ExecSpec {
             verb,
             argv: args.to_vec(),
@@ -137,8 +173,20 @@ impl DockerCli {
     ///
     /// A deadline or the cap kills the local client only; a channel owes the kill inside the
     /// container itself.
+    ///
+    /// Over ssh the transport's own failures are classified here
+    /// ([`classify_transport`]), and docker's answer comes without the remote wrapper's exit
+    /// line; a [`StdoutTo::File`] is removed when the transport failed.
     pub(crate) async fn run_spec(&self, spec: &ExecSpec) -> Result<ExecOutput, ChannelError> {
-        self.supervised(spec, None, &[], &[]).await
+        let out = self.supervised(spec, None, &[], &[]).await?;
+        let Some((_, dest)) = self.via.as_deref() else {
+            return Ok(out);
+        };
+        classify_transport(out, dest).inspect_err(|_| {
+            if let StdoutTo::File { path, .. } = &spec.stdout {
+                let _ = std::fs::remove_file(path);
+            }
+        })
     }
 
     /// [`run_spec`](Self::run_spec) and [`run_in`](Self::run_in): the client spawned under the
@@ -160,10 +208,13 @@ impl DockerCli {
             Ok(child) => child,
             Err(err) => {
                 sink.discard();
-                return Err(ChannelError::Unreachable(no_docker_cli(&format!(
-                    "cannot run {}: {err}",
-                    self.program.display()
-                ))));
+                return Err(ChannelError::Unreachable(match self.via.as_deref() {
+                    // MOD-131 plan A4: over ssh the client that did not start is ssh.
+                    Some((ssh, _)) => {
+                        no_ssh_cli(&format!("cannot run {}: {err}", ssh.program().display()))
+                    }
+                    None => no_docker_cli(&format!("cannot run {}: {err}", self.program.display())),
+                }));
             }
         };
         supervise(spec, child.as_mut(), stdin, sink).await
@@ -172,6 +223,10 @@ impl DockerCli {
     /// The client's command: `args`, in `cwd` when given, `env` added, then
     /// `htui_core::secret::HTUI_OWN_ENV` and `strip` removed; stdout and stderr piped, stdin
     /// piped when `stdin_piped`, else null.
+    ///
+    /// Over ssh it is the ssh client's command ([`SshCli::exec_argv`], the shared master) whose
+    /// command string is [`remote_docker_command`] of `args`, `HTUI_OWN_ENV` removed as
+    /// [`SshCli`] removes it; `cwd`, `env` and `strip` are never used there.
     fn command_in(
         &self,
         args: &[String],
@@ -180,6 +235,10 @@ impl DockerCli {
         env: &[(String, Zeroizing<String>)],
         strip: &[String],
     ) -> tokio::process::Command {
+        if let Some((ssh, dest)) = self.via.as_deref() {
+            let argv = ssh.exec_argv(dest, &[], &remote_docker_command(args));
+            return ssh.command(&argv, stdin_piped);
+        }
         let mut command = tokio::process::Command::new(&self.program);
         command.args(args);
         if let Some(cwd) = cwd {
@@ -385,6 +444,44 @@ mod tests {
         assert_eq!(command.as_std().get_program(), "/no/docker");
         for arg in command.as_std().get_args() {
             assert!(!arg.to_string_lossy().contains("hunter2"), "{arg:?}");
+        }
+    }
+
+    /// MOD-131 plan P38: over ssh the command is the ssh client's, through the master, its
+    /// command string the remote wrapper's, and this process's own secrets stripped from it.
+    #[test]
+    fn over_ssh_the_command_is_the_ssh_clients_and_strips_own_secrets() {
+        let dest = crate::ssh::SshDest {
+            host: "h".to_owned(),
+            user: None,
+            port: None,
+        };
+        let ssh = crate::ssh::cli::SshCli::at("/no/ssh").with_control_dir("/no/ctl");
+        let cli = DockerCli::over_ssh(ssh.clone(), dest.clone());
+        assert_eq!(cli.remote(), Some(&dest));
+        assert_eq!(cli.program(), Path::new("docker"));
+        let args = ["ps".to_owned(), "-a".to_owned()];
+        let command = cli.command_in(&args, true, Some(Path::new("/srv")), &[], &[]);
+        let std = command.as_std();
+        assert_eq!(std.get_program(), "/no/ssh");
+        assert_eq!(std.get_current_dir(), None, "no cwd over ssh");
+        let argv: Vec<String> = std
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let want = ssh.exec_argv(
+            &dest,
+            &[],
+            &crate::ssh::remote_docker::remote_docker_command(&args),
+        );
+        assert_eq!(argv, want);
+        let removed: Vec<String> = std
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for key in htui_core::secret::HTUI_OWN_ENV {
+            assert!(removed.iter().any(|name| name == key), "{key}: {removed:?}");
         }
     }
 
