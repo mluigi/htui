@@ -163,8 +163,8 @@ use crate::store::traits::{
 use crate::store::traits::{
     box_bound_to_other_target, box_hostname_is_blank, box_not_a_child_of, box_not_a_remote,
     box_target_is_remote, box_target_refused, child_box_needs_a_machine, has_nul,
-    target_bound_elsewhere, target_built_in, target_has_runs, target_name_taken, target_retired,
-    target_takes_no_container, target_takes_no_machine,
+    target_bound_elsewhere, target_built_in, target_has_remote_box, target_has_runs,
+    target_name_taken, target_retired, target_takes_no_container, target_takes_no_machine,
 };
 use crate::store::traits::{
     child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
@@ -14069,7 +14069,8 @@ impl State {
     }
 
     /// [`WriteStore::delete_target`]: the shared refusals, then run history (MOD-130 M2 P9:
-    /// `target_has_runs`, as `PgStore` answers it), then the delete.
+    /// `target_has_runs`, as `PgStore` answers it), then a bound `ssh` target's remote box
+    /// (MOD-131 M1: `target_has_remote_box`), then the delete.
     fn delete_target(&mut self, id: TargetId) -> Result<()> {
         let current = self.target_free(id)?;
         let runs = self
@@ -14082,6 +14083,9 @@ impl State {
                 &current.name,
                 u64::try_from(runs).unwrap_or_default(),
             )));
+        }
+        if current.kind == TargetKind::Ssh && current.box_id.is_some() {
+            return Err(StoreError::Constraint(target_has_remote_box(&current.name)));
         }
         self.targets.remove(&id);
         Ok(())

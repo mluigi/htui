@@ -3629,9 +3629,9 @@ pub trait WriteStore: ReadStore {
 
     /// Renames a target or replaces its locator under compare-and-set on `updated_at` (MOD-130
     /// M1, P6). A retired target can be edited. When `locator` changes from the stored one,
-    /// `probed_at`, `probe_error` and `image_digest` are cleared so the target is probed again
-    /// against the new locator (MOD-44 R1 C-M1); a rename or unchanged locator keeps them. Decided
-    /// in this order:
+    /// `probed_at`, `probed_by` (MOD-131 M1), `probe_error` and `image_digest` are cleared so the
+    /// target is probed again against the new locator (MOD-44 R1 C-M1); a rename or unchanged
+    /// locator keeps them. Decided in this order:
     ///
     /// 1. an unknown id is `NotFound { entity: "target" }`;
     /// 2. the local target is [`target_built_in`] (D2);
@@ -3830,7 +3830,11 @@ pub trait WriteStore: ReadStore {
     /// 1. an unknown id is `NotFound { entity: "target" }`;
     /// 2. the local target is [`target_built_in`] (D2);
     /// 3. a target a level or the Settings default names is [`target_in_use`];
-    /// 4. a target a run references is [`target_has_runs`].
+    /// 4. a target a run references is [`target_has_runs`];
+    /// 5. an `ssh` target bound to its remote box is [`target_has_remote_box`] (MOD-131 M1): the
+    ///    box is remote only while the target names it, so deleting the row would hand the box
+    ///    back to `box_choices` and `box_target`. An unbound `ssh` target deletes as before; a
+    ///    `docker` or `ssh_docker` target's container box stays out of both by its kind.
     ///
     /// Postgres locks the target row `FOR UPDATE` before step 3 (blueprint B7).
     ///
@@ -5896,6 +5900,13 @@ pub fn target_in_use(name: &str, users: &[String]) -> String {
 #[must_use]
 pub fn target_has_runs(name: &str, runs: u64) -> String {
     format!("target {name} has {runs} run(s); retire it instead")
+}
+
+/// MOD-131 M1: an `ssh` target bound to its remote box is never deleted; it is retired, so the
+/// box stays remote and out of dispatch.
+#[must_use]
+pub fn target_has_remote_box(name: &str) -> String {
+    format!("target {name} is bound to its remote box; retire it instead")
 }
 
 /// MOD-130 M1 (blueprint B11): [`WriteStore::set_default_target`]'s refusal of a clear with no

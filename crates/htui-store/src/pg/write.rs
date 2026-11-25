@@ -108,9 +108,9 @@ use htui_core::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, TARGET_USER_DEFAULT, box_bound_to_other_target,
     box_hostname_is_blank, box_not_a_child_of, box_not_a_remote, box_target_is_remote,
     box_target_refused, child_box_needs_a_machine, has_nul, target_bound_elsewhere,
-    target_built_in, target_has_runs, target_in_use, target_name_taken, target_retired,
-    target_takes_no_container, target_takes_no_machine, target_user_graph, target_user_item,
-    target_user_project,
+    target_built_in, target_has_remote_box, target_has_runs, target_in_use, target_name_taken,
+    target_retired, target_takes_no_container, target_takes_no_machine, target_user_graph,
+    target_user_item, target_user_project,
 };
 use htui_core::store::traits::{
     child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
@@ -5172,8 +5172,9 @@ impl WriteStore for PgStore {
     }
 
     /// MOD-130 M1 T4 (D14, P8, blueprint B7): `retire_target`'s lock and refusals, then run
-    /// history ([`target_has_runs`]), then the delete, all in one transaction; no `23503` or
-    /// `23001` ever reaches the caller.
+    /// history ([`target_has_runs`]), then a bound `ssh` target's remote box (MOD-131 M1:
+    /// [`target_has_remote_box`], read from the locked row), then the delete, all in one
+    /// transaction; no `23503` or `23001` ever reaches the caller.
     async fn delete_target(&self, id: TargetId) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let current = lock_free_target(&mut tx, id).await?;
@@ -5189,6 +5190,9 @@ impl WriteStore for PgStore {
                 &current.name,
                 u64::try_from(runs).unwrap_or_default(),
             )));
+        }
+        if current.kind == TargetKind::Ssh && current.box_id.is_some() {
+            return Err(StoreError::Constraint(target_has_remote_box(&current.name)));
         }
         sqlx::query!("DELETE FROM target WHERE id = $1", id.as_uuid())
             .execute(&mut *tx)

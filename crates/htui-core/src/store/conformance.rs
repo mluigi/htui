@@ -126,9 +126,9 @@ use crate::store::traits::{
 use crate::store::traits::{
     DEFAULT_TARGET_CLEAR_NEEDS_A_TOKEN, box_bound_to_other_target, box_hostname_is_blank,
     box_not_a_child_of, box_not_a_remote, box_target_is_remote, box_target_refused,
-    child_box_needs_a_machine, target_bound_elsewhere, target_built_in, target_has_runs,
-    target_in_use, target_locator_refused, target_name_refused, target_name_taken, target_retired,
-    target_takes_no_container, target_takes_no_machine,
+    child_box_needs_a_machine, target_bound_elsewhere, target_built_in, target_has_remote_box,
+    target_has_runs, target_in_use, target_locator_refused, target_name_refused, target_name_taken,
+    target_retired, target_takes_no_container, target_takes_no_machine,
 };
 use crate::store::traits::{
     MAX_PARENT_DEPTH, parent_cycle, parent_too_deep, second_canonical, second_parent,
@@ -700,6 +700,8 @@ pub const CASES: &[&str] = &[
     "record_target_probe_on_ssh_takes_no_digest",
     "record_target_probe_needs_a_digest_and_a_known_prober",
     "remote_boxes_stay_out_of_dispatch",
+    // MOD-131 M1 F1: a bound ssh target is retired, never deleted
+    "delete_target_refuses_an_ssh_target_bound_to_its_remote_box",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2259,6 +2261,13 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "remote_boxes_stay_out_of_dispatch" => {
             boxed(remote_boxes_stay_out_of_dispatch, store).await;
+        }
+        "delete_target_refuses_an_ssh_target_bound_to_its_remote_box" => {
+            boxed(
+                delete_target_refuses_an_ssh_target_bound_to_its_remote_box,
+                store,
+            )
+            .await;
         }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
@@ -51119,7 +51128,9 @@ async fn record_target_probe_on_ssh_takes_no_digest<S: WriteStore>(store: &S) {
 /// (before a malformed one is looked at, after a probe of another box), with one it is written;
 /// both outcomes record `probed_by`, and a `by` naming no box is
 /// `references_no_row("target.probed_by_box_id")`, decided after the box-probe refusals, for a
-/// failure too. No refusal writes a box or a target.
+/// failure too. No refusal writes a box or a target. An `ssh_docker` target needs its digest as
+/// a `docker` one does (`enrolled` is pinned in `probe_digest_refusal`'s unit test: no store
+/// writer binds one in M1).
 async fn record_target_probe_needs_a_digest_and_a_known_prober<S: WriteStore>(store: &S) {
     const CASE: &str = "record_target_probe_needs_a_digest_and_a_known_prober";
     let (target, child) = bound_docker_target(store, CASE, "digest docker").await;
@@ -51231,6 +51242,121 @@ async fn record_target_probe_needs_a_digest_and_a_known_prober<S: WriteStore>(st
         down,
         "{CASE}: the answer is the target as stored"
     );
+
+    // An ssh_docker target's container needs its digest too.
+    let remote = store
+        .create_target(new_target(
+            "digest ssh docker",
+            TargetKind::SshDocker,
+            json!({}),
+        ))
+        .await
+        .expect(CASE);
+    let container = BoxId::new();
+    let remote = store
+        .attach_child_box(NewChildBox {
+            id: container,
+            parent: ids::BOX,
+            hostname: "digest ssh docker box".to_owned(),
+            target: remote.id,
+        })
+        .await
+        .expect(CASE)
+        .target;
+    let remote_good = probed(remote.id, container, at, Vec::new(), "remote");
+    constraint_exactly(
+        CASE,
+        store
+            .record_target_probe(&without(remote_good.clone()))
+            .await,
+        &crate::model::image_digest_required(&remote.name),
+        "an ssh_docker probe with no digest",
+    );
+    assert_eq!(
+        store.target(remote.id).await.expect(CASE),
+        remote,
+        "{CASE}: the ssh_docker refusal wrote nothing"
+    );
+    assert_eq!(
+        store
+            .record_target_probe(&remote_good)
+            .await
+            .expect(CASE)
+            .image_digest,
+        Some(image_digest_of("remote")),
+        "{CASE}: an ssh_docker probe with its digest is written"
+    );
+}
+
+/// MOD-131 M1 F1: an `ssh` target bound to its remote box is `target_has_remote_box` on delete,
+/// in both stores, after `target_has_runs`, and the box stays remote (out of `box_choices`,
+/// refused by `box_target`). An unbound `ssh` target deletes as before, and so does a `docker`
+/// target bound to its container.
+async fn delete_target_refuses_an_ssh_target_bound_to_its_remote_box<S: WriteStore>(store: &S) {
+    const CASE: &str = "delete_target_refuses_an_ssh_target_bound_to_its_remote_box";
+    let (ssh, remote) = bound_ssh_target(store, CASE, "kept ssh").await;
+    constraint_exactly(
+        CASE,
+        store.delete_target(ssh.id).await,
+        &target_has_remote_box("kept ssh"),
+        "a delete of a bound ssh target",
+    );
+    assert_eq!(
+        store.target(ssh.id).await.expect(CASE),
+        ssh,
+        "{CASE}: the refusal deleted nothing"
+    );
+    let item = mint_tagged(CASE, store, "still nowhere remote", &[]).await;
+    assert!(
+        store
+            .box_choices(item)
+            .await
+            .expect(CASE)
+            .boxes
+            .iter()
+            .all(|choice| choice.box_id != remote),
+        "{CASE}: the remote box stays out of box_choices"
+    );
+    constraint_exactly(
+        CASE,
+        store.box_target(remote).await,
+        &box_target_is_remote("kept ssh host", &ssh.name),
+        "box_target on the kept remote box",
+    );
+
+    // Run history is refused first.
+    let (ran, _) = bound_ssh_target(store, CASE, "ran ssh").await;
+    store
+        .create_run(NewRun {
+            target: Some(ResolvedTarget {
+                target: ran.id,
+                source: TargetSource::Item,
+            }),
+            ..new_run(ids::PROJECT_HTUI, ids::HTUI_ANA_2, Vec::new())
+        })
+        .await
+        .expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.delete_target(ran.id).await,
+        &target_has_runs("ran ssh", 1),
+        "a delete of a bound ssh target with a run",
+    );
+
+    // Unbound ssh and a docker target with its container delete as before.
+    let unbound = store
+        .create_target(new_target("loose ssh", TargetKind::Ssh, json!({})))
+        .await
+        .expect(CASE);
+    store.delete_target(unbound.id).await.expect(CASE);
+    let (docker, _) = bound_docker_target(store, CASE, "gone docker").await;
+    store.delete_target(docker.id).await.expect(CASE);
+    for gone in [unbound.id, docker.id] {
+        match store.target(gone).await {
+            Err(StoreError::NotFound { entity, .. }) => assert_eq!(entity, "target", "{CASE}"),
+            other => panic!("{CASE}: a deleted target is NotFound, got {other:?}"),
+        }
+    }
 }
 
 /// MOD-131 M1 (P9): a remote box, the machine an `ssh` target is bound to, runs no htui to claim
