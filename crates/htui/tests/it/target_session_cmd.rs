@@ -31,6 +31,13 @@ impl Session {
     /// `htui target-session -- argv…` with `env` added to its own environment (in its own
     /// process group when `group`), fed `preamble`.
     async fn start(argv: &[&str], env: &[(&str, &str)], group: bool, preamble: &[u8]) -> Self {
+        let mut session = Self::spawn(argv, env, group, None);
+        session.write(preamble).await;
+        session
+    }
+
+    /// [`start`](Self::start) with nothing written yet, in `cwd` when one is given.
+    fn spawn(argv: &[&str], env: &[(&str, &str)], group: bool, cwd: Option<&Path>) -> Self {
         let mut command = Command::new(HTUI);
         command
             .arg("target-session")
@@ -44,19 +51,24 @@ impl Session {
         if group {
             command.process_group(0);
         }
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         let mut child = command.spawn().expect("htui target-session spawns");
-        let mut stdin = child.stdin.take().expect("a piped stdin");
-        stdin
-            .write_all(preamble)
-            .await
-            .expect("the preamble is written");
-        stdin.flush().await.expect("flush");
+        let stdin = child.stdin.take().expect("a piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("a piped stdout")).lines();
         Self {
             child,
             stdin: Some(stdin),
             stdout,
         }
+    }
+
+    /// `bytes` to the helper's stdin.
+    async fn write(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        stdin.write_all(bytes).await.expect("the bytes are written");
+        stdin.flush().await.expect("flush");
     }
 
     fn pid(&self) -> u32 {
@@ -155,6 +167,59 @@ fn scratch() -> tempfile::TempDir {
     tempfile::tempdir().expect("scratch")
 }
 
+/// `<scratch>/.htui`, made: the run's session directory every path of a preamble sits under.
+fn session_dir(scratch: &tempfile::TempDir) -> PathBuf {
+    let dir = scratch.path().join(".htui");
+    std::fs::create_dir(&dir).expect("the session dir");
+    dir
+}
+
+/// The relay link of a session in `dir`: `<dir>/sid.addr` to `socket`.
+fn link(dir: &Path, socket: &Path) -> RelayLink {
+    RelayLink {
+        address: dir.join("sid.addr").to_str().expect("utf-8").to_owned(),
+        socket: socket.to_str().expect("utf-8").to_owned(),
+    }
+}
+
+/// `touch <marker>`: an agent that leaves a trace when it runs.
+fn touching(marker: &Path) -> String {
+    format!(
+        "touch {}",
+        htui_agent::shell::quote(marker.to_str().expect("utf-8"))
+    )
+}
+
+/// Every path under `dir`, relative and sorted, a directory's with a trailing `/`.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, into: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("reads") {
+            let path = entry.expect("an entry").path();
+            let shown = path.strip_prefix(root).expect("under root").display();
+            if std::fs::symlink_metadata(&path).expect("metadata").is_dir() {
+                into.push(format!("{shown}/"));
+                walk(root, &path, into);
+            } else {
+                into.push(shown.to_string());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
+}
+
+/// Whether `pid` catches `signal`: its bit in `/proc/<pid>/status`'s `SigCgt`.
+fn catches(pid: u32, signal: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << (signal - 1)) != 0)
+}
+
 #[tokio::test]
 async fn the_agent_gets_the_preambles_env_without_the_unset_or_own_names_and_its_stdin_after() {
     let own = htui_core::secret::HTUI_OWN_ENV[0];
@@ -203,8 +268,7 @@ async fn the_agents_exit_code_passes_through() {
 #[tokio::test]
 async fn a_staged_file_is_a_link_into_the_helpers_memfd_while_the_agent_runs_and_gone_after() {
     let scratch = scratch();
-    let dir = scratch.path().join(".htui");
-    std::fs::create_dir(&dir).expect("the run dir");
+    let dir = session_dir(&scratch);
     let there = dir.join("cfg").join("sub").join("mcp.json");
     let script = format!(
         "cat {there}; echo; for f in /proc/$$/fd/*; do readlink \"$f\"; done; echo ready; read x",
@@ -249,18 +313,21 @@ async fn a_staged_file_is_a_link_into_the_helpers_memfd_while_the_agent_runs_and
     assert_eq!(status.code(), Some(0), "{status}; {stderr}");
     assert!(std::fs::symlink_metadata(&there).is_err(), "the link goes");
     assert!(
-        !dir.join("cfg").exists(),
-        "the directories it made go with it"
+        !dir.join("cfg").join("sub").exists(),
+        "the directory it made below `cfg` goes with it"
     );
-    assert!(dir.exists(), "the run dir it did not make stays");
+    assert_eq!(
+        tree(&dir),
+        ["cfg/"],
+        "`cfg`, which every session of the run shares, stays (the run's release removes it)"
+    );
 }
 
 #[tokio::test]
 async fn without_a_memfd_a_staged_file_is_a_private_file_while_the_agent_runs_and_gone_after() {
     let scratch = scratch();
-    let dir = scratch.path().join(".htui");
-    std::fs::create_dir(&dir).expect("the run dir");
-    let there = dir.join("cfg").join("mcp.json");
+    let dir = session_dir(&scratch);
+    let there = dir.join("cfg").join("sub").join("mcp.json");
     let script = format!(
         "cat {}; echo; echo ready; read x",
         htui_agent::shell::quote(there.to_str().expect("utf-8"))
@@ -283,23 +350,20 @@ async fn without_a_memfd_a_staged_file_is_a_private_file_while_the_agent_runs_an
     let (status, _, stderr) = session.finish().await;
     assert_eq!(status.code(), Some(0), "{status}; {stderr}");
     assert!(std::fs::symlink_metadata(&there).is_err(), "the file goes");
-    assert!(!dir.join("cfg").exists());
+    assert_eq!(tree(&dir), ["cfg/"], "no temporary file is left");
 }
 
 #[tokio::test]
 async fn the_relay_address_links_to_the_socket_while_the_agent_runs_and_stays_after() {
     let scratch = scratch();
-    let dir = scratch.path();
+    let dir = &session_dir(&scratch);
     let socket = dir.join("tok.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("the socket binds");
     let address = dir.join("sid.addr");
     // A link left by an earlier process of the session is re-pointed.
     std::os::unix::fs::symlink(dir.join("old.sock"), &address).expect("a stale link");
     let preamble = StdinPreamble {
-        link: Some(RelayLink {
-            address: address.to_str().expect("utf-8").to_owned(),
-            socket: socket.to_str().expect("utf-8").to_owned(),
-        }),
+        link: Some(link(dir, &socket)),
         ..StdinPreamble::default()
     };
     let mut session =
@@ -363,15 +427,12 @@ async fn a_missing_program_exits_127() {
 #[tokio::test]
 async fn sigint_to_the_group_reaches_the_agent_and_the_helper_still_cleans_up() {
     let scratch = scratch();
-    let dir = scratch.path();
-    let there = dir.join("cfg").join("mcp.json");
+    let dir = &session_dir(&scratch);
+    let there = dir.join("cfg").join("sub").join("mcp.json");
     let socket = dir.join("tok.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("the socket binds");
     let mut preamble = staging(&there);
-    preamble.link = Some(RelayLink {
-        address: dir.join("sid.addr").to_str().expect("utf-8").to_owned(),
-        socket: socket.to_str().expect("utf-8").to_owned(),
-    });
+    preamble.link = Some(link(dir, &socket));
     let script = "trap 'echo interrupted; exit 7' INT; echo ready; \
                   while :; do sleep 0.05; done";
     let mut session = Session::start(&sh(script), &[], true, &encode(&preamble)).await;
@@ -391,12 +452,253 @@ async fn sigint_to_the_group_reaches_the_agent_and_the_helper_still_cleans_up() 
         "the helper outlives the signal and passes the agent's code: {status}; {stderr}"
     );
     assert!(std::fs::symlink_metadata(&there).is_err(), "the link goes");
-    assert!(!dir.join("cfg").exists());
     assert!(
         std::fs::symlink_metadata(&socket).is_err(),
         "the socket goes"
     );
-    assert!(std::fs::symlink_metadata(dir.join("sid.addr")).is_ok());
+    assert_eq!(tree(dir), ["cfg/", "sid.addr"]);
+}
+
+#[tokio::test]
+async fn a_stop_signal_before_the_agent_starts_exits_128_plus_it_and_starts_nothing() {
+    let scratch = scratch();
+    let dir = &session_dir(&scratch);
+    let there = dir.join("cfg").join("sub").join("mcp.json");
+    let socket = dir.join("tok.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("the socket binds");
+    let mut preamble = staging(&there);
+    preamble.link = Some(link(dir, &socket));
+    let marker = scratch.path().join("ran");
+    let bytes = encode(&preamble);
+    let (head, tail) = bytes.split_at(bytes.len() / 2);
+
+    let mut session = Session::spawn(&sh(&touching(&marker)), &[], false, None);
+    let helper = session.pid();
+    let deadline = std::time::Instant::now() + BUDGET;
+    while !catches(helper, 15) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the helper holds SIGTERM in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The helper blocks on the preamble's read: half of it written, the signal, then the rest.
+    session.write(head).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &helper.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    session.write(tail).await;
+
+    let (status, stdout, stderr) = session.finish().await;
+    assert_eq!(status.code(), Some(128 + 15), "{status}; stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "", "the helper says nothing of its own");
+    assert!(!marker.exists(), "the agent never started");
+    assert!(
+        std::fs::symlink_metadata(&socket).is_err(),
+        "the socket goes"
+    );
+    assert_eq!(
+        tree(dir),
+        ["cfg/", "sid.addr"],
+        "nothing staged is left, nor any temporary name"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_be_set_up_removes_what_it_made_and_the_socket() {
+    let scratch = scratch();
+    let dir = &session_dir(&scratch);
+    let there = dir.join("cfg").join("sub").join("mcp.json");
+    let socket = dir.join("tok.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("the socket binds");
+    // The relay address cannot be linked: a directory holding a file stands at it.
+    std::fs::create_dir_all(dir.join("sid.addr").join("in")).expect("a directory at the address");
+    let mut preamble = staging(&there);
+    preamble.link = Some(link(dir, &socket));
+    let marker = scratch.path().join("ran");
+    let session = Session::start(&sh(&touching(&marker)), &[], false, &encode(&preamble)).await;
+    let (status, stdout, stderr) = session.finish().await;
+    assert_eq!(status.code(), Some(125), "{status}; stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with("htui-exec: ") && stderr.contains("relay address"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "the agent never started");
+    assert_eq!(
+        tree(dir),
+        ["cfg/", "sid.addr/", "sid.addr/in/"],
+        "the staged link, the directory made for it, the socket and every temporary name go"
+    );
+}
+
+#[tokio::test]
+async fn a_path_outside_the_session_directory_is_refused_and_nothing_is_made() {
+    /// What one case's preamble names, given the scratch dir and its (made) `.htui`.
+    type Case = fn(&Path, &Path) -> StdinPreamble;
+    fn linked(address: &str, socket: &str) -> StdinPreamble {
+        StdinPreamble {
+            link: Some(RelayLink {
+                address: address.to_owned(),
+                socket: socket.to_owned(),
+            }),
+            ..StdinPreamble::default()
+        }
+    }
+    fn s(path: &Path) -> &str {
+        path.to_str().expect("utf-8")
+    }
+    let cases: [(&str, Case); 9] = [
+        ("a relative staged file", |_, _| {
+            staging(Path::new(".htui/cfg/sub/mcp.json"))
+        }),
+        ("a staged file climbing out with `..`", |_, dir| {
+            staging(
+                &dir.join("cfg")
+                    .join("..")
+                    .join("..")
+                    .join("out")
+                    .join("mcp.json"),
+            )
+        }),
+        ("a staged file under no `.htui`", |root, _| {
+            staging(&root.join("out").join("cfg").join("mcp.json"))
+        }),
+        (
+            "a staged file beside the relay's session directory",
+            |root, dir| {
+                let mut preamble = linked(s(&dir.join("sid.addr")), s(&dir.join("tok.sock")));
+                preamble.files = staging(
+                    &root
+                        .join("other")
+                        .join(".htui")
+                        .join("cfg")
+                        .join("mcp.json"),
+                )
+                .files;
+                preamble
+            },
+        ),
+        ("a relative address", |_, dir| {
+            linked(".htui/sid.addr", s(&dir.join("tok.sock")))
+        }),
+        ("an address under no `.htui`", |root, _| {
+            linked(s(&root.join("sid.addr")), s(&root.join("tok.sock")))
+        }),
+        ("a relative socket", |_, dir| {
+            linked(s(&dir.join("sid.addr")), ".htui/tok.sock")
+        }),
+        ("a socket outside the session directory", |root, dir| {
+            linked(s(&dir.join("sid.addr")), s(&root.join("tok.sock")))
+        }),
+        ("a socket climbing out with `..`", |_, dir| {
+            linked(
+                s(&dir.join("sid.addr")),
+                s(&dir.join("..").join("tok.sock")),
+            )
+        }),
+    ];
+    for (name, case) in cases {
+        let scratch = scratch();
+        let root = scratch.path();
+        let dir = session_dir(&scratch);
+        // A file stands where each outside socket would be: a refused preamble removes nothing.
+        std::fs::write(root.join("tok.sock"), "not the helper's").expect("a file");
+        let marker = root.join("ran");
+        let before = tree(root);
+        let mut session = Session::spawn(&sh(&touching(&marker)), &[], false, Some(root));
+        session.write(&encode(&case(root, &dir))).await;
+        let (status, stdout, stderr) = session.finish().await;
+        assert_eq!(
+            status.code(),
+            Some(125),
+            "{name}: {status}; stderr: {stderr}"
+        );
+        assert_eq!(stdout, "", "{name}");
+        assert!(
+            stderr.starts_with("htui-exec: ") && stderr.contains("preamble"),
+            "{name}: {stderr}"
+        );
+        assert!(!marker.exists(), "{name}: the agent never started");
+        assert_eq!(
+            tree(root),
+            before,
+            "{name}: nothing is made, nothing removed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_missing_session_directory_is_never_made() {
+    let scratch = scratch();
+    let root = scratch.path();
+    let there = root.join(".htui").join("cfg").join("sub").join("mcp.json");
+    let marker = root.join("ran");
+    let session = Session::start(
+        &sh(&touching(&marker)),
+        &[],
+        false,
+        &encode(&staging(&there)),
+    )
+    .await;
+    let (status, _, stderr) = session.finish().await;
+    assert_eq!(status.code(), Some(125), "{status}; stderr: {stderr}");
+    assert!(stderr.starts_with("htui-exec: "), "{stderr}");
+    assert!(!marker.exists(), "the agent never started");
+    assert_eq!(
+        tree(root),
+        Vec::<String>::new(),
+        "the run's open makes it, never a session"
+    );
+}
+
+#[tokio::test]
+async fn overlapping_sessions_share_cfg_and_a_session_ending_never_removes_it() {
+    let scratch = scratch();
+    let dir = session_dir(&scratch);
+    let cfg = dir.join("cfg");
+    let start = |name: &'static str| {
+        let there = cfg.join(name).join("mcp.json");
+        let script = format!(
+            "cat {}; echo; read x",
+            htui_agent::shell::quote(there.to_str().expect("utf-8"))
+        );
+        async move {
+            let mut session =
+                Session::start(&sh(&script), &[], false, &encode(&staging(&there))).await;
+            assert_eq!(session.line().await, SECRET, "{name} reads its file");
+            session
+        }
+    };
+    let end = |mut session: Session| async move {
+        session.say("done").await;
+        let (status, _, stderr) = session.finish().await;
+        assert_eq!(status.code(), Some(0), "{status}; {stderr}");
+    };
+
+    // `a` makes `cfg`; `b` finds it; `b` ends, then `a`, which made it.
+    let a = start("a").await;
+    let b = start("b").await;
+    end(b).await;
+    assert_eq!(tree(&dir), ["cfg/", "cfg/a/", "cfg/a/mcp.json"]);
+    end(a).await;
+    assert_eq!(
+        tree(&dir),
+        ["cfg/"],
+        "the session that made `cfg` leaves it: one starting now may have found it there"
+    );
+    // A session finding `cfg` while another that made it ends.
+    let c = start("c").await;
+    let d = start("d").await;
+    end(c).await;
+    assert_eq!(tree(&dir), ["cfg/", "cfg/d/", "cfg/d/mcp.json"]);
+    end(d).await;
+    assert_eq!(tree(&dir), ["cfg/"]);
 }
 
 #[tokio::test]

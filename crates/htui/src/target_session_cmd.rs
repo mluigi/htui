@@ -6,20 +6,27 @@
 //! it**, sets the session up, starts the agent with everything after the preamble as the agent's
 //! stdin, waits for it, cleans up and exits with the agent's code:
 //!
-//! 1. the preamble is read through a duplicate of fd 0 (no buffering); a refusal exits 125;
-//! 2. each staged file goes in a memfd the helper holds (close-on-exec, so the agent does not
+//! 1. `SIGINT` and `SIGTERM` are held by listeners of the helper's own (never ignored, which the
+//!    agent would inherit), so a signal to the group reaches the agent and the helper outlives it;
+//! 2. the preamble is read through a duplicate of fd 0 (no buffering); a refusal exits 125. Every
+//!    path it names must be absolute, never climb with `..`, and sit under the run's session
+//!    directory (`.htui`: the relay address's directory, else the one above the staged files);
+//!    a preamble naming any other is refused before anything is made;
+//! 3. each staged file goes in a memfd the helper holds (close-on-exec, so the agent does not
 //!    inherit it), and its path becomes a symlink to `/proc/<helper pid>/fd/<n>`; where
 //!    `memfd_create` fails (or off Linux) it is a regular file, mode `0600`. Missing directories
-//!    are made `0700`;
-//! 3. the session's relay address becomes a symlink to its process's forward (a link at
+//!    below the session directory are made `0700`; a missing session directory is a failure;
+//! 4. the session's relay address becomes a symlink to its process's forward (a link at
 //!    `<address>.<pid>.tmp` renamed over it);
-//! 4. `SIGINT` and `SIGTERM` are held by listeners of the helper's own (never ignored, which the
-//!    agent would inherit), so a signal to the group reaches the agent and the helper outlives it;
-//! 5. the agent starts with the login's environment minus the preamble's `unset` names and htui's
+//! 5. a held signal that arrived before this point ends the helper with 128 + it, and the agent
+//!    never starts;
+//! 6. the agent starts with the login's environment minus the preamble's `unset` names and htui's
 //!    own variables (`HTUI_OWN_ENV`), plus the preamble's `env`;
-//! 6. once it ends, the staged files and the directories made for them go, the memfds close and
-//!    the forward's socket goes; the relay address stays (session ids are never reused, and the
-//!    run's release removes it).
+//! 7. once it ends (or when the setup fails, or a signal stopped it before the agent), the
+//!    staged files and the directories made for them below the session directory's own entries
+//!    go, the memfds close and the forward's socket goes. The relay address stays (session ids
+//!    are never reused), and so does `cfg`, which the run's sessions share: the run's release
+//!    removes both.
 //!
 //! It writes nothing to stdout, ever: stdout is the agent's protocol. Its own failures are one
 //! `htui-exec: <sentence>` line on stderr, as the session wrapper's are: 125 when the preamble
@@ -95,40 +102,48 @@ mod unix {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
     use std::path::{Component, Path, PathBuf};
 
+    use futures::FutureExt as _;
+    use htui_agent::docker::escape_controls;
     use htui_agent::placement::{RelayLink, StagedFile, StdinPreamble, preamble_refused};
+    use htui_agent::ssh::host::SESSION_DIR;
 
     use super::{CANNOT_START, NOT_FOUND, SETUP_FAILED, TargetSessionExit, refuse};
 
-    /// `text` with every control character and the two Unicode line separators written as
-    /// `\u{..}`, so a name in a sentence cannot start a line of its own (htui-agent's
-    /// `escape_controls`, which is private to it).
-    fn escape_controls(text: &str) -> String {
-        text.chars()
-            .map(|c| {
-                if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                    format!("\\u{{{:x}}}", u32::from(c))
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect()
-    }
-
-    /// What the helper made on the target, removed once the agent ends.
-    #[derive(Default)]
+    /// What the helper made on the target, and the forward's socket: all removed when it drops,
+    /// on every way out once the preamble is accepted.
     struct Made {
+        /// The run's session directory every path of the preamble sits under (`None` when the
+        /// preamble names no path). Nothing at or above it is made, and none of its own entries
+        /// (`cfg`) is removed: the run's sessions share them, and the run's release removes them.
+        session: Option<PathBuf>,
         /// Each staged path and the identity of what was put there: only that is removed.
         staged: Vec<(PathBuf, (u64, u64))>,
-        /// The directories made for the staged paths, outermost first.
+        /// The directories made for the staged paths below the session directory's own
+        /// entries, outermost first.
         dirs: Vec<PathBuf>,
         /// The memfds the staged links name, held open until the agent ends.
         memfds: Vec<File>,
+        /// The forward's socket, this process's alone.
+        socket: Option<PathBuf>,
     }
 
     impl Made {
+        fn new(session: Option<PathBuf>, link: Option<&RelayLink>) -> Self {
+            Self {
+                session,
+                staged: Vec::new(),
+                dirs: Vec::new(),
+                memfds: Vec::new(),
+                socket: link.map(|link| PathBuf::from(&link.socket)),
+            }
+        }
+    }
+
+    impl Drop for Made {
         /// Removes what was made: the staged paths still holding what was put there, then the
-        /// directories made for them (innermost first, only when empty), then the memfds.
-        fn remove(self) {
+        /// directories made for them (innermost first, only when empty), then the memfds and the
+        /// socket.
+        fn drop(&mut self) {
             for (path, identity) in &self.staged {
                 if std::fs::symlink_metadata(path)
                     .is_ok_and(|meta| (meta.dev(), meta.ino()) == *identity)
@@ -139,7 +154,10 @@ mod unix {
             for dir in self.dirs.iter().rev() {
                 let _ = std::fs::remove_dir(dir);
             }
-            drop(self.memfds);
+            self.memfds.clear();
+            if let Some(socket) = &self.socket {
+                let _ = std::fs::remove_file(socket);
+            }
         }
     }
 
@@ -147,15 +165,19 @@ mod unix {
         let Some((program, args)) = argv.split_first() else {
             return Err(refuse(SETUP_FAILED, "no program to run"));
         };
-        let held = hold_signals();
+        let mut held = hold_signals();
         let preamble = read_preamble()
             .await
             .map_err(|sentence| refuse(SETUP_FAILED, &sentence))?;
+        let session = confine(&preamble).map_err(|sentence| refuse(SETUP_FAILED, &sentence))?;
 
-        let mut made = Made::default();
-        if let Err(sentence) = set_up(&preamble, &mut made) {
-            made.remove();
-            return Err(refuse(SETUP_FAILED, &sentence));
+        // Dropped before `held` on every way out, so a stop signal cannot end its cleanup.
+        let mut made = Made::new(session, preamble.link.as_ref());
+        set_up(&preamble, &mut made).map_err(|sentence| refuse(SETUP_FAILED, &sentence))?;
+        if let Some(signal) = caught(&mut held) {
+            // Stopped before the agent started: it never does, and the session ends as one
+            // the signal ended.
+            return Err(TargetSessionExit(128 + signal));
         }
 
         let mut command = tokio::process::Command::new(program);
@@ -184,10 +206,7 @@ mod unix {
             )),
         };
 
-        made.remove();
-        if let Some(link) = &preamble.link {
-            let _ = std::fs::remove_file(&link.socket);
-        }
+        drop(made);
         drop(held);
         let status = outcome?;
         match exit_code(status) {
@@ -230,19 +249,85 @@ mod unix {
         Ok(())
     }
 
-    /// One staged file: a link into a memfd, else a `0600` file.
-    fn stage(file: &StagedFile, made: &mut Made) -> Result<(), String> {
-        let there = Path::new(&file.there);
-        let shown = || escape_controls(&file.there);
-        if there
+    /// The run's session directory, with every path the preamble names checked to sit under it
+    /// (MOD-131 M2 F3 H-L5): the relay address's directory when there is a link, else the
+    /// innermost [`SESSION_DIR`] above the first staged file. Each path must be absolute and
+    /// never climb with `..`; the session directory must be a [`SESSION_DIR`]. `None` when the
+    /// preamble names no path. Checked before anything is made, so a refusal makes nothing and
+    /// removes nothing.
+    fn confine(preamble: &StdinPreamble) -> Result<Option<PathBuf>, String> {
+        let mut paths: Vec<(&str, &str)> = Vec::new();
+        if let Some(link) = &preamble.link {
+            paths.push(("relay address", &link.address));
+            paths.push(("relay socket", &link.socket));
+        }
+        paths.extend(
+            preamble
+                .files
+                .iter()
+                .map(|file| ("staged file", file.there.as_str())),
+        );
+        for (what, path) in &paths {
+            plain(what, path)?;
+        }
+        let Some((what, first)) = paths.first() else {
+            return Ok(None);
+        };
+        let first = Path::new(first);
+        let session = if preamble.link.is_some() {
+            first.parent()
+        } else {
+            first
+                .ancestors()
+                .skip(1)
+                .find(|dir| dir.file_name().is_some_and(|name| name == SESSION_DIR))
+        };
+        let Some(session) =
+            session.filter(|dir| dir.file_name().is_some_and(|name| name == SESSION_DIR))
+        else {
+            return Err(preamble_refused(&format!(
+                "its {what} {} is not in a run's session directory (`{SESSION_DIR}`)",
+                escape_controls(&first.to_string_lossy())
+            )));
+        };
+        for (what, path) in &paths[1..] {
+            let path = Path::new(path);
+            if !path.starts_with(session) || path == session {
+                return Err(preamble_refused(&format!(
+                    "its {what} {} is not under the run's session directory {}",
+                    escape_controls(&path.to_string_lossy()),
+                    escape_controls(&session.to_string_lossy())
+                )));
+            }
+        }
+        Ok(Some(session.to_path_buf()))
+    }
+
+    /// Refuses a path that is not absolute or climbs with `..`.
+    fn plain(what: &str, path: &str) -> Result<(), String> {
+        let shown = || escape_controls(path);
+        if !Path::new(path).is_absolute() {
+            return Err(preamble_refused(&format!(
+                "its {what} {} is not an absolute path",
+                shown()
+            )));
+        }
+        if Path::new(path)
             .components()
             .any(|part| matches!(part, Component::ParentDir))
         {
             return Err(preamble_refused(&format!(
-                "its staged file {} climbs out with `..`",
+                "its {what} {} climbs out with `..`",
                 shown()
             )));
         }
+        Ok(())
+    }
+
+    /// One staged file: a link into a memfd, else a `0600` file.
+    fn stage(file: &StagedFile, made: &mut Made) -> Result<(), String> {
+        let there = Path::new(&file.there);
+        let shown = || escape_controls(&file.there);
         let (Some(parent), Some(name)) = (there.parent(), there.file_name()) else {
             return Err(preamble_refused(&format!(
                 "its staged file {} names no file",
@@ -281,20 +366,32 @@ mod unix {
         PathBuf::from(name)
     }
 
-    /// Makes `dir` and its missing ancestors `0700`, recording each it made.
+    /// Makes `dir` and its missing ancestors below the session directory `0700`, recording each
+    /// it made below the session directory's own entries (H-L4: `cfg`, made by whichever session
+    /// came first, is never removed by one, so another that found it there can still stage
+    /// into it). A missing session directory is an error: the run's open makes it, never a
+    /// session.
     fn make_dirs(dir: &Path, made: &mut Made) -> std::io::Result<()> {
+        let session = made.session.as_deref();
         let mut missing = Vec::new();
         let mut at = Some(dir);
         while let Some(path) = at {
             if path.as_os_str().is_empty() || std::fs::symlink_metadata(path).is_ok() {
                 break;
             }
+            if Some(path) == session {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "the run's session directory is missing",
+                ));
+            }
             missing.push(path.to_path_buf());
             at = path.parent();
         }
         for path in missing.into_iter().rev() {
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => made.dirs.push(path),
+                Ok(()) if path.parent() != session => made.dirs.push(path),
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
@@ -302,15 +399,19 @@ mod unix {
         Ok(())
     }
 
-    /// A new file at `path`, mode `0600`, holding `text`.
+    /// A new file at `path`, mode `0600`, holding `text`; removed again when the text cannot be
+    /// written (H-L3).
     fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        file.write_all(text.as_bytes())?;
-        file.flush()
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.flush())
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(path);
+            })
     }
 
     /// A close-on-exec memfd holding `text`, and its descriptor's number; `None` where there is
@@ -352,14 +453,24 @@ mod unix {
             })
     }
 
-    /// `SIGINT` and `SIGTERM` held by listeners of this process: a handler, not `SIG_IGN`, so the
-    /// agent starts at the default and still gets them. One that cannot be registered is
-    /// skipped: that signal ends the helper as before.
-    fn hold_signals() -> Vec<tokio::signal::unix::Signal> {
+    /// `SIGINT` and `SIGTERM` held by listeners of this process, each with its number: a
+    /// handler, not `SIG_IGN`, so the agent starts at the default and still gets them. One that
+    /// cannot be registered is skipped: that signal ends the helper as before.
+    fn hold_signals() -> Vec<(u8, tokio::signal::unix::Signal)> {
         use tokio::signal::unix::{SignalKind, signal};
         [SignalKind::interrupt(), SignalKind::terminate()]
             .into_iter()
-            .filter_map(|kind| signal(kind).ok())
+            .filter_map(|kind| {
+                let number = u8::try_from(kind.as_raw_value()).ok()?;
+                Some((number, signal(kind).ok()?))
+            })
             .collect()
+    }
+
+    /// The number of a held signal that arrived since the listeners were made, without waiting
+    /// (H-M1): one sent before the agent starts never reaches it, so the helper answers it.
+    fn caught(held: &mut [(u8, tokio::signal::unix::Signal)]) -> Option<u8> {
+        held.iter_mut()
+            .find_map(|(number, signal)| signal.recv().now_or_never().flatten().map(|()| *number))
     }
 }
