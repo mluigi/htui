@@ -1538,12 +1538,13 @@ impl RequirementsView {
                     })
                 });
                 match first {
-                    Some(id) => {
+                    // Not over another form or modal the person has opened since: its text stays.
+                    Some(id) if !self.form_open() => {
                         if let Revealed::Landed(owner) = self.reveal(id, "", ctx) {
                             self.landed = Some(owner);
                         }
                     }
-                    None => self.reselect(ctx),
+                    _ => self.reselect(ctx),
                 }
             }
             None => {
@@ -5866,6 +5867,74 @@ pub(crate) mod tests {
                 super::modal_said(&view),
                 Some(crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST)
             );
+        }
+
+        /// D10: a draft row is a place: its cursor restores it, and a draft the read no longer
+        /// holds moves nothing.
+        #[tokio::test]
+        async fn a_draft_row_restores_by_its_cursor() {
+            let (snapshot, bench, mut view) = drafted().await;
+            view.selected = Some(Row::Draft(draft_id(8)));
+            let cursor = view.row_cursor().expect("a cursor");
+            assert_eq!(cursor, format!("draft:{}:8", draft_id(8)));
+
+            view.selected = Some(Row::Requirement(ids::REQ_ENT_1));
+            assert!(view.restore_row(&cursor, &bench.ctx()));
+            assert_eq!(view.selected, Some(Row::Draft(draft_id(8))));
+
+            let mut gone = snapshot;
+            gone.drafts.retain(|draft| draft.id != draft_id(8));
+            view.snapshot = Some(gone);
+            view.selected = Some(Row::Requirement(ids::REQ_ENT_1));
+            assert!(!view.restore_row(&cursor, &bench.ctx()));
+            assert_eq!(view.selected, Some(Row::Requirement(ids::REQ_ENT_1)));
+        }
+
+        /// D13: the lower pane on a draft row says what is proposed, why and by whom; a write key
+        /// on it has no requirement to act on.
+        #[tokio::test]
+        async fn the_lower_pane_on_a_draft_row_says_what_is_proposed() {
+            let (_, bench, mut view) = drafted().await;
+            view.selected = Some(Row::Draft(draft_id(8)));
+
+            let lines: Vec<String> = view
+                .detail_lines(60, &bench.theme)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+
+            assert_eq!(lines[0], "draft:8 \u{b7} amend R-ENT-1");
+            assert_eq!(lines[1], "proposed by agy:FIX-1");
+            assert!(lines.contains(&"Why one.".to_owned()), "{lines:#?}");
+            assert!(lines.contains(&"A tighter body.".to_owned()), "{lines:#?}");
+            assert!(
+                lines.contains(&"later".to_owned()),
+                "the priority: {lines:#?}"
+            );
+            view.selected = Some(Row::Draft(draft_id(7)));
+            let split: Vec<String> = view
+                .detail_lines(60, &bench.theme)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                split.contains(&"Part 1 \u{b7} DRV".to_owned()),
+                "{split:#?}"
+            );
+            assert!(
+                split.contains(&"Part 2 \u{b7} ENT".to_owned()),
+                "{split:#?}"
+            );
+
+            for code in ['e', 'W'] {
+                bench.key(&mut view, KeyCode::Char(code));
+                assert!(requests(&bench.emit.take()).is_empty(), "`{code}`");
+                assert!(matches!(view.mode, Mode::Browse), "`{code}` opened no form");
+                assert_eq!(
+                    view.notice,
+                    Some(Notice::Info(super::super::SELECT_A_REQUIREMENT.to_owned()))
+                );
+            }
         }
 
         /// Unused outside these cases.

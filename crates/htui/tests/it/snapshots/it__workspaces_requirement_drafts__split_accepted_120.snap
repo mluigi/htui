@@ -1,0 +1,38 @@
+---
+source: crates/htui/tests/it/workspaces_requirement_drafts.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs                             draft:1 accepted: R-ENT-3
+╭─ Workspaces ─────────────────────────────────────────────╮╭─ htui ─────────────── overview  components  requirements ╮
+│ ▾ Graphics  ○ stopped · 1 held                           ││● covered · ◐ in progress · ○ open                        │
+│     overview                                             ││ proposed by agents                                       │
+│     Vulkan Tutorials                                     ││   ✎ draft:2 amend R-ENT-1 · htui:FEAT-1 · The agent expl…│
+│ ▾ Platform  ● open · 1 running                           ││ ▾ ENT Entity model (3)                                   │
+│     overview                                             ││   ◐ R-ENT-1  Every item has a stable key of the form PRE…│
+│▌    htui                                                 ││   ↳ ● ANA-1  Data model, box registry and syn…  ! suspect│
+│     agy                                                  ││   ↳ ○ ANA-2  Orchestrator step graphs and gates · amends │
+│                                                          ││   ○ R-ENT-2  An item may carry a free-form priori…  later│
+│                                                          ││   nobody covers it yet                                   │
+│                                                          ││▌  ○ R-ENT-3  An entity can be paused.                    │
+│                                                          ││   ↑ from W-PLT-1  A run can be stopped and resumed from …│
+│                                                          ││   nobody covers it yet                                   │
+│                                                          ││ ▾ STO Storage (1)                                        │
+│                                                          ││   ● R-STO-1  Postgres is the source of truth; the cache …│
+│                                                          ││   ↳ ◐ FEAT-1  TUI scaffold                               │
+│                                                          ││   ↳ ✓ FIX-1  Terminal left raw after panic               │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││─ R-ENT-3 ────────────────────────────────────────────────│
+│                                                          ││An entity can be paused.                                  │
+│                                                          ││                                                          │
+│                                                          ││rationale: Because a session can wait.                    │
+│                                                          ││must · ● active · v1                                      │
+│                                                          ││                                                          │
+│                                                          ││Revisions                                                 │
+│                                                          ││v1   created                11-02 09:41                   │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││ draft:1 accepted: R-ENT-3                                │
+╰─v graph · a area · N new · e amend · W withdraw …────────╯╰──────────────────────────────────────────────────────────╯

@@ -1,0 +1,38 @@
+---
+source: crates/htui/tests/it/workspaces_requirement_drafts.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs            6 waiting · memory ·  F9  about   F1  keys
+╭─ Workspaces ─────────────────────────────────────────────╮╭─ htui ─────────────── overview  components  requirements ╮
+│ ▾ Graphics  ○ stopped · 1 held                           ││● covered · ◐ in progress · ○ open                        │
+│     overview                                             ││ proposed by agents                                       │
+│     Vulkan Tutorials                                     ││   ✎ draft:1 split W-PLT-1 · htui:FEAT-1 · The agent expl…│
+│ ▾ Platform  ● open · 1 running                           ││▌  ✎ draft:2 amend R-ENT-1 · htui:FEAT-1 · The agent expl…│
+│     overview                                             ││ ▾ ENT Entity model (2)                                   │
+│▌    htui                                                 ││   ◐ R-ENT-1  Every item has a stable key of the form PRE…│
+│     agy                                                  ││   ↳ ● ANA-1  Data model, box registry and syn…  ! suspect│
+│                                                          ││   ↳ ○ ANA-2  Orchestrator step graphs and gates · amends │
+│                                                          ││   ○ R-ENT-2  An item may carry a free-form priori…  later│
+│                                                          ││   nobody covers it yet                                   │
+│                                                          ││ ▾ STO Storage (1)                                        │
+│                                                          ││   ● R-STO-1  Postgres is the source of truth; the cache …│
+│                                                          ││   ↳ ◐ FEAT-1  TUI scaffold                               │
+│                                                          ││   ↳ ✓ FIX-1  Terminal left raw after panic               │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││─ draft:2 · amend R-ENT-1 · htui:FEAT-1 ──────────────────│
+│                                                          ││▌body                                                     │
+│                                                          ││▌Every item has one stable key.                           │
+│                                                          ││▌                                                         │
+│                                                          ││▌                                                         │
+│                                                          ││▌                                                         │
+│                                                          ││▌                                                         │
+│                                                          ││ rationale                                                │
+│                                                          ││ Keys are what people type.                               │
+│                                                          ││                                                          │
+│                                                          ││                                                          │
+│                                                          ││ priority         ‹ must ›                                │
+╰──────────────────────────────────────────────────────────╯╰─Tab field · Ctrl+s accept · Ctrl+r reject · Esc close────╯
