@@ -609,7 +609,8 @@ fn duplicate<T: PartialEq>(items: &[T]) -> Option<&T> {
         .find_map(|(at, item)| items[..at].contains(item).then_some(item))
 }
 
-/// `min` and `below` are dotted numerics, `min < below`.
+/// `min` and `below` are dotted numerics, `min < below` with the shorter padded with zeros
+/// (`0.65` is `0.65.0`).
 fn version_refusal(version: &VersionRange) -> Option<String> {
     let Some(min) = release(&version.min) else {
         return Some(format!(
@@ -624,7 +625,13 @@ fn version_refusal(version: &VersionRange) -> Option<String> {
             below.escape_debug()
         ));
     };
-    (min >= ceiling).then(|| {
+    let padded = |numbers: &[u64]| {
+        let len = numbers.len().max(min.len()).max(ceiling.len());
+        let mut padded = numbers.to_vec();
+        padded.resize(len, 0);
+        padded
+    };
+    (padded(&min) >= padded(&ceiling)).then(|| {
         format!(
             "the version range needs `min` {} below `below` {below}",
             version.min
@@ -760,8 +767,9 @@ pub struct BundleSeedReport {
     pub updated: Vec<String>,
     /// Server names of rows created and linked.
     pub linked: Vec<String>,
-    /// Parts left unlinked (or, for a rename, not rewritten) because a row the seed does not own
-    /// holds the name; retried at every seed.
+    /// Parts left unlinked (or, for a rename, not rewritten) because a row that keeps the name
+    /// holds it: a person's row, or an owned row the same seed does not rename away (an owned
+    /// row whose rename frees the name never blocks); retried at every seed.
     pub blocked: Vec<BlockedPart>,
     /// Entry keys a newer htui stored at a higher revision, left as they are.
     pub newer: Vec<String>,
@@ -778,7 +786,10 @@ pub struct SeedPlan {
     pub raise_revisions: Vec<(String, u32)>,
     /// `(entry, part, server)`: a row to create (the store mints its id) and link.
     pub create: Vec<(String, String, PartServer)>,
-    /// An owned row to rewrite to the definition.
+    /// An owned row to rewrite to the definition, in an order whose every step keeps names
+    /// unique: a rename after the rename that frees its name. A cycle of renames (two rows
+    /// swapping names) first parks one of its rows under a name no row holds, so that row is
+    /// listed twice, the definition last.
     pub update: Vec<(McpServerId, PartServer)>,
     /// `(entry, part, row)`: a link the catalogue no longer lists, unlinked and its row deleted.
     pub drop: Vec<(String, String, McpServerId)>,
@@ -802,10 +813,11 @@ impl SeedPlan {
 ///
 /// Per entry: a stored revision above the catalogue's is left and reported `newer`; an absent
 /// entry is inserted; per `mcp_server` part, a linked row is rewritten when the catalogue's
-/// revision is higher and a column differs, an unlinked part whose name a row holds is
-/// `blocked`, else a row is created and linked; at a higher revision a link the catalogue no
-/// longer lists is dropped; the stored revision then rises. An entry the catalogue lacks is left
-/// as it is.
+/// revision is higher and a column differs, an unlinked part is created and linked; either is
+/// `blocked` while a row that keeps the name holds it (a name a planned rename gives up is
+/// free); at a higher revision a link the catalogue no longer lists is dropped; the stored
+/// revision then rises unless a rewrite is blocked. An entry the catalogue lacks is left as it
+/// is. `catalogue` is one [`validate`] accepts: its server names are unique.
 #[must_use]
 pub fn seed_plan(
     catalogue: &BundleCatalogue,
@@ -839,6 +851,10 @@ pub fn seed_plan(
             .find(|row| row.name == name && !dropped.contains(&row.id))
     };
 
+    // What each part wants, in catalogue order, before any name is judged: a name a planned
+    // rename gives up is free, so names are judged once every rename is known.
+    let mut wants: Vec<Want<'_>> = Vec::new();
+    let mut raising: Vec<&str> = Vec::new();
     for (key, entry) in &catalogue.entries {
         let at = stored_of(key);
         if let Some(at) = at
@@ -852,18 +868,14 @@ pub fn seed_plan(
             plan.insert_entries.push((key.clone(), catalogue.revision));
             plan.report.added.push(key.clone());
         }
-        let mut retry = false;
+        if higher {
+            raising.push(key);
+        }
         for part in &entry.parts {
             let Some(server) = part.server() else {
                 continue;
             };
-            let link = at.and_then(|at| at.parts.iter().find(|link| link.part == part.key));
-            let blocked = || BlockedPart {
-                entry: key.clone(),
-                part: part.key.clone(),
-                server: server.name.clone(),
-            };
-            match link {
+            let row = match at.and_then(|at| at.parts.iter().find(|link| link.part == part.key)) {
                 Some(link) => {
                     let Some(row) = servers.iter().find(|row| row.id == link.server) else {
                         continue;
@@ -871,30 +883,157 @@ pub fn seed_plan(
                     if !higher || !server.differs(row) {
                         continue;
                     }
-                    if holder(&server.name).is_some_and(|other| other.id != row.id) {
-                        plan.report.blocked.push(blocked());
-                        retry = true;
-                        continue;
-                    }
-                    plan.update.push((row.id, server.clone()));
-                    plan.report.updated.push(server.name.clone());
+                    Some(row)
                 }
-                None => {
-                    if holder(&server.name).is_some() {
-                        plan.report.blocked.push(blocked());
-                        continue;
-                    }
-                    plan.create
-                        .push((key.clone(), part.key.clone(), server.clone()));
-                    plan.report.linked.push(server.name.clone());
-                }
-            }
-        }
-        if higher && !retry {
-            plan.raise_revisions.push((key.clone(), catalogue.revision));
+                None => None,
+            };
+            wants.push(Want {
+                entry: key,
+                part: &part.key,
+                server,
+                row,
+                fits: true,
+            });
         }
     }
+
+    // The largest set of renames that fit together: a rename waits while its name is held by a
+    // row that keeps it (a person's, an owned row not renamed, or one whose own rename waits).
+    let vacating = |wants: &[Want<'_>]| -> BTreeSet<McpServerId> {
+        wants
+            .iter()
+            .filter(|want| want.fits)
+            .filter_map(|want| want.row.filter(|row| row.name != want.server.name))
+            .map(|row| row.id)
+            .collect()
+    };
+    loop {
+        let free = vacating(&wants);
+        let mut changed = false;
+        for want in &mut wants {
+            let Some(row) = want.row else { continue };
+            if want.fits
+                && holder(&want.server.name)
+                    .is_some_and(|other| other.id != row.id && !free.contains(&other.id))
+            {
+                want.fits = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let free = vacating(&wants);
+    for want in wants.iter_mut().filter(|want| want.row.is_none()) {
+        want.fits = holder(&want.server.name).is_none_or(|other| free.contains(&other.id));
+    }
+
+    let mut retry: BTreeSet<&str> = BTreeSet::new();
+    for want in &wants {
+        match (want.row, want.fits) {
+            (_, false) => {
+                plan.report.blocked.push(BlockedPart {
+                    entry: want.entry.to_owned(),
+                    part: want.part.to_owned(),
+                    server: want.server.name.clone(),
+                });
+                if want.row.is_some() {
+                    retry.insert(want.entry);
+                }
+            }
+            (Some(_), true) => plan.report.updated.push(want.server.name.clone()),
+            (None, true) => {
+                plan.create.push((
+                    want.entry.to_owned(),
+                    want.part.to_owned(),
+                    want.server.clone(),
+                ));
+                plan.report.linked.push(want.server.name.clone());
+            }
+        }
+    }
+    plan.update = update_order(&wants, holder);
+    plan.raise_revisions = raising
+        .into_iter()
+        .filter(|key| !retry.contains(key))
+        .map(|key| (key.to_owned(), catalogue.revision))
+        .collect();
     plan
+}
+
+/// One `mcp_server` part's want in [`seed_plan`]: a rewrite of its linked `row`, or (`None`) a
+/// row to create; `fits` once its name is judged free.
+struct Want<'a> {
+    entry: &'a str,
+    part: &'a str,
+    server: &'a PartServer,
+    row: Option<&'a McpServer>,
+    fits: bool,
+}
+
+/// The fitting rewrites of `wants` in an order a store can write one statement at a time under
+/// a unique name: a rename after the rename of the row holding its name. Renames that pass
+/// names round a cycle (two rows swapping) start with one row parked under a name no row holds,
+/// its id beside its old name, so that row appears twice.
+fn update_order<'a>(
+    wants: &[Want<'a>],
+    holder: impl Fn(&str) -> Option<&'a McpServer>,
+) -> Vec<(McpServerId, PartServer)> {
+    let rewrites: BTreeMap<McpServerId, usize> = wants
+        .iter()
+        .enumerate()
+        .filter(|(_, want)| want.fits)
+        .filter_map(|(at, want)| want.row.map(|row| (row.id, at)))
+        .collect();
+    // The rewrite that frees `at`'s name, if a row it does not own holds it. Names in a
+    // catalogue `validate` accepts are unique, so at most one rewrite waits on each.
+    let waits_on = |at: usize| {
+        let want = &wants[at];
+        let row = want.row?;
+        holder(&want.server.name)
+            .filter(|other| other.id != row.id)
+            .and_then(|other| rewrites.get(&other.id).copied())
+    };
+    let mut order = Vec::new();
+    let mut written: BTreeSet<usize> = BTreeSet::new();
+    for &start in rewrites.values().collect::<BTreeSet<_>>() {
+        if written.contains(&start) {
+            continue;
+        }
+        let mut path = vec![start];
+        let mut parked = None;
+        let mut at = start;
+        while let Some(next) = waits_on(at) {
+            if written.contains(&next) {
+                break;
+            }
+            if path.contains(&next) {
+                parked = Some(next);
+                break;
+            }
+            path.push(next);
+            at = next;
+        }
+        if let Some(parked) = parked
+            && let Some(row) = wants[parked].row
+        {
+            order.push((
+                row.id,
+                PartServer {
+                    name: format!("{}~{}", row.name, row.id),
+                    ..wants[parked].server.clone()
+                },
+            ));
+        }
+        for &at in path.iter().rev() {
+            if let Some(row) = wants[at].row {
+                order.push((row.id, wants[at].server.clone()));
+            }
+            written.insert(at);
+        }
+    }
+    order
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -967,6 +1106,13 @@ pub struct EffectivePart<'a> {
     pub switchable: bool,
 }
 
+/// Whether `entry` is on by default for a project whose type is a coding type when `coding`:
+/// only a `coding` entry, only on a coding project. A project's switch overrides it.
+#[must_use]
+pub fn entry_default(entry: &BundleEntry, coding: bool) -> bool {
+    entry.default == BundleDefault::Coding && coding
+}
+
 /// What is on for `project` (whose type is a coding type when `coding`) under its `switches`.
 ///
 /// An entry is the project's switch if stored, else on when its default is `coding` and the
@@ -991,7 +1137,7 @@ pub fn effective<'a>(
         .map(|(key, entry)| {
             let state = switch(key, None).map_or(
                 Effective {
-                    on: entry.default == BundleDefault::Coding && coding,
+                    on: entry_default(entry, coding),
                     from: StateSource::Default,
                 },
                 |on| Effective {
@@ -1542,6 +1688,26 @@ mod tests {
                 "{error}"
             );
         }
+        // Releases compare padded with zeros: `0.65` is `0.65.0`, `1` is `1.0`.
+        for (min, below) in [("0.65", "0.65.0"), ("1", "1.0"), ("1.0.0", "1")] {
+            let mut value = bundled_value();
+            value["entries"]["gortex"]["version"]["min"] = json!(min);
+            value["entries"]["gortex"]["version"]["below"] = json!(below);
+            let error = refused(&value);
+            assert!(
+                error.contains("`gortex`") && error.contains(below),
+                "{min} below {below}: {error}"
+            );
+        }
+        for (min, below) in [("1.0", "1.0.1"), ("0.65", "0.65.0.1"), ("1.9", "1.10")] {
+            let mut value = bundled_value();
+            value["entries"]["gortex"]["version"]["min"] = json!(min);
+            value["entries"]["gortex"]["version"]["below"] = json!(below);
+            assert!(
+                parse(&value.to_string()).is_ok(),
+                "{min} below {below} is a range"
+            );
+        }
         let mut value = bundled_value();
         value["entries"]["gortex"]["version"]["min"] = json!("v1");
         let error = refused(&value);
@@ -1862,9 +2028,164 @@ mod tests {
         );
     }
 
+    /// Renames `entry`'s mcp part in `catalogue` to `name`, returning the new definition.
+    fn rename(catalogue: &mut BundleCatalogue, entry: &str, name: &str) -> PartServer {
+        let BundlePartKind::McpServer { server } =
+            &mut catalogue.entries.get_mut(entry).expect("the entry").parts[0].kind
+        else {
+            panic!("the mcp part");
+        };
+        name.clone_into(&mut server.name);
+        server.clone()
+    }
+
+    /// `servers` after `plan`, applied in its order as `PgStore` does, asserting after every
+    /// statement what `mcp_server_name_key` (a non-deferrable `UNIQUE`) asserts: no two rows
+    /// share a name.
+    fn applied(servers: &[McpServer], plan: &SeedPlan) -> Vec<McpServer> {
+        let mut rows = servers.to_vec();
+        let unique = |rows: &[McpServer], step: &str| {
+            let names: BTreeSet<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+            assert_eq!(names.len(), rows.len(), "a name is held twice after {step}");
+        };
+        for (_, _, id) in &plan.drop {
+            rows.retain(|row| row.id != *id);
+        }
+        for (id, server) in &plan.update {
+            let row = rows
+                .iter_mut()
+                .find(|row| row.id == *id)
+                .expect("an update names a listed row");
+            row.name.clone_from(&server.name);
+            row.description.clone_from(&server.description);
+            row.command.clone_from(&server.command);
+            row.args.clone_from(&server.args);
+            row.env = server.literal_env();
+            unique(&rows, &format!("updating to `{}`", server.name));
+        }
+        for (_, _, server) in &plan.create {
+            rows.push(row(server));
+            unique(&rows, &format!("creating `{}`", server.name));
+        }
+        rows
+    }
+
+    /// The name of the row `id` in `rows`.
+    fn name_of(rows: &[McpServer], id: McpServerId) -> &str {
+        &rows
+            .iter()
+            .find(|row| row.id == id)
+            .expect("the row is listed")
+            .name
+    }
+
+    /// The id of the row named `name` in `rows`.
+    fn id_of(rows: &[McpServer], name: &str) -> McpServerId {
+        rows.iter()
+            .find(|row| row.name == name)
+            .expect("the row is listed")
+            .id
+    }
+
+    #[test]
+    fn two_owned_rows_swapping_names_both_update() {
+        let (stored, servers) = seeded(bundled());
+        let mut next = bundled().clone();
+        next.revision += 1;
+        let to_headroom = rename(&mut next, "gortex", "headroom");
+        let to_gortex = rename(&mut next, "headroom", "gortex");
+        let (was_gortex, was_headroom) = (id_of(&servers, "gortex"), id_of(&servers, "headroom"));
+
+        let plan = seed_plan(&next, &stored, &servers);
+        assert!(plan.report.blocked.is_empty(), "{plan:?}");
+        assert_eq!(plan.report.updated, strings(&["headroom", "gortex"]));
+        assert_eq!(
+            keys(&plan.raise_revisions),
+            ["gortex", "graphify", "headroom", "serena"]
+        );
+        let after = applied(&servers, &plan);
+        assert_eq!(name_of(&after, was_gortex), "headroom");
+        assert_eq!(name_of(&after, was_headroom), "gortex");
+        let row_of = |id| after.iter().find(|row| row.id == id).expect("the row");
+        assert!(!to_headroom.differs(row_of(was_gortex)), "{after:?}");
+        assert!(!to_gortex.differs(row_of(was_headroom)), "{after:?}");
+        assert_eq!(after.len(), servers.len(), "no row is created or lost");
+    }
+
+    #[test]
+    fn a_rename_onto_a_name_another_rename_gives_up_updates_both() {
+        let (mut stored, mut servers) = seeded(bundled());
+        // `serena`'s part is unlinked and its row gone, so the seed creates it, under a name
+        // `graphify`'s row gives up.
+        stored
+            .iter_mut()
+            .find(|entry| entry.key == "serena")
+            .expect("the entry")
+            .parts
+            .clear();
+        servers.retain(|row| row.name != "serena");
+        let mut next = bundled().clone();
+        next.revision += 1;
+        // A chain, listed before the row it waits on: gortex takes graphify's name, graphify
+        // takes headroom's, headroom takes a free one; serena is created under gortex's.
+        rename(&mut next, "gortex", "graphify");
+        rename(&mut next, "graphify", "headroom");
+        rename(&mut next, "headroom", "headroom-next");
+        rename(&mut next, "serena", "gortex");
+        let ids: Vec<McpServerId> = ["gortex", "graphify", "headroom"]
+            .iter()
+            .map(|name| id_of(&servers, name))
+            .collect();
+
+        let plan = seed_plan(&next, &stored, &servers);
+        assert!(plan.report.blocked.is_empty(), "{plan:?}");
+        assert_eq!(
+            plan.report.updated,
+            strings(&["graphify", "headroom", "headroom-next"])
+        );
+        assert_eq!(plan.report.linked, strings(&["gortex"]));
+        let after = applied(&servers, &plan);
+        let names: Vec<&str> = ids.iter().map(|id| name_of(&after, *id)).collect();
+        assert_eq!(names, ["graphify", "headroom", "headroom-next"]);
+        assert!(after.iter().any(|row| row.name == "gortex"), "{after:?}");
+
+        // The chain's end held by a person's row: every link of it waits, and nothing is
+        // created under a name no rename gave up.
+        servers.push(foreign("headroom-next"));
+        let plan = seed_plan(&next, &stored, &servers);
+        assert!(plan.update.is_empty() && plan.create.is_empty(), "{plan:?}");
+        let blocked: Vec<(&str, &str)> = plan
+            .report
+            .blocked
+            .iter()
+            .map(|part| (part.entry.as_str(), part.server.as_str()))
+            .collect();
+        assert_eq!(
+            blocked,
+            [
+                ("gortex", "graphify"),
+                ("graphify", "headroom"),
+                ("headroom", "headroom-next"),
+                ("serena", "gortex"),
+            ]
+        );
+        assert_eq!(keys(&plan.raise_revisions), ["serena"]);
+    }
+
     // -----------------------------------------------------------------------------------------
     // Switches
     // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn entry_default_is_on_for_a_coding_entry_on_a_coding_project_only() {
+        let mut entry = bundled().entries["gortex"].clone();
+        entry.default = BundleDefault::Coding;
+        assert!(entry_default(&entry, true));
+        assert!(!entry_default(&entry, false));
+        entry.default = BundleDefault::Off;
+        assert!(!entry_default(&entry, true));
+        assert!(!entry_default(&entry, false));
+    }
 
     #[test]
     fn a_coding_project_gets_the_reader_on_and_the_rest_off() {
