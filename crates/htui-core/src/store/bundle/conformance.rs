@@ -10,6 +10,8 @@
 
 use core::future::Future;
 
+use chrono::TimeDelta;
+
 use crate::fixtures::ids;
 use crate::model::bundle::{bundled, effective};
 use crate::model::{Activation, Attachment, BindingChange};
@@ -29,7 +31,7 @@ use crate::store::{
 /// A list of its own, bound to [`BundleStore`] and [`WriteStore`]: only `MemStore`, `PgStore`
 /// and `Writer` implement the first. Cases write, so [`run_all_bundles`] builds a fresh store
 /// per case.
-pub const BUNDLE_CASES: [&str; 10] = [
+pub const BUNDLE_CASES: [&str; 11] = [
     "a_seed_lists_every_catalogue_entry_with_its_mcp_parts_linked",
     "a_second_seed_writes_nothing",
     "a_higher_revision_updates_owned_rows_and_a_lower_one_changes_nothing",
@@ -40,6 +42,7 @@ pub const BUNDLE_CASES: [&str; 10] = [
     "switches_list_in_project_entry_part_order",
     "deleting_a_project_drops_its_switches",
     "a_fifth_entry_needs_no_code",
+    "a_dropped_part_is_unlinked_deleted_and_its_switches_go",
 ];
 
 /// Runs one [`BUNDLE_CASES`] case by name against a demo store. Every arm is boxed, as
@@ -87,6 +90,9 @@ where
         }
         "a_fifth_entry_needs_no_code" => {
             Box::pin(a_fifth_entry_needs_no_code(store)).await;
+        }
+        "a_dropped_part_is_unlinked_deleted_and_its_switches_go" => {
+            Box::pin(a_dropped_part_is_unlinked_deleted_and_its_switches_go(store)).await;
         }
         other => panic!("unknown bundle case `{other}`; BUNDLE_CASES and run_bundle_case disagree"),
     }
@@ -441,8 +447,8 @@ where
     );
 }
 
-/// Plan D5 (c), (e), (a): a higher revision rewrites an owned row whose definition moved and
-/// raises every entry; a lower one is reported `newer` and changes nothing.
+/// Plan D5 (c), (e), (a): a higher revision rewrites an owned row whose definition moved, its
+/// name included, and raises every entry; a lower one is reported `newer` and changes nothing.
 async fn a_higher_revision_updates_owned_rows_and_a_lower_one_changes_nothing<S>(store: &S)
 where
     S: BundleStore + WriteStore,
@@ -467,6 +473,7 @@ where
     let BundlePartKind::McpServer { server } = &mut moved.kind else {
         panic!("{CASE}: the part is an mcp_server part");
     };
+    server.name = format!("{}-revised", server.name);
     server.description = format!("{} (revised)", server.description);
     server.args.push("--revised".to_owned());
     let revised = server.clone();
@@ -489,6 +496,7 @@ where
         !revised.differs(&after),
         "{CASE}: the row is the new definition"
     );
+    assert_eq!(after.name, revised.name, "{CASE}: the row is renamed");
     assert!(
         after.updated_at > before.updated_at,
         "{CASE}: the rewrite moves updated_at"
@@ -649,11 +657,25 @@ where
         description: Some("edited".to_owned()),
         ..McpServerPatch::default()
     };
-    match store.update_mcp_server(row.id, row.updated_at, patch).await {
+    match store
+        .update_mcp_server(row.id, row.updated_at, patch.clone())
+        .await
+    {
         Err(StoreError::Constraint(sentence)) => {
             assert_eq!(sentence, bundle_part_never_edits(&row.name), "{CASE}: edit");
         }
         other => panic!("{CASE}: edit is refused, got {other:?}"),
+    }
+    // The refusal is judged before the `updated_at` compare: an owned row is never editable, so
+    // a stale stamp earns the sentence, not `Stale`.
+    let stale = row.updated_at - TimeDelta::seconds(1);
+    match store.update_mcp_server(row.id, stale, patch).await {
+        Err(StoreError::Constraint(sentence)) => assert_eq!(
+            sentence,
+            bundle_part_never_edits(&row.name),
+            "{CASE}: a stale edit"
+        ),
+        other => panic!("{CASE}: a stale edit is refused, not stale, got {other:?}"),
     }
     let attach = BindingChange::Attach(Attachment {
         pinned_version: None,
@@ -981,5 +1003,69 @@ where
             ]
         ),
         "{CASE}: switched on, its parts follow their defaults and switches"
+    );
+}
+
+/// Plan D5 (d): a part a newer catalogue no longer lists is unlinked and its row deleted, with
+/// its attachments (an owned row has none) and its switches; the entry's other part, its row and
+/// its switches stay.
+async fn a_dropped_part_is_unlinked_deleted_and_its_switches_go<S>(store: &S)
+where
+    S: BundleStore + WriteStore,
+{
+    const CASE: &str = "a_dropped_part_is_unlinked_deleted_and_its_switches_go";
+    seeded(CASE, store).await;
+    let catalogue = with_fifth();
+    seed(CASE, store, &catalogue).await;
+    let project = ids::PROJECT_HTUI;
+    set(CASE, store, project, FIFTH, None, Some(true)).await;
+    set(CASE, store, project, FIFTH, Some(FIFTH_MCP.0), Some(false)).await;
+    set(CASE, store, project, FIFTH, Some(FIFTH_EXTRA.0), Some(true)).await;
+    let kept = owned(CASE, store, FIFTH, FIFTH_MCP.0).await;
+    let gone = owned(CASE, store, FIFTH, FIFTH_EXTRA.0).await;
+
+    let mut next = catalogue.clone();
+    next.revision += 1;
+    next.entries
+        .get_mut(FIFTH)
+        .expect("the copy holds the test entry")
+        .parts
+        .retain(|part| part.key != FIFTH_EXTRA.0);
+    let report = seed(CASE, store, &next).await;
+    assert_eq!(
+        report,
+        BundleSeedReport::default(),
+        "{CASE}: a drop is not reported; nothing else moved"
+    );
+
+    let stored = entries(CASE, store).await;
+    let fifth = stored
+        .iter()
+        .find(|at| at.key == FIFTH)
+        .unwrap_or_else(|| panic!("{CASE}: the entry is stored"));
+    let linked: Vec<&str> = fifth.parts.iter().map(|link| link.part.as_str()).collect();
+    assert_eq!(linked, [FIFTH_MCP.0], "{CASE}: the dropped part is unlinked");
+    assert_eq!(
+        fifth.revision, next.revision,
+        "{CASE}: the entry rises to the new revision"
+    );
+    let rows = servers(CASE, store).await;
+    assert!(
+        rows.iter().all(|row| row.id != gone.id),
+        "{CASE}: the dropped part's row is deleted"
+    );
+    assert_eq!(
+        rows.iter().find(|row| row.id == kept.id),
+        Some(&kept),
+        "{CASE}: the other part's row is untouched"
+    );
+    unattached(CASE, store, gone.id).await;
+    assert_eq!(
+        switches(CASE, store, &[project]).await,
+        [
+            switch(project, FIFTH, None, true),
+            switch(project, FIFTH, Some(FIFTH_MCP.0), false),
+        ],
+        "{CASE}: the dropped part's switch goes; the entry's and the other part's stay"
     );
 }

@@ -5474,7 +5474,8 @@ impl State {
         Ok(server)
     }
 
-    /// `update_skill`'s shape: `NotFound("mcp_server")` → `Stale(current)` →
+    /// `update_skill`'s shape: `NotFound("mcp_server")` → an owned row's refusal (MOD-128 M1
+    /// plan D7: never editable, so judged before the stamp) → `Stale(current)` →
     /// [`mcp_server_patch_refusal`] → a name another row holds → apply and stamp `now` (an
     /// all-`None` patch still stamps, as the Postgres trigger does).
     fn update_mcp_server(
@@ -5492,14 +5493,14 @@ impl State {
                 entity: "mcp_server",
                 id: id.to_string(),
             })?;
-        if current.updated_at != expected {
-            return Ok(CasOutcome::Stale(current));
-        }
         // MOD-128 M1 plan D7: an owned row's definition is the catalogue's.
         if self.bundle_owner(id).is_some() {
             return Err(StoreError::Constraint(bundle_part_never_edits(
                 &current.name,
             )));
+        }
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
         }
         if let Some(refusal) = mcp_server_patch_refusal(&current, &patch) {
             return Err(StoreError::Constraint(refusal));
