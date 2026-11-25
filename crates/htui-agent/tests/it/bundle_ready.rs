@@ -356,30 +356,84 @@ async fn a_status_without_the_ready_field_reads_wrong_surface() {
     ));
 }
 
+/// The two pids a fake wrote on one line (`<shell> <grandchild>`), or `None` until it has.
+fn read_pids(path: &Path) -> Option<(u32, u32)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut pids = text.split_whitespace().map(str::parse::<u32>);
+    match (pids.next(), pids.next(), pids.next()) {
+        (Some(Ok(shell)), Some(Ok(grandchild)), None) => Some((shell, grandchild)),
+        _ => None,
+    }
+}
+
+/// `false` once the process is gone **or** reaped-pending: a killed child nobody has waited for is
+/// a zombie, dead by every measure this assertion makes. Linux-only because `/proc` is; the pid
+/// is the one identifier a kill can be checked against that nothing else can answer to (the same
+/// check `tests/probe.rs` makes).
+fn assert_not_running(pid: u32, what: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return;
+        };
+        // `pid (comm) state ...`, and `comm` may hold spaces and parens: the state is the first
+        // field after the **last** `)`.
+        let after = stat.rsplit_once(')').map(|(_, rest)| rest).unwrap_or("");
+        let state = after.trim().chars().next().unwrap_or('Z');
+        assert!(
+            state == 'Z' || state == 'X',
+            "{what}: pid {pid} is still running (state {state})"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, what);
+    }
+}
+
 #[tokio::test]
 async fn a_child_that_sleeps_past_its_deadline_reads_unknown() {
     let short = catalogue(|value| {
         value["entries"]["gortex"]["ready"]["daemon"]["deadline_ms"] = json!(500);
     });
     let rig = Rig::new();
-    rig.gortex_with(&short, "gortex v0.64.11+c7abb9b9", "sleep 5");
+    // The fake is a shell with a `sleep` of its own beneath it, and writes both pids: a kill that
+    // reached the shell and missed its child would still read `Unknown` and still be fast.
+    let pids = rig.tmp.path().join("tree.pids");
+    let body = format!("sleep 5 & echo \"$$ $!\" > '{}'; wait", pids.display());
+    rig.gortex_with(&short, "gortex v0.64.11+c7abb9b9", &body);
 
-    let began = Instant::now();
-    let rows = rig.read(&short).await;
-    let took = began.elapsed();
+    // A read that was killed before the fake wrote its pids says nothing about the tree (a loaded
+    // box, an `ETXTBSY` spawn that never ran): read again rather than pass without checking.
+    for _ in 0..10u32 {
+        let _ = std::fs::remove_file(&pids);
+        let began = Instant::now();
+        let rows = rig.read(&short).await;
+        let took = began.elapsed();
 
-    let gortex = row(&rows, "gortex");
-    assert_eq!(
-        gortex.readiness,
-        Readiness::Unknown {
-            why: "did not answer within 500 ms".to_owned()
-        }
-    );
-    assert_eq!(gortex.detail, "did not answer within 500 ms");
-    assert!(
-        took < Duration::from_secs(4),
-        "the deadline is the entry's 500 ms, not the env's 5 s or the child's 5 s: {took:?}"
-    );
+        let gortex = row(&rows, "gortex");
+        assert_eq!(
+            gortex.readiness,
+            Readiness::Unknown {
+                why: "did not answer within 500 ms".to_owned()
+            }
+        );
+        assert_eq!(gortex.detail, "did not answer within 500 ms");
+        assert!(
+            took < Duration::from_secs(4),
+            "the deadline is the entry's 500 ms, not the env's 5 s or the child's 5 s: {took:?}"
+        );
+
+        let Some((shell, grandchild)) = read_pids(&pids) else {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_not_running(shell, "the daemon read's shell");
+        assert_not_running(grandchild, "the daemon read's grandchild");
+        return;
+    }
+    panic!("the fake never wrote its pids");
 }
 
 #[tokio::test]
@@ -495,6 +549,32 @@ async fn a_versioned_tool_whose_version_cannot_be_read_reads_unknown() {
     );
     assert_eq!(headroom.installed.as_deref(), Some(""));
     assert!(headroom.path.is_some());
+}
+
+#[tokio::test]
+async fn a_daemon_tool_whose_version_cannot_be_read_reads_unknown_and_its_daemon_is_not_asked() {
+    // `verified_on` attests the daemon command inside the version range only, so a binary whose
+    // release is not known is never sent it, whatever it would have answered.
+    let rig = Rig::new();
+    rig.gortex_with(bundled(), "gortex dev", READY);
+    let rows = rig.read(bundled()).await;
+
+    let gortex = row(&rows, "gortex");
+    assert!(
+        matches!(&gortex.readiness, Readiness::Unknown { why } if why.contains("version")),
+        "{:?}",
+        gortex.readiness
+    );
+    assert_eq!(gortex.installed.as_deref(), Some(""));
+    assert!(gortex.path.is_some());
+    assert_eq!(gortex.daemon_version, None);
+
+    let tool = probe_key(bundled(), "gortex");
+    assert_eq!(
+        rig.argv(),
+        [format!("{tool} {}", version_args(&rig.spec, &tool))],
+        "the version argv alone ran: no daemon argv"
+    );
 }
 
 #[tokio::test]
@@ -686,6 +766,64 @@ async fn the_home_file_is_read_to_64_kib_and_no_further() {
     write_home_file(&rig, &relative, &format!("llm:\n{filler}"));
     let rows = rig.read(bundled()).await;
     assert_eq!(row(&rows, "gortex").llm, LlmSeen::File(path));
+}
+
+/// Frees a reader blocked in `open` on a FIFO that has no writer, when the test ends or fails.
+///
+/// A blocking read cannot be aborted, and a runtime waits for its blocking threads when it is
+/// dropped, so a reader still parked in `open` would hang the end of the test. Opening the FIFO
+/// read-write never blocks (on Linux and macOS) and counts as the writer the reader waits for;
+/// once it is dropped the reader finds no data and no writer, and ends.
+struct FifoRelease(PathBuf);
+
+impl Drop for FifoRelease {
+    fn drop(&mut self) {
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn a_home_file_that_never_opens_is_not_seen_and_does_not_stall_the_read() {
+    let (_, _, relative) = llm_sources();
+    let mut rig = Rig::new();
+    rig.gortex(READY);
+    let fifo = rig.home().join(&relative);
+    std::fs::create_dir_all(fifo.parent().expect("a parent")).expect("mkdir");
+    // A FIFO with no writer stands for a stalled network home: `open` for reading never returns.
+    match std::process::Command::new("mkfifo").arg(&fifo).status() {
+        Ok(status) if status.success() => {}
+        other => {
+            eprintln!("skipped: `mkfifo` is not usable here ({other:?})");
+            return;
+        }
+    }
+    let _release = FifoRelease(fifo);
+    set_home(&mut rig, "HOME");
+
+    let began = Instant::now();
+    let rows = tokio::time::timeout(Duration::from_secs(10), rig.read(bundled()))
+        .await
+        .expect("a FIFO with no writer stalled the whole read");
+    let took = began.elapsed();
+
+    let gortex = row(&rows, "gortex");
+    assert_eq!(
+        gortex.llm,
+        LlmSeen::NotSeen,
+        "a file that did not open was not read"
+    );
+    assert_eq!(
+        gortex.readiness,
+        Readiness::Ready,
+        "the rest of the entry was read"
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "the file read gives up at its own deadline, not the FIFO's: {took:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

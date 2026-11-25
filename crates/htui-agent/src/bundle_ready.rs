@@ -39,6 +39,10 @@ use crate::probe::{ProbeEnv, ToolResolution, install_root, resolve_tool, run_bou
 /// a person edits; a larger one is read to this point and no further.
 const FILE_LIMIT: u64 = 64 * 1024;
 
+/// The longest the read of one file is waited for. A file that does not open by then is not read,
+/// so [`LlmSeen::NotSeen`] for it, rather than a readiness read that never returns.
+const FILE_DEADLINE: Duration = Duration::from_secs(2);
+
 /// Reads every entry of `catalogue` on this box and answers one [`EntryStatus`] per entry, in key
 /// order, each stamped `now`. Never fails: a failure is the entry's [`Readiness::Unknown`].
 ///
@@ -127,7 +131,9 @@ async fn read_entry(
     };
 
     // A tool that declares a version is read by it. One whose version did not come out is not
-    // judged as presence-only, which would read it ready whatever it is.
+    // judged as presence-only, which would read it ready whatever it is, and its daemon is not
+    // asked: the catalogue's `verified_on` attests that command inside the version range only.
+    // `classify` never sees this case.
     let versioned = matches!(
         tool,
         ToolProbe::Path {
@@ -223,17 +229,23 @@ fn expand_home(path: &str, env: &ProbeEnv) -> Option<PathBuf> {
 }
 
 /// The first [`FILE_LIMIT`] bytes of the file at `path`, lossily as text; `None` when it cannot be
-/// read.
+/// read, or was not read within [`FILE_DEADLINE`].
+///
+/// The read is blocking and a blocking call cannot be cancelled, so the deadline is on the wait for
+/// it: a file that never opens (a stalled network home, a FIFO with no writer) leaves its thread
+/// parked until the system lets it go, and the read goes on without that file.
 async fn read_bounded(path: PathBuf) -> Option<String> {
-    crate::contained::spawn_blocking(move || {
+    let read = crate::contained::spawn_blocking(move || {
         let file = std::fs::File::open(path).ok()?;
         let mut bytes = Vec::new();
         file.take(FILE_LIMIT).read_to_end(&mut bytes).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
-    })
-    .await
-    .ok()
-    .flatten()
+    });
+    tokio::time::timeout(FILE_DEADLINE, read)
+        .await
+        .ok()?
+        .ok()
+        .flatten()
 }
 
 /// [`Readiness::Unknown`] with `why` also as the detail.
