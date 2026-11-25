@@ -60,9 +60,9 @@ use htui_agent::record::{
 use htui_agent::registry::{DriverFactory, caps_for};
 use htui_agent::{ToolJob, ToolOutcome, ToolPlan, ToolSeed, install_tool, plan_tool_install};
 use htui_core::model::{
-    Agent, AgentBox, AgentId, BoxId, ChatRunSpec, ItemId, PER_TOKEN_CAP_BATCH, Project,
-    ProjectCaps, ProjectId, QuotaSource, RunStatus, Scope, SessionEvent, StepId, StepOpening,
-    Transport,
+    Agent, AgentBox, AgentId, BoxId, ChatRunSpec, EntryStatus, ItemId, PER_TOKEN_CAP_BATCH,
+    Project, ProjectCaps, ProjectId, QuotaSource, RunStatus, Scope, SessionEvent, StepId,
+    StepOpening, Transport,
 };
 use htui_core::prompt::edit_help::{self, HelpPrompt};
 use htui_core::prompt::requirement_rewrite::{self, RewritePrompt};
@@ -103,6 +103,12 @@ pub const TOOL_LATEST_TTL: Duration = Duration::from_secs(3600);
 /// not stick for [`TOOL_LATEST_TTL`], and long enough that a rate-limited read is not retried on
 /// every activation of the view.
 pub const TOOL_LATEST_RETRY: Duration = Duration::from_secs(300);
+
+/// How long a bundle readiness read stays fresh in the runtime's cache (MOD-128 M2 D5).
+///
+/// Short on purpose: a daemon warms up and stops within a minute, and a read costs a child per
+/// versioned tool and one status command per daemon. A `refresh` bypasses it.
+pub const READY_TTL: Duration = Duration::from_secs(30);
 
 /// The runtime's latest-version cache, keyed on the tool seed key (MOD-179 M2-D2): shared with
 /// the tasks that fill it, each lock taken briefly and never across an await.
@@ -165,6 +171,9 @@ struct ToolRead {
 
 /// [`StoreRequest::ToolVersions`]'s name, which its refusals and its panic last word carry.
 const TOOL_VERSIONS: &str = "tool_versions";
+
+/// [`StoreRequest::BundleReadiness`]'s name, which its panic last word and its refusals carry.
+const BUNDLE_READINESS: &str = "bundle_readiness";
 
 /// Depth of the recorder's render channel.
 ///
@@ -674,6 +683,9 @@ pub struct AgentRuntime {
     tool_latest: ToolLatestCache,
     /// The latest-version reads in flight and the requests joined to them (MOD-179 review L1).
     tool_reads: ToolReadsShared,
+    /// The last bundle readiness read, the read in flight and the requests joined to it (MOD-128
+    /// M2 D5). In memory only: nothing about readiness is stored (D8).
+    bundle_ready: ReadyShared,
     /// The install running right now, if any: an agent's or a tool's (MOD-179 D11).
     install: Option<LiveInstall>,
     /// The login running right now, if any (MOD-21 D18).
@@ -921,6 +933,7 @@ impl AgentRuntime {
             tool_seed: None,
             tool_latest: ToolLatestCache::default(),
             tool_reads: ToolReadsShared::default(),
+            bundle_ready: ReadyShared::default(),
             install: None,
             auth: None,
             opener: OpenerCommand::Platform,
@@ -1849,6 +1862,12 @@ impl AgentRuntime {
                 match self.tool_versions(replies, addr, *refresh) {
                     Ok(served) => served,
                     Err(err) => Served::Reply(failed(TOOL_VERSIONS, &err)),
+                }
+            }
+            StoreRequest::BundleReadiness { refresh } => {
+                match self.bundle_readiness(backend, replies, addr, *refresh) {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed(BUNDLE_READINESS, &err)),
                 }
             }
             StoreRequest::UpdateComponentCatalogue => {
@@ -2973,6 +2992,62 @@ impl AgentRuntime {
         ));
         self.background.push(Background::reading(task));
         Ok(Served::Deferred)
+    }
+
+    /// The [`StoreRequest::BundleReadiness`] path (MOD-128 M2 D5): whether each tools-catalogue
+    /// entry works on this box.
+    ///
+    /// Needs no installer and no backend table: the read runs [`probe_entries`] over the bundled
+    /// catalogue and the box's effective probe spec, locally, on demand. When `refresh` is false
+    /// and the last read is younger than [`READY_TTL`], the rows are answered at once. Otherwise
+    /// the request waits on a read: one already in flight is joined (`refresh` too), else a task
+    /// of its own makes it. Each waiting request is answered once, when the read lands.
+    ///
+    /// No claim is taken and none is consulted: the task runs one read-only command per entry and
+    /// writes nothing but this runtime's cache, so it is a [`Background::reading`] beside an
+    /// install, a probe or a login. Its panic last word is [`bundle_readiness_failed`] at every
+    /// request joined to it (see [`ReadyRead`]), so a view waiting on it is never left reading
+    /// for ever.
+    ///
+    /// [`probe_entries`]: htui_agent::bundle_ready::probe_entries
+    fn bundle_readiness(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        refresh: bool,
+    ) -> Result<Served, StoreError> {
+        let (env, _) = self.probe_env()?;
+        let read =
+            match ask_bundle_readiness(&self.bundle_ready, replies, addr, refresh, Utc::now()) {
+                ReadyAsk::Cached(rows) => {
+                    return Ok(Served::Reply(StoreReply::BundleReadiness(rows)));
+                }
+                ReadyAsk::Joined => return Ok(Served::Deferred),
+                ReadyAsk::Read(read) => read,
+            };
+
+        // The last word goes out through `read`, which knows every joined address.
+        let task = tokio::spawn(answering(
+            "bundle readiness",
+            run_bundle_readiness(BundleReadinessArgs {
+                backend: backend.clone(),
+                env,
+                read,
+            }),
+            None,
+        ));
+        self.background.push(Background::reading(task));
+        Ok(Served::Deferred)
+    }
+
+    /// Moves the cached readiness read `by` into the past, so a case can cross [`READY_TTL`]
+    /// without waiting for it.
+    #[cfg(test)]
+    fn backdate_bundle_ready(&self, by: chrono::Duration) {
+        if let Some(cached) = lock_ready(&self.bundle_ready).cached.as_mut() {
+            cached.read_at -= by;
+        }
     }
 
     /// Moves every cached latest read `by` into the past, so a case can cross a TTL without
@@ -5601,6 +5676,234 @@ fn lock_tool_latest(
     cache: &Mutex<BTreeMap<String, ToolLatest>>,
 ) -> std::sync::MutexGuard<'_, BTreeMap<String, ToolLatest>> {
     cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The runtime's readiness state (MOD-128 M2 D5): shared with the task that reads, as the latest
+/// cache is, the lock taken briefly and never across an await.
+type ReadyShared = Arc<Mutex<ReadyState>>;
+
+/// The last readiness read, whether a task reads now, and the requests waiting on that read.
+///
+/// One read covers the whole catalogue, so where [`ToolReads`] keeps a set of keys this keeps one
+/// flag: a request is answered from the cache, joins the read in flight, or is the one that
+/// reads. `refresh` joins a read in flight too, so two views that ask in the same second share
+/// one run of the daemon command.
+#[derive(Debug, Default)]
+struct ReadyState {
+    /// The last read that landed: failures are never cached.
+    cached: Option<ReadyCached>,
+    /// Whether a task is reading right now.
+    reading: bool,
+    /// Every request waiting on that read, answered when it lands.
+    waiting: Vec<ReplyAddr>,
+}
+
+/// One landed readiness read: the rows, and when it landed.
+#[derive(Debug)]
+struct ReadyCached {
+    rows: Vec<EntryStatus>,
+    read_at: DateTime<Utc>,
+}
+
+/// What a [`StoreRequest::BundleReadiness`] is owed, as [`ask_bundle_readiness`] finds it.
+#[derive(Debug)]
+enum ReadyAsk {
+    /// The last read is fresh and no `refresh` was asked: the rows, answered at once.
+    Cached(Vec<EntryStatus>),
+    /// A read is in flight already: the request waits on it.
+    Joined,
+    /// Nobody reads: the right to read, for a task to make.
+    Read(ReadyRead),
+}
+
+/// The right to make one readiness read, and to land it (as [`ToolRead`] is for the latest read).
+///
+/// Landed with [`land`](Self::land) or failed with [`fail`](Self::fail). Dropped without either,
+/// it frees the read and takes every waiting request off the list: answered with
+/// [`bundle_readiness_failed`] when the drop is a panic unwinding (the task's last word, to every
+/// joined address), and not at all when it is an abort, as an aborted task answers nothing.
+#[derive(Debug)]
+struct ReadyRead {
+    state: ReadyShared,
+    tx: mpsc::UnboundedSender<ReplyEnvelope>,
+    landed: bool,
+}
+
+/// Where a [`StoreRequest::BundleReadiness`] at `addr` stands, decided under one lock of `state`,
+/// so a read cannot land between the look at the cache and the look at what is in flight.
+///
+/// A fresh cache answers unless `refresh` is set. Otherwise the request waits: it joins the read
+/// in flight, or, when there is none, marks one in flight and is handed the right to make it.
+fn ask_bundle_readiness(
+    state: &ReadyShared,
+    replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+    addr: ReplyAddr,
+    refresh: bool,
+    now: DateTime<Utc>,
+) -> ReadyAsk {
+    let mut shared = lock_ready(state);
+    let fresh = shared
+        .cached
+        .as_ref()
+        .filter(|cached| !refresh && ready_fresh(cached.read_at, now));
+    if let Some(cached) = fresh {
+        return ReadyAsk::Cached(cached.rows.clone());
+    }
+    shared.waiting.push(addr);
+    if shared.reading {
+        return ReadyAsk::Joined;
+    }
+    shared.reading = true;
+    ReadyAsk::Read(ReadyRead {
+        state: Arc::clone(state),
+        tx: replies.clone(),
+        landed: false,
+    })
+}
+
+impl ReadyRead {
+    /// Stores `rows`, frees the read, and answers every waiting request with them.
+    ///
+    /// `&mut self`, not `self`: a panic in here unwinds through this frame's lock first, so the
+    /// drop that follows finds it free.
+    fn land(&mut self, rows: Vec<EntryStatus>, read_at: DateTime<Utc>) {
+        let answers = {
+            let mut shared = lock_ready(&self.state);
+            shared.reading = false;
+            shared.cached = Some(ReadyCached {
+                rows: rows.clone(),
+                read_at,
+            });
+            std::mem::take(&mut shared.waiting)
+        };
+        self.landed = true;
+        for addr in answers {
+            self.send(addr, StoreReply::BundleReadiness(rows.clone()));
+        }
+    }
+
+    /// Frees the read without a result and answers every waiting request with `message`, as the
+    /// request's own failure. Nothing is cached.
+    fn fail(&mut self, message: &str) {
+        let answers = self.release();
+        self.landed = true;
+        for addr in answers {
+            self.send(
+                addr,
+                StoreReply::Failed {
+                    request: BUNDLE_READINESS,
+                    message: message.to_owned(),
+                },
+            );
+        }
+    }
+
+    /// Marks no read in flight and takes every waiting request off the list.
+    fn release(&self) -> Vec<ReplyAddr> {
+        let mut shared = lock_ready(&self.state);
+        shared.reading = false;
+        std::mem::take(&mut shared.waiting)
+    }
+
+    fn send(&self, addr: ReplyAddr, reply: StoreReply) {
+        // A UI that has gone away is not an error, as in `Frames::send`.
+        let _ = self.tx.send(ReplyEnvelope {
+            seq: addr.seq,
+            origin: addr.origin,
+            reply,
+        });
+    }
+}
+
+impl Drop for ReadyRead {
+    fn drop(&mut self) {
+        if self.landed {
+            return;
+        }
+        let orphans = self.release();
+        // The task's own panic text is logged by `answering`; a drop cannot see the payload.
+        if std::thread::panicking() {
+            for addr in orphans {
+                for reply in
+                    bundle_readiness_failed("the bundle readiness task panicked".to_owned())
+                {
+                    self.send(addr.clone(), reply);
+                }
+            }
+        }
+    }
+}
+
+/// The readiness state, locked. A poisoned lock is taken over: every write is a field assignment,
+/// a `take` or a `push` of whole values, so no panic can leave the state half-written.
+fn lock_ready(state: &Mutex<ReadyState>) -> std::sync::MutexGuard<'_, ReadyState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a read that landed at `read_at` still answers a request at `now`: for [`READY_TTL`].
+/// A read stamped after `now` is fresh.
+fn ready_fresh(read_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    match (now - read_at).to_std() {
+        Ok(age) => age < READY_TTL,
+        Err(_) => true,
+    }
+}
+
+/// A panicked readiness read's last word (MOD-128 M2 D5): the `bundle_readiness` failure a view
+/// shows, so it is never left reading.
+fn bundle_readiness_failed(message: String) -> Vec<StoreReply> {
+    vec![StoreReply::Failed {
+        request: BUNDLE_READINESS,
+        message,
+    }]
+}
+
+/// Everything a [`StoreRequest::BundleReadiness`] task owns (MOD-128 M2 D5).
+struct BundleReadinessArgs {
+    /// Where the box's stored probe spec is read from.
+    backend: Backend,
+    /// The env the box probe resolves through: the injected one, else this process's.
+    env: ProbeEnv,
+    /// The right to land the read.
+    read: ReadyRead,
+}
+
+impl core::fmt::Debug for BundleReadinessArgs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BundleReadinessArgs")
+            .field("env", &self.env)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The readiness read, in its own task (MOD-128 M2 D5): the bundled catalogue through
+/// [`probe_entries`](htui_agent::bundle_ready::probe_entries) over the box's effective probe spec
+/// (the seed under the stored overlay, as the box probe computes it), then one
+/// [`StoreReply::BundleReadiness`] for every request waiting on it.
+///
+/// A tool that cannot be read is an `Unknown` row, never a failed request. Only a spec that
+/// cannot be read fails the request, with the store's own sentence.
+async fn run_bundle_readiness(args: BundleReadinessArgs) {
+    let BundleReadinessArgs {
+        backend,
+        env,
+        mut read,
+    } = args;
+    let spec = match effective_spec(&backend).await {
+        Ok(spec) => spec,
+        Err(err) => {
+            read.fail(&err.to_string());
+            return;
+        }
+    };
+    let rows = htui_agent::bundle_ready::probe_entries(
+        htui_core::model::bundle::bundled(),
+        &spec,
+        &env,
+        Utc::now(),
+    )
+    .await;
+    read.land(rows, Utc::now());
 }
 
 /// The confirmed tool install, in its own task (MOD-179 D2, D4, D10).
@@ -21864,6 +22167,608 @@ done
                 other => panic!("refused inline: {other:?}"),
             }
             runtime.target_probe.take().expect("still held").abort();
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-128 M2 T3: the bundle readiness read and its cache (plan D5)
+    // -----------------------------------------------------------------------------------------
+
+    /// [`StoreRequest::BundleReadiness`] through the runtime over fake tools, each case counting
+    /// how many times the catalogue's one daemon command ran.
+    ///
+    /// The box is a throwaway `bin` as the whole `PATH` (an injected [`ProbeEnv`]), holding a fake
+    /// of the bundled gortex that logs every argv, answers the two the spec and the catalogue
+    /// declare, and writes a `STARTED` sentinel on any other (plan D4). No real tool is run and
+    /// none is started. The runtime has **no installer**: a readiness read needs none.
+    #[cfg(unix)]
+    mod bundle_readiness {
+        use super::*;
+        use htui_core::model::bundle::{BundlePartKind, bundled};
+        use htui_core::model::{EntryStatus, Readiness};
+
+        /// Writes `contents` at `path` with mode 0755, without opening the `ETXTBSY` window
+        /// (TOOL-16): a `/bin/sh` child writes the file, so the only process that ever holds it
+        /// open for writing has exited before this returns. This is
+        /// `tests/rust/write_executable.rs` in miniature: that file is included through `#[path]`,
+        /// and `agent_worker` has no module directory for a `#[path]` to climb out of.
+        fn write_executable(path: &std::path::Path, contents: &str) {
+            use std::io::Write as _;
+            use std::process::{Command, Stdio};
+
+            std::fs::create_dir_all(path.parent().expect("a parent directory"))
+                .expect("create the executable's directory");
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+                .arg(path)
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("run /bin/sh to write the executable");
+            child
+                .stdin
+                .take()
+                .expect("a piped stdin")
+                .write_all(contents.as_bytes())
+                .expect("hand the contents to /bin/sh");
+            let status = child.wait().expect("wait for /bin/sh");
+            assert!(
+                status.success(),
+                "/bin/sh could not write {}",
+                path.display()
+            );
+        }
+
+        /// What the fake gortex answers as its daemon status.
+        const READY_STATUS: &str =
+            r#"{"ready":true,"version":"v0.64.11+c7abb9b9","warmup_seconds":186}"#;
+
+        /// The bundled gortex entry's binary (its spec key), the arguments the spec asks it for a
+        /// version with, and the arguments of its one daemon read.
+        fn gortex_argv() -> (String, String, String) {
+            let entry = &bundled().entries["gortex"];
+            let tool = entry
+                .parts
+                .iter()
+                .find_map(|part| match &part.kind {
+                    BundlePartKind::Binary { probe } if part.key == entry.ready.binary => {
+                        Some(probe.clone())
+                    }
+                    _ => None,
+                })
+                .expect("the entry's ready.binary names a binary part");
+            let version = match &box_probe::spec::seed().tools[&tool] {
+                htui_agent::launch::ToolProbe::Path {
+                    version: Some(version),
+                    ..
+                } => version.args.join(" "),
+                other => panic!("{tool} has no version probe: {other:?}"),
+            };
+            let daemon = entry
+                .ready
+                .daemon
+                .as_ref()
+                .expect("the entry has a daemon probe")
+                .args
+                .join(" ");
+            (tool, version, daemon)
+        }
+
+        /// A box under a temporary directory, with a fake gortex on its `PATH`.
+        struct Rig {
+            tmp: tempfile::TempDir,
+            tool: String,
+            version: String,
+            daemon: String,
+        }
+
+        impl Rig {
+            /// A box whose daemon read is answered at once.
+            fn open() -> Self {
+                let rig = Self::gated();
+                rig.open_gate();
+                rig
+            }
+
+            /// A box whose daemon read waits until [`open_gate`](Self::open_gate): a read that is
+            /// provably still in flight while a case serves its next request.
+            fn gated() -> Self {
+                let (tool, version, daemon) = gortex_argv();
+                let rig = Self {
+                    tmp: tempfile::tempdir().expect("a temporary box"),
+                    tool,
+                    version,
+                    daemon,
+                };
+                let text = format!(
+                    "#!/bin/sh\necho \"{tool} $*\" >> '{log}'\ncase \"$*\" in\n  \
+                     '{version}') echo 'gortex v0.64.11+c7abb9b9' ;;\n  \
+                     '{daemon}') while [ ! -e '{gate}' ]; do sleep 0.02; done; echo '{status}' ;;\n  \
+                     *) : > '{started}'; exit 64 ;;\nesac\n",
+                    tool = rig.tool,
+                    log = rig.log().display(),
+                    version = rig.version,
+                    daemon = rig.daemon,
+                    gate = rig.gate().display(),
+                    status = READY_STATUS,
+                    started = rig.sentinel().display(),
+                );
+                write_executable(&rig.tmp.path().join("bin").join(&rig.tool), &text);
+                rig
+            }
+
+            fn log(&self) -> std::path::PathBuf {
+                self.tmp.path().join("argv.log")
+            }
+
+            fn gate(&self) -> std::path::PathBuf {
+                self.tmp.path().join("gate")
+            }
+
+            fn sentinel(&self) -> std::path::PathBuf {
+                self.tmp.path().join("STARTED")
+            }
+
+            fn open_gate(&self) {
+                std::fs::write(self.gate(), "").expect("open the gate");
+            }
+
+            /// What the fake recorded, one `<tool> <argv>` per run.
+            fn argv(&self) -> Vec<String> {
+                std::fs::read_to_string(self.log())
+                    .map(|text| text.lines().map(str::to_owned).collect())
+                    .unwrap_or_default()
+            }
+
+            /// How many times the catalogue's daemon read ran.
+            fn daemon_runs(&self) -> usize {
+                let line = format!("{} {}", self.tool, self.daemon);
+                self.argv().iter().filter(|run| **run == line).count()
+            }
+
+            /// Plan D4: the sentinel is absent and every run was the spec's version probe or the
+            /// catalogue's daemon read, nothing else.
+            fn assert_nothing_started(&self) {
+                assert!(
+                    !self.sentinel().exists(),
+                    "a fake ran an argv nobody declared: {:?}",
+                    self.argv()
+                );
+                let allowed = [
+                    format!("{} {}", self.tool, self.version),
+                    format!("{} {}", self.tool, self.daemon),
+                ];
+                for run in self.argv() {
+                    assert!(allowed.contains(&run), "an undeclared run: {run:?}");
+                }
+            }
+
+            /// A runtime over this box, with no installer and fixed hardware.
+            fn runtime(&self) -> AgentRuntime {
+                self.runtime_with(fake_hardware())
+            }
+
+            fn runtime_with(&self, hardware: Arc<dyn HardwareSource>) -> AgentRuntime {
+                AgentRuntime::new(DriverFactory::new())
+                    .with_probe_env(fake_env(self.tmp.path()), hardware)
+            }
+        }
+
+        fn demo_backend() -> Backend {
+            Backend::memory(MemStore::demo())
+        }
+
+        /// Serves a `BundleReadiness` at `seq`.
+        async fn ready_at(
+            runtime: &mut AgentRuntime,
+            backend: &Backend,
+            tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+            seq: Seq,
+            refresh: bool,
+        ) -> Served {
+            runtime
+                .serve(
+                    backend,
+                    tx,
+                    &envelope(seq, StoreRequest::BundleReadiness { refresh }),
+                )
+                .await
+        }
+
+        /// The rows of the next reply, which must answer `seq` with `BundleReadiness`.
+        async fn ready_reply(
+            rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+            seq: Seq,
+        ) -> Vec<EntryStatus> {
+            let reply = next_reply(rx, Duration::from_secs(30)).await;
+            assert_eq!(reply.seq, seq, "the read answers its own request");
+            match reply.reply {
+                StoreReply::BundleReadiness(rows) => rows,
+                other => panic!("a readiness read answers with rows: {other:?}"),
+            }
+        }
+
+        /// The rows of an answer served at once, from the cache.
+        fn ready_cached(served: Served) -> Vec<EntryStatus> {
+            match served {
+                Served::Reply(StoreReply::BundleReadiness(rows)) => rows,
+                other => panic!("a fresh cache answers at once: {other:?}"),
+            }
+        }
+
+        /// The rows the fake box reads as: one per catalogue entry, the fake gortex ready and
+        /// every other tool absent.
+        fn assert_rig_rows(rows: &[EntryStatus]) {
+            let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+            let want: Vec<&str> = bundled().entries.keys().map(String::as_str).collect();
+            assert_eq!(keys, want, "one row per catalogue entry, in key order");
+            for row in rows {
+                let want = if row.key == "gortex" {
+                    Readiness::Ready
+                } else {
+                    Readiness::NotInstalled
+                };
+                assert_eq!(row.readiness, want, "{row:?}");
+            }
+        }
+
+        /// The first read probes: one daemon run, every entry a row, one answer at its own
+        /// address, and nothing started.
+        #[tokio::test]
+        async fn a_first_read_probes_and_answers_once() {
+            let rig = Rig::open();
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            let served = ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            assert!(
+                matches!(served, Served::Deferred),
+                "a cold read answers from its own task: {served:?}"
+            );
+            assert_rig_rows(&ready_reply(&mut rx, 1).await);
+            runtime.finish_background(Duration::from_secs(5)).await;
+
+            assert_eq!(rig.daemon_runs(), 1, "{:?}", rig.argv());
+            rig.assert_nothing_started();
+            assert!(rx.try_recv().is_err(), "a read answers exactly once");
+        }
+
+        /// Plan D1: the rows follow the catalogue's key order, whatever order the entries finish
+        /// reading in.
+        #[tokio::test]
+        async fn the_rows_follow_the_catalogue_key_order() {
+            let rig = Rig::open();
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            let rows = ready_reply(&mut rx, 1).await;
+            let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+            let want: Vec<&str> = bundled().entries.keys().map(String::as_str).collect();
+            assert_eq!(keys, want);
+            assert!(
+                keys.is_sorted(),
+                "the catalogue's key order is sorted: {keys:?}"
+            );
+            runtime.finish_background(Duration::from_secs(5)).await;
+        }
+
+        /// Plan D5: inside `READY_TTL` the cache answers at once and nothing runs.
+        #[tokio::test]
+        async fn a_second_read_inside_the_ttl_is_the_cache_and_runs_nothing() {
+            let rig = Rig::open();
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            let first = ready_reply(&mut rx, 1).await;
+            runtime.finish_background(Duration::from_secs(5)).await;
+            let runs = rig.argv().len();
+
+            let second = ready_cached(ready_at(&mut runtime, &backend, &tx, 2, false).await);
+
+            assert_eq!(second, first, "the cache hands back what the read stored");
+            assert_eq!(rig.daemon_runs(), 1, "no second run inside the TTL");
+            assert_eq!(rig.argv().len(), runs, "no child of any kind was spawned");
+            assert_eq!(runtime.background_len(), 0, "and no task");
+            rig.assert_nothing_started();
+        }
+
+        /// Plan D5: `refresh` reads again although the cache is fresh.
+        #[tokio::test]
+        async fn a_refresh_reads_again() {
+            let rig = Rig::open();
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            ready_reply(&mut rx, 1).await;
+            runtime.finish_background(Duration::from_secs(5)).await;
+
+            let served = ready_at(&mut runtime, &backend, &tx, 2, true).await;
+            assert!(matches!(served, Served::Deferred), "{served:?}");
+            assert_rig_rows(&ready_reply(&mut rx, 2).await);
+            runtime.finish_background(Duration::from_secs(5)).await;
+
+            assert_eq!(rig.daemon_runs(), 2, "the refresh ran the read again");
+            rig.assert_nothing_started();
+            assert!(rx.try_recv().is_err(), "each request is answered once");
+        }
+
+        /// Plan D5: a cache older than `READY_TTL` is read again without a `refresh`.
+        #[tokio::test]
+        async fn a_read_past_the_ttl_reads_again() {
+            let rig = Rig::open();
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            ready_reply(&mut rx, 1).await;
+            runtime.finish_background(Duration::from_secs(5)).await;
+
+            // Just inside the TTL the cache still answers; one second past it, it does not.
+            runtime.backdate_bundle_ready(
+                chrono::Duration::from_std(READY_TTL).expect("a small duration")
+                    - chrono::Duration::seconds(5),
+            );
+            ready_cached(ready_at(&mut runtime, &backend, &tx, 2, false).await);
+            assert_eq!(rig.daemon_runs(), 1);
+
+            runtime.backdate_bundle_ready(chrono::Duration::seconds(10));
+            let served = ready_at(&mut runtime, &backend, &tx, 3, false).await;
+            assert!(matches!(served, Served::Deferred), "{served:?}");
+            assert_rig_rows(&ready_reply(&mut rx, 3).await);
+            runtime.finish_background(Duration::from_secs(5)).await;
+            assert_eq!(rig.daemon_runs(), 2);
+            rig.assert_nothing_started();
+        }
+
+        /// A second request on a cold cache, while the first one's read is in flight, joins that
+        /// read: one daemon run, each request answered once at its own address.
+        #[tokio::test]
+        async fn a_second_request_joins_the_read_in_flight() {
+            let rig = Rig::gated();
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            let first = ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            let second = ready_at(&mut runtime, &backend, &tx, 2, false).await;
+            assert!(matches!(first, Served::Deferred), "{first:?}");
+            assert!(
+                matches!(second, Served::Deferred),
+                "a joined request waits for the read: {second:?}"
+            );
+            assert_eq!(
+                runtime.background_len(),
+                1,
+                "the joined request spawned nothing"
+            );
+            assert!(rx.try_recv().is_err(), "the gate holds the read");
+
+            rig.open_gate();
+            let mut seqs = Vec::new();
+            for _ in 0..2 {
+                let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+                match &reply.reply {
+                    StoreReply::BundleReadiness(rows) => assert_rig_rows(rows),
+                    other => panic!("a joined read answers with rows: {other:?}"),
+                }
+                seqs.push(reply.seq);
+            }
+            seqs.sort_unstable();
+            assert_eq!(seqs, vec![1, 2]);
+            runtime.finish_background(Duration::from_secs(5)).await;
+            assert_eq!(rig.daemon_runs(), 1, "one run serves both requests");
+            rig.assert_nothing_started();
+            assert!(rx.try_recv().is_err(), "each request is answered once");
+        }
+
+        /// `refresh` while a read is in flight joins it rather than starting a second; with
+        /// nothing in flight it reads again.
+        #[tokio::test]
+        async fn a_refresh_joins_the_read_in_flight() {
+            let rig = Rig::gated();
+            let backend = demo_backend();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            let refreshed = ready_at(&mut runtime, &backend, &tx, 2, true).await;
+            assert!(matches!(refreshed, Served::Deferred), "{refreshed:?}");
+            assert_eq!(runtime.background_len(), 1, "the refresh spawned nothing");
+
+            rig.open_gate();
+            let mut seqs = Vec::new();
+            for _ in 0..2 {
+                let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+                assert!(matches!(reply.reply, StoreReply::BundleReadiness(_)));
+                seqs.push(reply.seq);
+            }
+            seqs.sort_unstable();
+            assert_eq!(seqs, vec![1, 2]);
+            runtime.finish_background(Duration::from_secs(5)).await;
+            assert_eq!(rig.daemon_runs(), 1, "the refresh joined the read");
+
+            let again = ready_at(&mut runtime, &backend, &tx, 3, true).await;
+            assert!(matches!(again, Served::Deferred), "{again:?}");
+            assert_rig_rows(&ready_reply(&mut rx, 3).await);
+            runtime.finish_background(Duration::from_secs(5)).await;
+            assert_eq!(rig.daemon_runs(), 2);
+            rig.assert_nothing_started();
+        }
+
+        /// Plan D5: a status read holds no install claim, and a claim held does not refuse it:
+        /// a read in flight does not refuse a box probe, and a box probe holding its claim does
+        /// not refuse a read.
+        #[tokio::test]
+        async fn the_read_takes_no_install_claim() {
+            let backend = demo_backend();
+
+            // A read in flight: no claim is held, and a box probe starts beside it.
+            let rig = Rig::gated();
+            let mut runtime = rig.runtime();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let served = ready_at(&mut runtime, &backend, &tx, 1, false).await;
+            assert!(matches!(served, Served::Deferred), "{served:?}");
+            assert!(!runtime.install_running(), "a readiness read is no install");
+            assert_eq!(runtime.background_len(), 1);
+            assert_eq!(
+                runtime.writing_background_len(),
+                0,
+                "the read writes no `agent_box`"
+            );
+            assert!(runtime.claim_is_free().is_ok(), "and holds no claim");
+            let probed = runtime
+                .serve(&backend, &tx, &envelope(2, StoreRequest::ProbeBox))
+                .await;
+            assert!(
+                matches!(probed, Served::Deferred),
+                "a read in flight does not refuse a box probe: {probed:?}"
+            );
+            let reply = next_reply(&mut rx, Duration::from_secs(30)).await;
+            assert_eq!(reply.seq, 2, "the gated read has not answered");
+            assert!(
+                matches!(reply.reply, StoreReply::BoxProbed(..)),
+                "{reply:?}"
+            );
+            rig.open_gate();
+            assert_rig_rows(&ready_reply(&mut rx, 1).await);
+            runtime.finish_background(Duration::from_secs(5)).await;
+
+            // A box probe holding its claim: the read is served all the same.
+            let rig = Rig::open();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let mut runtime = rig.runtime_with(Arc::new(GatedHardware {
+                gate: Arc::clone(&gate),
+            }));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let probed = runtime
+                .serve(&backend, &tx, &envelope(3, StoreRequest::ProbeBox))
+                .await;
+            assert!(matches!(probed, Served::Deferred), "{probed:?}");
+            assert!(runtime.box_probe_running());
+            assert!(
+                runtime.claim_is_free().is_err(),
+                "the probe holds the claim"
+            );
+            let served = ready_at(&mut runtime, &backend, &tx, 4, false).await;
+            assert!(
+                matches!(served, Served::Deferred),
+                "a held claim does not refuse a read: {served:?}"
+            );
+            assert_rig_rows(&ready_reply(&mut rx, 4).await);
+            gate.notify_one();
+            runtime.finish_background(Duration::from_secs(10)).await;
+            rig.assert_nothing_started();
+        }
+
+        /// The state a request is asked against, with the address of request `seq`.
+        fn ask(
+            state: &ReadyShared,
+            tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+            seq: Seq,
+        ) -> ReadyAsk {
+            ask_bundle_readiness(
+                state,
+                tx,
+                ReplyAddr {
+                    seq,
+                    origin: Origin::Tab(crate::ui::tabs::TabId("skills")),
+                },
+                false,
+                Utc::now(),
+            )
+        }
+
+        /// The next two replies, each a failure of `bundle_readiness`, by seq.
+        async fn two_failures(
+            rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+        ) -> Vec<(Seq, String)> {
+            let mut failures = Vec::new();
+            for _ in 0..2 {
+                let reply = next_reply(rx, Duration::from_secs(5)).await;
+                match reply.reply {
+                    StoreReply::Failed { request, message } => {
+                        assert_eq!(request, "bundle_readiness");
+                        failures.push((reply.seq, message));
+                    }
+                    other => panic!("a read that failed answers with its failure: {other:?}"),
+                }
+            }
+            failures.sort();
+            failures
+        }
+
+        /// A read that panics answers every request joined to it with the `bundle_readiness`
+        /// failure, once each, and frees the read for the next request.
+        #[tokio::test]
+        async fn a_panicked_read_answers_every_joined_request() {
+            let state = ReadyShared::default();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            let ReadyAsk::Read(read) = ask(&state, &tx, 1) else {
+                panic!("a cold cache starts a read");
+            };
+            assert!(
+                matches!(ask(&state, &tx, 2), ReadyAsk::Joined),
+                "a second request joins it"
+            );
+            let task = tokio::spawn(answering(
+                "bundle readiness",
+                async move {
+                    let _read = read;
+                    tokio::task::yield_now().await;
+                    panic!("a read that panics");
+                },
+                None,
+            ));
+            task.await.expect("answering catches the panic");
+
+            let failures = two_failures(&mut rx).await;
+            assert_eq!(
+                failures.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+                vec![1, 2],
+                "every joined request is answered"
+            );
+            assert!(rx.try_recv().is_err(), "answered once each");
+            assert!(
+                matches!(ask(&state, &tx, 3), ReadyAsk::Read(_)),
+                "the panicked read is free again, and nothing was cached"
+            );
+        }
+
+        /// A read that cannot start (its spec could not be read) fails every joined request with
+        /// its own sentence, and caches nothing.
+        #[tokio::test]
+        async fn a_failed_read_answers_every_joined_request_and_caches_nothing() {
+            let state = ReadyShared::default();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            let ReadyAsk::Read(mut read) = ask(&state, &tx, 1) else {
+                panic!("a cold cache starts a read");
+            };
+            assert!(matches!(ask(&state, &tx, 2), ReadyAsk::Joined));
+            read.fail("the probe spec could not be read");
+            drop(read);
+
+            let failures = two_failures(&mut rx).await;
+            assert_eq!(
+                failures,
+                vec![
+                    (1, "the probe spec could not be read".to_owned()),
+                    (2, "the probe spec could not be read".to_owned()),
+                ]
+            );
+            assert!(rx.try_recv().is_err(), "answered once each");
+            assert!(
+                matches!(ask(&state, &tx, 3), ReadyAsk::Read(_)),
+                "a failure is not cached"
+            );
         }
     }
 }
