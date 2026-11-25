@@ -488,6 +488,18 @@ fn the_kill_script_refuses_a_pid_file_that_is_not_a_plain_group() {
     let out = kill_in(dir, "early");
     assert!(out.status.success(), "{out:?}");
     assert!(dir.join("htui-exec-early.pid.killed").exists());
+
+    // A remote whose pid directory no wrapper has made yet: the kill makes it, private, and
+    // still leaves the mark, so a wrapper that starts after it never runs the command.
+    let fresh = dir.join("fresh").join("run");
+    let out = kill_in(&fresh, "first");
+    assert!(out.status.success(), "{out:?}");
+    assert!(fresh.join("htui-exec-first.pid.killed").exists());
+    let mode = std::fs::metadata(&fresh).expect("fresh").permissions();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+        0o700
+    );
 }
 
 /// A client that never started (its stdin file cannot be opened) ran nothing on the remote,

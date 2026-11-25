@@ -48,7 +48,10 @@ pub fn strip_started(stderr: &str) -> (bool, String) {
 /// `.killed` mark the wrapper honours before it runs the command (MOD-44 R1 A-L1), reads once
 /// more for a wrapper that recorded meanwhile, and otherwise answers 0: the command already
 /// ended, or never starts.
-pub const KILL_SCRIPT: &str = r#"p=/tmp/htui-exec-$1.pid; [ -z "$2" ] || p=$2/htui-exec-$1.pid
+///
+/// A given `$2` is made (`mkdir -p`, mode 700) first, as the wrapper makes it: a kill that
+/// reaches a remote before its first wrapper still leaves the mark.
+pub const KILL_SCRIPT: &str = r#"p=/tmp/htui-exec-$1.pid; if [ -n "$2" ]; then mkdir -p "$2" && chmod 700 "$2" || exit 1; p=$2/htui-exec-$1.pid; fi
 r() { if [ -L "$p" ] || { [ -e "$p" ] && [ ! -O "$p" ]; }; then printf 'htui-kill: %s is not a file of this user\n' "$p" >&2; exit 1; fi; g=$(cat "$p" 2>/dev/null); }
 r; if [ -z "$g" ]; then : >"$p.killed"; r; [ -n "$g" ] || exit 0; fi
 case $g in *[!0-9]* | 0*) g=0 ;; esac
