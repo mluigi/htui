@@ -22,7 +22,7 @@ use htui_agent::ssh::channel::SSH_EXEC_WRAPPER;
 use htui_agent::ssh::cli::{SshCli, classify_exec};
 use htui_agent::ssh::launch::{
     LiveTokens, RUN_SWEEP_SCRIPT, SSH_KILL_SCRIPT, SSH_SESSION_WRAPPER, SSH_SIGNAL_SCRIPT,
-    SshLauncher, SweepMode, sweep_command,
+    SshLauncher, SweepMode, sweep_command, sweep_mark_command,
 };
 use htui_agent::ssh::testkit::{FakeSsh, write_fake_helper};
 use htui_agent::ssh::{
@@ -980,48 +980,95 @@ fn reap(mut children: Vec<std::process::Child>) {
     }
 }
 
+/// `path`'s modification time set an hour back: a pid file recorded well before a sweep's mark,
+/// whatever the file system's timestamp grain.
+fn backdate(path: &Path) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        })
+        .expect("backdated");
+}
+
+/// The sweep's mark `<dir>/.sweep-<mark>`, made by [`sweep_mark_command`].
+fn mark(rig: &Rig, mark: &str) -> PathBuf {
+    let out = rig.raw(&sweep_mark_command(&rig.dir(), mark));
+    assert!(out.status.success(), "{out:?}");
+    let path = rig.dir_path().join(format!(".sweep-{mark}"));
+    assert!(path.is_file(), "the mark is made");
+    path
+}
+
+/// The open's sweep (A-M1): its mark first, then the live list, then the sweep, which kills the
+/// groups of pid files strictly older than the mark whose token is not live, and removes its
+/// own mark. A pid file as new as the mark (a coarse clock's equal timestamp) or newer, a sibling
+/// recorded once the mark was made, is spared.
 #[tokio::test]
 async fn the_sweep_kills_dead_tokens_and_spares_live_and_new_ones() {
     let rig = Rig::new();
     let (a, dead) = recorded(&rig, "aaaaaaaaaaaa");
+    backdate(&rig.pid_file("aaaaaaaaaaaa"));
     std::fs::write(rig.sock("aaaaaaaaaaaa"), "").expect("a stale socket");
     let (b, live) = recorded(&rig, "bbbbbbbbbbbb");
+    backdate(&rig.pid_file("bbbbbbbbbbbb"));
     std::fs::write(rig.sock("bbbbbbbbbbbb"), "").expect("a live socket");
-    let (c, newer) = recorded(&rig, "cccccccccccc");
-    // Recorded after the sweep's mark: a sibling that started meanwhile.
-    let touched = Command::new("touch")
-        .args(["-d", "+1 hour"])
-        .arg(rig.pid_file("cccccccccccc"))
-        .status()
-        .expect("touch");
-    assert!(touched.success());
     // A symlinked pid file naming a live group: refused, never killed.
     let (d, planted) = recorded(&rig, "dddddddddddd");
     let target = rig.scratch.path().join("planted.pid");
     std::fs::rename(rig.pid_file("dddddddddddd"), &target).expect("move");
     std::os::unix::fs::symlink(&target, rig.pid_file("eeeeeeeeeeee")).expect("symlink");
+    let touched = Command::new("touch")
+        .args(["-h", "-d", "1 hour ago"])
+        .arg(rig.pid_file("eeeeeeeeeeee"))
+        .status()
+        .expect("touch");
+    assert!(touched.success());
+    let made = mark(&rig, "0123456789abcdef");
+    // Recorded after the mark (a sibling that started once it was made): not live in the list
+    // the sweep is handed, still spared.
+    let (c, newer) = recorded(&rig, "cccccccccccc");
+    // As new as the mark, to the nanosecond: spared.
+    let (f, equal) = recorded(&rig, "ffffffffffff");
+    let touched = Command::new("touch")
+        .arg("-r")
+        .arg(&made)
+        .arg(rig.pid_file("ffffffffffff"))
+        .status()
+        .expect("touch");
+    assert!(touched.success());
 
     let out = rig.raw(&sweep_command(
         &rig.dir(),
-        SweepMode::Keep,
+        SweepMode::Keep("0123456789abcdef"),
         &["bbbbbbbbbbbb".to_owned()],
     ));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{:?}: {stderr}", out.status);
     assert!(stderr.contains("is not a file of this user"), "{stderr}");
-    assert!(rig.dir_path().join(".sweep").exists());
+    assert!(!made.exists(), "the sweep removed its mark");
     await_group_gone(dead).await;
     assert!(rig.sock("aaaaaaaaaaaa").symlink_metadata().is_err());
     assert!(!running_in_group(live).is_empty(), "a live token survives");
     assert!(rig.sock("bbbbbbbbbbbb").exists());
     assert!(
         !running_in_group(newer).is_empty(),
-        "a newer pid file survives"
+        "a pid file recorded after the mark survives"
+    );
+    assert!(
+        !running_in_group(equal).is_empty(),
+        "a pid file as new as the mark survives"
     );
     assert!(
         !running_in_group(planted).is_empty(),
         "a planted file kills nothing"
     );
+
+    // A sweep whose mark is not there kills nothing and says so.
+    let out = rig.raw(&sweep_command(&rig.dir(), SweepMode::Keep("gone"), &[]));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!running_in_group(live).is_empty());
 
     // Remove mode kills every recorded group, live or not.
     let out = rig.raw(&sweep_command(
@@ -1037,9 +1084,27 @@ async fn the_sweep_kills_dead_tokens_and_spares_live_and_new_ones() {
     );
     await_group_gone(live).await;
     await_group_gone(newer).await;
+    await_group_gone(equal).await;
     assert!(!running_in_group(planted).is_empty(), "still refused");
     assert!(rig.sock("bbbbbbbbbbbb").symlink_metadata().is_err());
-    reap(vec![a, b, c, d]);
+    reap(vec![a, b, c, d, f]);
+}
+
+/// Two sweeps of one run at once each hold a mark of their own: one's mark never moves the
+/// other's reference, and each removes only its own.
+#[test]
+fn concurrent_sweeps_hold_marks_of_their_own() {
+    let rig = Rig::new();
+    let one = mark(&rig, "1111111111111111");
+    let two = mark(&rig, "2222222222222222");
+    let out = rig.raw(&sweep_command(
+        &rig.dir(),
+        SweepMode::Keep("1111111111111111"),
+        &[],
+    ));
+    assert!(out.status.success(), "{out:?}");
+    assert!(!one.exists());
+    assert!(two.exists(), "the other sweep's mark stays");
 }
 
 /// [`recorded`], with `proof` written beside the pid file.
@@ -1178,7 +1243,10 @@ fn the_sweep_of_a_missing_directory_is_nothing() {
     let out = rig.raw(&sweep_command(&gone, SweepMode::Remove, &[]));
     assert!(out.status.success(), "{out:?}");
     assert!(!Path::new(&gone).exists());
-    assert!(RUN_SWEEP_SCRIPT.contains("touch"));
+    assert!(
+        !RUN_SWEEP_SCRIPT.contains("touch"),
+        "the mark is made before the live list"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -854,6 +854,28 @@ mod sessions {
         (token, spawned, group)
     }
 
+    /// `path`'s modification time set an hour back: recorded well before an open's sweep mark,
+    /// whatever the file system's timestamp grain (the sweep spares a pid file as new as it).
+    fn backdate(path: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| {
+                file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            })
+            .expect("backdated");
+    }
+
+    /// The sweep marks left in `dir`.
+    fn marks_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("the dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".sweep"))
+            .collect()
+    }
+
     // -----------------------------------------------------------------------------------------
     // P23: the home check
     // -----------------------------------------------------------------------------------------
@@ -964,6 +986,7 @@ mod sessions {
             .expect("the fake ssh");
         let group = rig.group(run, token).await;
         std::fs::write(rig.sock(run, token), "").expect("its socket");
+        backdate(&rig.pid_file(run, token));
 
         let host = rig.host().await;
         host.open(&h(), run).await.expect("the run opens");
@@ -973,7 +996,11 @@ mod sessions {
             "socket removed"
         );
         assert!(!rig.pid_file(run, token).exists());
-        assert!(rig.dir_path(run).join(".sweep").exists());
+        assert_eq!(
+            marks_in(&rig.dir_path(run)),
+            Vec::<String>::new(),
+            "no mark left"
+        );
         let _ = client.kill();
         let _ = client.wait();
     }
@@ -1027,7 +1054,7 @@ mod sessions {
     }
 
     #[tokio::test]
-    async fn concurrent_first_opens_sweep_once_and_a_later_open_is_one_exec() {
+    async fn concurrent_first_opens_sweep_once_and_a_later_open_is_two_execs() {
         let rig = Rig::new();
         let host = rig.host().await;
         let run = new_run();
@@ -1037,9 +1064,10 @@ mod sessions {
         b.expect("the other opens");
         assert_eq!(rig.calls_with("htui-sweep"), 1, "{:?}", rig.fake.calls());
 
+        // The sweep's mark, then the sweep (A-M1): the live list is taken between the two.
         let before = rig.fake.calls().len();
         host.open(&h(), run).await.expect("open again");
-        assert_eq!(rig.fake.calls().len(), before + 1, "{:?}", rig.fake.calls());
+        assert_eq!(rig.fake.calls().len(), before + 2, "{:?}", rig.fake.calls());
         assert_eq!(rig.calls_with("htui-sweep"), 2);
     }
 
@@ -1062,6 +1090,7 @@ mod sessions {
         // The link drops: the local client dies and its `Spawned` goes, without a kill.
         sigkill_client(&client);
         drop(client);
+        backdate(&rig.pid_file(run, &dead));
         assert!(
             !running_in_group(dead_group).is_empty(),
             "the remote runs on"
@@ -1083,6 +1112,85 @@ mod sessions {
         let _ = held.wait().await;
         kill_group(live_group);
         await_group_gone(live_group).await;
+    }
+
+    /// The open's sweep makes its own mark before it takes the live list (A-M1): a session that
+    /// records its group once the mark is made, its token in no list the sweep is handed, is
+    /// spared, while a dead one recorded before is killed. An ssh program around the fake
+    /// records the sibling right after the mark's call, so the window is driven, not raced.
+    #[tokio::test]
+    async fn a_session_recorded_after_the_sweeps_mark_survives_the_open() {
+        let rig = Rig::new();
+        let run = new_run();
+        let start = |what: &str| {
+            Command::new("setsid")
+                .args(["sleep", "1000"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{what}: {error}"))
+        };
+        let mut old = start("the dead session");
+        let mut sibling = start("the sibling");
+        let (old_group, sibling_group) = (old.id(), sibling.id());
+        std::fs::create_dir_all(rig.dir_path(run)).expect("the run's .htui");
+        std::fs::write(rig.pid_file(run, "aaaaaaaaaaaa"), format!("{old_group}\n"))
+            .expect("the dead session's pid file");
+        backdate(&rig.pid_file(run, "aaaaaaaaaaaa"));
+        let late = rig.pid_file(run, "bbbbbbbbbbbb");
+
+        let program = rig.scratch.path().join("w").join("ssh");
+        std::fs::create_dir_all(program.parent().expect("a parent")).expect("its dir");
+        crate::write_executable::write_executable(
+            &program,
+            format!(
+                "#!/bin/sh\nfor a; do last=$a; done\n'{fake}' \"$@\"\ns=$?\n\
+                 case $last in *htui-sweep*) ;; *.sweep-*) echo {sibling_group} >'{late}' ;; esac\n\
+                 exit $s\n",
+                fake = rig.fake.program().display(),
+                late = late.display(),
+            ),
+        );
+        let host = SshHost::new(
+            SshCli::at(&program).with_control_dir(rig.scratch.path().join("c")),
+            box_a(),
+            SERVER_A,
+            rig.helper().await,
+        )
+        .with_sessions(SshSessions {
+            relay: Some(rig.relay_source()),
+            run_dirs: rig.run_dirs.clone(),
+            driver: DRIVER.to_owned(),
+        });
+
+        host.open(&h(), run).await.expect("the run opens");
+        await_group_gone(old_group).await;
+        assert!(late.exists(), "the sibling recorded after the mark's call");
+        assert!(
+            !running_in_group(sibling_group).is_empty(),
+            "the sibling recorded after the mark survives"
+        );
+        assert_eq!(
+            marks_in(&rig.dir_path(run)),
+            Vec::<String>::new(),
+            "no mark left"
+        );
+        let calls: Vec<String> = rig
+            .fake
+            .calls()
+            .iter()
+            .filter_map(|call| call.last().cloned())
+            .collect();
+        let marked = calls.iter().position(|call| call.contains(".sweep-"));
+        let swept = calls.iter().position(|call| call.contains("htui-sweep"));
+        assert!(
+            matches!((marked, swept), (Some(m), Some(s)) if m < s),
+            "the mark's call comes before the sweep's: {calls:?}"
+        );
+
+        kill_group(sibling_group);
+        let _ = old.wait();
+        let _ = sibling.wait();
     }
 
     #[tokio::test]

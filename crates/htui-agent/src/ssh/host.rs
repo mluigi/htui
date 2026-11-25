@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::channel::SshChannel;
 use super::cli::{SOCKET_PATH_MAX, SshCli};
-use super::launch::{LiveTokens, SshLauncher, SweepMode, sweep_command};
+use super::launch::{LiveTokens, SshLauncher, SweepMode, sweep_command, sweep_mark_command};
 use super::{
     SshDest, SshLocator, escape_controls, helper_upload_corrupt, ssh_failed, ssh_home_refused,
     ssh_not_linux, ssh_run_path_too_long, target_unreachable_from,
@@ -616,15 +616,18 @@ impl SshHost {
         Ok(home)
     }
 
-    /// One exec: `run`'s [`SESSION_DIR`] made `0700`, then swept (plan P27) sparing the groups of
-    /// this run's live tokens.
+    /// Two execs (plan P27, MOD-131 M2 F1 A-M1): `run`'s [`SESSION_DIR`] made `0700` with a mark
+    /// of this sweep's own in it; then, with this run's live tokens taken only once the mark is
+    /// there, the sweep, sparing their groups and every pid file not strictly older than the
+    /// mark. A session minted after the list was taken records its group after the mark, so it
+    /// is never taken for dead ([`RUN_SWEEP_SCRIPT`](super::launch::RUN_SWEEP_SCRIPT)).
     async fn sweep_open(&self, channel: &SshChannel, run: RunId) -> Result<(), Fail> {
         let dir = session_dir(run);
-        let script = format!(
-            "mkdir -p -- {dir} && chmod 700 -- {dir} && {}",
-            sweep_command(&dir, SweepMode::Keep, &self.tokens.live(run)),
-            dir = quote(&dir)
-        );
+        let mark = uuid::Uuid::new_v4().simple().to_string();
+        let script = sweep_mark_command(&dir, &mark);
+        let out = call(channel, "mark sweep", &["sh", "-c", &script]).await?;
+        ok_or(channel.dest(), "mark sweep", &out)?;
+        let script = sweep_command(&dir, SweepMode::Keep(&mark), &self.tokens.live(run));
         let out = call(channel, "sweep run", &["sh", "-c", &script]).await?;
         ok_or(channel.dest(), "sweep", &out)?;
         Ok(())

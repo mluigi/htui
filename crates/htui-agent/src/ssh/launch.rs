@@ -122,49 +122,71 @@ case $2 in INT | TERM) ;; *) printf 'htui-signal: %s is not a stop signal\n' "$2
     r#"kill -s "$2" -- "-$g""#
 );
 
-/// The `sh -c` script of a run's sweep (plan P27): `$0` is `htui-sweep`, `$1` [`SSH_KILL_SCRIPT`]'s
-/// text, `$2` the run's `.htui` directory, `$3` `keep` or `remove`, the rest the run's live
-/// tokens (arguments, never spliced into the script's text). [`sweep_command`] builds the call.
+/// The `sh -c` script of a run's sweep (plan P27, MOD-131 M2 F1 A-M1): `$0` is `htui-sweep`, `$1`
+/// [`SSH_KILL_SCRIPT`]'s text, `$2` the run's `.htui` directory, `$3` `keep` or `remove`; in
+/// `keep` mode `$4` the sweep's mark, the rest the run's live tokens (arguments, never spliced
+/// into the script's text). [`sweep_command`] builds the call.
 ///
-/// A directory that is not there is nothing to sweep (0). Else it touches `<dir>/.sweep` first
-/// (1 when it cannot), then for each `htui-exec-<token>.pid` there runs [`SSH_KILL_SCRIPT`] on the
-/// token and removes `<dir>/<token>.sock`:
+/// A directory that is not there is nothing to sweep (0). Else, for each
+/// `htui-exec-<token>.pid` there, it runs [`SSH_KILL_SCRIPT`] on the token and removes
+/// `<dir>/<token>.sock`:
 ///
-/// - in `keep` mode (every open of a run), only for a pid file not newer than `.sweep` (`find !
-///   -newer`: a sibling recorded meanwhile is spared) whose token is not among the arguments;
+/// - in `keep` mode (every open of a run), only for a pid file strictly older than the mark
+///   `<dir>/.sweep-<mark>` (`find <mark> -newer <pid file>`) whose token is not among the
+///   arguments, then removes its mark. The mark was made by [`sweep_mark_command`] **before**
+///   the live tokens were taken, so a sibling recorded after the mark is spared by its time, and
+///   one recorded before it was live, and listed, by then. A pid file as new as the mark (a
+///   coarse clock) is spared too; the next open sweeps it. With no mark there (1, on stderr)
+///   nothing is killed. Each sweep has a mark of its own, so sweeps of one run at once never
+///   move each other's reference.
 /// - in `remove` mode (the run's release), for every one, live or not.
 ///
-/// A pid file [`SSH_KILL_SCRIPT`] refuses (a symlink, another user's, no group in it) kills nothing,
-/// and its line passes through on stderr; the sweep goes on and answers 0.
+/// A pid file [`SSH_KILL_SCRIPT`] refuses (a symlink, another user's, no group in it) kills
+/// nothing, and its line passes through on stderr; the sweep goes on and answers 0.
 pub const RUN_SWEEP_SCRIPT: &str = r#"k=$1; d=$2; m=$3; shift 3
 [ -d "$d" ] || exit 0
-touch "$d/.sweep" || exit 1
+r=; if [ "$m" != remove ]; then r=$d/.sweep-$1; shift; [ -f "$r" ] && [ ! -L "$r" ] || { printf 'htui-sweep: %s is not there\n' "$r" >&2; exit 1; }; fi
 for f in "$d"/htui-exec-*.pid; do
   [ -e "$f" ] || [ -L "$f" ] || continue
   t=${f##*/htui-exec-}; t=${t%.pid}
-  if [ "$m" != remove ]; then
-    [ -n "$(find "$f" -prune ! -newer "$d/.sweep" 2>/dev/null)" ] || continue
+  if [ -n "$r" ]; then
+    [ -n "$(find "$r" -prune -newer "$f" 2>/dev/null)" ] || continue
     l=; for a do [ "$a" = "$t" ] && l=1; done
     [ -z "$l" ] || continue
   fi
   sh -c "$k" htui-kill "$t" "$d" >/dev/null
   rm -f -- "$d/$t.sock"
 done
+[ -z "$r" ] || rm -f -- "$r"
 exit 0"#;
 
 /// Which groups a [`RUN_SWEEP_SCRIPT`] kills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SweepMode {
-    /// Every open of a run: the groups of tokens no longer live, recorded before the sweep.
-    Keep,
+pub enum SweepMode<'a> {
+    /// Every open of a run: the groups of tokens no longer live, recorded before the sweep's
+    /// mark, `<dir>/.sweep-<mark>`, which [`sweep_mark_command`] made.
+    Keep(&'a str),
     /// The run's release: every recorded group.
     Remove,
 }
 
-/// The command string of a sweep of `dir` (a run's `.htui` directory): `sh -c
-/// <RUN_SWEEP_SCRIPT> htui-sweep <SSH_KILL_SCRIPT> <dir> <keep|remove> <live…>`, every word quoted.
+/// The command string that makes `dir` (a run's `.htui` directory) `0700` and a sweep's mark in
+/// it, `<dir>/.sweep-<mark>` (A-M1): run before the live tokens are taken for the
+/// [`sweep_command`] that follows.
 #[must_use]
-pub fn sweep_command(dir: &str, mode: SweepMode, live: &[String]) -> String {
+pub fn sweep_mark_command(dir: &str, mark: &str) -> String {
+    format!(
+        "mkdir -p -- {dir} && chmod 700 -- {dir} && touch -- {mark}",
+        dir = quote(dir),
+        mark = quote(&format!("{dir}/.sweep-{mark}"))
+    )
+}
+
+/// The command string of a sweep of `dir` (a run's `.htui` directory): `sh -c
+/// <RUN_SWEEP_SCRIPT> htui-sweep <SSH_KILL_SCRIPT> <dir> keep <mark> <live…>` or `… <dir>
+/// remove`, every word quoted.
+#[must_use]
+pub fn sweep_command(dir: &str, mode: SweepMode<'_>, live: &[String]) -> String {
     let mut words = vec![
         "sh".to_owned(),
         "-c".to_owned(),
@@ -172,13 +194,14 @@ pub fn sweep_command(dir: &str, mode: SweepMode, live: &[String]) -> String {
         "htui-sweep".to_owned(),
         quote(SSH_KILL_SCRIPT),
         quote(dir),
-        match mode {
-            SweepMode::Keep => "keep",
-            SweepMode::Remove => "remove",
-        }
-        .to_owned(),
     ];
-    words.extend(live.iter().map(|token| quote(token)));
+    match mode {
+        SweepMode::Keep(mark) => {
+            words.extend(["keep".to_owned(), quote(mark)]);
+            words.extend(live.iter().map(|token| quote(token)));
+        }
+        SweepMode::Remove => words.push("remove".to_owned()),
+    }
     words.join(" ")
 }
 
