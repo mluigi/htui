@@ -445,6 +445,8 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     ("in Settings > Targets", views::TARGETS_BROWSE),
     ("in the Targets add form", views::TARGETS_FORM),
     ("in the Targets retire question", views::TARGETS_CONFIRM),
+    // MOD-128 M1 D11: Skills › Tools, appended likewise.
+    ("in Skills > Tools", views::TOOLS_BROWSE),
 ];
 
 impl Keys {
@@ -553,7 +555,8 @@ mod tests {
         // MOD-118 M1 D11: the Workspaces requirements sub-tab, 127; T5 moved it into the slot
         // the Requirements tab's browse stack left, 126.
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 129.
-        assert_eq!(DECLARED.len(), 129);
+        // MOD-128 M1 D11: Skills › Tools' browse, 130.
+        assert_eq!(DECLARED.len(), 130);
         assert_eq!(
             DECLARED[54],
             (
@@ -631,6 +634,8 @@ mod tests {
             DECLARED[114],
             ("in the Boxes code tools list", views::BOXES_TOOLS)
         );
+        // MOD-128 M1 D11: Skills › Tools, appended last.
+        assert_eq!(DECLARED[129], ("in Skills > Tools", views::TOOLS_BROWSE));
         assert_eq!(
             DECLARED
                 .iter()

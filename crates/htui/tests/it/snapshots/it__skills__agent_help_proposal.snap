@@ -3,7 +3,7 @@ source: crates/htui/tests/it/skills.rs
 expression: frame
 ---
 Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs             0 waiting ·  F1  keys
-╭─ proposal from scripted · sent → proposed  Skills  Templates  MCP servers  Commands  Env presets ╮
+╭─ proposal from scripted · sent → proposed ──────────── Skills  Templates  MCP servers  Commands ›╮
 │--- sent                                                                                          │
 │+++ proposed                                                                                      │
 │@@ -1 +1 @@                                                                                       │

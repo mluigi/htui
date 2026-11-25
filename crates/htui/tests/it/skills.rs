@@ -3510,3 +3510,149 @@ async fn a_preset_value_holding_a_name_word_opens_and_saves() {
     );
     assert_eq!(rows[0].entries, entries, "the value reads back the same");
 }
+
+// --- the Tools view (MOD-128 M1 T6) ---------------------------------------------------------------
+
+/// Switches the open Skills tab to the Tools view: `skills.prev_view` once, wrapping back from
+/// the Library to the last view.
+fn to_tools(harness: &mut Harness) {
+    harness.key("h");
+}
+
+/// One project's stored tools switches, as `(entry, part, enabled)`.
+async fn tool_switches(
+    store: &MemStore,
+    project: htui_core::model::ProjectId,
+) -> Vec<(String, Option<String>, bool)> {
+    store
+        .bundle_switches(&[project])
+        .await
+        .expect("the switches read")
+        .into_iter()
+        .map(|row| (row.entry, row.part, row.enabled))
+        .collect()
+}
+
+/// MOD-128 M1 T6 (plan D8, D11): in the Platform workspace (`htui`, `agy`, both coding) Gortex is
+/// on by default; `space` on its row switches it off for the chosen project only, `p` moves to
+/// the next project where it is still on, and a reopened view reads the switch back.
+#[tokio::test]
+async fn switching_gortex_off_for_one_project_leaves_the_other_on() {
+    let store = MemStore::demo();
+    let mut harness = open_platform_over(store.clone()).await;
+    to_tools(&mut harness);
+    let frame = harness.render();
+    assert!(titled(&frame, "for htui (software)"), "{frame}");
+    assert!(
+        line_with(&frame, "  Gortex ").contains("on \u{b7} default for coding"),
+        "{frame}"
+    );
+
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [("gortex".to_owned(), None, false)]
+    );
+    assert!(tool_switches(&store, ids::PROJECT_AGY).await.is_empty());
+    let frame = harness.render();
+    assert!(
+        line_with(&frame, "  Gortex ").contains("off \u{b7} switched"),
+        "{frame}"
+    );
+
+    harness.key("p");
+    let frame = harness.render();
+    assert!(titled(&frame, "for agy (software)"), "{frame}");
+    assert!(
+        line_with(&frame, "  Gortex ").contains("on \u{b7} default for coding"),
+        "{frame}"
+    );
+
+    let mut reopened = open_platform_over(store.clone()).await;
+    to_tools(&mut reopened);
+    let frame = reopened.render();
+    assert!(titled(&frame, "for htui (software)"), "{frame}");
+    assert!(
+        line_with(&frame, "  Gortex ").contains("off \u{b7} switched"),
+        "the reopened view reads the switch: {frame}"
+    );
+}
+
+/// MOD-128 M1 T6 (plan D8): a part's own off is a row of its own, so switching its entry off and
+/// on again (which clears the entry's row, back at its default) leaves the part off.
+#[tokio::test]
+async fn a_part_switched_off_survives_an_entry_off_and_on() {
+    let store = MemStore::demo();
+    let mut harness = open_platform_over(store.clone()).await;
+    to_tools(&mut harness);
+    harness.key("j");
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [("gortex".to_owned(), Some("mcp".to_owned()), false)]
+    );
+    let frame = harness.render();
+    assert!(
+        line_with(&frame, "    mcp ").contains("mcp \u{b7} off \u{b7} switched"),
+        "{frame}"
+    );
+    insta::assert_snapshot!("tools_part_off", frame);
+
+    harness.key("k");
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [
+            ("gortex".to_owned(), None, false),
+            ("gortex".to_owned(), Some("mcp".to_owned()), false),
+        ]
+    );
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [("gortex".to_owned(), Some("mcp".to_owned()), false)],
+        "the entry is back at its default, the part still off"
+    );
+    harness.key("j");
+    let frame = harness.render();
+    assert!(
+        line_with(&frame, "    mcp ").contains("mcp \u{b7} off \u{b7} switched"),
+        "{frame}"
+    );
+}
+
+/// MOD-128 M1 T6: the entries in key order, each with its parts indented beneath, the chosen
+/// project in the record pane's title.
+#[tokio::test]
+async fn tools_view() {
+    let mut harness = open_platform_over(MemStore::demo()).await;
+    to_tools(&mut harness);
+    let frame = harness.render();
+    for name in ["Gortex", "Graphify", "Headroom", "Serena"] {
+        assert!(frame.contains(&format!("  {name} ")), "{name}: {frame}");
+    }
+    assert!(frame.contains("mandatory reader"), "{frame}");
+    assert!(
+        frame.contains("install and readiness: next milestone"),
+        "{frame}"
+    );
+    insta::assert_snapshot!("tools", frame);
+}
+
+/// MOD-128 M1 T6: the view at 80 columns, in the Graphics workspace.
+#[tokio::test]
+async fn tools_view_at_80_columns() {
+    let mut harness = Harness::over(MemStore::demo()).size(80, 24);
+    register_all(harness.app());
+    harness.settle().await;
+    harness.key("3");
+    harness.settle().await;
+    to_tools(&mut harness);
+    let frame = harness.render();
+    assert!(titled(&frame, "for vulkan-tutorials"), "{frame}");
+    insta::assert_snapshot!("tools_80", frame);
+}
