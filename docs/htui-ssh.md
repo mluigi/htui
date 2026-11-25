@@ -2,7 +2,9 @@
 
 An **ssh target** is another machine this box reaches with `ssh`. htui logs in there as you, runs
 its own executable there as a helper, and runs a run's work there: its clones, its agents and its
-commands. This is MOD-131; its docker twin is [`htui-docker.md`](htui-docker.md).
+commands. This is MOD-131; its docker twin is [`htui-docker.md`](htui-docker.md). An **ssh_docker
+target** runs a run's work in a container on such a machine's docker instead (see [ssh_docker
+targets](#ssh_docker-targets)).
 
 An ssh target is **added, probed and retired** in **Settings › Targets**, and its remote box is
 listed in **Settings › Boxes**. Before its first probe its why reads `no box yet · p probes it`;
@@ -16,6 +18,7 @@ change one).
 - [Logging in](#logging-in)
 - [Runs](#runs)
 - [Retiring](#retiring)
+- [ssh_docker targets](#ssh_docker-targets)
 - [Sentences](#sentences)
 
 ## Prerequisites
@@ -185,6 +188,149 @@ the ssh user:
   marks of the commands htui runs there.
 
 Remove them by hand once no box drives the remote any more.
+
+## ssh_docker targets
+
+An **ssh_docker target** runs a run's work in a container on another Linux machine's docker,
+reached by `ssh`: [docker targets](htui-docker.md)' container, on an [ssh target](#adding)'s
+machine. Every docker command goes to the docker CLI of the remote login, through the same ssh
+client, configuration and `known_hosts` as an ssh target's; this box needs no `docker` of its own.
+Any box of yours drives one, as an ssh target.
+
+### Prerequisites
+
+Everything an [ssh target](#prerequisites) needs, the 36-byte login directory included (see
+[Runs](#runs)), and on the remote machine:
+
+- **`docker` on the login's `PATH`**, the CLI of a running daemon;
+- **a rootful daemon without `userns-remap`.** A container runs as the login's own user and group
+  ids, so the files it writes in the run's directory there are the login's. Rootless docker, or a
+  daemon that remaps user namespaces, maps them to other ids and is refused at the probe;
+- **a login in the `docker` group** (or one that may otherwise use the daemon's socket). Without
+  it every docker command is refused with `the login on <dest> may not use its docker daemon: …`;
+- **an image** the remote's docker has or can `docker pull`, built as a docker target's is (see
+  [`htui-docker.md`](htui-docker.md#the-image)): a libc this box's `htui` runs on, `git`, `sh`, and
+  the agents, installed outside `/home/htui`.
+
+A run of a project that uses components is refused at prepare (`the project uses components,
+which start on this box only: a ssh_docker target cannot run them; run it on the local target`):
+`docker compose` is never run over ssh.
+
+### Adding
+
+`n` (`common.new`), then on the `kind` row `Right` or `l` (`choice.next`) past `ssh` to
+`ssh_docker`. The header reads `new ssh_docker target, a container on a machine this box reaches
+by ssh`, and the fields are an ssh target's (`name`, `host`, `user`, `port`, checked the same way)
+then `image`, a reference such as `htui-agents:1`, checked as a docker target's image. The add
+stores the target unbound and selects it (`added target <name> · p probes it`); it does not probe
+and does not connect. Off Linux the kind is not offered, and an add is refused with the ssh
+targets' `ssh targets are driven from Linux only: …`.
+
+The detail shows the `host`, `user`, `port` and `image`, the digest the last probe recorded, the
+status and why, the container box and the remote machine, the last probe and the box it was
+probed from, the agents found in the image and how to log each in. Before the first probe the why
+reads `no box yet · p probes it`; a target whose remote machine has no `docker` tag is
+`unreachable`, with `the remote machine has no docker tag · p probes it`.
+
+### Probing
+
+`p` (`settings.targets.probe`) probes the selected ssh_docker target from this box in two steps.
+
+1. **The machine.** A target probed for the first time is bound to two new boxes: the remote
+   machine, named by the remote's `uname -n` and listed in Settings › Boxes as `machine · remote ·
+   ssh_docker target <name>`, and its container box, named after the target (`<name> (container)`
+   when that is the machine's own name). Then the machine is probed as an ssh target's remote is
+   ([Probing](#probing), steps 1 and 3 to 6, with no agents): its platform, the login shell's
+   quoting, the helper uploaded to `~/.cache/htui/helper/` and run, the forwarding check, and the
+   machine's tools and tags. Its outcome is recorded on the remote machine's box.
+2. **The image.** htui reads the login's user and group ids and its home (`id -u`, `id -g`,
+   `$HOME`), then asks the daemon `docker info --format '{{json .SecurityOptions}}'` and refuses
+   one that runs rootless or with `userns-remap`; a failed `docker info`, or an answer that is not
+   a JSON array, fails the probe. Then it runs a docker target's probe
+   ([`htui-docker.md`](htui-docker.md#settings--targets), steps 1 to 5) on the remote's docker: the
+   image's ID (pulled there when absent), the logins volume `htui-home-<target id>` there, a
+   throwaway probe container as the login's ids with the uploaded helper at `/opt/htui/bin/htui`,
+   `htui --version` and `htui child-probe` inside it, and the probe container removed on every
+   path. Its outcome (the image ID, the agents and their status) is recorded on the target and its
+   container box.
+
+As for an ssh target, a failure of this box's own (no `ssh` client, not Linux, its own `htui`
+unreadable), or one before the target has its boxes, is reported and not recorded; once the target
+is bound, a failed probe records its error, the detail's `probe error`.
+
+### Logging in
+
+The `logins` line of an agent the probe found `unauthenticated` logs in inside a throwaway
+container of the image on the remote, with the target's logins volume, where the login persists:
+
+```
+logins          claude run:
+ssh -t -p 2222 -l ci -- dev.example 'docker run --rm -it --user "$(id -u):$(id -g)" -e HOME=/home/htui -v htui-home-<target id>:/home/htui --entrypoint sh htui-agents:1 -l'
+                then log in to claude there as its vendor documents
+```
+
+The remote's shell expands `$(id -u)` and `$(id -g)`, so the container runs as the login's ids, as
+a run's does. Log in, leave the shell, and probe again (`p`). In-app logins come later (MOD-131
+M4).
+
+### Runs
+
+A run opens as on an ssh target: `~/htui-runs/<run>` on the remote, its marker, its `.htui`
+directory (mode `0700`), the run sweep's checks; the same **36-byte login directory** rule holds,
+because the sessions' sockets are forwarded into that `.htui`. Then htui makes the run's
+container on the remote's docker, `htui-run-<run id>`, from the image ID the last probe recorded,
+as the login's ids, with:
+
+- a volume of the same name at `/htui`, where each repository's clone is seeded from a git bundle
+  of your checkout on this box (the container needs no git credentials and no network for it);
+- the target's logins volume `htui-home-<target id>` at `/home/htui`;
+- the uploaded helper, read-only, at `/opt/htui/bin/htui`;
+- the run's `.htui` directory, read-write, at **`/opt/htui/.htui`**: each session's forwarded
+  socket, its address and its staged CLI configuration live there, seen from the container.
+
+A container made by another build of htui (another helper) is made again, the run's volume kept.
+
+**Sessions.** Each agent session, and each turn of a CLI agent, is one ssh connection of its own,
+`ssh -T -R … -- <host> docker exec -i -w /htui/<…> htui-run-<run id> …`: the socket forward, the
+variables and the agent's input share that one connection, so the forward lives and dies with
+the `docker exec`. The agent runs under `htui target-session` inside the container. Its variables
+cross on the session's stdin, as on an ssh target: neither this box's `ssh` command line nor the
+remote's `docker exec` holds a value, and your database connection string never reaches the
+remote. htui's own commands (git, a verify, a stop) share one connection, as on an ssh target.
+
+**Stops and sweeps.** The process groups a run's sessions start are recorded inside the
+container, under `/tmp/pids-htui-run-<run id>`, never on the remote machine itself. A stop
+signals, then kills, the group with a `docker exec` on the shared connection. Each open of the
+run sweeps, inside the container, every recorded group the run no longer holds.
+
+**Cleanup.** When the run ends, or is cancelled, its container (with every process in it), its
+volume, `~/htui-runs/<run>` on the remote and its directory on this box are removed. A removal
+that fails, or a run whose driving process crashed, is left to the run sweep: once a run opens on
+the same target, the sweep of any box of the same database (`htui.server`) lists the run
+containers on the remote's docker and removes those whose run has ended or is gone, whichever box
+made them. A live run's container is kept. The logins volume stays.
+
+**Retiring** is an ssh target's ([Retiring](#retiring)): its boxes stay listed, the store refuses
+a delete of a bound target, and nothing is removed on the remote. Besides what an ssh target
+leaves, the logins volume `htui-home-<target id>` stays on the remote's docker; remove it by hand
+(`ssh <host> docker volume rm htui-home-<target id>`) once no box uses the target.
+
+### ssh_docker sentences
+
+Besides every [ssh sentence](#sentences) for the login, and a docker target's for the image and
+its container (whose `image_gone` still reads `on this box` for the remote's image):
+
+| When | Sentence |
+|---|---|
+| No `docker` on the login's `PATH` | ``no `docker` on the PATH of <dest>'s login: an ssh_docker target runs its containers through the docker CLI there`` |
+| The daemon does not answer | `the docker daemon on <dest> cannot be reached by its login's docker CLI: <docker's line>` |
+| The login is not in the `docker` group | ``the login on <dest> may not use its docker daemon: add it to the `docker` group, or use a login that is in it`` |
+| Rootless docker or `userns-remap` | `the docker daemon on <dest> runs rootless or with userns-remap: an ssh_docker target runs its containers as the login's own user and group ids, which such a daemon maps to others, so the run's files there would not be the login's` |
+| The login's ids or home unreadable | `the user, group and home of the login on <dest> could not be read: <why>` |
+| `docker info` failed or answered no JSON array | `docker info failed: <line>` |
+| A `docker compose` over ssh | `docker compose is not run on <dest> over ssh: a run's components start only on this box's own docker, so a run with components cannot use an ssh_docker target` |
+| The helper does not run in the image | `this box's htui cannot run inside image <image>: <line>; the image needs a libc this build runs on` |
+| Binding a remote container to another kind (a store refusal) | `only an ssh_docker target takes a remote machine and its container; <name> is <kind>` |
 
 ## Sentences
 

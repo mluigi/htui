@@ -4,8 +4,9 @@ A **docker target** runs a run's work in a container on this box instead of in a
 checkout. The run gets a clone of its repositories inside its own container, its agents, commands
 and verification run there, and its branch comes back to your checkout only when you collect it.
 Your checkout, your home directory and your agents' settings on this box are out of the agents'
-reach. This is MOD-44. A machine reached by ssh is an ssh target instead: see
-[`htui-ssh.md`](htui-ssh.md).
+reach. This is MOD-44. A machine reached by ssh is an ssh target instead, and a container on
+such a machine's docker an ssh_docker target: see [`htui-ssh.md`](htui-ssh.md) and its [ssh_docker
+targets](htui-ssh.md#ssh_docker-targets).
 
 A docker target is created in **Settings › Targets**, probed from this box, logged in once, and
 then picked as a workspace's default target on the Workspaces tab. Every key below is named as
