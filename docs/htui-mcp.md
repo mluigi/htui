@@ -78,7 +78,7 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `box_profile` | none | `{"profile": {…}, "text": "…"}`: the box's OS, CPU, RAM, GPU and detected tools, as JSON and as the prompt's `box` section renders it |
 | `document_write` | `body` (Markdown), `title` (optional; the output kind when omitted) | `{"document_id", "kind", "version"}` |
 | `note_add` | `body`, at most 16384 bytes | `{"note_id"}` |
-| `item_status` | `status`, `reason`, `resolution` (optional, only with `closed`) | `{"note_id"}` |
+| `item_status` | `status`, `reason` (at most 2048 bytes), `resolution` (optional, only with `closed`) | `{"request_id", "requested_status", "status": "pending", "resolution"?}`: a status request, not a status move |
 | `item_link` | `op` (`add` or `remove`), `to` (an item key: `FEAT-12` in this project, `api:FEAT-12` in another project of its workspaces, `@shop:WS-1` for a workspace's own item), `kind` | `{"from", "to", "kind", "live"}`; `to` is canonical: bare in this project, `slug:KEY` elsewhere |
 | `search_concepts` | `query`, `project` (optional), `types` (optional), `statuses` (optional), `limit` (optional, 1 to 20, default 10) | `{"hits": […], "unavailable"?: […]}` |
 | `command_run` | `class` (`build`, `test` or `run`), `command`, `cwd` (optional), `timeout_secs` (optional, 1 to 1800, default 1800), `repo` (optional) | `{"exit_code", "status", "output", "truncated", "command_run_id"}` |
@@ -109,13 +109,19 @@ newest one is the step's document. The title and the body are
 box). The limit is counted after scrubbing: a longer body is refused as
 `refused: note is <n> bytes, the limit is 16384`.
 
-**`item_status`** asks for a status change; it never makes one. It writes a note
-`status request: <status> (<resolution>) — <reason>` (without the parenthesis when there is no
-resolution) on the run's item, through the same path as `note_add`. `status` is one of `open`,
-`queued`, `in_progress`, `awaiting_approval`, `blocked`, `done`, `failed` or `closed`;
+**`item_status`** proposes a status change as a typed status request (`status_request`); it never
+moves `item.status` and writes no note. `status` is one of `open`, `blocked` or `closed`;
 `resolution` is one of `done`, `concluded`, `rejected`, `withdrawn`, `superseded` or `duplicate`,
-and goes with `closed` only (`refused: a resolution goes with closed only`). The item's status is
-moved by a person, or by the engine's own rules, never by this tool.
+and goes with `closed` only (`refused: a resolution goes with closed only`). `reason` is scrubbed
+first (fail closed), trimmed, must be non-empty (`invalid arguments: reason is empty`) without NUL
+(`invalid arguments: reason may not contain NUL`), and at most 2048 bytes
+(`refused: reason is <n> bytes, the limit is 2048`). A run may propose at most 20 status requests
+of any status (`refused: this run has proposed 20 status requests, the most a run may`). The
+session's own `item_read` lists that run's status requests as `status_requests` (each
+`{"request_id", "requested_status", "resolution"?, "status", "reason"?, "author"}`, with
+`reason` holding a rejection's reason when present); no other run's session sees them (`R-ID-6`),
+and `notes:`/`runs:` cursor pages carry none. The item's status is moved by a person deciding the
+request or by close-out, never by this tool.
 
 **`item_link`** proposes (`add`) or withdraws (`remove`) a link that reads
 `<this item> <kind> <to>`, where `kind` is `blocked_by`, `origin`, `relates` or `supersedes`. The
@@ -322,10 +328,11 @@ and `item_link` keeps the reach [above](#the-tools).
 - **Sizes and the 48 KiB budget.** Every size above counts the bytes JSON writes, so an escaped
   newline or quote is 2 and another control character 6. A whole answer, a notes or runs page
   included, stays under 48 KiB. Past it the read sheds entries from the end of its lists, in
-  order `links`, `document_links`, the steps of the last run that has any, the run's `drafts`
-  ([below](#drafts)), the notes after the first, `documents`, and marks each list it cut:
-  `links_truncated`, `document_links_truncated`, `steps_truncated` on the run, `drafts_truncated`,
-  `documents_truncated` (each `true`, absent when nothing was cut);
+  order `links`, `document_links`, the steps of the last run that has any, the run's
+  `status_requests`, `requirement_drafts`, and `drafts` ([below](#drafts)), the notes after the
+  first, `documents`, and marks each list it cut: `links_truncated`, `document_links_truncated`,
+  `steps_truncated` on the run, `status_requests_truncated`, `requirement_drafts_truncated`,
+  `drafts_truncated`, `documents_truncated` (each `true`, absent when nothing was cut);
   shed notes are left to `notes_next`, which then names the last note kept. Only when nothing else
   is left is the `title` cut, with `title_truncated: true`.
 - **A link whose other end is outside the reach** is not opened: it carries `stub`, the same
