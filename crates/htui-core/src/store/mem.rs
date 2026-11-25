@@ -779,8 +779,11 @@ impl MemStore {
         };
         store.apply_bundled_component_catalogue();
         // MOD-128 M1 plan D5: seeded as `PgStore::bootstrap` seeds a database, so the demo, the
-        // TUI harness and the conformance factories hold the tools catalogue's rows.
-        store.seed_bundled_bundles();
+        // TUI harness and the conformance factories hold the tools catalogue's rows. A demo with
+        // no user row (a test's) loads unseeded. The bundled catalogue validates (its unit tests
+        // pin that) and the author is a row of the store, so the seed meets no refusal; the
+        // result is dropped rather than unwrapped, as loading a demo never panics.
+        let _seeded = store.seed_bundled_bundles();
         store
     }
 
@@ -20391,7 +20394,9 @@ mod tests {
         );
         // MOD-128 M1 plan D13: the tools catalogue is seeded (idempotent, so harmless on a demo
         // that seeds it) and an entry switch is staged on `htui` and on `agy`.
-        store.seed_bundled_bundles();
+        store
+            .seed_bundled_bundles()
+            .expect("the demo user authors the seed");
         let entry = store
             .read(|state| state.bundle_entries.keys().next().cloned())
             .expect("the seed stores an entry");

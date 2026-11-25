@@ -44,23 +44,23 @@ impl BundleStore for MemStore {
 }
 
 impl MemStore {
-    /// Plan D5: seeds the bundled tools catalogue as the demo user, as `PgStore::bootstrap`
-    /// seeds a database, so the demo and the TUI harness can start seeded.
+    /// Plan D5: seeds the bundled tools catalogue as [`this_user`](Self::this_user), as
+    /// `PgStore::bootstrap` seeds a database as this user, so the demo and the TUI harness can
+    /// start seeded. `None`, writing nothing, when the store holds no user: the seed's rows need
+    /// an author.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// When the store holds no demo user: the seed's rows need an author.
+    /// [`BundleStore::seed_bundles`]'s, which a store holding its author never meets for the
+    /// bundled catalogue.
     #[cfg(feature = "demo")]
-    pub fn seed_bundled_bundles(&self) {
+    pub fn seed_bundled_bundles(&self) -> Result<Option<BundleSeedReport>> {
+        let Some(actor) = self.this_user() else {
+            return Ok(None);
+        };
         let now = self.now();
-        self.write(|state| {
-            state.seed_bundles(
-                crate::model::bundle::bundled(),
-                crate::fixtures::ids::USER,
-                now,
-            )
-        })
-        .expect("the demo user authors the seeded rows; the bundled catalogue validates");
+        self.write(|state| state.seed_bundles(crate::model::bundle::bundled(), actor, now))
+            .map(Some)
     }
 }
 
@@ -199,5 +199,45 @@ impl State {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "demo"))]
+mod tests {
+    use crate::fixtures::{demo_data, ids};
+    use crate::store::MemStore;
+
+    /// A demo without a user row (a test that drops `users`) loads and is left unseeded: the seed
+    /// has no author, and `from_demo` never panics for it.
+    #[test]
+    fn from_demo_without_a_user_seeds_nothing() {
+        let mut data = demo_data();
+        data.users.clear();
+        let store = MemStore::from_demo(data);
+        store.read(|state| {
+            assert!(state.bundle_entries.is_empty(), "no entry is stored");
+            assert!(state.bundle_parts.is_empty(), "no part is linked");
+        });
+        assert_eq!(
+            store.seed_bundled_bundles().ok(),
+            Some(None),
+            "nothing to seed as"
+        );
+    }
+
+    /// The demo seeds as its user, the earliest row, as `PgStore::bootstrap` seeds as this user.
+    #[test]
+    fn from_demo_seeds_as_the_demo_user() {
+        let store = MemStore::from_demo(demo_data());
+        store.read(|state| {
+            assert!(!state.bundle_entries.is_empty(), "the entries are stored");
+            assert!(
+                state
+                    .bundle_parts
+                    .values()
+                    .all(|server| state.mcp_servers[server].created_by == ids::USER),
+                "every owned row is the demo user's"
+            );
+        });
     }
 }

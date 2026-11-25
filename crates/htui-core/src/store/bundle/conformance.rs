@@ -92,7 +92,10 @@ where
             Box::pin(a_fifth_entry_needs_no_code(store)).await;
         }
         "a_dropped_part_is_unlinked_deleted_and_its_switches_go" => {
-            Box::pin(a_dropped_part_is_unlinked_deleted_and_its_switches_go(store)).await;
+            Box::pin(a_dropped_part_is_unlinked_deleted_and_its_switches_go(
+                store,
+            ))
+            .await;
         }
         other => panic!("unknown bundle case `{other}`; BUNDLE_CASES and run_bundle_case disagree"),
     }
@@ -1044,7 +1047,11 @@ where
         .find(|at| at.key == FIFTH)
         .unwrap_or_else(|| panic!("{CASE}: the entry is stored"));
     let linked: Vec<&str> = fifth.parts.iter().map(|link| link.part.as_str()).collect();
-    assert_eq!(linked, [FIFTH_MCP.0], "{CASE}: the dropped part is unlinked");
+    assert_eq!(
+        linked,
+        [FIFTH_MCP.0],
+        "{CASE}: the dropped part is unlinked"
+    );
     assert_eq!(
         fifth.revision, next.revision,
         "{CASE}: the entry rises to the new revision"
