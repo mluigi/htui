@@ -10,8 +10,9 @@
 //!
 //! A `local` target and a docker target another machine runs are read only (P37): `p` and `d`
 //! refuse on them with the worker's own sentences, so the refusal reads the same from either side.
-//! An ssh target is any box's to probe and retire (MOD-131 D1). The add form opens on its name,
-//! below a `kind` choice row (`docker`, `ssh`) whose kind picks the fields (MOD-131 P12).
+//! An ssh or ssh_docker target is any box's to probe and retire (MOD-131 D1). The add form opens
+//! on its name, below a `kind` choice row (`docker`, `ssh`, `ssh_docker`) whose kind picks the
+//! fields (MOD-131 P12, M3 P46).
 //! Offline (no writer) the list is the mirror's and `n`, `p` and `d` refuse with the house
 //! offline sentence. The login commands are derived on every read (P40) and drawn on lines of
 //! their own below their `run:` label, across the whole detail pane and broken only at spaces,
@@ -23,6 +24,7 @@ use chrono::{DateTime, Utc};
 use crossterm::event::KeyEvent;
 use htui_agent::docker::container::DockerLocator;
 use htui_agent::docker::{home_volume, not_linux};
+use htui_agent::ssh::docker::SshDockerLocator;
 use htui_agent::ssh::{
     SshLocator, ssh_host_refused, ssh_not_linux, ssh_port_refused, ssh_user_refused,
 };
@@ -40,7 +42,7 @@ use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::store_worker::{StoreReply, StoreRequest};
 use crate::target_settings::{
     READ_NAME, REQUEST_NAMES, TargetRow, TargetsSnapshot, check_add, check_add_ssh,
-    target_elsewhere, why,
+    check_add_ssh_docker, image_refused, target_elsewhere, why,
 };
 use crate::ui::cells;
 use crate::ui::kit::empty::{self, NextStep};
@@ -125,11 +127,16 @@ pub const DOCKER_FORM_HEADER: &str = "new docker target, bound to a container of
 /// The add form's header for an ssh target (MOD-131 P12).
 pub const SSH_FORM_HEADER: &str = "new ssh target, a machine this box reaches by ssh";
 
+/// The add form's header for an ssh_docker target (MOD-131 M3 P46).
+pub const SSH_DOCKER_FORM_HEADER: &str =
+    "new ssh_docker target, a container on a machine this box reaches by ssh";
+
 /// The add form's header for `kind`.
 #[must_use]
 pub fn form_header(kind: TargetKind) -> &'static str {
     match kind {
         TargetKind::Ssh => SSH_FORM_HEADER,
+        TargetKind::SshDocker => SSH_DOCKER_FORM_HEADER,
         _ => DOCKER_FORM_HEADER,
     }
 }
@@ -145,11 +152,12 @@ pub const OFFLINE_STATUS: &str = "offline";
 
 /// The add form's text fields for `kind`, in focus order below the `kind` row (MOD-131 P12): a
 /// docker target's name and image; an ssh target's name, host, user and port (the last two
-/// optional).
+/// optional); an ssh_docker target's those four and its image (MOD-131 M3 P46).
 #[must_use]
 pub fn field_labels(kind: TargetKind) -> &'static [&'static str] {
     match kind {
         TargetKind::Ssh => &["name", "host", "user", "port"],
+        TargetKind::SshDocker => &["name", "host", "user", "port", "image"],
         _ => &["name", "image"],
     }
 }
@@ -162,6 +170,7 @@ fn add_kinds() -> Vec<TargetKind> {
     }
     if cfg!(target_os = "linux") {
         kinds.push(TargetKind::Ssh);
+        kinds.push(TargetKind::SshDocker);
     }
     kinds
 }
@@ -263,7 +272,7 @@ pub fn added(name: &str, probe: Option<&str>) -> String {
 /// What a second write is told while the first is still out, in words.
 fn in_flight(busy: &str) -> String {
     let doing = match busy {
-        "add_docker_target" | "add_ssh_target" => "adding the target",
+        "add_docker_target" | "add_ssh_target" | "add_ssh_docker_target" => "adding the target",
         "retire_target" => "retiring the target",
         _ => "writing",
     };
@@ -279,9 +288,12 @@ const RETIRE_NAME: &str = REQUEST_NAMES[2];
 /// The ssh add request's name, `busy` while it is out (MOD-131 P12).
 const ADD_SSH_NAME: &str = REQUEST_NAMES[3];
 
+/// The ssh_docker add request's name, `busy` while it is out (MOD-131 M3 P46).
+const ADD_SSH_DOCKER_NAME: &str = REQUEST_NAMES[4];
+
 /// Whether `busy` is one of the adds.
 fn is_add(busy: Option<&str>) -> bool {
-    matches!(busy, Some(ADD_NAME | ADD_SSH_NAME))
+    matches!(busy, Some(ADD_NAME | ADD_SSH_NAME | ADD_SSH_DOCKER_NAME))
 }
 
 /// `Settings › Targets` (MOD-44 M3, P37).
@@ -377,7 +389,8 @@ impl Form {
             kind: kinds.first().copied().unwrap_or(TargetKind::Docker),
             kinds,
             fields: core::array::from_fn(|_| TextField::with_text("")),
-            focus: Self::row_of(NAME),
+            // The name is every kind's first field.
+            focus: 1,
         }
     }
 
@@ -385,18 +398,19 @@ impl Form {
     fn slots(&self) -> &'static [usize] {
         match self.kind {
             TargetKind::Ssh => &[NAME, HOST, USER, PORT],
+            TargetKind::SshDocker => &[NAME, HOST, USER, PORT, IMAGE],
             _ => &[NAME, IMAGE],
         }
     }
 
-    /// The row of the field `slot` holds: one below the kind row.
-    const fn row_of(slot: usize) -> usize {
-        match slot {
-            NAME => 1,
-            IMAGE | HOST => 2,
-            USER => 3,
-            _ => 4,
-        }
+    /// The row of the field `slot` holds in the chosen kind's form: one below the kind row, so
+    /// an ssh_docker form's image is row 5 and a docker form's row 2 (MOD-131 M3 P46).
+    fn row_of(&self, slot: usize) -> usize {
+        1 + self
+            .slots()
+            .iter()
+            .position(|held| *held == slot)
+            .unwrap_or(0)
     }
 
     /// How many rows the form has: the kind row and the kind's fields.
@@ -580,13 +594,18 @@ impl TargetsSection {
         let Some(row) = self.selected_row() else {
             return;
         };
-        let refusal = if !matches!(row.target.kind, TargetKind::Docker | TargetKind::Ssh) {
+        let refusal = if !matches!(
+            row.target.kind,
+            TargetKind::Docker | TargetKind::Ssh | TargetKind::SshDocker
+        ) {
             Some(probe_kind_refused(&row.target.name))
         } else if let Some(host) = row.elsewhere(here) {
             Some(target_elsewhere(&row.target.name, host))
         } else if row.target.kind == TargetKind::Docker && !TargetKind::Docker.runnable() {
             Some(not_linux())
-        } else if row.target.kind == TargetKind::Ssh && !cfg!(target_os = "linux") {
+        } else if matches!(row.target.kind, TargetKind::Ssh | TargetKind::SshDocker)
+            && !cfg!(target_os = "linux")
+        {
             Some(ssh_not_linux())
         } else if self.probing.is_some() {
             Some(TARGET_PROBE_RUNNING.to_owned())
@@ -724,9 +743,9 @@ impl TargetsSection {
         }
     }
 
-    /// `Enter` in the form: the worker's own check first ([`check_add`], [`check_add_ssh`]), so
-    /// a refused add is never sent and reads as the worker would say it; then the add. The focus
-    /// goes to the field refused.
+    /// `Enter` in the form: the worker's own check first ([`check_add`], [`check_add_ssh`],
+    /// [`check_add_ssh_docker`]), so a refused add is never sent and reads as the worker would
+    /// say it; then the add. The focus goes to the field refused.
     fn submit(&mut self, ctx: &Ctx<'_>) {
         if let Some(busy) = self.busy {
             self.notice = Some(Notice::Error(in_flight(busy)));
@@ -737,6 +756,7 @@ impl TargetsSection {
         };
         let request = match form.kind {
             TargetKind::Ssh => ssh_request(form),
+            TargetKind::SshDocker => ssh_docker_request(form),
             _ => docker_request(form),
         };
         match request {
@@ -747,7 +767,7 @@ impl TargetsSection {
             }
             Err((slot, message)) => {
                 if let Some(slot) = slot {
-                    form.focus = Form::row_of(slot);
+                    form.focus = form.row_of(slot);
                 }
                 self.notice = Some(Notice::Error(message));
             }
@@ -1007,7 +1027,7 @@ fn docker_request(form: &Form) -> Result<StoreRequest, Refused> {
     let image = form.text(IMAGE).to_owned();
     if let Err(err) = check_add(&name, &image) {
         let message = sentence(err);
-        let slot = if message == crate::target_settings::image_refused(&name) {
+        let slot = if message == image_refused(&name) {
             Some(IMAGE)
         } else if htui_core::model::target_name_refusal(&name).as_ref() == Some(&message) {
             Some(NAME)
@@ -1023,8 +1043,64 @@ fn docker_request(form: &Form) -> Result<StoreRequest, Refused> {
 /// from 1 to 65535 here ([`ssh_port_refused`]), then [`check_add_ssh`]: the host, the user, the
 /// port and the name in that order. A blank user or port is left to ssh's configuration.
 fn ssh_request(form: &Form) -> Result<StoreRequest, Refused> {
-    let name = form.text(NAME).to_owned();
-    let host = form.text(HOST).to_owned();
+    let SshFields {
+        name,
+        host,
+        user,
+        port,
+    } = ssh_fields(form)?;
+    if let Err(err) = check_add_ssh(&name, &host, user.as_deref(), port) {
+        let message = sentence(err);
+        return Err((ssh_slot(&message, &name, &host, user.as_deref()), message));
+    }
+    Ok(StoreRequest::AddSshTarget {
+        name,
+        host,
+        user,
+        port,
+    })
+}
+
+/// The ssh_docker add `form` asks for (MOD-131 M3 P46), or why it is refused: the port as
+/// [`ssh_request`] reads it, then [`check_add_ssh_docker`]: the host, the user, the port, the
+/// image and the name in that order.
+fn ssh_docker_request(form: &Form) -> Result<StoreRequest, Refused> {
+    let SshFields {
+        name,
+        host,
+        user,
+        port,
+    } = ssh_fields(form)?;
+    let image = form.text(IMAGE).to_owned();
+    if let Err(err) = check_add_ssh_docker(&name, &host, user.as_deref(), port, &image) {
+        let message = sentence(err);
+        let slot = if message == image_refused(&name) {
+            Some(IMAGE)
+        } else {
+            ssh_slot(&message, &name, &host, user.as_deref())
+        };
+        return Err((slot, message));
+    }
+    Ok(StoreRequest::AddSshDockerTarget {
+        name,
+        host,
+        user,
+        port,
+        image,
+    })
+}
+
+/// What an ssh or ssh_docker form holds for the ssh half of its locator.
+struct SshFields {
+    name: String,
+    host: String,
+    user: Option<String>,
+    port: Option<u16>,
+}
+
+/// The name, host, user and port of `form`, or a port that is not a number from 1 to 65535 here
+/// ([`ssh_port_refused`]). A blank user or port is left to ssh's configuration.
+fn ssh_fields(form: &Form) -> Result<SshFields, Refused> {
     let user = Some(form.text(USER).trim())
         .filter(|user| !user.is_empty())
         .map(str::to_owned);
@@ -1038,27 +1114,27 @@ fn ssh_request(form: &Form) -> Result<StoreRequest, Refused> {
                 .map_err(|_| (Some(PORT), ssh_port_refused(port_text)))?,
         )
     };
-    if let Err(err) = check_add_ssh(&name, &host, user.as_deref(), port) {
-        let message = sentence(err);
-        let slot = if message == ssh_host_refused(host.trim()) {
-            Some(HOST)
-        } else if user.as_deref().map(ssh_user_refused).as_ref() == Some(&message) {
-            Some(USER)
-        } else if message == ssh_port_refused("0") {
-            Some(PORT)
-        } else if htui_core::model::target_name_refusal(&name).as_ref() == Some(&message) {
-            Some(NAME)
-        } else {
-            None
-        };
-        return Err((slot, message));
-    }
-    Ok(StoreRequest::AddSshTarget {
-        name,
-        host,
+    Ok(SshFields {
+        name: form.text(NAME).to_owned(),
+        host: form.text(HOST).to_owned(),
         user,
         port,
     })
+}
+
+/// The field an ssh refusal `message` names: the host, the user, the port or the name.
+fn ssh_slot(message: &str, name: &str, host: &str, user: Option<&str>) -> Option<usize> {
+    if message == ssh_host_refused(host.trim()) {
+        Some(HOST)
+    } else if user.map(ssh_user_refused).as_deref() == Some(message) {
+        Some(USER)
+    } else if message == ssh_port_refused("0") {
+        Some(PORT)
+    } else if htui_core::model::target_name_refusal(name).as_deref() == Some(message) {
+        Some(NAME)
+    } else {
+        None
+    }
 }
 
 /// A list row in `room` cells: the name, the kind and the status, or [`PROBING`] while that
@@ -1181,6 +1257,8 @@ fn detail_rows(
     }
     if target.kind == TargetKind::Ssh {
         rows.extend(ssh_rows(row, status, why));
+    } else if target.kind == TargetKind::SshDocker {
+        rows.extend(ssh_docker_rows(row, status, why));
     } else {
         rows.push((
             "image",
@@ -1301,6 +1379,49 @@ fn ssh_rows(row: &TargetRow, status: String, why: String) -> Vec<(&'static str, 
             .unwrap_or_default();
         rows.push(("probe error", line.to_owned()));
     }
+    rows
+}
+
+/// An ssh_docker target's own detail rows (MOD-131 M3 P46): where it reaches (`host`, `user`,
+/// `port`, a dash for what is left to ssh's configuration) and its `image`, the image's
+/// `digest`, its status and why, the `container` box it is bound to and the remote `machine`
+/// that box runs on.
+fn ssh_docker_rows(row: &TargetRow, status: String, why: String) -> Vec<(&'static str, String)> {
+    let dash = || "\u{2014}".to_owned();
+    let mut rows = match SshDockerLocator::of(&row.target) {
+        Ok(locator) => vec![
+            ("host", locator.ssh.host.clone()),
+            ("user", locator.ssh.user.clone().unwrap_or_else(dash)),
+            (
+                "port",
+                locator.ssh.port.map_or_else(dash, |port| port.to_string()),
+            ),
+            ("image", locator.image),
+        ],
+        Err(why) => vec![("host", why)],
+    };
+    rows.push((
+        "digest",
+        row.target
+            .image_digest
+            .as_deref()
+            .map_or_else(|| NOT_PROBED.to_owned(), short_digest),
+    ));
+    rows.push(("status", status));
+    rows.push(("why", why));
+    rows.push((
+        "container",
+        row.bound
+            .as_ref()
+            .map_or_else(|| NO_CONTAINER.to_owned(), |bound| bound.hostname.clone()),
+    ));
+    rows.push((
+        "machine",
+        row.host
+            .as_ref()
+            .filter(|_| row.bound.is_some())
+            .map_or_else(dash, |host| host.hostname.clone()),
+    ));
     rows
 }
 
@@ -1517,6 +1638,33 @@ mod tests {
             in_flight(RETIRE_NAME),
             "still retiring the target \u{2014} wait for the store's answer"
         );
+        assert_eq!(in_flight(ADD_SSH_DOCKER_NAME), in_flight(ADD_NAME));
+        assert!(is_add(Some(ADD_SSH_DOCKER_NAME)));
+    }
+
+    /// MOD-131 M3 P46: a field's row is its place in the chosen kind's form, below the kind row:
+    /// an ssh_docker form's image is row 5, a docker form's row 2.
+    #[test]
+    fn a_fields_row_follows_its_kind() {
+        let mut form = Form::new(vec![
+            TargetKind::Docker,
+            TargetKind::Ssh,
+            TargetKind::SshDocker,
+        ]);
+        assert_eq!(form.focus, form.row_of(NAME));
+        assert_eq!(form.row_of(IMAGE), 2);
+        form.cycle(true);
+        assert_eq!(form.kind, TargetKind::Ssh);
+        assert_eq!([HOST, USER, PORT].map(|slot| form.row_of(slot)), [2, 3, 4]);
+        form.cycle(true);
+        assert_eq!(form.kind, TargetKind::SshDocker);
+        assert_eq!(
+            [NAME, HOST, USER, PORT, IMAGE].map(|slot| form.row_of(slot)),
+            [1, 2, 3, 4, 5]
+        );
+        assert_eq!(form.rows(), 6);
+        form.cycle(true);
+        assert_eq!(form.kind, TargetKind::Docker);
     }
 
     /// MOD-44 M3 P37: the product registers `Targets` last, so thirteen `l` reach it from

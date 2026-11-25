@@ -2409,11 +2409,12 @@ fn list_label(record: &BoxRecord, snapshot: &BoxesSnapshot, room: usize) -> Stri
 }
 
 /// The detail's `kind` (MOD-131 P12): the box's kind, and for a remote box (one an ssh target is
-/// bound to) `remote · ssh target <name>` after it.
+/// bound to, or the machine an ssh_docker target's container runs on, M3 P46)
+/// `remote · <ssh|ssh_docker> target <name>` after it.
 fn kind_value(row: &htui_core::model::BoxRow, snapshot: &BoxesSnapshot) -> String {
-    match snapshot.remote.iter().find(|(id, _)| *id == row.id) {
-        Some((_, name)) => format!(
-            "{} \u{b7} remote \u{b7} ssh target {name}",
+    match snapshot.remote.iter().find(|(id, _, _)| *id == row.id) {
+        Some((_, kind, name)) => format!(
+            "{} \u{b7} remote \u{b7} {kind} target {name}",
             row.kind.as_str()
         ),
         None => row.kind.as_str().to_owned(),
@@ -2509,7 +2510,7 @@ fn spec_lines(spec: &SpecView, width: usize, theme: &Theme) -> Vec<Line<'static>
 mod tests {
     use super::*;
 
-    use htui_core::model::{BoxKind, BoxRow, OsFamily, UserId};
+    use htui_core::model::{BoxKind, BoxRow, OsFamily, TargetKind, UserId};
 
     /// MOD-67 M6 D4: the stale notices name the retry key, and say a save (or nothing) unbound.
     /// The save-key editors' sentence is the shared one (MOD-115 M3 D-5).
@@ -2626,25 +2627,38 @@ mod tests {
         assert_eq!(out, format!("{}\u{2026} (this box)", "\u{6f22}".repeat(6)));
     }
 
-    /// MOD-131 P12: a remote box's kind names its ssh target; any other box's is its kind.
+    /// MOD-131 P12: a remote box's kind names its ssh target, M3 P46: or its ssh_docker
+    /// target; any other box's is its kind.
     #[test]
     fn a_remote_box_names_its_ssh_target() {
         let remote = record("dev-remote");
+        let machine = record("dev-machine");
         let other = record("host");
         let snapshot = BoxesSnapshot {
             this_box: None,
-            boxes: vec![remote.clone(), other.clone()],
+            boxes: vec![remote.clone(), machine.clone(), other.clone()],
             spec: SpecView {
                 digest: String::new(),
                 overlay: false,
                 error: None,
                 stored: None,
             },
-            remote: vec![(remote.row.id, "devbox".to_owned())],
+            remote: vec![
+                (remote.row.id, TargetKind::Ssh, "devbox".to_owned()),
+                (
+                    machine.row.id,
+                    TargetKind::SshDocker,
+                    "remote-dev".to_owned(),
+                ),
+            ],
         };
         assert_eq!(
             kind_value(&remote.row, &snapshot),
             "machine \u{b7} remote \u{b7} ssh target devbox"
+        );
+        assert_eq!(
+            kind_value(&machine.row, &snapshot),
+            "machine \u{b7} remote \u{b7} ssh_docker target remote-dev"
         );
         assert_eq!(kind_value(&other.row, &snapshot), "machine");
     }

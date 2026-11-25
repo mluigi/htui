@@ -1,0 +1,25 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+expression: frame
+---
+▌r…  ssh_docker  unreachable  kind            ssh_docker
+ this box  local  ready       host            dev.example
+                              user            ci
+                              port            2222
+                              image           example/dev:1
+                              digest          sha256:0123456789ab
+                              status          unreachable
+                              why             no `docker` on the PATH of dev.example's login
+                              container       remote-dev
+                              machine         dev-machine
+                              last probe      <time>
+                              probed from     DESKTOP-HTUI (this box)
+                              agents          claude unauthenticated
+                              logins          claude run:
+                              ssh -t -p 2222 -l ci -- dev.example 'docker run --rm -it --user "$(id
+                              -u):$(id -g)" -e HOME=/home/htui -v
+                              htui-home-01234567-89ab-4def-8123-456789ab0d0c:/home/htui --entrypoint
+                              sh example/dev:1 -l'
+                                              then log in to claude there as its vendor documents
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt

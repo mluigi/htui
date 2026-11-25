@@ -802,7 +802,175 @@ async fn an_ssh_target_bound_by_another_box_is_managed_here() {
     assert!(snapshot.rows.iter().all(|row| row.target.name != "devbox"));
 }
 
-/// The four requests are named as `REQUEST_NAMES` lists them, the read first.
+/// An `AddSshDockerTarget` request.
+fn add_ssh_docker(
+    name: &str,
+    host: &str,
+    user: Option<&str>,
+    port: Option<u16>,
+    image: &str,
+) -> StoreRequest {
+    StoreRequest::AddSshDockerTarget {
+        name: name.to_owned(),
+        host: host.to_owned(),
+        user: user.map(str::to_owned),
+        port,
+        image: image.to_owned(),
+    }
+}
+
+/// MOD-131 M3 P46: an ssh_docker add stores `{host, user, port, image}` trimmed (absent keys for
+/// what was left out), binds no box (the first probe binds the machine and its container), and
+/// reads `unprepared`, `no box yet`, until then.
+#[tokio::test]
+async fn an_ssh_docker_add_stores_the_locator_unbound_and_unprepared() {
+    let store = docker_box();
+    let backend = Backend::memory(store.clone());
+    let (_, boxes_before) = world(&store).await;
+
+    let snapshot = targets(
+        serve(
+            &backend,
+            &add_ssh_docker(
+                "remote-dev",
+                " dev.example ",
+                Some("ci"),
+                Some(2222),
+                " example/dev:1 ",
+            ),
+        )
+        .await,
+    );
+    let id = snapshot.added.expect("the new row is selected");
+    let remote = row(&snapshot, "remote-dev");
+    assert_eq!(remote.target.id, id);
+    assert_eq!(remote.target.kind, TargetKind::SshDocker);
+    assert_eq!(
+        remote.target.locator,
+        json!({ "host": "dev.example", "user": "ci", "port": 2222, "image": "example/dev:1" })
+    );
+    assert_eq!(remote.target.box_id, None);
+    assert_eq!(remote.bound, None);
+    assert_eq!(remote.status, TargetStatus::Unprepared);
+    assert_eq!(remote.why, "no box yet");
+    assert!(remote.login.is_empty());
+    assert!(!remote.read_only(snapshot.here));
+    assert_eq!(world(&store).await.1, boxes_before, "no box is made");
+
+    let snapshot = targets(
+        serve(
+            &backend,
+            &add_ssh_docker("bare", "bare.example", Some(" "), None, "img:1"),
+        )
+        .await,
+    );
+    assert_eq!(
+        row(&snapshot, "bare").target.locator,
+        json!({ "host": "bare.example", "image": "img:1" }),
+        "a blank user is no user"
+    );
+}
+
+/// MOD-131 M3 P46: a bad host, user, port or image, a refused name, and offline write nothing;
+/// each is the worker's sentence, in that order.
+#[tokio::test]
+async fn refused_ssh_docker_adds_write_nothing() {
+    let store = docker_box();
+    let backend = Backend::memory(store.clone());
+    let before = world(&store).await;
+
+    for (host, user, port, image, sentence) in [
+        ("", None, None, "img:1", ssh_host_refused("")),
+        ("a b", None, None, "", ssh_host_refused("a b")),
+        ("dev", Some("a@b"), None, "img:1", ssh_user_refused("a@b")),
+        ("dev", None, Some(0), "img:1", ssh_port_refused("0")),
+        ("dev", None, None, "", image_refused("remote-dev")),
+        ("dev", None, None, " ", image_refused("remote-dev")),
+        ("dev", None, None, "-v", image_refused("remote-dev")),
+        ("dev", None, None, "a b", image_refused("remote-dev")),
+    ] {
+        let (request, message) = refusal(
+            serve(
+                &backend,
+                &add_ssh_docker("remote-dev", host, user, port, image),
+            )
+            .await,
+        );
+        assert_eq!(request, "add_ssh_docker_target");
+        assert!(
+            message.contains(&sentence),
+            "{host:?} {user:?} {port:?} {image:?}: {message}"
+        );
+    }
+    let (_, message) = refusal(
+        serve(
+            &backend,
+            &add_ssh_docker(" remote-dev", "dev", None, None, "img:1"),
+        )
+        .await,
+    );
+    let name = htui_core::model::target_name_refusal(" remote-dev").expect("a refused name");
+    assert!(message.contains(&name), "{message}");
+    let (_, message) = refusal(
+        serve(
+            &backend,
+            &add_ssh_docker(LOCAL_TARGET_NAME, "dev", None, None, "img:1"),
+        )
+        .await,
+    );
+    assert!(
+        message.contains(&target_name_taken(LOCAL_TARGET_NAME)),
+        "{message}"
+    );
+    assert_eq!(world(&store).await, before, "nothing was written");
+
+    let root = tempfile::tempdir().expect("a throwaway config root");
+    let backend = offline(&root).await;
+    let (request, message) = refusal(
+        serve(
+            &backend,
+            &add_ssh_docker("remote-dev", "dev", None, None, "img:1"),
+        )
+        .await,
+    );
+    assert_eq!(request, "add_ssh_docker_target");
+    assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
+}
+
+/// MOD-131 M3 P46: the why of an ssh_docker target: `no box yet` unbound, and a machine probed
+/// without the `docker` tag names the remote machine, not this box.
+#[test]
+fn why_covers_an_ssh_docker_target() {
+    let mut target = docker_target(None, None);
+    target.kind = TargetKind::SshDocker;
+    let now = Utc::now();
+    assert_eq!(
+        why(&target, None, None, Some("p"), now),
+        "no box yet \u{b7} p probes it"
+    );
+    let machine = host_with(&[]);
+    let container = child_of(&machine);
+    target.box_id = Some(container.id);
+    target.probed_at = Some(now);
+    assert_eq!(
+        why(&target, Some(&container), Some(&machine), Some("p"), now),
+        format!(
+            "{} \u{b7} p probes it",
+            target_settings::REMOTE_NO_DOCKER_TAG
+        )
+    );
+    assert_eq!(
+        target_settings::REMOTE_NO_DOCKER_TAG,
+        "the remote machine has no docker tag"
+    );
+    let machine = host_with(&["docker"]);
+    assert_eq!(
+        why(&target, Some(&container), Some(&machine), Some("p"), now),
+        "ready \u{b7} probed 0s"
+    );
+}
+
+/// The five requests are named as `REQUEST_NAMES` lists them, the read first.
 #[test]
 fn the_requests_are_named_as_listed() {
     assert_eq!(
@@ -815,6 +983,7 @@ fn the_requests_are_named_as_listed() {
             }
             .name(),
             add_ssh("devbox", "dev", None, None).name(),
+            add_ssh_docker("remote-dev", "dev", None, None, "img:1").name(),
         ],
         REQUEST_NAMES
     );
@@ -1313,10 +1482,10 @@ mod section {
     use htui::app::{Action, Handled};
     use htui::testkit::{Harness, SectionBench};
     use htui::ui::tabs::settings::targets::{
-        ALL_LOGGED_IN, DOCKER_FORM_HEADER, LOCAL_NOTE, NO_CONTAINER, PROBING, SSH_FORM_HEADER,
-        UNKNOWN_PROBER, field_labels, local_elsewhere, local_elsewhere_not_retired,
-        local_not_retired, no_add_kind, retire_question, retire_remote_question,
-        retire_unbound_question, retired_remote,
+        ALL_LOGGED_IN, DOCKER_FORM_HEADER, LOCAL_NOTE, NO_CONTAINER, PROBING,
+        SSH_DOCKER_FORM_HEADER, SSH_FORM_HEADER, UNKNOWN_PROBER, field_labels, local_elsewhere,
+        local_elsewhere_not_retired, local_not_retired, no_add_kind, retire_question,
+        retire_remote_question, retire_unbound_question, retired_remote,
     };
     use htui::ui::tabs::settings::{SettingsSection, SettingsTab, TargetsSection};
     use htui_agent::docker::container::{HostUser, login_command};
@@ -1952,6 +2121,376 @@ mod section {
             &StoreReply::Failed {
                 request: "add_ssh_target",
                 message: target_name_taken("devbox"),
+            },
+        );
+        assert!(section.captures_input(), "the form stays open");
+        assert!(!bench.key_hint(&section).contains("saving"));
+    }
+
+    /// The fixed id of the `remote-dev` ssh_docker target a frame shows, so its volume name
+    /// reads the same on every run.
+    const REMOTE_DEV: Uuid = Uuid::from_u128(0x0123_4567_89ab_4def_8123_4567_89ab_0d0c);
+
+    /// MOD-131 M3 P46: the `docker_box` world with `remote-dev` (id [`REMOTE_DEV`]), an
+    /// ssh_docker target from `example/dev:1` reaching `ci` at `dev.example` on port 2222,
+    /// unbound; and the read over it.
+    async fn with_remote_dev() -> (MemStore, Backend, TargetsSnapshot) {
+        let store = docker_box();
+        let backend = Backend::memory(store.clone());
+        store
+            .create_target(NewTarget {
+                id: TargetId::from_uuid(REMOTE_DEV),
+                name: "remote-dev".to_owned(),
+                kind: TargetKind::SshDocker,
+                locator: json!({
+                    "host": "dev.example",
+                    "user": "ci",
+                    "port": 2222,
+                    "image": "example/dev:1",
+                }),
+            })
+            .await
+            .expect("an ssh_docker target");
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        (store, backend, snapshot)
+    }
+
+    /// MOD-131 M3 P43: binds `remote-dev` to a machine `dev-machine` of this box's user and a
+    /// container `remote-dev` under it, records the machine's probe with `docker`, and a good
+    /// probe of the image by this box, with `agent` not logged in there.
+    async fn probe_remote_dev(store: &MemStore, snapshot: &TargetsSnapshot, agent: &Agent) {
+        let remote = row(snapshot, "remote-dev");
+        let (machine, container) = (BoxId::new(), BoxId::new());
+        store
+            .bind_remote_container(htui_core::model::NewRemoteContainer {
+                machine,
+                container,
+                owner: ids::BOX,
+                hostname: "dev-machine".to_owned(),
+                os_family: OsFamily::Linux,
+                container_hostname: "remote-dev".to_owned(),
+                target: remote.target.id,
+            })
+            .await
+            .expect("bound");
+        let at = Utc::now() - Duration::hours(3);
+        let probe = |box_id: BoxId, tags: &[&str]| BoxProbe {
+            box_id,
+            os_version: "Debian 12".to_owned(),
+            cpu: "a remote CPU".to_owned(),
+            ram_mb: Some(8192),
+            gpu_present: false,
+            gpu_vendor: None,
+            tools: tags
+                .iter()
+                .map(|name| ProbedTool {
+                    name: (*name).to_owned(),
+                    version: "2.0".to_owned(),
+                    path: format!("/usr/bin/{name}"),
+                })
+                .collect(),
+            probed_tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            htui_version: "9.9.9".to_owned(),
+            spec_digest: "ab".repeat(32),
+            probed_at: at,
+        };
+        store
+            .record_box_probe(&probe(machine, &["docker", "git"]))
+            .await
+            .expect("the machine's probe");
+        store
+            .upsert_agent_box(&AgentBox {
+                agent_id: agent.id,
+                box_id: container,
+                enabled: false,
+                version: None,
+                path: None,
+                probed_at: Some(at),
+                quota: None,
+                quota_at: None,
+                updated_at: at,
+                probe: Some(json!({ "status": "unauthenticated" })),
+            })
+            .await
+            .expect("a container row");
+        store
+            .record_target_probe(&TargetProbe {
+                target: remote.target.id,
+                at,
+                by: ids::BOX,
+                outcome: TargetProbeOutcome::Probed {
+                    child: probe(container, &["git"]),
+                    os_family: OsFamily::Linux,
+                    arch: "x86_64".to_owned(),
+                    image_digest: Some(format!("sha256:{}", "0123456789abcdef".repeat(4))),
+                },
+            })
+            .await
+            .expect("a good probe");
+    }
+
+    /// MOD-131 M3 P46: a never-probed ssh_docker target shows its host, user, port and image,
+    /// no box yet, and reads `unprepared` until its first probe binds it; it is not another
+    /// box's to manage.
+    #[tokio::test]
+    async fn ssh_docker_never_probed() {
+        let (_, _, snapshot) = with_remote_dev().await;
+        let (bench, section) = bench_on(&snapshot, "remote-dev").await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        assert!(flat.contains("ssh_docker unprepared"), "{frame}");
+        for line in [
+            "kind ssh_docker",
+            "host dev.example",
+            "user ci",
+            "port 2222",
+            "image example/dev:1",
+            "digest not probed",
+            "container none yet",
+            "machine \u{2014}",
+            "status unprepared",
+            "why no box yet \u{b7} p probes it",
+            "last probe never",
+        ] {
+            assert!(flat.contains(line), "{line}: {frame}");
+        }
+        assert!(!flat.contains("probed from"), "{frame}");
+        snap("ssh_docker_never_probed", &frame);
+    }
+
+    /// MOD-131 M3 P46: a probed ssh_docker target names its container, its machine, the image's
+    /// digest and the box that probed it, and draws the login command whole; `p` probes it and
+    /// `d` asks without a volume.
+    #[tokio::test]
+    async fn ssh_docker_probed() {
+        let (store, backend, snapshot) = with_remote_dev().await;
+        let agent = demo_data().agents[0].clone();
+        probe_remote_dev(&store, &snapshot, &agent).await;
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let remote = row(&snapshot, "remote-dev");
+        assert_eq!(remote.status, TargetStatus::Ready);
+        let command = htui_agent::ssh::docker_probe::login_command(
+            Path::new("ssh"),
+            &htui_agent::ssh::docker::SshDockerLocator::of(&remote.target).expect("a locator"),
+            remote.target.id,
+        );
+        assert_eq!(remote.login.len(), 1);
+        assert_eq!(remote.login[0].command, command);
+        let (bench, mut section) = bench_on(&snapshot, "remote-dev").await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        for line in [
+            "ssh_docker ready",
+            "container remote-dev",
+            "machine dev-machine",
+            "digest sha256:0123456789ab",
+            &format!("probed from {HOST} (this box)"),
+            &format!("agents {} unauthenticated", agent.name),
+            &format!("logins {} run:", agent.name),
+        ] {
+            assert!(flat.contains(line), "{line}: {frame}");
+        }
+        assert_copyable(&frame, &command);
+        snap("ssh_docker_probed", &frame);
+
+        bench.key(&mut section, "p");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::ProbeTarget(_)]
+        ));
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: "probe_target",
+                message: "x".to_owned(),
+            },
+        );
+        bench.key(&mut section, "d");
+        let frame = self::frame(&bench, &section);
+        assert!(
+            self::flat(&frame).contains(&self::flat(&retire_remote_question("remote-dev"))),
+            "{frame}"
+        );
+    }
+
+    /// MOD-131 M3 P46: a bound ssh_docker target whose last probe failed reads `unreachable`,
+    /// with the error's first line as its why; a machine probed without the `docker` tag and no
+    /// probe error reads [`REMOTE_NO_DOCKER_TAG`](target_settings::REMOTE_NO_DOCKER_TAG).
+    #[tokio::test]
+    async fn ssh_docker_probe_error() {
+        let (store, backend, snapshot) = with_remote_dev().await;
+        let agent = demo_data().agents[0].clone();
+        probe_remote_dev(&store, &snapshot, &agent).await;
+        store
+            .record_target_probe(&TargetProbe {
+                target: row(&snapshot, "remote-dev").target.id,
+                at: Utc::now() - Duration::hours(1),
+                by: ids::BOX,
+                outcome: TargetProbeOutcome::Failed {
+                    error: "\nno `docker` on the PATH of dev.example's login\nmore detail"
+                        .to_owned(),
+                },
+            })
+            .await
+            .expect("a failed probe");
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let (bench, section) = bench_on(&snapshot, "remote-dev").await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        for line in [
+            "status unreachable",
+            "why no `docker` on the PATH of dev.example's login",
+        ] {
+            assert!(flat.contains(line), "{line}: {frame}");
+        }
+        assert!(!flat.contains("more detail"), "{frame}");
+        snap("ssh_docker_probe_error", &frame);
+
+        // The machine lost its `docker` tag, and the target has no probe error.
+        let mut snapshot = snapshot;
+        let remote = snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.target.name == "remote-dev")
+            .expect("remote-dev");
+        remote.target.probe_error = None;
+        remote
+            .host
+            .as_mut()
+            .expect("the machine")
+            .probed_tags
+            .clear();
+        remote.status = TargetStatus::Unreachable;
+        let (bench, section) = bench_on(&snapshot, "remote-dev").await;
+        let frame = self::frame(&bench, &section);
+        assert!(
+            self::flat(&frame).contains(&format!(
+                "why {} \u{b7} p probes it",
+                target_settings::REMOTE_NO_DOCKER_TAG
+            )),
+            "{frame}"
+        );
+    }
+
+    /// MOD-131 M3 P46: the kind row cycles `docker → ssh → ssh_docker` and back to docker;
+    /// ssh_docker has its own header and the fields name, host, user, port and image, and
+    /// `Enter` sends an `AddSshDockerTarget` with a blank user and port left out.
+    #[tokio::test]
+    async fn the_form_adds_an_ssh_docker_target() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        type_text(&bench, &mut section, "remote-dev");
+        bench.key(&mut section, "up");
+        bench.key(&mut section, "right");
+        assert!(frame(&bench, &section).contains(SSH_FORM_HEADER));
+        bench.key(&mut section, "right");
+        let frame = frame(&bench, &section);
+        assert!(frame.contains(SSH_DOCKER_FORM_HEADER), "{frame}");
+        assert_eq!(
+            field_labels(TargetKind::SshDocker),
+            ["name", "host", "user", "port", "image"]
+        );
+        for label in field_labels(TargetKind::SshDocker) {
+            assert!(frame.contains(label), "{label}: {frame}");
+        }
+        assert!(frame.contains("remote-dev"), "the name is kept: {frame}");
+        bench.key(&mut section, "down");
+        bench.key(&mut section, "down");
+        type_text(&bench, &mut section, "dev.example");
+        for _ in 0..3 {
+            bench.key(&mut section, "down");
+        }
+        type_text(&bench, &mut section, "example/dev:1");
+        snap("add_form_ssh_docker", &self::frame(&bench, &section));
+        bench.key(&mut section, "enter");
+        match &requests(&bench)[..] {
+            [
+                StoreRequest::AddSshDockerTarget {
+                    name,
+                    host,
+                    user,
+                    port,
+                    image,
+                },
+            ] => {
+                assert_eq!(name, "remote-dev");
+                assert_eq!(host, "dev.example");
+                assert_eq!(*user, None);
+                assert_eq!(*port, None);
+                assert_eq!(image, "example/dev:1");
+            }
+            other => panic!("one ssh_docker add: {other:?}"),
+        }
+        assert!(bench.key_hint(&section).contains("saving\u{2026}"));
+
+        // One more `Right` wraps to docker.
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        bench.key(&mut section, "up");
+        for _ in 0..3 {
+            bench.key(&mut section, "right");
+        }
+        let frame = self::frame(&bench, &section);
+        assert!(frame.contains(DOCKER_FORM_HEADER), "{frame}");
+    }
+
+    /// MOD-131 M3 P46: a refused ssh_docker add names the field refused, in the worker's order
+    /// (port, host, image, name), sends nothing, and focuses that field.
+    #[tokio::test]
+    async fn a_refused_ssh_docker_add_names_the_field() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_with(&snapshot).await;
+        bench.key(&mut section, "n");
+        bench.key(&mut section, "up");
+        bench.key(&mut section, "right");
+        bench.key(&mut section, "right");
+        // kind, name, host, user, port.
+        for _ in 0..4 {
+            bench.key(&mut section, "down");
+        }
+        type_text(&bench, &mut section, "x22");
+        bench.key(&mut section, "enter");
+        assert!(requests(&bench).is_empty());
+        assert!(flat(&frame(&bench, &section)).contains(&flat(&ssh_port_refused("x22"))));
+        for _ in 0..3 {
+            bench.key(&mut section, "backspace");
+        }
+        bench.key(&mut section, "enter");
+        assert!(requests(&bench).is_empty(), "the host is empty");
+        assert!(flat(&frame(&bench, &section)).contains(&flat(&ssh_host_refused(""))));
+        // The focus went to the host.
+        type_text(&bench, &mut section, "dev.example");
+        bench.key(&mut section, "enter");
+        assert!(requests(&bench).is_empty(), "the image is empty");
+        assert!(flat(&frame(&bench, &section)).contains(&flat(&image_refused(""))));
+        // The focus went to the image.
+        type_text(&bench, &mut section, "img:1");
+        bench.key(&mut section, "enter");
+        assert!(requests(&bench).is_empty(), "the name is empty");
+        assert!(flat(&frame(&bench, &section)).contains(&flat(
+            &htui_core::model::target_name_refusal("").expect("an empty name is refused")
+        )));
+        // The focus went to the name.
+        type_text(&bench, &mut section, "remote-dev");
+        bench.key(&mut section, "enter");
+        match &requests(&bench)[..] {
+            [
+                StoreRequest::AddSshDockerTarget {
+                    name, host, image, ..
+                },
+            ] => {
+                assert_eq!(name, "remote-dev");
+                assert_eq!(host, "dev.example");
+                assert_eq!(image, "img:1");
+            }
+            other => panic!("one ssh_docker add: {other:?}"),
+        }
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: "add_ssh_docker_target",
+                message: target_name_taken("remote-dev"),
             },
         );
         assert!(section.captures_input(), "the form stays open");

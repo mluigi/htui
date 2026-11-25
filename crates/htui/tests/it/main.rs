@@ -66,6 +66,7 @@ mod settings_memory;
 mod shell;
 mod skills;
 mod skills_pg;
+mod ssh_docker_probe;
 mod ssh_live;
 mod ssh_probe;
 mod ssh_session;

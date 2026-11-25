@@ -1,0 +1,12 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+expression: frame
+---
+new ssh_docker target, a container on a machine this box reaches by ssh
+
+ kind    ‹ ssh_docker ›
+ name    remote-dev
+ host    dev.example
+ user
+ port
+▌image   example/dev:1
