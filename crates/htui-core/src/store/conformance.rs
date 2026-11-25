@@ -60,9 +60,9 @@ use crate::model::{
     command_patch_refusal, new_command_refusal,
 };
 use crate::model::{
-    BoxKind, BoxRecord, NewChildBox, NewRemoteBox, NewTarget, OsFamily, ResolvedTarget, StepGraph,
-    Target, TargetEdit, TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetSource,
-    TargetStatus,
+    BoxKind, BoxRecord, NewChildBox, NewRemoteBox, NewRemoteContainer, NewTarget, OsFamily,
+    ResolvedTarget, StepGraph, Target, TargetEdit, TargetId, TargetKind, TargetProbe,
+    TargetProbeOutcome, TargetSource, TargetStatus,
 };
 use crate::model::{CAPTURE_KEY, CAPTURE_POSITION, NewOwnerDocument, Project, StepRole};
 use crate::model::{
@@ -129,6 +129,7 @@ use crate::store::traits::{
     child_box_needs_a_machine, target_bound_elsewhere, target_built_in, target_has_remote_box,
     target_has_runs, target_in_use, target_locator_refused, target_name_refused, target_name_taken,
     target_retired, target_takes_no_container, target_takes_no_machine,
+    target_takes_no_remote_container,
 };
 use crate::store::traits::{
     MAX_PARENT_DEPTH, parent_cycle, parent_too_deep, second_canonical, second_parent,
@@ -706,6 +707,10 @@ pub const CASES: &[&str] = &[
     "remote_boxes_stay_out_of_dispatch",
     // MOD-131 M1 F1: a bound ssh target is retired, never deleted
     "delete_target_refuses_an_ssh_target_bound_to_its_remote_box",
+    // MOD-131 M3 T3: a remote machine and its container (P37)
+    "bind_remote_container_creates_binds_and_refuses",
+    "remote_container_machines_stay_out_of_dispatch",
+    "delete_target_refuses_an_ssh_docker_target_bound_to_its_container",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -2282,6 +2287,19 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         "delete_target_refuses_an_ssh_target_bound_to_its_remote_box" => {
             boxed(
                 delete_target_refuses_an_ssh_target_bound_to_its_remote_box,
+                store,
+            )
+            .await;
+        }
+        "bind_remote_container_creates_binds_and_refuses" => {
+            boxed(bind_remote_container_creates_binds_and_refuses, store).await;
+        }
+        "remote_container_machines_stay_out_of_dispatch" => {
+            boxed(remote_container_machines_stay_out_of_dispatch, store).await;
+        }
+        "delete_target_refuses_an_ssh_docker_target_bound_to_its_container" => {
+            boxed(
+                delete_target_refuses_an_ssh_docker_target_bound_to_its_container,
                 store,
             )
             .await;
@@ -51724,6 +51742,413 @@ async fn remote_boxes_stay_out_of_dispatch<S: WriteStore>(store: &S) {
         targets,
         "{CASE}: the refusal wrote no target"
     );
+}
+
+/// An `ssh_docker` target named `name` bound to a fresh container on a fresh remote machine,
+/// both registered under the fixture box (MOD-131 M3, P37): the target, the machine, the
+/// container. The machine's hostname is `<name> host`, the container's `<name> container`.
+async fn bound_ssh_docker_target<S: WriteStore>(
+    store: &S,
+    case: &str,
+    name: &str,
+) -> (Target, BoxId, BoxId) {
+    let target = store
+        .create_target(new_target(name, TargetKind::SshDocker, json!({})))
+        .await
+        .expect(case);
+    let (machine, container) = (BoxId::new(), BoxId::new());
+    let bound = store
+        .bind_remote_container(NewRemoteContainer {
+            machine,
+            container,
+            owner: ids::BOX,
+            hostname: format!("{name} host"),
+            os_family: OsFamily::Linux,
+            container_hostname: format!("{name} container"),
+            target: target.id,
+        })
+        .await
+        .expect(case);
+    (bound.target, machine, container)
+}
+
+/// MOD-131 M3 (P37): `bind_remote_container` registers a new machine (no parent, the owner's
+/// user, the given `os_family`, nothing probed) and a new container under it (no `os_family`),
+/// and binds the `ssh_docker` target to the container; a repeat answers the same pair and writes
+/// nothing. Each refusal fires in its order and writes nothing: a blank or NUL hostname (either
+/// one), an unknown or retired target, a kind other than `ssh_docker`, an unknown owner, a
+/// target bound to another box, and a stored machine or container id: no box is reused.
+async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &S) {
+    const CASE: &str = "bind_remote_container_creates_binds_and_refuses";
+    let this = fixture_box_row(store, CASE).await;
+    let wanted = store
+        .create_target(new_target(
+            "far ssh docker",
+            TargetKind::SshDocker,
+            json!({}),
+        ))
+        .await
+        .expect(CASE);
+    let spare = store
+        .create_target(new_target(
+            "spare ssh docker",
+            TargetKind::SshDocker,
+            json!({}),
+        ))
+        .await
+        .expect(CASE);
+    let retired = store
+        .create_target(new_target(
+            "old ssh docker",
+            TargetKind::SshDocker,
+            json!({}),
+        ))
+        .await
+        .expect(CASE);
+    let retired = match store
+        .retire_target(retired.id, retired.updated_at)
+        .await
+        .expect(CASE)
+    {
+        CasOutcome::Applied(row) => row,
+        other => panic!("{CASE}: retiring an unused target applies, got {other:?}"),
+    };
+    let ssh = store
+        .create_target(new_target("plain ssh", TargetKind::Ssh, json!({})))
+        .await
+        .expect(CASE);
+    let (docker, docker_child) = bound_docker_target(store, CASE, "near docker").await;
+    let (_, ssh_remote) = bound_ssh_target(store, CASE, "other ssh").await;
+    let (machine, container) = (BoxId::new(), BoxId::new());
+    let bind =
+        |machine: BoxId, container: BoxId, owner: BoxId, target: TargetId| NewRemoteContainer {
+            machine,
+            container,
+            owner,
+            hostname: "far-docker-host".to_owned(),
+            os_family: OsFamily::Linux,
+            container_hostname: "far-docker-container".to_owned(),
+            target,
+        };
+
+    let first = store
+        .bind_remote_container(bind(machine, container, ids::BOX, wanted.id))
+        .await
+        .expect(CASE);
+    let child = &first.child;
+    assert_eq!(child.id, container, "{CASE}: the answer is the container");
+    assert_eq!(child.kind, BoxKind::Container, "{CASE}");
+    assert_eq!(
+        child.parent_box_id,
+        Some(machine),
+        "{CASE}: the container's parent is the machine"
+    );
+    assert_eq!(child.user_id, this.user_id, "{CASE}: the owner's user");
+    assert_eq!(child.hostname, "far-docker-container", "{CASE}");
+    assert_eq!(
+        child.os_family, None,
+        "{CASE}: a container has no os_family"
+    );
+    let listed = store.boxes().await.expect(CASE);
+    assert_eq!(
+        listed
+            .iter()
+            .find(|record| record.row.id == container)
+            .map(|record| &record.row),
+        Some(&first.child),
+        "{CASE}: boxes() lists the container as written"
+    );
+    let remote = listed
+        .iter()
+        .find(|record| record.row.id == machine)
+        .map(|record| record.row.clone())
+        .unwrap_or_else(|| panic!("{CASE}: boxes() lists the machine"));
+    assert_eq!(
+        remote.kind,
+        BoxKind::Machine,
+        "{CASE}: the remote is a machine"
+    );
+    assert_eq!(remote.parent_box_id, None, "{CASE}: with no parent");
+    assert_eq!(remote.user_id, this.user_id, "{CASE}: the owner's user");
+    assert_eq!(remote.hostname, "far-docker-host", "{CASE}: uname -n");
+    assert_eq!(remote.os_family, Some(OsFamily::Linux), "{CASE}");
+    for row in [&remote, &first.child] {
+        assert_eq!(
+            (
+                row.os_version.as_str(),
+                row.arch.as_str(),
+                row.htui_version.as_str()
+            ),
+            ("", "", ""),
+            "{CASE}: nothing probed on {}",
+            row.hostname
+        );
+        assert!(
+            row.probed_tags.is_empty() && row.declared_tags.is_empty(),
+            "{CASE}: no tags on {}",
+            row.hostname
+        );
+        assert_eq!(row.edit_version, 0, "{CASE}: never edited");
+        assert_eq!(row.last_probed_at, None, "{CASE}: never probed");
+    }
+    assert_eq!(
+        Target {
+            box_id: None,
+            updated_at: wanted.updated_at,
+            ..first.target.clone()
+        },
+        wanted,
+        "{CASE}: binding moves box_id and updated_at only"
+    );
+    assert_eq!(
+        first.target.box_id,
+        Some(container),
+        "{CASE}: the target is bound to the container"
+    );
+    assert_eq!(
+        store.target(wanted.id).await.expect(CASE),
+        first.target,
+        "{CASE}: target() reads the binding"
+    );
+
+    // A repeat answers the same pair and writes nothing.
+    let again = store
+        .bind_remote_container(bind(machine, container, ids::BOX, wanted.id))
+        .await
+        .expect(CASE);
+    assert_eq!(again, first, "{CASE}: a repeat answers the same pair");
+    assert_eq!(
+        store.boxes().await.expect(CASE),
+        listed,
+        "{CASE}: a repeat writes no box"
+    );
+
+    // 1. A blank hostname or a NUL in either, before the target is read.
+    let unknown_target = TargetId::new();
+    for (hostname, container_hostname, sentence) in [
+        ("", "ctr", box_hostname_is_blank()),
+        ("  ", "ctr", box_hostname_is_blank()),
+        ("far\u{0}", "ctr", has_nul("box.hostname")),
+        ("far", "", box_hostname_is_blank()),
+        ("far", " ", box_hostname_is_blank()),
+        ("far", "ctr\u{0}", has_nul("box.hostname")),
+    ] {
+        constraint_exactly(
+            CASE,
+            store
+                .bind_remote_container(NewRemoteContainer {
+                    hostname: hostname.to_owned(),
+                    container_hostname: container_hostname.to_owned(),
+                    ..bind(BoxId::new(), BoxId::new(), ids::BOX, unknown_target)
+                })
+                .await,
+            &sentence,
+            &format!("the hostnames {hostname:?} and {container_hostname:?}"),
+        );
+    }
+    // 2. An unknown target, then a retired one.
+    match store
+        .bind_remote_container(bind(
+            BoxId::new(),
+            BoxId::new(),
+            BoxId::new(),
+            unknown_target,
+        ))
+        .await
+    {
+        Err(StoreError::NotFound { entity, id }) => {
+            assert_eq!(
+                (entity, id),
+                ("target", unknown_target.to_string()),
+                "{CASE}"
+            );
+        }
+        other => panic!("{CASE}: an unknown target is NotFound, got {other:?}"),
+    }
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_container(bind(BoxId::new(), BoxId::new(), BoxId::new(), retired.id))
+            .await,
+        &target_retired(&retired.name),
+        "a retired target",
+    );
+    // 3. A kind other than ssh_docker, before the owner is read.
+    for (target, name, kind) in [
+        (ssh.id, ssh.name.as_str(), TargetKind::Ssh),
+        (docker.id, docker.name.as_str(), TargetKind::Docker),
+        (
+            seed::LOCAL_TARGET_ID,
+            seed::LOCAL_TARGET_NAME,
+            TargetKind::Local,
+        ),
+    ] {
+        constraint_exactly(
+            CASE,
+            store
+                .bind_remote_container(bind(BoxId::new(), BoxId::new(), BoxId::new(), target))
+                .await,
+            &target_takes_no_remote_container(name, kind),
+            &format!("a {kind} target"),
+        );
+    }
+    // 4. An unknown owner.
+    let nowhere = BoxId::new();
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_container(bind(BoxId::new(), BoxId::new(), nowhere, spare.id))
+            .await,
+        &references_no_row("owner", nowhere, "box"),
+        "an unknown owner",
+    );
+    // 5. A target bound to another box, even when the ids are stored too.
+    for (machine_id, container_id) in [
+        (BoxId::new(), BoxId::new()),
+        (machine, BoxId::new()),
+        (ids::BOX, docker_child),
+    ] {
+        constraint_exactly(
+            CASE,
+            store
+                .bind_remote_container(bind(machine_id, container_id, ids::BOX, wanted.id))
+                .await,
+            &target_bound_elsewhere(&wanted.name, container),
+            "a target bound to another container",
+        );
+    }
+    // 6. A stored machine id (this box, a container, an ssh target's remote, this target's
+    //    machine), then a stored container id (the same, behind a new machine).
+    for (id, what) in [
+        (ids::BOX, "this box"),
+        (docker_child, "a docker container"),
+        (ssh_remote, "an ssh target's remote box"),
+        (machine, "another target's remote machine"),
+        (container, "another target's container"),
+    ] {
+        constraint_exactly(
+            CASE,
+            store
+                .bind_remote_container(bind(id, BoxId::new(), ids::BOX, spare.id))
+                .await,
+            &box_not_a_remote(id),
+            &format!("{what} as the machine"),
+        );
+        constraint_exactly(
+            CASE,
+            store
+                .bind_remote_container(bind(BoxId::new(), id, ids::BOX, spare.id))
+                .await,
+            &box_not_a_remote(id),
+            &format!("{what} as the container"),
+        );
+    }
+    assert_eq!(
+        store.boxes().await.expect(CASE),
+        listed,
+        "{CASE}: no refusal wrote a box"
+    );
+    for row in [&first.target, &spare, &retired, &ssh] {
+        assert_eq!(
+            &store.target(row.id).await.expect(CASE),
+            row,
+            "{CASE}: no refusal wrote {}",
+            row.name
+        );
+    }
+}
+
+/// MOD-131 M3 (P37): the machine an `ssh_docker` target's container runs on is a remote box, as
+/// an `ssh` target's machine is (M1 P9): `box_choices` leaves it and its container out, and
+/// `box_target` refuses it with `box_target_is_remote` naming the `ssh_docker` target, writing
+/// no target; the container itself is a container (`box_target_refused`).
+async fn remote_container_machines_stay_out_of_dispatch<S: WriteStore>(store: &S) {
+    const CASE: &str = "remote_container_machines_stay_out_of_dispatch";
+    let (target, machine, container) =
+        bound_ssh_docker_target(store, CASE, "dispatch ssh docker").await;
+    let item = mint_tagged(CASE, store, "goes into no remote container", &[]).await;
+    let choices = store.box_choices(item).await.expect(CASE);
+    assert!(
+        choices.boxes.iter().any(|choice| choice.box_id == ids::BOX),
+        "{CASE}: this machine is still listed"
+    );
+    assert!(
+        choices
+            .boxes
+            .iter()
+            .all(|choice| choice.box_id != machine && choice.box_id != container),
+        "{CASE}: the remote machine and its container are left out"
+    );
+    let targets = store.targets().await.expect(CASE);
+    constraint_exactly(
+        CASE,
+        store.box_target(machine).await,
+        &box_target_is_remote("dispatch ssh docker host", &target.name),
+        "box_target on a remote container's machine",
+    );
+    constraint_exactly(
+        CASE,
+        store.box_target(container).await,
+        &box_target_refused("dispatch ssh docker container"),
+        "box_target on the container",
+    );
+    assert_eq!(
+        store.targets().await.expect(CASE),
+        targets,
+        "{CASE}: the refusals wrote no target"
+    );
+}
+
+/// MOD-131 M3 (P37): an `ssh_docker` target bound to its container is `target_has_remote_box` on
+/// delete, as a bound `ssh` target is (M1 F1), and its machine stays remote (out of
+/// `box_choices`, refused by `box_target`). An unbound `ssh_docker` target deletes as before.
+async fn delete_target_refuses_an_ssh_docker_target_bound_to_its_container<S: WriteStore>(
+    store: &S,
+) {
+    const CASE: &str = "delete_target_refuses_an_ssh_docker_target_bound_to_its_container";
+    let (target, machine, _) = bound_ssh_docker_target(store, CASE, "kept ssh docker").await;
+    constraint_exactly(
+        CASE,
+        store.delete_target(target.id).await,
+        &target_has_remote_box("kept ssh docker"),
+        "a delete of a bound ssh_docker target",
+    );
+    assert_eq!(
+        store.target(target.id).await.expect(CASE),
+        target,
+        "{CASE}: the refusal deleted nothing"
+    );
+    let item = mint_tagged(CASE, store, "still in no remote container", &[]).await;
+    assert!(
+        store
+            .box_choices(item)
+            .await
+            .expect(CASE)
+            .boxes
+            .iter()
+            .all(|choice| choice.box_id != machine),
+        "{CASE}: the machine stays out of box_choices"
+    );
+    constraint_exactly(
+        CASE,
+        store.box_target(machine).await,
+        &box_target_is_remote("kept ssh docker host", &target.name),
+        "box_target on the kept machine",
+    );
+
+    let unbound = store
+        .create_target(new_target(
+            "loose ssh docker",
+            TargetKind::SshDocker,
+            json!({}),
+        ))
+        .await
+        .expect(CASE);
+    store.delete_target(unbound.id).await.expect(CASE);
+    match store.target(unbound.id).await {
+        Err(StoreError::NotFound { entity, .. }) => assert_eq!(entity, "target", "{CASE}"),
+        other => panic!("{CASE}: a deleted target is NotFound, got {other:?}"),
+    }
 }
 
 /// A `NewTarget` under a fresh id (MOD-130 M1 T2).

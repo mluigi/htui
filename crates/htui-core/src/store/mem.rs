@@ -69,10 +69,10 @@ use crate::model::{
 };
 use crate::model::{
     AttachedBox, BoxChoice, BoxChoices, BoxKind, LivenessRead, LivenessWindows, NewChildBox,
-    NewRemoteBox, NewTarget, RunEvidence, StepEvidence, Target, TargetEdit, TargetId, TargetKind,
-    TargetProbe, TargetProbeOutcome, WaitBox, box_target_names, deadline_of, locator_refusal,
-    probe_digest_refusal, probe_error_is_blank, probe_of_another_box, target_name_refusal,
-    target_not_bound, target_takes_no_probe,
+    NewRemoteBox, NewRemoteContainer, NewTarget, RunEvidence, StepEvidence, Target, TargetEdit,
+    TargetId, TargetKind, TargetProbe, TargetProbeOutcome, WaitBox, box_target_names, deadline_of,
+    locator_refusal, probe_digest_refusal, probe_error_is_blank, probe_of_another_box,
+    target_name_refusal, target_not_bound, target_takes_no_probe,
 };
 use crate::model::{
     BoundCommand, BoundEnvPreset, Command, CommandCandidate, CommandId, CommandPatch, EnvPreset,
@@ -166,6 +166,7 @@ use crate::store::traits::{
     box_target_is_remote, box_target_refused, child_box_needs_a_machine, has_nul,
     target_bound_elsewhere, target_built_in, target_has_remote_box, target_has_runs,
     target_name_taken, target_retired, target_takes_no_container, target_takes_no_machine,
+    target_takes_no_remote_container,
 };
 use crate::store::traits::{
     child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
@@ -13894,11 +13895,126 @@ impl State {
         })
     }
 
-    /// The `ssh` target `box_id` is bound to, when it is a remote box (MOD-131 M1, P9).
+    /// [`WriteStore::bind_remote_container`]'s order (MOD-131 M3, P37), then the two inserts and
+    /// the binding: a repeat on the target's own container writes nothing.
+    fn bind_remote_container(
+        &mut self,
+        new: NewRemoteContainer,
+        now: DateTime<Utc>,
+    ) -> Result<AttachedBox> {
+        for hostname in [&new.hostname, &new.container_hostname] {
+            if hostname.trim().is_empty() {
+                return Err(StoreError::Constraint(box_hostname_is_blank()));
+            }
+            if hostname.contains('\0') {
+                return Err(StoreError::Constraint(has_nul("box.hostname")));
+            }
+        }
+        let target = self.target_row(new.target)?;
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(target_retired(&target.name)));
+        }
+        if target.kind != TargetKind::SshDocker {
+            return Err(StoreError::Constraint(target_takes_no_remote_container(
+                &target.name,
+                target.kind,
+            )));
+        }
+        let Some(owner) = self.boxes.get(&new.owner) else {
+            return Err(StoreError::Constraint(references_no_row(
+                "owner", new.owner, "box",
+            )));
+        };
+        let user_id = owner.user_id;
+        match target.box_id {
+            Some(bound) if bound == new.container => {
+                let child = self
+                    .boxes
+                    .get(&bound)
+                    .cloned()
+                    .expect("a bound box is a stored one: target.box_id is a foreign key");
+                return Ok(AttachedBox { child, target });
+            }
+            Some(other) => {
+                return Err(StoreError::Constraint(target_bound_elsewhere(
+                    &target.name,
+                    other,
+                )));
+            }
+            None => {}
+        }
+        for id in [new.machine, new.container] {
+            if self.boxes.contains_key(&id) {
+                return Err(StoreError::Constraint(box_not_a_remote(id)));
+            }
+        }
+        let row = |id, hostname, os_family, kind, parent_box_id| BoxRow {
+            id,
+            user_id,
+            hostname,
+            os_family,
+            os_version: String::new(),
+            arch: String::new(),
+            cpu: String::new(),
+            ram_mb: None,
+            gpu_present: false,
+            gpu_vendor: None,
+            htui_version: String::new(),
+            probed_tags: Vec::new(),
+            declared_tags: Vec::new(),
+            quirks: String::new(),
+            settings: Value::Object(serde_json::Map::new()),
+            registered_at: now,
+            last_seen_at: now,
+            last_probed_at: None,
+            updated_at: now,
+            edit_version: 0,
+            kind,
+            parent_box_id,
+        };
+        let machine = row(
+            new.machine,
+            new.hostname,
+            Some(new.os_family),
+            BoxKind::Machine,
+            None,
+        );
+        let child = row(
+            new.container,
+            new.container_hostname,
+            None,
+            BoxKind::Container,
+            Some(new.machine),
+        );
+        self.boxes.insert(machine.id, machine);
+        self.boxes.insert(child.id, child.clone());
+        let row = self
+            .targets
+            .get_mut(&target.id)
+            .expect("an ssh_docker target is a stored one, read under the same lock");
+        row.box_id = Some(new.container);
+        row.updated_at = now;
+        Ok(AttachedBox {
+            child,
+            target: row.clone(),
+        })
+    }
+
+    /// The target that makes `box_id` a remote box, when one does: an `ssh` target bound to it
+    /// (MOD-131 M1, P9) or an `ssh_docker` target bound to one of its containers (M3, P37). Of
+    /// several, the first by name bytes, as `PgStore` orders them.
     fn remote_target_of(&self, box_id: BoxId) -> Option<&Target> {
         self.targets
             .values()
-            .find(|target| target.kind == TargetKind::Ssh && target.box_id == Some(box_id))
+            .filter(|target| match (target.kind, target.box_id) {
+                (TargetKind::Ssh, Some(bound)) => bound == box_id,
+                (TargetKind::SshDocker, Some(bound)) => self
+                    .boxes
+                    .get(&bound)
+                    .is_some_and(|child| child.parent_box_id == Some(box_id)),
+                _ => false,
+            })
+            .min_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()))
     }
 
     /// [`WriteStore::record_target_probe`]'s order (MOD-44 M1, P12), then the writes. Every
@@ -14188,7 +14304,8 @@ impl State {
 
     /// [`WriteStore::delete_target`]: the shared refusals, then run history (MOD-130 M2 P9:
     /// `target_has_runs`, as `PgStore` answers it), then a bound `ssh` target's remote box
-    /// (MOD-131 M1: `target_has_remote_box`), then the delete.
+    /// or a bound `ssh_docker` target's container (MOD-131 M1, M3 P37: `target_has_remote_box`),
+    /// then the delete.
     fn delete_target(&mut self, id: TargetId) -> Result<()> {
         let current = self.target_free(id)?;
         let runs = self
@@ -14202,7 +14319,9 @@ impl State {
                 u64::try_from(runs).unwrap_or_default(),
             )));
         }
-        if current.kind == TargetKind::Ssh && current.box_id.is_some() {
+        if matches!(current.kind, TargetKind::Ssh | TargetKind::SshDocker)
+            && current.box_id.is_some()
+        {
             return Err(StoreError::Constraint(target_has_remote_box(&current.name)));
         }
         self.targets.remove(&id);
@@ -16221,6 +16340,11 @@ impl WriteStore for MemStore {
     async fn bind_remote_box(&self, new: NewRemoteBox) -> Result<AttachedBox> {
         let now = self.now();
         self.write(|state| state.bind_remote_box(new, now))
+    }
+
+    async fn bind_remote_container(&self, new: NewRemoteContainer) -> Result<AttachedBox> {
+        let now = self.now();
+        self.write(|state| state.bind_remote_container(new, now))
     }
 
     async fn record_target_probe(&self, probe: &TargetProbe) -> Result<Target> {

@@ -672,12 +672,36 @@ pub struct NewRemoteBox {
     pub target: TargetId,
 }
 
-/// What [`attach_child_box`](crate::store::WriteStore::attach_child_box) and
-/// [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) answer (MOD-130 M1): the box
-/// as stored and the target as bound.
+/// A remote machine and the container an `ssh_docker` target runs in there, both registered as
+/// new boxes, the container bound to the target (MOD-131 M3, P37):
+/// [`bind_remote_container`](crate::store::WriteStore::bind_remote_container). The machine is
+/// a remote box as [`NewRemoteBox`]'s is; neither id is ever a stored box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewRemoteContainer {
+    /// The remote machine's `box.id`, minted by the caller.
+    pub machine: BoxId,
+    /// The container's `box.id`, minted by the caller; its `parent_box_id` is `machine`.
+    pub container: BoxId,
+    /// The box whose user both boxes are registered under: the one that binds them.
+    pub owner: BoxId,
+    /// The machine's `box.hostname`, as `uname -n` answers it.
+    pub hostname: String,
+    /// The machine's `box.os_family`.
+    pub os_family: OsFamily,
+    /// The container's `box.hostname`.
+    pub container_hostname: String,
+    /// The `ssh_docker` target the container is bound to.
+    pub target: TargetId,
+}
+
+/// What [`attach_child_box`](crate::store::WriteStore::attach_child_box),
+/// [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) and
+/// [`bind_remote_container`](crate::store::WriteStore::bind_remote_container) answer (MOD-130
+/// M1): the box as stored and the target as bound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachedBox {
-    /// The bound `box` row: the container, or the remote machine of an `ssh` target.
+    /// The bound `box` row: the container (an `ssh_docker` target's names its remote machine as
+    /// its parent), or the remote machine of an `ssh` target.
     pub child: BoxRow,
     /// The `target` row, its `box_id` the child's.
     pub target: Target,
