@@ -29,12 +29,15 @@ enum Side {
 }
 
 impl Side {
-    /// The side `kind`'s targets are on.
+    /// The side `kind`'s targets are on. Every kind is named, so a new one is placed here before
+    /// it builds (review O-L3).
     fn of(kind: TargetKind) -> Self {
-        if kind == TargetKind::Ssh {
-            Self::Ssh
-        } else {
-            Self::Docker
+        match kind {
+            TargetKind::Ssh => Self::Ssh,
+            TargetKind::Local | TargetKind::Docker | TargetKind::Enrolled => Self::Docker,
+            // Not runnable in this build: it goes where every kind but `ssh` went before ssh
+            // targets ran, until MOD-131 M3 decides its side.
+            TargetKind::SshDocker => Self::Docker,
         }
     }
 
