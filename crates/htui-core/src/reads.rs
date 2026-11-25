@@ -18,8 +18,8 @@ use crate::model::link::{ArtifactLinkKind, LinkGraph, LinkKind};
 use crate::model::{
     DocumentHead, Draft, DraftStatus, GateOutcome, Item, ItemFilter, ItemId, ItemKind, ItemState,
     Note, ProjectId, ReadReach, Repo, RequirementDraftOp, RequirementId, Resolution, RunId,
-    RunKind, RunMode, RunStatus, RunStepSummary, RunSummary, Status, StepId, StepStatus,
-    StoredRequirementDraft, VerifyOutcome,
+    RunKind, RunMode, RunStatus, RunStepSummary, RunSummary, Status, StatusRequest,
+    StatusRequestId, StepId, StepStatus, StoredRequirementDraft, VerifyOutcome,
 };
 use crate::prompt::render::{one_line_title, stub_line};
 use crate::scrub::{Scrubber, Unmasked};
@@ -188,6 +188,34 @@ pub struct ItemView {
     /// [`READ_BUDGET`]; they go before `drafts` do.
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub requirement_drafts_truncated: bool,
+    /// The status requests the reading session's own run proposed, by `(created_at, id)`
+    /// (MOD-154 D5); empty, and absent, for any other reader. No other session reads a status
+    /// request (`R-ID-6`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub status_requests: Vec<StatusRequestView>,
+    /// Whether status requests were shed from the end of `status_requests` to stay within
+    /// [`READ_BUDGET`]; they go before `requirement_drafts` do.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub status_requests_truncated: bool,
+}
+
+/// One status request of the reading session's own run (MOD-154 D5).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatusRequestView {
+    /// `status_request.id`.
+    pub request_id: StatusRequestId,
+    /// `status_request.requested_status`.
+    pub requested_status: Status,
+    /// `status_request.resolution`, set when `requested_status` is `closed` with a resolution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<Resolution>,
+    /// `status_request.status`.
+    pub status: DraftStatus,
+    /// The rejection's reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The proposing step, as a note's author reads (`R-ID-6`).
+    pub author: Author,
 }
 
 /// One draft of the reading session's own run (MOD-112 M5 D10).
@@ -640,8 +668,8 @@ fn fit_runs_page(page: &mut RunsPage) {
 }
 
 /// [`fit`] for the whole item, one list a pass: links, document links, steps of the last run
-/// back, the own run's requirement drafts, then its drafts, from the end (review R1 L6), notes
-/// past the first (`notes_next`
+/// back, the own run's status requests, its requirement drafts, then its drafts, from the end
+/// (review R1 L6), notes past the first (`notes_next`
 /// names the last kept; `notes` is the page's source, newest first), document kinds; and last
 /// the title, the one text with no cap of its own.
 fn fit_item(view: &mut ItemView, notes: &[Note]) {
@@ -655,6 +683,10 @@ fn fit_item(view: &mut ItemView, notes: &[Note]) {
             return true;
         }
         if shed_steps(&mut view.runs, over) {
+            return true;
+        }
+        if shed_tail(&mut view.status_requests, 0, over) {
+            view.status_requests_truncated = true;
             return true;
         }
         if shed_tail(&mut view.requirement_drafts, 0, over) {
@@ -884,6 +916,10 @@ async fn whole_item<S: WorkerStore>(
         Some(run) => requirement_draft_views(store, reach, run, &steps).await?,
         None => Vec::new(),
     };
+    let status_requests = match own_run {
+        Some(run) => status_request_views(store, run, &steps).await?,
+        None => Vec::new(),
+    };
     let from_draft = DraftStore::draft_of_item(store, item.id)
         .await?
         .and_then(|draft| {
@@ -919,9 +955,41 @@ async fn whole_item<S: WorkerStore>(
         from_draft,
         requirement_drafts,
         requirement_drafts_truncated: false,
+        status_requests,
+        status_requests_truncated: false,
     };
     fit_item(&mut view, &all_notes);
     Ok(ItemRead::Whole(Box::new(view)))
+}
+
+/// The status requests of `run`, by `(created_at, id)`, each with its proposing step as author
+/// (MOD-154 D5).
+async fn status_request_views<S: WorkerStore>(
+    store: &S,
+    run: RunId,
+    steps: &HashMap<StepId, &RunStepSummary>,
+) -> Result<Vec<StatusRequestView>, ReadRefusal> {
+    let requests: Vec<StatusRequest> = DraftStore::run_status_requests(store, run).await?;
+    let mut views = Vec::with_capacity(requests.len());
+    for req in requests {
+        let author = match req.step_id {
+            Some(step) => author(Some(step), steps),
+            None => Author::Agent {
+                phase: None,
+                attempt: None,
+                agent: None,
+            },
+        };
+        views.push(StatusRequestView {
+            request_id: req.id,
+            requested_status: req.requested_status,
+            resolution: req.resolution,
+            status: req.status,
+            reason: req.decision_reason,
+            author,
+        });
+    }
+    Ok(views)
 }
 
 /// The drafts of `run`, by number, each with its target's slug and kind prefix, its minted item's
@@ -1345,8 +1413,8 @@ mod tests {
     use crate::model::link::{DocumentRef, ProposeDocumentLink, ProposeLink};
     use crate::model::{
         AcceptDraft, Claim, DocumentId, Draft, DraftId, GraphSnapshot, NewDocument, NewDraft,
-        NewItem, NewNote, NewRun, NewRunStep, NoteId, ProjectId, RunId, StepRole, WorkspaceId,
-        WorkspaceProject,
+        NewItem, NewNote, NewRun, NewRunStep, NewStatusRequest, NoteId, ProjectId, RunId,
+        StatusRequestId, StepRole, WorkspaceId, WorkspaceProject,
     };
     use crate::scrub::{MinimalScrubber, REDACTED};
     use crate::store::{MemStore, StepFence, WriteStore};
@@ -2597,6 +2665,8 @@ mod tests {
             from_draft: None,
             requirement_drafts: Vec::new(),
             requirement_drafts_truncated: false,
+            status_requests: Vec::new(),
+            status_requests_truncated: false,
         };
         assert!(
             json_len(&view) > READ_BUDGET,
@@ -2679,6 +2749,8 @@ mod tests {
                 .map(requirement_draft)
                 .collect(),
             requirement_drafts_truncated: false,
+            status_requests: Vec::new(),
+            status_requests_truncated: false,
         };
         assert!(
             json_len(&view) > READ_BUDGET,
@@ -2751,5 +2823,267 @@ mod tests {
         assert!(view.drafts.iter().all(|draft| draft.title == title));
         let bytes = serde_json::to_vec(&view).expect("json").len();
         assert!(bytes <= READ_BUDGET, "{bytes} bytes");
+    }
+
+    /// MOD-154 D5: `item_read_for` with the session's run lists that run's status requests, ordered
+    /// by `(created_at, id)`, of every status; another run's are never listed, and without a run
+    /// (`item_read`) or on cursor pages none.
+    #[tokio::test]
+    async fn item_read_lists_the_own_runs_status_requests_only() {
+        let store = MemStore::demo();
+        let feat =
+            WriteStore::mint_item(&store, new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, ""))
+                .await
+                .expect("an item");
+        WriteStore::add_note(&store, new_note(feat.id, "n".repeat(17 * 1024), 0))
+            .await
+            .expect("note 1");
+        WriteStore::add_note(&store, new_note(feat.id, "m".repeat(1024), 1))
+            .await
+            .expect("note 2");
+        let (a, fence_a) = leased_steps(&store, feat.id, 1).await;
+        let accepted_blocked = DraftStore::propose_status_request(
+            &store,
+            fence_a,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: "waiting on upstream".to_owned(),
+                step: a[0],
+            },
+        )
+        .await
+        .expect("accepted blocked proposal");
+        DraftStore::accept_status_request(&store, accepted_blocked.id, ids::USER)
+            .await
+            .expect("accept blocked");
+        let accepted_open = DraftStore::propose_status_request(
+            &store,
+            fence_a,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Open,
+                resolution: None,
+                reason: "unblocked now".to_owned(),
+                step: a[0],
+            },
+        )
+        .await
+        .expect("accepted open proposal");
+        DraftStore::accept_status_request(&store, accepted_open.id, ids::USER)
+            .await
+            .expect("accept open");
+        let rejected = DraftStore::propose_status_request(
+            &store,
+            fence_a,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Closed,
+                resolution: Some(Resolution::Superseded),
+                reason: "FEAT-1 covers it".to_owned(),
+                step: a[0],
+            },
+        )
+        .await
+        .expect("rejected proposal");
+        DraftStore::reject_status_request(
+            &store,
+            rejected.id,
+            ids::USER,
+            Some("still open".to_owned()),
+        )
+        .await
+        .expect("reject");
+        let pending = DraftStore::propose_status_request(
+            &store,
+            fence_a,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: "another check".to_owned(),
+                step: a[0],
+            },
+        )
+        .await
+        .expect("pending");
+        WriteStore::fail_run(&store, pending.run_id, "ended", Utc::now())
+            .await
+            .expect("run A ends");
+
+        let (b, fence_b) = leased_steps(&store, feat.id, 1).await;
+        let other = DraftStore::propose_status_request(
+            &store,
+            fence_b,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: "run b's".to_owned(),
+                step: b[0],
+            },
+        )
+        .await
+        .expect("other run");
+        assert_ne!(pending.run_id, other.run_id);
+
+        let reach = reach(&store, ids::PROJECT_HTUI, Some(ids::WORKSPACE_PLATFORM)).await;
+        let own = whole(
+            item_read_for(&store, &reach, feat.id, None, Some(pending.run_id))
+                .await
+                .expect("the item"),
+        );
+        let author = json!({"by": "agent", "phase": "implement", "attempt": 1, "agent": "claude"});
+        let own_json = serde_json::to_value(&own).expect("json");
+        assert_eq!(
+            own_json["status_requests"],
+            json!([
+                {"request_id": accepted_blocked.id, "requested_status": "blocked",
+                 "status": "accepted", "author": author},
+                {"request_id": accepted_open.id, "requested_status": "open",
+                 "status": "accepted", "author": author},
+                {"request_id": rejected.id, "requested_status": "closed",
+                 "resolution": "superseded", "status": "rejected", "reason": "still open",
+                 "author": author},
+                {"request_id": pending.id, "requested_status": "blocked", "status": "pending",
+                 "author": author},
+            ])
+        );
+        assert!(own_json.get("status_requests_truncated").is_none());
+
+        let theirs = whole(
+            item_read_for(&store, &reach, feat.id, None, Some(other.run_id))
+                .await
+                .expect("the item"),
+        );
+        assert_eq!(theirs.status_requests.len(), 1);
+        assert_eq!(theirs.status_requests[0].request_id, other.id);
+
+        let plain = whole(
+            item_read(&store, &reach, feat.id, None)
+                .await
+                .expect("the item"),
+        );
+        assert!(plain.status_requests.is_empty());
+        let plain_json = serde_json::to_value(&plain).expect("json");
+        assert!(
+            plain_json.get("status_requests").is_none(),
+            "absent when empty: {plain_json}"
+        );
+
+        let notes_cursor = own.notes_next.as_deref().expect("notes_next");
+        let notes_page = item_read_for(
+            &store,
+            &reach,
+            feat.id,
+            Some(notes_cursor),
+            Some(pending.run_id),
+        )
+        .await
+        .expect("notes page");
+        let notes_json = serde_json::to_value(&notes_page).expect("json");
+        assert!(notes_json.get("status_requests").is_none());
+    }
+
+    /// MOD-154 D5: an item past the budget sheds its own run's status requests from the end,
+    /// marked `status_requests_truncated`, before any requirement draft, item draft, or note goes.
+    #[test]
+    fn fit_item_sheds_status_requests_before_requirement_drafts_drafts_and_notes() {
+        let status_request = |n: usize| StatusRequestView {
+            request_id: StatusRequestId::from(Uuid::from_u128(n as u128 + 1)),
+            requested_status: Status::Blocked,
+            resolution: None,
+            status: DraftStatus::Rejected,
+            reason: Some("r".repeat(crate::model::draft::DRAFT_REASON_MAX)),
+            author: Author::Person,
+        };
+        let requirement_draft = RequirementDraftView {
+            draft: "draft:98".to_owned(),
+            kind: RequirementDraftOp::Withdraw,
+            scope: "htui".to_owned(),
+            key: Some("R-ENT-1".to_owned()),
+            version: Some(1),
+            status: DraftStatus::Pending,
+            keys: Vec::new(),
+            version_written: None,
+            reason: None,
+            author: Author::Person,
+        };
+        let draft = DraftView {
+            draft: "draft:99".to_owned(),
+            project: "htui".to_owned(),
+            kind: Some("FEAT".to_owned()),
+            title: "t".to_owned(),
+            status: DraftStatus::Pending,
+            item: None,
+            reason: None,
+            author: Author::Person,
+        };
+        let note = |body: String| NoteView {
+            at: DateTime::UNIX_EPOCH,
+            author: Author::Person,
+            body,
+            truncated: false,
+        };
+        let mut view = ItemView {
+            key: "ANA-2".to_owned(),
+            project: "htui".to_owned(),
+            title: "a title".to_owned(),
+            title_truncated: false,
+            status: Status::Open,
+            state: ItemState::of(Status::Open, None),
+            resolution: None,
+            body: "b".repeat(ITEM_BODY_BYTES),
+            body_truncated: false,
+            links: Vec::new(),
+            links_truncated: false,
+            document_links: Vec::new(),
+            document_links_truncated: false,
+            documents: Vec::new(),
+            documents_truncated: false,
+            notes: vec![note("n".repeat(8 * 1024)), note("o".repeat(8 * 1024))],
+            notes_next: None,
+            runs: Vec::new(),
+            runs_next: None,
+            drafts: vec![draft],
+            drafts_truncated: false,
+            from_draft: None,
+            requirement_drafts: vec![requirement_draft],
+            requirement_drafts_truncated: false,
+            status_requests: (0..crate::model::STATUS_REQUESTS_PER_RUN)
+                .map(status_request)
+                .collect(),
+            status_requests_truncated: false,
+        };
+        assert!(
+            json_len(&view) > READ_BUDGET,
+            "the item starts past the budget"
+        );
+        fit_item(&mut view, &[]);
+        assert!(json_len(&view) <= READ_BUDGET, "{} bytes", json_len(&view));
+        assert!(view.status_requests_truncated);
+        assert!(
+            !view.status_requests.is_empty()
+                && view.status_requests.len() < crate::model::STATUS_REQUESTS_PER_RUN,
+            "{} status requests kept",
+            view.status_requests.len()
+        );
+        assert_eq!(
+            view.status_requests[0].request_id,
+            StatusRequestId::from(Uuid::from_u128(1)),
+            "the tail goes, the first stay"
+        );
+        assert_eq!(
+            view.requirement_drafts.len(),
+            1,
+            "no requirement draft goes while a status request can"
+        );
+        assert!(!view.requirement_drafts_truncated);
+        assert_eq!(view.drafts.len(), 1);
+        assert!(!view.drafts_truncated);
+        assert_eq!(view.notes.len(), 2);
+        let json = serde_json::to_value(&view).expect("json");
+        assert_eq!(json["status_requests_truncated"], true);
     }
 }
