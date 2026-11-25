@@ -143,6 +143,7 @@ impl LaunchDecorator for DockerLauncher {
                 container: self.container.clone(),
                 token,
             }),
+            preamble: None,
         })
     }
 

@@ -895,6 +895,36 @@ impl Spawned {
         self.stdin.take()
     }
 
+    /// Writes `bytes` to the child's stdin and flushes it: a wrapped launch's stdin preamble
+    /// (MOD-131 P21), before the transport takes the pipe.
+    ///
+    /// A broken pipe is not an error: the child has already ended, and its exit and stderr say why
+    /// to the adapter as for any spawn.
+    ///
+    /// # Errors
+    /// [`DriverError::Spawn`] when the stdin was taken, or the write fails otherwise.
+    pub(crate) async fn write_stdin(&mut self, bytes: &[u8]) -> Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(DriverError::Spawn(
+                "the client's stdin was taken before its preamble was written".to_owned(),
+            ));
+        };
+        let pipe = stdin.get_mut();
+        let written = match pipe.write_all(bytes).await {
+            Ok(()) => pipe.flush().await,
+            Err(error) => Err(error),
+        };
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(error) => Err(DriverError::Spawn(format!(
+                "writing the session's stdin preamble: {error}"
+            ))),
+        }
+    }
+
     /// Takes the child's stdout, for the transport to read frames from.
     pub fn take_stdout(&mut self) -> Option<Compat<ChildStdout>> {
         self.stdout.take()
