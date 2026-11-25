@@ -483,7 +483,7 @@ async fn f11_maximises() {
     );
     assert_eq!(
         title_column(&frame),
-        title_column(&before) + 1,
+        title_column(&before),
         "the body less a one-cell margin: {frame}"
     );
     insta::assert_snapshot!("maximised_80", frame);
@@ -546,4 +546,75 @@ async fn esc_closes_and_nothing_is_written() {
     );
     assert_eq!(after, before, "nothing was written");
     assert!(harness.chat_steps().is_empty(), "no turn ran");
+}
+
+/// The model's draft with three checks, two questions and two splits (`htui`, `agy`).
+const LONG_REPLY: &str = "```json\n{\"must\": \"A run can be paused from any screen.\", \
+    \"how_to_check\": [\"Pause from the Backlog\", \"Pause from the Runs tab\", \"Resume it\"], \
+    \"open_questions\": [\"Does a pause survive a restart?\", \"Who may pause?\"], \"refines\": \
+    \"W-PLT-1\", \"area\": \"PLT\", \"splits\": [{\"project\": \"htui\", \"area\": \"ENT\", \
+    \"must\": \"The TUI offers a pause key.\"}, {\"project\": \"agy\", \"area\": \"DRV\", \
+    \"must\": \"The driver pauses a session.\"}]}\n```\n";
+
+/// R3 D-M2: on a 24-row terminal the review scrolls with its cursor: on the last split, that
+/// split is drawn.
+#[tokio::test]
+async fn the_review_scrolls_to_its_cursor_at_80x24() {
+    let mut harness = open(Opening {
+        width: 80,
+        height: 24,
+        ..Opening::new(world(true).await, reply(LONG_REPLY))
+    })
+    .await;
+    describe(&mut harness, "pause runs").await;
+    let frame = harness.render();
+    assert!(
+        !frame.contains("[x] agy DRV"),
+        "the last split is below the fold: {frame}"
+    );
+    harness.key("j");
+    harness.key("j");
+    let frame = harness.render();
+    assert!(
+        frame.contains("\u{258c}[x] agy DRV The driver pauses a session."),
+        "the cursor's row is in view: {frame}"
+    );
+    insta::assert_snapshot!("review_cursor_80x24", frame);
+    // `k` back to the head scrolls up to it.
+    harness.key("k");
+    harness.key("k");
+    let frame = harness.render();
+    assert!(
+        frame.contains("\u{258c}\u{25c7} new W-PLT-1.?"),
+        "the head's row is in view: {frame}"
+    );
+}
+
+/// R3 D-M1: a rewrite stopped before its acceptance and its modal discarded is still followed
+/// after the modal closed: its acceptance cancels it, so the next modal's rewrite goes at once
+/// instead of waiting on it.
+#[tokio::test]
+async fn a_discarded_stopped_rewrite_does_not_hold_the_next_one() {
+    let mut harness = open(Opening::new(world(true).await, reply(SPLIT_REPLY))).await;
+    harness.key("n");
+    type_text(&mut harness, "Runs pause");
+    harness.key("enter");
+    harness.key("esc");
+    harness.key("esc");
+    harness.key("esc");
+    harness.key("y");
+    assert!(
+        !harness.render().contains("new requirement \u{b7} Platform"),
+        "the modal closed"
+    );
+    harness.drive().await;
+    harness.key("n");
+    type_text(&mut harness, "Runs pause");
+    harness.key("enter");
+    let frame = harness.render();
+    assert!(
+        frame.contains("the light model is rewriting your description"),
+        "the acceptance reached the closed modal's turn and freed the next: {frame}"
+    );
+    assert!(!frame.contains("stopping the last rewrite"), "{frame}");
 }

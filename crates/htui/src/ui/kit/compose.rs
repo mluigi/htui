@@ -621,10 +621,6 @@ impl RewriteTurn {
     /// yet: the acceptance sends its `ChatCancel`, so a host keeps such a turn (and feeds it
     /// replies) after the modal closes. [`is_running`](Self::is_running) is `false` for it.
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "MOD-118 M3 R3 keeps such a turn on the host")
-    )]
     pub(crate) const fn awaits_cancel(&self) -> bool {
         matches!(self.phase, Phase::CancelOnAccept)
     }

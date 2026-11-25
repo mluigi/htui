@@ -2299,14 +2299,15 @@ impl Tab for WorkspacesTab {
             StoreReply::Failed { request, .. } if RequirementsView::absorbs(request) => {
                 self.requirements.on_reply(reply, ctx);
             }
-            // MOD-118 M3: the new-requirement modal's rewrite turn, while it is open.
+            // MOD-118 M3: the new-requirement modal's rewrite turn, while it is open; R3 D-M1:
+            // and a closed modal's, until its acceptance sent its cancel.
             StoreReply::ChatAccepted { .. } | StoreReply::Chat(_)
-                if self.requirements.composing() =>
+                if self.requirements.follows_turn() =>
             {
                 self.requirements.on_reply(reply, ctx);
             }
             StoreReply::Failed { request, .. }
-                if self.requirements.composing()
+                if self.requirements.follows_turn()
                     && (*request == REQUIREMENT_REWRITE || *request == "chat_cancel") =>
             {
                 self.requirements.on_reply(reply, ctx);

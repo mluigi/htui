@@ -21,10 +21,10 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs     
 │ │ - Does a pause survive a restart?                                                            │ │
 │ │                                                                                              │ │
 │ │ Refines ↑ W-PLT-1 A run can be stopped and resumed from any screen. · p changes              │ │
-│ │ area PLT · a changes                                                                         │ │
+│ │ area PLT · follows W-PLT-1                                                                   │ │
 │ │ priority must · m/l                                                                          │ │
 │ │                                                                                              │─│
-│ │ Splits into project requirements  1 of 1 kept · each refines the new requirement             │ │
+│ │ Splits · 1 of 1 kept · each refines the new one · Space keeps                                │ │
 │ │  [x] agy DRV The driver pauses a session on request.                                         │ │
 │ │                                                                                              │ │
 │ │                                                                                              │ │

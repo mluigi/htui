@@ -15,10 +15,10 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs     
 │ │ Runs pause                                                                                   │ │
 │ │                                                                                              │ │
 │ │ Refines ↑ W-PLT-1 A run can be stopped and resumed from any screen. · p changes              │ │
-│ │ area PLT · a changes                                                                         │ │
+│ │ area PLT · follows W-PLT-1                                                                   │ │
 │ │ priority must · m/l                                                                          │ │
 │ │                                                                                              │ │
-│ │ Splits into project requirements  0 of 2 kept · each refines the new requirement             │ │
+│ │ Splits · 0 of 2 kept · each refines the new one · Space keeps                                │ │
 │ │  [ ] htui ENT no text yet: e gives it one                                                    │ │
 │ │  [ ] agy DRV no text yet: e gives it one                                                     │ │
 │ │                                                                                              │ │

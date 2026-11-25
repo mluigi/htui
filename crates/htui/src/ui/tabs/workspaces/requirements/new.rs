@@ -18,7 +18,7 @@
 
 use core::cell::Cell;
 
-use crossterm::event::{KeyEvent, MouseEvent};
+use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 use htui_core::model::{
     Priority, ProjectId, ProjectRef, Requirement, RequirementArea, RequirementAreaId,
     RequirementId, RequirementState, Scope,
@@ -303,14 +303,17 @@ pub(crate) struct NewRequirementModal {
     describe: TextField,
     /// The workspace's words.
     names: Names,
-    /// The scopes the picker offers: the scope row (when there is one), then each project.
-    scopes: Vec<ScopeChoice>,
-    /// The picked scope, an index into `scopes`.
-    scope: usize,
+    /// The picked scope, among [`scopes_of`] the snapshot at use (a member list that changed
+    /// under the modal keeps it, D-L2).
+    scope: Option<ScopeChoice>,
     /// What the cursor offered at open.
     from: Cursor,
     /// The rewrite turn, kept after it ends so a late frame of a cancelled turn is still followed.
     turn: Option<RewriteTurn>,
+    /// A rewrite held while `turn` waits for its acceptance to cancel it (R3 D-M1): a request
+    /// sent before that acceptance would make it stale (`App::is_fresh`), so the old turn would
+    /// never be cancelled. Sent once the acceptance (or its refusal) arrived.
+    held: Option<StoreRequest>,
     /// The prompt the turn was sent, to read its reply against.
     prompt: Option<RewritePrompt>,
     /// D9's line on a fallback review.
@@ -337,14 +340,16 @@ pub(crate) struct NewRequirementModal {
     rewritten: bool,
     /// The batch is in flight.
     busy: bool,
+    /// The batch in flight as it was sent, which its refusal is read against (R3 B-L1).
+    sent: Option<SentBatch>,
     /// A question over the modal.
     ask: Option<Ask>,
-    /// The review's first drawn row.
-    scroll: u16,
+    /// The review's first drawn row; the draw clamps it to the last page (R3 D-M2).
+    scroll: Cell<u16>,
+    /// The cursor moved: the next draw scrolls the review so its row is in view (R3 D-M2).
+    follow: Cell<bool>,
     /// The tab body at the last draw, for the size keys.
     body: Cell<Rect>,
-    /// Mouse capture went off, maybe mid-drag: the next call with a `Ctx` ends the drag.
-    mouse_lost: bool,
 }
 
 /// Lengths and states, never the text.
@@ -353,7 +358,7 @@ impl core::fmt::Debug for NewRequirementModal {
         f.debug_struct("NewRequirementModal")
             .field("stage", &self.stage)
             .field("describe_len", &self.describe.len())
-            .field("scope", &self.scopes.get(self.scope))
+            .field("scope", &self.scope)
             .field("rows", &self.rows)
             .field("cursor", &self.cursor)
             .field("refines", &self.refines)
@@ -361,6 +366,7 @@ impl core::fmt::Debug for NewRequirementModal {
             .field("edited", &self.edited)
             .field("rewritten", &self.rewritten)
             .field("busy", &self.busy)
+            .field("held", &self.held.is_some())
             .field("ask", &self.ask)
             .finish_non_exhaustive()
     }
@@ -430,12 +436,122 @@ fn no_area_yet(label: &str, key: Option<&str>) -> String {
     }
 }
 
-/// D12's hedge: the batch's answer was lost, so it may have been written.
-pub(crate) fn mint_hedged(why: &str) -> String {
-    format!(
-        "{why} \u{2014} the requirements may have been created; the tree is being re-read, look \
-         for them there first"
-    )
+/// D12's hedge: the batch's answer was lost, so its `count` requirements may have been written.
+pub(crate) fn mint_hedged(why: &str, count: usize) -> String {
+    if count == 1 {
+        format!(
+            "{why} \u{2014} the requirement may have been created; the tree is being re-read, look \
+             for it there first"
+        )
+    } else {
+        format!(
+            "{why} \u{2014} the requirements may have been created; the tree is being re-read, \
+             look for them there first"
+        )
+    }
+}
+
+/// R3 D-L2: [`mint_hedged`] for a batch whose modal closed when the workspace changed: the tree
+/// read again is another workspace's.
+pub(crate) fn mint_hedged_elsewhere(why: &str, count: usize) -> String {
+    if count == 1 {
+        format!("{why} \u{2014} the requirement may have been created in the workspace you left")
+    } else {
+        format!("{why} \u{2014} the requirements may have been created in the workspace you left")
+    }
+}
+
+/// R3 D-M1: the wait line while a new rewrite waits for the last one's cancel.
+pub(crate) const STOPPING: &str = "stopping the last rewrite\u{2026}";
+
+/// The scopes the picker offers over `snapshot`: the scope row (when there is one), then each
+/// project.
+fn scopes_of(snapshot: &RequirementsSnapshot) -> Vec<ScopeChoice> {
+    let mut scopes = Vec::new();
+    if snapshot.workspace.is_some() {
+        scopes.push(ScopeChoice::Workspace);
+    }
+    scopes.extend(
+        snapshot
+            .projects
+            .iter()
+            .map(|entry| ScopeChoice::Project(entry.project_id)),
+    );
+    scopes
+}
+
+/// A batch as `Enter` sent it (R3 B-L1): what [`mint_refused`] reads of each part, fixed when it
+/// was sent, so a refusal is read against the batch and not a snapshot that moved since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SentBatch {
+    /// One per part.
+    parts: Vec<SentPart>,
+}
+
+/// One part of a [`SentBatch`]: its project's label, its area, and the key of the requirement it
+/// refines with the part's area code ([`MintPart`], owned).
+type SentPart = (String, RequirementAreaId, Option<(String, String)>);
+
+impl SentBatch {
+    /// `batch`'s parts as `snapshot` and `names` label them.
+    fn of(batch: &[RequirementDraft], snapshot: &RequirementsSnapshot, names: &Names) -> Self {
+        let parts = batch
+            .iter()
+            .map(|draft| {
+                let label = if snapshot
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|entry| entry.project_id == draft.project)
+                {
+                    names.label(ScopeChoice::Workspace)
+                } else {
+                    names.slug(draft.project)
+                };
+                let code = tree::area(snapshot, draft.area)
+                    .map(|area| area.code.clone())
+                    .unwrap_or_default();
+                let parent = match draft.refines {
+                    Refines::Existing(id) => snapshot.requirement(id).map(|row| row.key.clone()),
+                    Refines::None | Refines::Earlier(_) => None,
+                };
+                (label, draft.area, parent.map(|key| (key, code)))
+            })
+            .collect();
+        Self { parts }
+    }
+
+    /// How many requirements the batch creates.
+    pub(crate) const fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether `message` is one of the batch's refusals before the insert (`mint_refused`).
+    pub(crate) fn refused(&self, message: &str) -> bool {
+        let parts: Vec<MintPart<'_>> = self
+            .parts
+            .iter()
+            .map(|(label, area, parent)| {
+                (
+                    label.as_str(),
+                    *area,
+                    parent
+                        .as_ref()
+                        .map(|(key, code)| (key.as_str(), code.as_str())),
+                )
+            })
+            .collect();
+        mint_refused(message, &parts)
+    }
+}
+
+/// What a closed modal leaves its host (R3 D-M1, D-L2): a rewrite not over (running, or cancelled
+/// before its acceptance, which the acceptance cancels) and a batch still in flight.
+#[derive(Debug, Default)]
+pub(crate) struct Leftover {
+    /// The turn still running or that [`RewriteTurn::awaits_cancel`].
+    pub(crate) turn: Option<RewriteTurn>,
+    /// The batch in flight.
+    pub(crate) batch: Option<SentBatch>,
 }
 
 impl NewRequirementModal {
@@ -448,33 +564,25 @@ impl NewRequirementModal {
         names: Names,
         ctx: &Ctx<'_>,
     ) -> Self {
-        let mut scopes = Vec::new();
-        if snapshot.workspace.is_some() {
-            scopes.push(ScopeChoice::Workspace);
-        }
-        scopes.extend(
-            snapshot
-                .projects
-                .iter()
-                .map(|entry| ScopeChoice::Project(entry.project_id)),
-        );
+        let scopes = scopes_of(snapshot);
         let preset = match owner {
             Owner::Workspace => ScopeChoice::Workspace,
             Owner::Project(project) => ScopeChoice::Project(project),
         };
-        let scope = scopes
-            .iter()
-            .position(|scope| *scope == preset)
-            .unwrap_or(0);
+        let scope = if scopes.contains(&preset) {
+            Some(preset)
+        } else {
+            scopes.first().copied()
+        };
         Self {
             frame: ComposeFrame::open(ctx),
             stage: Stage::Describe,
             describe: TextField::new(),
             names,
-            scopes,
             scope,
             from: cursor,
             turn: None,
+            held: None,
             prompt: None,
             note: None,
             notes: Vec::new(),
@@ -488,16 +596,47 @@ impl NewRequirementModal {
             sent_description: String::new(),
             rewritten: false,
             busy: false,
+            sent: None,
             ask: None,
-            scroll: 0,
+            scroll: Cell::new(0),
+            follow: Cell::new(false),
             body: Cell::new(Rect::default()),
-            mouse_lost: false,
         }
     }
 
+    /// R3 D-M1: a modal opened while its host still waits on a closed modal's cancelled rewrite
+    /// takes that turn over, so its own rewrite is held until the turn's acceptance cancels it.
+    pub(crate) fn adopt(&mut self, turn: RewriteTurn) {
+        self.turn = Some(turn);
+    }
+
+    /// R3 D-M1, D-L2: the modal closes and a pending size is saved. What is left for the host:
+    /// a turn still running (which it cancels) or waiting for its acceptance to send its
+    /// `ChatCancel`, and the batch still in flight.
+    pub(crate) fn close(mut self, ctx: &Ctx<'_>) -> Leftover {
+        self.frame.flush(ctx);
+        Leftover {
+            turn: self
+                .turn
+                .filter(|turn| turn.is_running() || turn.awaits_cancel()),
+            batch: self.sent.filter(|_| self.busy),
+        }
+    }
+
+    /// R3 D-L2: the shown workspace's words moved (its member list changed): the draft stays,
+    /// and what depends on the snapshot is read from it at use.
+    pub(crate) fn rename(&mut self, names: Names) {
+        self.names = names;
+    }
+
+    /// R3 D-L1: a refusal said on the modal's own line (a reveal while it is open).
+    pub(crate) fn refuse(&mut self, why: &str) {
+        self.said = Some(Said::Error(why.to_owned()));
+    }
+
     /// The picked scope.
-    fn current(&self) -> Option<ScopeChoice> {
-        self.scopes.get(self.scope).copied()
+    const fn current(&self) -> Option<ScopeChoice> {
+        self.scope
     }
 
     /// Whether the batch is in flight.
@@ -533,7 +672,7 @@ impl NewRequirementModal {
         snapshot: &RequirementsSnapshot,
         ctx: &mut Ctx<'_>,
     ) -> ModalOutcome {
-        self.end_lost_drag(ctx);
+        self.frame.flush(ctx);
         let stack = self.key_stack();
         let chord = ctx.pressed(&key);
         if let Some(ask) = self.ask {
@@ -543,6 +682,12 @@ impl NewRequirementModal {
                         self.ask = None;
                         return match ask {
                             Ask::Discard => ModalOutcome::Close,
+                            // R3 D-L3: describe's `Enter` over an edited review asked too.
+                            Ask::RewriteAgain if self.stage == Stage::Describe => {
+                                self.edited = false;
+                                self.submit(snapshot, ctx);
+                                ModalOutcome::Stay
+                            }
                             Ask::RewriteAgain => {
                                 self.rewrite(snapshot, ctx);
                                 ModalOutcome::Stay
@@ -626,12 +771,16 @@ impl NewRequirementModal {
             Act::RequirementsPriorityLater if review => self.priority = Priority::Later,
             Act::ListDown if review => {
                 self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
+                self.follow.set(true);
             }
-            Act::ListUp if review => self.cursor = self.cursor.saturating_sub(1),
-            Act::PaneScrollDown if review => self.scroll = self.scroll.saturating_add(1),
-            Act::PaneScrollUp if review => self.scroll = self.scroll.saturating_sub(1),
-            Act::PanePageDown if review => self.scroll = self.scroll.saturating_add(PAGE),
-            Act::PanePageUp if review => self.scroll = self.scroll.saturating_sub(PAGE),
+            Act::ListUp if review => {
+                self.cursor = self.cursor.saturating_sub(1);
+                self.follow.set(true);
+            }
+            Act::PaneScrollDown if review => self.scroll_by(1),
+            Act::PaneScrollUp if review => self.scroll_by(-1),
+            Act::PanePageDown if review => self.scroll_by(i32::from(PAGE)),
+            Act::PanePageUp if review => self.scroll_by(-i32::from(PAGE)),
             _ => return self.on_verb(compose::verb(act)?, snapshot, ctx),
         }
         Some(ModalOutcome::Stay)
@@ -646,18 +795,25 @@ impl NewRequirementModal {
     ) -> Option<ModalOutcome> {
         match (self.stage, verb) {
             (Stage::Describe, Verb::ScopePrev | Verb::ScopeNext) => {
-                let count = self.scopes.len().max(1);
-                self.scope = if verb == Verb::ScopeNext {
-                    (self.scope + 1) % count
-                } else {
-                    (self.scope + count - 1) % count
+                let scopes = scopes_of(snapshot);
+                let count = scopes.len().max(1);
+                let next = match self
+                    .scope
+                    .and_then(|at| scopes.iter().position(|s| *s == at))
+                {
+                    Some(at) if verb == Verb::ScopeNext => (at + 1) % count,
+                    Some(at) => (at + count - 1) % count,
+                    None => 0,
                 };
+                self.scope = scopes.get(next).copied();
                 self.said = None;
             }
             (Stage::Describe | Stage::Review, Verb::Talk) => {
                 self.said = Some(Said::Info(TALK_LATER.to_owned()));
             }
             (Stage::Rewriting, Verb::Cancel) => {
+                // A held rewrite was never sent: it is dropped.
+                self.held = None;
                 if let Some(turn) = &mut self.turn {
                     turn.cancel(ctx);
                 }
@@ -669,6 +825,7 @@ impl NewRequirementModal {
             }
             (Stage::Review, Verb::Create) => match self.batch(snapshot) {
                 Ok(batch) => {
+                    self.sent = Some(SentBatch::of(&batch, snapshot, &self.names));
                     let scope = Scope {
                         workspace_id: snapshot.workspace_id,
                         project_ids: snapshot
@@ -744,6 +901,11 @@ impl NewRequirementModal {
             self.said = Some(Said::Error(no_area_yet(&label, key.as_deref())));
             return;
         }
+        // R3 D-L3: `Esc` on an edited review, then `Enter`, asks before the edits go.
+        if self.edited && !self.rows.is_empty() {
+            self.ask = Some(Ask::RewriteAgain);
+            return;
+        }
         self.sent_description = text;
         self.rewrite(snapshot, ctx);
     }
@@ -753,21 +915,41 @@ impl NewRequirementModal {
         let Some((project_id, prompt)) = self.prompt_for(snapshot) else {
             return;
         };
-        // A turn stopped before its acceptance is still followed until then: cancel it first.
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.is_running()) {
             turn.cancel(ctx);
         }
-        self.turn = Some(RewriteTurn::start(
-            StoreRequest::RequirementRewrite {
-                project_id,
-                prompt: prompt.clone(),
-            },
-            REQUIREMENT_REWRITE,
-            ctx,
-        ));
+        let request = StoreRequest::RequirementRewrite {
+            project_id,
+            prompt: prompt.clone(),
+        };
+        // R3 D-M1: a turn stopped before its acceptance is followed until then; a rewrite sent
+        // now would make that acceptance stale, so it waits for it.
+        if self.turn.as_ref().is_some_and(RewriteTurn::awaits_cancel) {
+            self.held = Some(request);
+        } else {
+            self.held = None;
+            self.turn = Some(RewriteTurn::start(request, REQUIREMENT_REWRITE, ctx));
+        }
         self.prompt = Some(prompt);
         self.stage = Stage::Rewriting;
         self.said = None;
+    }
+
+    /// R3 D-M1: the held rewrite goes once the turn it waited on no longer awaits its cancel;
+    /// its timeout counts from then.
+    fn send_held(&mut self, ctx: &mut Ctx<'_>) {
+        if self.turn.as_ref().is_some_and(RewriteTurn::awaits_cancel) {
+            return;
+        }
+        if let Some(request) = self.held.take() {
+            self.turn = Some(RewriteTurn::start(request, REQUIREMENT_REWRITE, ctx));
+        }
+    }
+
+    /// The review's scroll moved by `rows`, never above its top (the draw clamps the bottom).
+    fn scroll_by(&self, rows: i32) {
+        let to = i32::from(self.scroll.get()).saturating_add(rows).max(0);
+        self.scroll.set(u16::try_from(to).unwrap_or(u16::MAX));
     }
 
     /// D8: the run's project and the prompt: the description, the scope, the allowed parents
@@ -842,6 +1024,7 @@ impl NewRequirementModal {
                     ..
                 } => {
                     self.busy = false;
+                    self.sent = None;
                     return ModalOutcome::Created(*id, key.clone());
                 }
                 StoreReply::Failed { request, message } if *request == MINT_NAME => {
@@ -856,6 +1039,7 @@ impl NewRequirementModal {
             let event = turn.on_reply(reply, ctx);
             self.on_turn(event, snapshot);
         }
+        self.send_held(ctx);
         ModalOutcome::Stay
     }
 
@@ -863,11 +1047,13 @@ impl NewRequirementModal {
     /// whose answer was lost, so the review says the requirements may exist and the tree is read
     /// again.
     fn mint_failed(&mut self, message: &str, snapshot: &RequirementsSnapshot, ctx: &Ctx<'_>) {
-        if self.mint_refused(message, snapshot) {
+        let sent = self.sent.take();
+        if sent.as_ref().is_some_and(|sent| sent.refused(message)) {
             self.said = Some(Said::Error(message.to_owned()));
             return;
         }
-        self.said = Some(Said::Error(mint_hedged(message)));
+        let count = sent.as_ref().map_or(self.rows.len(), SentBatch::len);
+        self.said = Some(Said::Error(mint_hedged(message, count)));
         ctx.request(StoreRequest::Requirements(Scope {
             workspace_id: snapshot.workspace_id,
             project_ids: snapshot
@@ -878,61 +1064,10 @@ impl NewRequirementModal {
         }));
     }
 
-    /// Whether `message` is one of the batch's refusals (`mint_refused` over its parts: each
-    /// element's project label, area, and the head's parent key and area code).
-    fn mint_refused(&self, message: &str, snapshot: &RequirementsSnapshot) -> bool {
-        let Ok(batch) = self.batch(snapshot) else {
-            return false;
-        };
-        let labels: Vec<String> = batch
-            .iter()
-            .map(|draft| {
-                if snapshot
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|entry| entry.project_id == draft.project)
-                {
-                    self.names.label(ScopeChoice::Workspace)
-                } else {
-                    self.names.slug(draft.project)
-                }
-            })
-            .collect();
-        let codes: Vec<String> = batch
-            .iter()
-            .map(|draft| {
-                tree::area(snapshot, draft.area)
-                    .map(|area| area.code.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
-        let parents: Vec<Option<String>> = batch
-            .iter()
-            .map(|draft| match draft.refines {
-                Refines::Existing(id) => snapshot.requirement(id).map(|row| row.key.clone()),
-                Refines::None | Refines::Earlier(_) => None,
-            })
-            .collect();
-        let parts: Vec<MintPart<'_>> = batch
-            .iter()
-            .enumerate()
-            .map(|(index, draft)| {
-                (
-                    labels[index].as_str(),
-                    draft.area,
-                    parents[index]
-                        .as_deref()
-                        .map(|key| (key, codes[index].as_str())),
-                )
-            })
-            .collect();
-        mint_refused(message, &parts)
-    }
-
     /// A refresh tick (one a second): counted by the turn while it runs; its timeout reviews the
     /// text as typed (D9).
     pub(crate) fn on_refresh(&mut self, snapshot: &RequirementsSnapshot, ctx: &mut Ctx<'_>) {
-        self.end_lost_drag(ctx);
+        self.frame.flush(ctx);
         if let Some(turn) = &mut self.turn {
             let event = turn.on_refresh(ctx);
             self.on_turn(event, snapshot);
@@ -968,7 +1103,8 @@ impl NewRequirementModal {
         self.rewritten = rewritten;
         self.edited = false;
         self.cursor = 0;
-        self.scroll = 0;
+        self.scroll.set(0);
+        self.follow.set(false);
         self.priority = Priority::Must;
         self.said = None;
         self.edit = None;
@@ -1263,24 +1399,24 @@ impl NewRequirementModal {
         }
     }
 
-    /// The border drag (D15).
+    /// The border drag (D15); R3: the wheel scrolls the review.
     pub(crate) fn on_mouse(&mut self, mouse: MouseEvent, ctx: &mut Ctx<'_>) -> Handled {
-        self.mouse_lost = false;
-        self.frame.on_mouse(mouse, ctx)
+        if self.frame.on_mouse(mouse, ctx) == Handled::Consumed {
+            return Handled::Consumed;
+        }
+        let review = self.stage == Stage::Review && self.ask.is_none();
+        match mouse.kind {
+            MouseEventKind::ScrollDown if review => self.scroll_by(1),
+            MouseEventKind::ScrollUp if review => self.scroll_by(-1),
+            _ => return Handled::Pass,
+        }
+        Handled::Consumed
     }
 
     /// Mouse capture went off (`Tab::on_mouse_lost`, which carries no `Ctx`): a drag it cut is
-    /// ended, and its size saved, on the next key or refresh.
+    /// ended; its size is saved on the next key, refresh, mouse event or close (`flush`).
     pub(crate) const fn on_mouse_lost(&mut self) {
-        self.mouse_lost = true;
-    }
-
-    /// Ends a drag whose release capture took away (`ComposeFrame::on_mouse_lost`).
-    fn end_lost_drag(&mut self, ctx: &Ctx<'_>) {
-        if core::mem::take(&mut self.mouse_lost) {
-            self.frame.on_mouse_lost();
-            self.frame.flush(ctx);
-        }
+        self.frame.on_mouse_lost();
     }
 
     // --- render ------------------------------------------------------------------------------
@@ -1345,11 +1481,31 @@ impl NewRequirementModal {
                 frame.render_widget(Paragraph::new(self.rewriting_lines(width, theme)), main);
             }
             Stage::Review => {
-                let lines = self.review_lines(width, snapshot, ctx);
-                frame.render_widget(Paragraph::new(lines).scroll((self.scroll, 0)), main);
+                let (lines, rows) = self.review_lines(width, snapshot, ctx);
+                let scroll = self.review_scroll(lines.len(), &rows, main.height);
+                frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), main);
             }
             Stage::Edit => self.render_edit(frame, main, theme),
         }
+    }
+
+    /// R3 D-M2: the review's scroll over `count` lines in `height` rows: after a cursor move the
+    /// cursor's line (`rows[cursor]`) is brought into view; always clamped to the last page.
+    fn review_scroll(&self, count: usize, rows: &[usize], height: u16) -> u16 {
+        let height = usize::from(height).max(1);
+        let mut scroll = usize::from(self.scroll.get());
+        if self.follow.take()
+            && let Some(&line) = rows.get(self.cursor)
+        {
+            if line < scroll {
+                scroll = line;
+            } else if line >= scroll + height {
+                scroll = line + 1 - height;
+            }
+        }
+        let scroll = u16::try_from(scroll.min(count.saturating_sub(height))).unwrap_or(u16::MAX);
+        self.scroll.set(scroll);
+        scroll
     }
 
     /// The question, or the modal's own line, wrapped to `width`.
@@ -1410,16 +1566,16 @@ impl NewRequirementModal {
         lines
     }
 
-    /// Rewriting: the wait line with its seconds, and the description dim.
+    /// Rewriting: the wait line with its seconds (R3 D-M1: or the last rewrite's stop it waits
+    /// for), and the description dim.
     fn rewriting_lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-        let seconds = self.turn.as_ref().map_or(0, RewriteTurn::elapsed);
-        let mut lines = vec![
-            Line::styled(
-                format!("the light model is rewriting your description\u{2026} {seconds} s"),
-                theme.base,
-            ),
-            Line::default(),
-        ];
+        let wait = if self.held.is_some() {
+            STOPPING.to_owned()
+        } else {
+            let seconds = self.turn.as_ref().map_or(0, RewriteTurn::elapsed);
+            format!("the light model is rewriting your description\u{2026} {seconds} s")
+        };
+        let mut lines = vec![Line::styled(wait, theme.base), Line::default()];
         lines.extend(
             self.sent_description
                 .lines()
@@ -1458,20 +1614,22 @@ impl NewRequirementModal {
     }
 
     /// Review (the skeleton's `req_extra_lines`): the head, the note, the body, the parent, the
-    /// area, the priority and, workspace-wide, the proposed project requirements.
+    /// area, the priority and, workspace-wide, the proposed project requirements; with the line
+    /// each review row is drawn on (R3 D-M2).
     fn review_lines(
         &self,
         width: usize,
         snapshot: &RequirementsSnapshot,
         ctx: &Ctx<'_>,
-    ) -> Vec<Line<'static>> {
+    ) -> (Vec<Line<'static>>, Vec<usize>) {
         let theme = ctx.theme;
         let keys = ctx.keys();
         let stack = views::COMPOSE_REQUIREMENT_REVIEW;
         let label = |act: Act| keys.label(stack, act);
         let Some(head) = self.rows.first() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
+        let mut rows = vec![0];
         let mut lines = vec![Line::from(vec![
             self.marker(0, ctx),
             Span::styled(
@@ -1528,10 +1686,12 @@ impl NewRequirementModal {
             .area
             .and_then(|area| tree::area(snapshot, area))
             .map_or("none", |area| area.code.as_str());
-        lines.push(Line::styled(
-            format!("area {code}{}", changes(Act::ComposeArea, "changes")),
-            theme.base,
-        ));
+        // R3 D-L5: under a same-owner parent `a` is inert: the area follows the parent.
+        let area = match self.same_owner_parent(snapshot) {
+            Some(parent) => format!("area {code} \u{b7} follows {}", parent.key),
+            None => format!("area {code}{}", changes(Act::ComposeArea, "changes")),
+        };
+        lines.push(Line::styled(clip(&area, width), theme.base));
         let priority = keys.hint(
             stack,
             &[Hint::Pair(
@@ -1550,12 +1710,13 @@ impl NewRequirementModal {
             lines.push(Line::default());
             let splits = &self.rows[1..];
             let kept = splits.iter().filter(|row| row.kept).count();
+            // R3 D-L4: the keep key is named; the heading fits 80 columns.
             lines.push(Line::styled(
                 clip(
                     &format!(
-                        "Splits into project requirements  {kept} of {} kept \u{b7} each \
-                         refines the new requirement",
-                        splits.len()
+                        "Splits \u{b7} {kept} of {} kept \u{b7} each refines the new one{}",
+                        splits.len(),
+                        changes(Act::ComposeKeep, "keeps")
                     ),
                     width,
                 ),
@@ -1579,6 +1740,7 @@ impl NewRequirementModal {
                     Ok(()) => first_line(&row.body),
                 };
                 let check = if row.kept { "[x]" } else { "[ ]" };
+                rows.push(lines.len());
                 let style = if row.keepable.is_ok() {
                     theme.base
                 } else {
@@ -1596,7 +1758,7 @@ impl NewRequirementModal {
                 ]));
             }
         }
-        lines
+        (lines, rows)
     }
 
     /// Edit: which row, then the text area over the rest.
@@ -2344,7 +2506,7 @@ mod tests {
             assert_eq!(modal.stage, Stage::Review, "the review stays");
             let reads = bench.sent();
             if hedged {
-                assert_eq!(modal.said(), Some(mint_hedged(message).as_str()));
+                assert_eq!(modal.said(), Some(mint_hedged(message, 2).as_str()));
                 assert!(
                     matches!(reads.as_slice(), [StoreRequest::Requirements(_)]),
                     "{reads:?}"
@@ -2355,5 +2517,295 @@ mod tests {
             }
         }
         assert_eq!(REQUEST_NAMES[4], MINT_NAME);
+    }
+
+    /// The review's lines at `width`, as text.
+    fn review_text(bench: &Bench, modal: &NewRequirementModal, width: usize) -> Vec<String> {
+        modal
+            .review_lines(width, &bench.snapshot, &bench.ctx())
+            .0
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `[ChatCancel { step }]`.
+    fn cancels(sent: &[StoreRequest], step: StepId) -> bool {
+        matches!(sent, [StoreRequest::ChatCancel { step_id }] if *step_id == step)
+    }
+
+    /// R3 D-M1 (b): a rewrite stopped before its acceptance holds the next one (`r` on the
+    /// review, or describe's `Enter`) until that acceptance arrived and cancelled it: exactly one
+    /// `ChatCancel`, then the held rewrite, whose timeout counts from then.
+    #[tokio::test]
+    async fn a_new_rewrite_waits_for_the_stopped_one_s_cancel() {
+        for again in ["r", "describe"] {
+            let bench = Bench::new().await;
+            let mut modal = bench.open(Owner::Workspace, Cursor::default());
+            bench.typed(&mut modal, "Runs pause.");
+            bench.key(&mut modal, KeyCode::Enter);
+            let _ = bench.sent();
+            bench.key(&mut modal, KeyCode::Esc);
+            assert_eq!(modal.note.as_deref(), Some(STOPPED));
+            if again == "r" {
+                bench.char(&mut modal, 'r');
+            } else {
+                bench.key(&mut modal, KeyCode::Esc);
+                assert_eq!(modal.stage, Stage::Describe);
+                bench.key(&mut modal, KeyCode::Enter);
+            }
+            assert_eq!(modal.stage, Stage::Rewriting, "{again}");
+            assert!(bench.sent().is_empty(), "{again}: held, nothing sent");
+            let lines = modal.rewriting_lines(60, &bench.theme);
+            assert_eq!(lines[0].to_string(), STOPPING, "{again}");
+            // Ticks while held count nothing.
+            for _ in 0..compose::REWRITE_TIMEOUT_TICKS {
+                modal.on_refresh(&bench.snapshot, &mut bench.ctx());
+            }
+            assert_eq!(
+                modal.stage,
+                Stage::Rewriting,
+                "{again}: no timeout while held"
+            );
+            let old = StepId::new();
+            bench.reply(&mut modal, &accepted(old));
+            let sent = bench.sent();
+            assert!(
+                matches!(
+                    sent.as_slice(),
+                    [StoreRequest::ChatCancel { step_id }, StoreRequest::RequirementRewrite { .. }]
+                        if *step_id == old
+                ),
+                "{again}: one cancel, then the held rewrite: {sent:?}"
+            );
+            // The new turn answers; the old one's late frames change nothing.
+            bench.reply(&mut modal, &ended());
+            for frame in [accepted(StepId::new()), chunk(SPLIT_REPLY), ended()] {
+                bench.reply(&mut modal, &frame);
+            }
+            assert_eq!(modal.stage, Stage::Review, "{again}");
+            assert!(modal.rewritten, "{again}: the model's draft");
+            assert!(bench.sent().is_empty(), "{again}: no second cancel");
+        }
+    }
+
+    /// R3 D-M1 (b): the old turn's refusal frees the held rewrite as its acceptance would; `Esc`
+    /// while held drops it unsent.
+    #[tokio::test]
+    async fn a_held_rewrite_goes_on_the_old_refusal_and_esc_drops_it() {
+        let bench = Bench::new().await;
+        let mut modal = bench.open(Owner::Workspace, Cursor::default());
+        bench.typed(&mut modal, "Runs pause.");
+        bench.key(&mut modal, KeyCode::Enter);
+        bench.key(&mut modal, KeyCode::Esc);
+        bench.char(&mut modal, 'r');
+        let _ = bench.sent();
+        bench.reply(
+            &mut modal,
+            &StoreReply::Failed {
+                request: REQUIREMENT_REWRITE,
+                message: "boom".to_owned(),
+            },
+        );
+        let sent = bench.sent();
+        assert!(
+            matches!(sent.as_slice(), [StoreRequest::RequirementRewrite { .. }]),
+            "{sent:?}"
+        );
+        assert_eq!(modal.stage, Stage::Rewriting, "the held one runs");
+
+        let mut modal = bench.open(Owner::Workspace, Cursor::default());
+        bench.typed(&mut modal, "Runs pause.");
+        bench.key(&mut modal, KeyCode::Enter);
+        bench.key(&mut modal, KeyCode::Esc);
+        bench.char(&mut modal, 'r');
+        bench.key(&mut modal, KeyCode::Esc);
+        assert_eq!(modal.note.as_deref(), Some(STOPPED));
+        let _ = bench.sent();
+        let old = StepId::new();
+        bench.reply(&mut modal, &accepted(old));
+        assert!(cancels(&bench.sent(), old), "the cancel alone");
+    }
+
+    /// R3 D-M1 (a): a closed modal leaves its host a turn still waiting on its cancel, and a
+    /// running one to cancel; not a turn over.
+    #[tokio::test]
+    async fn a_closed_modal_leaves_its_unfinished_turn() {
+        let bench = Bench::new().await;
+        let mut modal = bench.open(Owner::Workspace, Cursor::default());
+        bench.typed(&mut modal, "Runs pause.");
+        bench.key(&mut modal, KeyCode::Enter);
+        bench.key(&mut modal, KeyCode::Esc);
+        let left = modal.close(&bench.ctx());
+        assert!(left.turn.as_ref().is_some_and(RewriteTurn::awaits_cancel));
+        assert!(left.batch.is_none());
+        let _ = bench.sent();
+
+        let mut modal = bench.open(Owner::Workspace, Cursor::default());
+        bench.fallback(&mut modal, "Runs pause.");
+        let left = modal.close(&bench.ctx());
+        assert!(left.turn.is_none(), "a turn over is dropped");
+    }
+
+    /// R3 D-L3: `Esc` on an edited review, then describe's `Enter`, asks before the edits go.
+    #[tokio::test]
+    async fn enter_on_describe_over_an_edited_review_asks_first() {
+        let bench = Bench::new().await;
+        let mut modal = bench.open(Owner::Workspace, Cursor::default());
+        bench.fallback(&mut modal, "Runs pause.");
+        bench.char(&mut modal, 'e');
+        bench.typed(&mut modal, "!");
+        bench.key_event(
+            &mut modal,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        );
+        bench.key(&mut modal, KeyCode::Esc);
+        assert_eq!(modal.stage, Stage::Describe);
+        bench.key(&mut modal, KeyCode::Enter);
+        assert_eq!(modal.said(), Some(REWRITE_QUESTION));
+        assert!(bench.sent().is_empty(), "asked first");
+        bench.char(&mut modal, 'n');
+        assert_eq!(modal.stage, Stage::Describe);
+        assert_eq!(modal.head_body(), Some("!Runs pause."), "the edits kept");
+        bench.key(&mut modal, KeyCode::Enter);
+        bench.char(&mut modal, 'y');
+        assert_eq!(modal.stage, Stage::Rewriting);
+        assert!(matches!(
+            bench.sent().as_slice(),
+            [StoreRequest::RequirementRewrite { .. }]
+        ));
+    }
+
+    /// R3 B-L1: a failed batch is read against the batch as it was sent, not the snapshot at the
+    /// reply; R1's out-of-reach `Earlier` part is a plain refusal; the hedge of one requirement
+    /// is singular.
+    #[tokio::test]
+    async fn a_failed_batch_is_read_against_the_batch_sent() {
+        let mut bench = Bench::new().await;
+        let refusals = [
+            htui_core::store::StoreError::Constraint(not_the_maintainer("agy")).to_string(),
+            htui_core::store::StoreError::Constraint(
+                crate::requirements::part_out_of_reach_of_earlier(1),
+            )
+            .to_string(),
+        ];
+        for message in &refusals {
+            let mut modal = bench.open(Owner::Workspace, Cursor::default());
+            bench.rewritten(&mut modal, "pause runs", SPLIT_REPLY);
+            bench.create(&mut modal);
+            // The snapshot moves under the batch: agy left the workspace.
+            let saved = bench.snapshot.clone();
+            bench
+                .snapshot
+                .projects
+                .retain(|entry| entry.project_id != ids::PROJECT_AGY);
+            bench.reply(
+                &mut modal,
+                &StoreReply::Failed {
+                    request: MINT_NAME,
+                    message: message.clone(),
+                },
+            );
+            bench.snapshot = saved;
+            assert_eq!(modal.said(), Some(message.as_str()), "plain");
+            assert!(bench.sent().is_empty(), "{message}: nothing read");
+        }
+
+        let mut modal = bench.open(Owner::Project(ids::PROJECT_AGY), Cursor::default());
+        bench.fallback(&mut modal, "One alone.");
+        bench.create(&mut modal);
+        bench.reply(
+            &mut modal,
+            &StoreReply::Failed {
+                request: MINT_NAME,
+                message: "store unreachable: reset".to_owned(),
+            },
+        );
+        assert_eq!(
+            modal.said(),
+            Some(
+                "store unreachable: reset \u{2014} the requirement may have been created; the \
+                 tree is being re-read, look for it there first"
+            )
+        );
+    }
+
+    /// R3 D-L4, D-L5: the splits heading names the keep key and fits 80 columns; under a
+    /// same-owner parent the area line says it follows the parent.
+    #[tokio::test]
+    async fn the_review_names_the_keep_key_and_a_followed_area() {
+        let bench = Bench::new().await;
+        let mut modal = bench.open(Owner::Workspace, Cursor::default());
+        bench.rewritten(&mut modal, "pause runs", SPLIT_REPLY);
+        let text = review_text(&bench, &modal, 76);
+        assert!(
+            text.iter().any(|line| line
+                == "Splits \u{b7} 1 of 1 kept \u{b7} each refines the new one \
+                                     \u{b7} Space keeps"),
+            "{text:#?}"
+        );
+        assert!(
+            text.iter()
+                .any(|line| line == "area PLT \u{b7} follows W-PLT-1"),
+            "{text:#?}"
+        );
+        bench.char(&mut modal, 'p');
+        bench.char(&mut modal, 'p');
+        assert_eq!(modal.refines, None);
+        let text = review_text(&bench, &modal, 76);
+        assert!(
+            text.iter().any(|line| line == "area PLT \u{b7} a changes"),
+            "{text:#?}"
+        );
+    }
+
+    /// R3 D-M2: a cursor move scrolls the review so the cursor's row is in view; the scroll is
+    /// clamped to the last page.
+    #[tokio::test]
+    async fn the_review_scroll_follows_the_cursor_and_is_clamped() {
+        let bench = Bench::new().await;
+        let mut modal = bench.open(Owner::Workspace, Cursor::default());
+        bench.fallback(&mut modal, "Runs pause.");
+        let rows = [0, 20, 21];
+        assert_eq!(modal.review_scroll(30, &rows, 10), 0, "nothing moved");
+        bench.char(&mut modal, 'j');
+        bench.char(&mut modal, 'j');
+        assert_eq!(modal.cursor, 2);
+        assert_eq!(
+            modal.review_scroll(30, &rows, 10),
+            12,
+            "line 21 at the foot"
+        );
+        bench.char(&mut modal, 'k');
+        bench.char(&mut modal, 'k');
+        assert_eq!(modal.review_scroll(30, &rows, 10), 0, "back to the head");
+        for _ in 0..40 {
+            bench.key(&mut modal, KeyCode::PageDown);
+        }
+        assert_eq!(
+            modal.review_scroll(30, &rows, 10),
+            20,
+            "clamped to the last page"
+        );
+        let mut wheel = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(modal.on_mouse(wheel, &mut bench.ctx()), Handled::Consumed);
+        assert_eq!(
+            modal.review_scroll(30, &rows, 10),
+            19,
+            "the wheel scrolls it"
+        );
+        wheel.kind = MouseEventKind::ScrollDown;
+        assert_eq!(modal.on_mouse(wheel, &mut bench.ctx()), Handled::Consumed);
+        assert_eq!(modal.review_scroll(30, &rows, 10), 20);
     }
 }
