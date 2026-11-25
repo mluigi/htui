@@ -338,7 +338,7 @@ act) rejects.
   Served by `requirements::serve` (`:758`, ten variants today; names in `REQUEST_NAMES`, `:280`):
   `StoreRequest::RequirementDraftReview { scope, draft: DraftId }` →
   `StoreReply::RequirementDraftReview(Box<RequirementDraftReview>)` (`{ draft: StoredRequirementDraft, proposer:
-  String, target: Option<Requirement>, owner_slug, places: Vec<(String, String)>, stale: bool, maintainer: bool }`);
+  String, target: Option<Requirement>, owner_slug, places: Vec<(String, String)>, stale: bool }`);
   `StoreRequest::AcceptRequirementDraft { scope, draft, texts: Vec<RequirementDraftText> }` and
   `StoreRequest::RejectRequirementDraft { scope, draft }` → `StoreReply::RequirementDraftDecided { draft: DraftRef,
   accepted: Option<Vec<String>> /* minted or revised keys */, snapshot: Option<Box<RequirementsSnapshot>> }` (the

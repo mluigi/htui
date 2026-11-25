@@ -912,7 +912,10 @@ impl NewRequirementModal {
                 return ModalOutcome::Stay;
             }
             if self.busy {
-                if matches!(act, Act::ComposeCreate | Act::DraftReject) {
+                // `DraftReject` is a draft's act: a typed review lets the key fall through.
+                if matches!(act, Act::ComposeCreate)
+                    || (matches!(act, Act::DraftReject) && self.headless())
+                {
                     self.said = Some(Said::Error(super::in_flight(
                         self.deciding.unwrap_or(MINT_NAME),
                     )));
@@ -3487,7 +3490,16 @@ mod tests {
             );
             assert_eq!(modal.said(), Some("rejecting\u{2026}"));
             assert!(modal.busy());
-            let _ = DRAFT_REJECT_NAME;
+            // A second Enter says the reject is in flight and sends nothing.
+            bench.key(&mut modal, KeyCode::Enter);
+            assert!(bench.sent().is_empty());
+            assert_eq!(
+                modal.said(),
+                Some(
+                    crate::ui::tabs::workspaces::requirements::in_flight(DRAFT_REJECT_NAME)
+                        .as_str()
+                )
+            );
         }
 
         #[tokio::test]
@@ -3635,6 +3647,31 @@ mod tests {
             assert!(bench.sent().is_empty());
             assert_eq!(modal.stage, Stage::Review);
             assert!(!modal.busy());
+        }
+
+        /// A typed review mid-mint says nothing of `ctrl-r`: its reject is a draft's, so the key
+        /// falls through as it did before M4, while the typed path's own `Enter` still says what
+        /// is in flight.
+        #[tokio::test]
+        async fn a_typed_review_mid_mint_does_not_call_ctrl_r_in_flight() {
+            let bench = Bench::new().await;
+            let mut modal = bench.open(Owner::Workspace, Cursor::default());
+            bench.fallback(&mut modal, "Runs pause.");
+            let _ = bench.create(&mut modal);
+            assert!(modal.busy(), "the batch is in flight");
+            let said = modal.said().map(str::to_owned);
+
+            let outcome = ctrl(&bench, &mut modal, 'r');
+
+            assert_eq!(outcome, ctrl(&bench, &mut modal, 'x'), "the modal's rest");
+            assert_eq!(modal.said().map(str::to_owned), said, "nothing is said");
+            assert!(bench.sent().is_empty());
+
+            bench.key(&mut modal, KeyCode::Enter);
+            assert_eq!(
+                modal.said(),
+                Some(crate::ui::tabs::workspaces::requirements::in_flight(MINT_NAME).as_str())
+            );
         }
 
         #[tokio::test]

@@ -1186,6 +1186,12 @@ impl RequirementsView {
                     self.save(ctx);
                     Handled::Consumed
                 }
+                // The reject says it is in flight, as the modal does; a requirement's own form
+                // has no reject and passes the key on.
+                Some(Act::DraftReject) if self.holds_draft().is_some() => {
+                    self.reject_draft(ctx);
+                    Handled::Consumed
+                }
                 _ => modal_rest(stack, chord),
             };
         }
@@ -2823,8 +2829,8 @@ pub(crate) mod tests {
         snapshot
     }
 
-    /// The worker's review of draft `at` of `snapshot`: its target as the snapshot holds it, a
-    /// split's places, this user a maintainer.
+    /// The worker's review of draft `at` of `snapshot`: its target as the snapshot holds it and a
+    /// split's places.
     pub(crate) fn review_of(
         snapshot: &RequirementsSnapshot,
         at: u128,
@@ -2854,7 +2860,6 @@ pub(crate) mod tests {
                 .map(|part| (slug(part.project_id).to_owned(), part.area_code.clone()))
                 .collect(),
             stale: false,
-            maintainer: true,
             draft,
         }
     }
@@ -5567,9 +5572,15 @@ pub(crate) mod tests {
                 };
                 assert_eq!((scope, draft), (bench.scope.clone(), draft_id(at)));
                 assert_eq!(view.busy, Some(DRAFT_REJECT_NAME));
-                // Busy: another reject says so and sends nothing.
+                // Busy: another reject says so, as the modal does, and sends nothing.
                 ctrl(&bench, &mut view, 'r');
                 assert!(requests(&bench.emit.take()).is_empty());
+                assert_eq!(
+                    view.notice,
+                    Some(Notice::Error(super::super::in_flight(DRAFT_REJECT_NAME))),
+                    "draft {at}"
+                );
+                assert_eq!(view.busy, Some(DRAFT_REJECT_NAME), "still the first");
                 view.busy = None;
                 bench.key(&mut view, KeyCode::Esc);
                 assert!(matches!(view.mode, Mode::Browse), "draft {at}");

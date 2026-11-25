@@ -309,9 +309,6 @@ pub struct RequirementDraftReview {
     pub places: Vec<(String, String)>,
     /// Whether the target has moved on since the version the draft was proposed against.
     pub stale: bool,
-    /// Whether this user maintains the draft's project and every part's project: what a reject
-    /// needs. An accept needs only the kept parts' (the worker decides, D15).
-    pub maintainer: bool,
 }
 
 /// The thirteen request names, in [`StoreRequest`] order.
@@ -629,7 +626,7 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
 /// scope's projects) and who proposed each, read through the writer: the table is online only, so
 /// offline holds none. As the waiting list's draft read, a failure but [`StoreError::Unreachable`]
 /// leaves the sub-tab its tree and no draft rows; an unreachable one propagates so the worker goes
-/// offline.
+/// offline. A proposer's label that cannot be read is left out the same way ([`proposers_of`]).
 async fn drafts_touching(
     backend: &Backend,
     projects: &[ProjectId],
@@ -645,13 +642,40 @@ async fn drafts_touching(
             return Ok((Vec::new(), HashMap::new()));
         }
     };
+    let proposers = proposers_of(&drafts, |run| proposer_of(backend, run)).await?;
+    Ok((drafts, proposers))
+}
+
+/// Who proposed each of `drafts`, by `lookup` once per run. The label is a cosmetic: a lookup
+/// that fails but with [`StoreError::Unreachable`] leaves that run's drafts with none (a row then
+/// says nothing of who proposed it) rather than blanking the whole snapshot; an unreachable one
+/// propagates, as the draft read's does.
+async fn proposers_of<F, Fut>(
+    drafts: &[StoredRequirementDraft],
+    mut lookup: F,
+) -> Result<HashMap<DraftId, String>>
+where
+    F: FnMut(RunId) -> Fut,
+    Fut: Future<Output = Result<Option<String>>>,
+{
     let mut proposers = HashMap::new();
     let mut by_run: HashMap<RunId, Option<String>> = HashMap::new();
-    for draft in &drafts {
+    for draft in drafts {
         let label = match by_run.get(&draft.run_id) {
             Some(label) => label.clone(),
             None => {
-                let label = proposer_of(backend, draft.run_id).await?;
+                let label = match lookup(draft.run_id).await {
+                    Ok(label) => label,
+                    Err(err @ StoreError::Unreachable(_)) => return Err(err),
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            run = %draft.run_id,
+                            "a draft's proposer lookup failed; listing its drafts with none"
+                        );
+                        None
+                    }
+                };
                 by_run.insert(draft.run_id, label.clone());
                 label
             }
@@ -660,7 +684,7 @@ async fn drafts_touching(
             proposers.insert(draft.id, label);
         }
     }
-    Ok((drafts, proposers))
+    Ok(proposers)
 }
 
 /// `<project slug>:<item key>` of the item `run` belongs to, as the draft rows and the review's
@@ -1526,20 +1550,6 @@ async fn review_of(
         (draft.base_version, &target),
         (Some(base), Some(head)) if head.version != base
     );
-    // As `snapshot`: a mirror that never synced this user owns no spec.
-    let me = match backend.this_user().await {
-        Ok(user) => Some(user),
-        Err(StoreError::NotFound { .. }) => None,
-        Err(other) => return Err(other),
-    };
-    let mut maintainer = true;
-    for project in [draft.project_id]
-        .into_iter()
-        .chain(draft.parts.iter().map(|part| part.project_id))
-    {
-        let spec = backend.requirement_spec(project).await?;
-        maintainer &= spec.is_none_or(|spec| Some(spec.owner_id) == me);
-    }
     Ok(RequirementDraftReview {
         draft,
         proposer,
@@ -1547,7 +1557,6 @@ async fn review_of(
         owner_slug,
         places,
         stale,
-        maintainer,
     })
 }
 
@@ -3797,19 +3806,22 @@ mod tests {
         use super::{amend as amend_request, keys, platform_scope, read, serve, stranger_store};
         use crate::requirements::{
             DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME, DRAFT_REVIEW_NAME, not_the_maintainer,
+            proposers_of,
         };
         use crate::store_worker::{self, StoreReply, StoreRequest};
         use htui_core::fixtures::ids;
         use htui_core::model::{
             DraftId, DraftStatus, NewRequirementDraft, NewRequirementDraftPart, NewRunStep,
             Priority, ProjectId, RequirementAreaId, RequirementDraftOp, RequirementDraftText,
-            Scope, StepId, StepRole, StoredRequirementDraft,
+            RunId, Scope, StepId, StepRole, StoredRequirementDraft,
         };
+        use htui_core::store::mem::MemFault;
         use htui_core::store::{
             DraftStore as _, MemStore, ReadStore as _, StepFence, StoreError, WriteStore as _,
             draft_decided, requirement_draft_stale, requirement_draft_texts,
         };
         use htui_store::{Backend, CacheStore};
+        use std::cell::RefCell;
 
         /// A step of `RUN_4`, the open run of `htui`'s `FEAT-1`: what every draft here is proposed
         /// by.
@@ -4032,6 +4044,67 @@ mod tests {
             assert!(snapshot.drafts.is_empty() && snapshot.proposers.is_empty());
         }
 
+        /// The proposer label is a cosmetic: a lookup that fails for any reason but an unreachable
+        /// store leaves that run's drafts without one, and one lookup serves a run's every draft.
+        #[tokio::test]
+        async fn a_failed_proposer_lookup_leaves_that_run_s_drafts_unlabelled() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let labelled = amend_of(&store, step).await;
+            let mut unlabelled = withdraw_of(&store, step).await;
+            let elsewhere = RunId::new();
+            unlabelled.run_id = elsewhere;
+            let mut sibling = unlabelled.clone();
+            sibling.id = DraftId::new();
+            let drafts = [labelled.clone(), unlabelled.clone(), sibling.clone()];
+            let asked = RefCell::new(Vec::new());
+
+            let proposers = proposers_of(&drafts, |run| {
+                asked.borrow_mut().push(run);
+                std::future::ready(if run == elsewhere {
+                    Err(StoreError::Backend("the run read failed".to_owned()))
+                } else {
+                    Ok(Some("htui:FEAT-1".to_owned()))
+                })
+            })
+            .await
+            .expect("a label that cannot be read does not fail the snapshot");
+
+            assert_eq!(
+                proposers.get(&labelled.id).map(String::as_str),
+                Some("htui:FEAT-1")
+            );
+            assert_eq!(proposers.get(&unlabelled.id), None);
+            assert_eq!(proposers.get(&sibling.id), None);
+            assert_eq!(*asked.borrow(), [ids::RUN_4, elsewhere], "once per run");
+        }
+
+        /// A store that cannot be reached still takes the worker offline: the label read does not
+        /// swallow it, whether it is the lookup's or the store's own.
+        #[tokio::test]
+        async fn an_unreachable_proposer_lookup_still_propagates() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let draft = amend_of(&store, step).await;
+            let gone = StoreError::Unreachable("the socket is gone".to_owned());
+            let reply = gone.clone();
+
+            let asked = proposers_of(&[draft], |_| std::future::ready(Err(reply.clone()))).await;
+
+            assert_eq!(asked.err(), Some(gone));
+
+            let backend = Backend::memory(store.clone());
+            let scope = platform_scope(&backend).await;
+            store.set_fault(MemFault::Run, true);
+            assert!(
+                matches!(
+                    serve(&backend, &StoreRequest::Requirements(scope)).await,
+                    Err(StoreError::Unreachable(_))
+                ),
+                "the snapshot's own read of the run goes offline"
+            );
+        }
+
         #[tokio::test]
         async fn the_review_names_the_target_s_head_and_marks_it_stale() {
             let store = MemStore::demo();
@@ -4054,7 +4127,7 @@ mod tests {
                     .map(|row| (row.key.as_str(), row.version)),
                 Some(("R-ENT-1", 2))
             );
-            assert!(!review.stale && review.maintainer);
+            assert!(!review.stale);
 
             // A split names where each part is written, and its parent.
             let review_of_split = reviewed(&backend, &scope, &split).await;
@@ -4079,22 +4152,6 @@ mod tests {
             assert!(moved.stale, "{moved:?}");
             assert_eq!(moved.target.as_ref().map(|row| row.version), Some(3));
             assert_eq!(moved.draft.base_version, Some(2), "the draft keeps its own");
-        }
-
-        #[tokio::test]
-        async fn the_review_says_when_this_user_maintains_only_some_of_it() {
-            let store = stranger_store();
-            let step = step_of(&store).await;
-            let split = split_of(&store, step).await;
-            let agy_only = agy_split_of(&store, step).await;
-            let backend = Backend::memory(store);
-            let scope = platform_scope(&backend).await;
-
-            assert!(
-                !reviewed(&backend, &scope, &split).await.maintainer,
-                "htui's spec is another user's"
-            );
-            assert!(reviewed(&backend, &scope, &agy_only).await.maintainer);
         }
 
         #[tokio::test]
