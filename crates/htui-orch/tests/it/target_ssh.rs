@@ -1396,16 +1396,18 @@ async fn target_ssh_a_box_without_ssh_refuses_with_no_ssh_cli() {
     env.vars.retain(|name, _| !name.starts_with("HTUI_TOOL_"));
     env.vars
         .insert("PATH".to_owned(), empty.to_string_lossy().into_owned());
-    fix.targets = production_ssh_targets(SshProductionTargets {
-        box_id: fix.orch.box_id(),
-        server_id: fix.orch.store.server_id().to_owned(),
-        driver: DRIVER.to_owned(),
-        checkouts: BTreeMap::from([(fix.core, fix.path.clone())]),
-        scratch: fix.scratch.clone(),
-        tools: None,
-        ssh: SshProgram::OnPath(env),
-        helper: Some(fix.helper.clone()),
-    })
+    fix.targets = production_ssh_targets(
+        SshProductionTargets {
+            box_id: fix.orch.box_id(),
+            server_id: fix.orch.store.server_id().to_owned(),
+            driver: DRIVER.to_owned(),
+            scratch: fix.scratch.clone(),
+            tools: None,
+            ssh: SshProgram::OnPath(env),
+            helper: Some(fix.helper.clone()),
+        },
+        BTreeMap::from([(fix.core, fix.path.clone())]),
+    )
     .await;
 
     let (run, outcome) = fix.claim().await;
@@ -1433,16 +1435,20 @@ async fn target_ssh_production_targets_carry_sessions() {
     };
     let mut fix = Fixture::with_sessions(&git).await;
     let tools = Arc::clone(fix.tools.as_ref().expect("sessions"));
-    fix.targets = production_ssh_targets(SshProductionTargets {
-        box_id: fix.orch.box_id(),
-        server_id: fix.orch.store.server_id().to_owned(),
-        driver: DRIVER.to_owned(),
-        checkouts: BTreeMap::from([(fix.core, fix.path.clone())]),
-        scratch: fix.scratch.clone(),
-        tools: Some(tools as Arc<dyn ToolHost>),
-        ssh: SshProgram::At(SshCli::at(fix.fake.program()).with_control_dir(fix.root.join("c2"))),
-        helper: Some(fix.helper.clone()),
-    })
+    fix.targets = production_ssh_targets(
+        SshProductionTargets {
+            box_id: fix.orch.box_id(),
+            server_id: fix.orch.store.server_id().to_owned(),
+            driver: DRIVER.to_owned(),
+            scratch: fix.scratch.clone(),
+            tools: Some(tools as Arc<dyn ToolHost>),
+            ssh: SshProgram::At(
+                SshCli::at(fix.fake.program()).with_control_dir(fix.root.join("c2")),
+            ),
+            helper: Some(fix.helper.clone()),
+        },
+        BTreeMap::from([(fix.core, fix.path.clone())]),
+    )
     .await;
     assert_eq!(fix.targets.held().await, Ok(Vec::new()));
 

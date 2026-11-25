@@ -189,9 +189,9 @@ async fn sweep(runtime: &mut RunRuntime<Backend, TestSink>, store: &MemStore) {
     sweep_within(runtime, store, PATIENCE).await;
 }
 
-/// MOD-131 P29: how long a sweep that prepares a run over the fake ssh may take: some thirty
-/// calls, each a few shells, take under a second on an idle box and ten times that under a
-/// loaded gate.
+/// MOD-131 P29: the bound on a sweep that prepares a run over the fake ssh, past which the case
+/// fails as hung. It is not how long one takes: its some thirty calls, each a few shells, end
+/// within a second on an idle box and within ten under a loaded gate.
 const SSH_PATIENCE: Duration = Duration::from_secs(90);
 
 /// One explicit sweep of `runtime`, settled within `patience`.
@@ -208,11 +208,20 @@ async fn sweep_within(
 }
 
 /// A production runtime of `role`: its isolator's scratch under `scratch`, its ticker an hour.
+/// Its ssh client is looked for on a `PATH` of one missing directory (MOD-131 review O-L5), so a
+/// case never reaches this box's `ssh`; a case that drives ssh targets gives its fake.
 fn production(role: Role, scratch: &Path) -> RunRuntime<Backend, TestSink> {
+    let mut env = ProbeEnv::host(scratch.to_path_buf());
+    env.vars.retain(|name, _| !name.starts_with("HTUI_TOOL_"));
+    env.vars.insert(
+        "PATH".to_owned(),
+        scratch.join("no-ssh").to_string_lossy().into_owned(),
+    );
     RunRuntime::new(DriverFactory::new())
         .with_role(role)
         .with_sweep_every(Duration::from_secs(3600))
         .with_scratch_root(scratch.join("trees"))
+        .with_ssh_program(SshProgram::OnPath(env))
 }
 
 /// Whether `calls` lists this box's and `server_id`'s run containers (`held`'s first verb).
@@ -976,6 +985,73 @@ async fn production_parts_build_kind_targets_and_the_sweep_releases_terminal_ssh
     assert_eq!(
         docker.status(&run_name(ids::RUN_8)).as_deref(),
         Some("running")
+    );
+}
+
+/// MOD-131 review O-M1, O-M2: a worker's ssh host is built once per server and outlives a
+/// repo-map rebuild. Its helper is hashed at the first open of a run on an ssh target and never
+/// before (the sweep that builds the parts on a box with no ssh target hashes nothing), and not
+/// again at a rebuild. `RUN_5`, a run of this server another process left on the remote, found by
+/// that open and live at the rebuild, is still held after it, so once cancelled the next sweep
+/// removes its directory there.
+#[tokio::test]
+async fn the_ssh_host_hashes_its_helper_once_at_first_use_and_outlives_a_repo_map_rebuild() {
+    if let Err(skip) = usable_git() {
+        println!("{skip}");
+        return;
+    }
+    let dir = short_dir();
+    let root = std::fs::canonicalize(dir.path()).expect("the directory exists");
+    let orch = driven_demo(&root).await;
+    let server = orch.store.server_id().to_owned();
+    let ssh = FakeSsh::new(root.join("ssh"));
+    let helper = write_fake_helper(&root.join("b"));
+    let docker = FakeDocker::new(root.join("docker"));
+    let mut runtime = production(Role::Worker, &root)
+        .with_docker_cli(DockerCli::at(docker.program()))
+        .with_ssh_cli(SshCli::at(ssh.program()).with_control_dir(root.join("c")))
+        .with_ssh_helper(helper);
+
+    // The first sweep builds the parts while no target is an ssh one.
+    sweep(&mut runtime, &orch.store).await;
+    assert_eq!(runtime.isolator_builds(), 1);
+    assert_eq!(runtime.ssh_helper_hashes().await, 0, "no ssh use, no hash");
+    assert!(ssh.calls().is_empty(), "{:?}", ssh.calls());
+
+    // A run on an ssh target opens it: the helper is hashed then, and `RUN_5` is found there.
+    let target = bind_ssh_target(&orch).await;
+    left_on_remote(&ssh, &server, target, ids::RUN_5);
+    let run = enqueue_fake(&orch, ids::HTUI_FEAT_3)
+        .await
+        .expect("an ssh target is runnable on Linux");
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert_eq!(runtime.ssh_helper_hashes().await, 1);
+    let row = run_row(&orch.store, run).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+
+    // A new repo moves the repo map: the next sweep rebuilds the parts.
+    checkout(&orch.store, &root, "beta").await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert_eq!(runtime.isolator_builds(), 2);
+    assert!(
+        remote_run_dir(&ssh, ids::RUN_5).join(RUN_MARKER).is_file(),
+        "the live run's directory stays"
+    );
+
+    // `RUN_5` cancelled: the host the rebuild kept still holds it, so the sweep releases it.
+    orch.store
+        .finish_run(ids::RUN_5, RunStatus::Cancelled, None, orch.clock.now())
+        .await
+        .expect("the parked run is cancellable");
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert!(
+        !remote_run_dir(&ssh, ids::RUN_5).exists(),
+        "the cancelled run's directory goes"
+    );
+    assert_eq!(
+        runtime.ssh_helper_hashes().await,
+        1,
+        "a rebuild hashes nothing"
     );
 }
 

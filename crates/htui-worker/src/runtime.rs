@@ -39,7 +39,7 @@ use htui_orch::kill_point::{KillPoint, Site};
 use htui_orch::target::docker::{DockerProgram, ProductionTargets, production_targets};
 use htui_orch::target::kinds::KindTargets;
 use htui_orch::target::ops::TargetOps;
-use htui_orch::target::ssh::{SshProductionTargets, SshProgram, production_ssh_targets};
+use htui_orch::target::ssh::{SshProductionHost, SshProductionTargets, SshProgram};
 use htui_orch::tools::ToolHost;
 use htui_orch::{
     Adopted, Clock, Command, CommandOutcome, DeadWalks, DriverFor, Engine, EngineError,
@@ -243,8 +243,12 @@ struct Built {
     verifier: Option<Arc<dyn Verifier>>,
     /// MOD-44 P32, MOD-131 P29: this box's targets, built beside [`Self::isolator`] from the same
     /// repos and box: [`KindTargets`] over the docker side ([`production_targets`]) and the ssh
-    /// side ([`production_ssh_targets`]); `None` while an injected [`Shared::targets`] stands.
+    /// side ([`Self::ssh`]'s); `None` while an injected [`Shared::targets`] stands.
     targets: Option<Arc<dyn TargetOps>>,
+    /// MOD-131 review O-M1, O-M2: this server's ssh side, built at the first build of the parts
+    /// and kept across repo-map rebuilds, so the runs its host opened or found survive them and
+    /// its helper is read once; a server switch, which resets [`Built`], drops it.
+    ssh: Option<SshProductionHost>,
     /// MOD-76 D4 (R-55): the stored `command_limits` [`Self::verifier`] was built from (`None`
     /// inside: no key).
     limits: Option<Box<StoredLimits>>,
@@ -620,8 +624,11 @@ impl<P: ReplySink> Shared<P> {
     ///
     /// MOD-44 P32, MOD-131 P29: a repo-map rebuild also builds this box's targets from the same
     /// repos and box, unless [`RunRuntime::with_targets`] injected some: [`KindTargets`] over the
-    /// docker targets ([`production_targets`]) and the ssh targets ([`production_ssh_targets`],
-    /// this box's hostname naming it when a target cannot be reached from it). Their scratch is
+    /// docker targets ([`production_targets`]) and the ssh targets, the
+    /// [`targets`](SshProductionHost::targets) of this server's [`SshProductionHost`] (this box's
+    /// hostname naming it when a target cannot be reached from it). That host is built once per
+    /// server and kept across rebuilds (review O-M2), and reads its helper only at the first open
+    /// of an ssh run (O-M1), never under this lock. Their scratch is
     /// `identity::config_root()/targets`, or `targets` beside the scratch root
     /// [`RunRuntime::with_scratch_root`] gave. A box that cannot run one kind gets, for that kind,
     /// targets that answer why ([`UnreachableTargets`](htui_orch::target::docker::UnreachableTargets)).
@@ -716,22 +723,33 @@ impl<P: ReplySink> Shared<P> {
                         docker: self.docker.clone().unwrap_or_else(on_path),
                     })
                     .await;
-                    let ssh = production_ssh_targets(SshProductionTargets {
-                        box_id,
-                        server_id: server_id.to_owned(),
-                        driver: this_box.hostname,
-                        checkouts,
-                        scratch: targets_scratch,
-                        tools: self.tools.clone(),
-                        ssh: self.ssh.clone().unwrap_or_else(ssh_on_path),
-                        helper: self.ssh_helper.clone(),
-                    })
-                    .await;
-                    Some(Arc::new(KindTargets::new(docker, ssh)) as Arc<dyn TargetOps>)
+                    let side = match &built.ssh {
+                        Some(side) => side.clone(),
+                        None => {
+                            SshProductionHost::on_this_box(SshProductionTargets {
+                                box_id,
+                                server_id: server_id.to_owned(),
+                                driver: this_box.hostname,
+                                scratch: targets_scratch,
+                                tools: self.tools.clone(),
+                                ssh: self.ssh.clone().unwrap_or_else(ssh_on_path),
+                                helper: self.ssh_helper.clone(),
+                            })
+                            .await
+                        }
+                    };
+                    let ssh = side.targets(checkouts);
+                    Some((
+                        Arc::new(KindTargets::new(docker, ssh)) as Arc<dyn TargetOps>,
+                        side,
+                    ))
                 }
             };
             built.isolator = Some(Arc::new(isolator));
-            built.targets = targets;
+            if let Some((_, side)) = &targets {
+                built.ssh = Some(side.clone());
+            }
+            built.targets = targets.map(|(targets, _)| targets);
             built.repos = Some(repos);
             // MOD-41 review R-1: the verifier is rebuilt at the same point, from the
             // `command_limits` read below (MOD-76 D4).
@@ -2055,6 +2073,21 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
     #[must_use]
     pub fn isolator_builds(&self) -> usize {
         self.shared.isolator_builds.load(Ordering::SeqCst)
+    }
+
+    /// How many times the production ssh side of this server read and hashed its helper (MOD-131
+    /// review O-M1's test hook): 0 until the first open of a run on an ssh target, then 1, across
+    /// repo-map rebuilds.
+    pub async fn ssh_helper_hashes(&self) -> usize {
+        let Parts::Production { built, .. } = &self.shared.parts else {
+            return 0;
+        };
+        built
+            .lock()
+            .await
+            .ssh
+            .as_ref()
+            .map_or(0, SshProductionHost::helper_hashes)
     }
 
     /// How many verifiers this process has built (MOD-76 review L-2's test hook): one per build
