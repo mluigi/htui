@@ -13,8 +13,13 @@
 //! one on a docker target still to the docker CLI, and a box with neither refuses each run with
 //! its own kind's sentence.
 //!
+//! MOD-131 M3 (plan P44): `KindTargets` has an ssh_docker side too, on the same ssh client and
+//! helper: a driven run on an ssh_docker target runs in a container on the remote's docker,
+//! reached through the ssh client, and the sweep releases that docker's terminal run containers.
+//!
 //! No docker daemon is needed: the docker CLI is `htui_agent`'s `FakeDocker`, whose state a case
-//! writes directly; no sshd either: the ssh client is `FakeSsh`, its helper `FAKE_HELPER`. The ticker is one hour, so every sweep a case sees is an explicit
+//! writes directly; no sshd either: the ssh client is `FakeSsh`, its helper `FAKE_HELPER`, and a
+//! remote's `docker` is another `FakeDocker` on its `PATH`. The ticker is one hour, so every sweep a case sees is an explicit
 //! `sweep_with`. A case that builds the production isolator passes on a box without a usable
 //! `git`.
 
@@ -37,8 +42,9 @@ use htui_agent::ssh::no_ssh_cli;
 use htui_agent::ssh::testkit::{FAKE_HELPER, FakeSsh, write_fake_helper};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    BoxEdit, BoxId, Executor, NewRemoteBox, NewRepo, NewTarget, OsFamily, RepoBoxPath, RepoId,
-    RunId, RunStatus, TargetBinding, TargetId, TargetKind,
+    BoxEdit, BoxId, BoxProbe, Executor, NewRemoteBox, NewRemoteContainer, NewRepo, NewTarget,
+    OsFamily, RepoBoxPath, RepoId, RunId, RunStatus, TargetBinding, TargetId, TargetKind,
+    TargetProbe, TargetProbeOutcome,
 };
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
 use htui_orch::Isolator;
@@ -1102,5 +1108,268 @@ async fn a_box_with_neither_cli_refuses_docker_and_ssh_runs_per_kind() {
     assert_eq!(
         row.failure,
         Some(prepare_refused(SSH_TARGET, &no_ssh_cli("no `ssh` on PATH")))
+    );
+}
+
+/// MOD-131 M3 (plan P44): the ssh_docker target's name.
+const SSH_DOCKER_TARGET: &str = "driven ssh docker";
+
+/// MOD-131 M3: the fake remote machine of the ssh_docker target; one letter, so its home stays
+/// short (plan P33), and not [`SSH_HOST`], so the ssh target's remote box is another machine.
+const SSH_DOCKER_HOST: &str = "d";
+
+/// MOD-131 M3: the image the ssh_docker target's locator names.
+const IMAGE: &str = "example/dev:1";
+
+/// MOD-131 M3: the digest the ssh_docker target's probe recorded, the image its run containers
+/// are made from.
+const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// MOD-131 M3: removes, when dropped, the pid directory each run's sweep made in its container,
+/// `/tmp/pids-<container>`, which under the fake docker is this box's `/tmp` (plan A2).
+struct PidDirs(Vec<RunId>);
+
+impl Drop for PidDirs {
+    fn drop(&mut self) {
+        for run in &self.0 {
+            let _ = std::fs::remove_dir_all(format!("/tmp/pids-{}", run_name(*run)));
+        }
+    }
+}
+
+/// MOD-131 M3: an `ssh_docker` target on [`SSH_DOCKER_HOST`] from [`IMAGE`], bound through
+/// `bind_remote_container` to a new remote machine of this box's user and its container, its
+/// probe recorded with [`DIGEST`], and set at the demo project's level. The machine declares
+/// `docker` and both declare every tag this box has, so `FEAT-3` passes `R-ORCH-10` there.
+async fn bind_ssh_docker_target(orch: &FakeOrchestrator) -> TargetId {
+    let target = orch
+        .store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: SSH_DOCKER_TARGET.to_owned(),
+            kind: TargetKind::SshDocker,
+            locator: serde_json::json!({ "host": SSH_DOCKER_HOST, "image": IMAGE }),
+        })
+        .await
+        .expect("the ssh_docker target is created");
+    let (machine, container) = (BoxId::new(), BoxId::new());
+    orch.store
+        .bind_remote_container(NewRemoteContainer {
+            machine,
+            container,
+            owner: orch.box_id(),
+            hostname: SSH_DOCKER_HOST.to_owned(),
+            os_family: OsFamily::Linux,
+            container_hostname: format!("{SSH_DOCKER_HOST}-container"),
+            target: target.id,
+        })
+        .await
+        .expect("the ssh_docker target takes a remote container");
+    let at = orch.clock.now();
+    orch.store
+        .record_target_probe(&TargetProbe {
+            target: target.id,
+            at,
+            by: orch.box_id(),
+            outcome: TargetProbeOutcome::Probed {
+                child: BoxProbe {
+                    box_id: container,
+                    os_version: "test linux".to_owned(),
+                    cpu: "test cpu".to_owned(),
+                    ram_mb: None,
+                    gpu_present: false,
+                    gpu_vendor: None,
+                    tools: Vec::new(),
+                    probed_tags: Vec::new(),
+                    htui_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    spec_digest: "0".repeat(64),
+                    probed_at: at,
+                },
+                os_family: OsFamily::Linux,
+                arch: "x86_64".to_owned(),
+                image_digest: Some(DIGEST.to_owned()),
+            },
+        })
+        .await
+        .expect("the bound container takes the probe");
+    let here = orch
+        .store
+        .boxes()
+        .await
+        .expect("MemStore never fails a read")
+        .into_iter()
+        .find(|record| record.row.id == orch.box_id())
+        .expect("this box is the user's")
+        .row;
+    let mut tags: Vec<String> = here.declared_tags.clone();
+    tags.extend(here.probed_tags.iter().cloned());
+    tags.push("docker".to_owned());
+    tags.sort();
+    tags.dedup();
+    for id in [machine, container] {
+        let edited = orch
+            .store
+            .edit_box(
+                id,
+                0,
+                BoxEdit {
+                    declared_tags: Some(tags.clone()),
+                    ..BoxEdit::default()
+                },
+            )
+            .await
+            .expect("the remote box accepts the edit");
+        assert!(matches!(edited, CasOutcome::Applied(_)), "{edited:?}");
+    }
+    let project = orch
+        .store
+        .project(ids::PROJECT_HTUI)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the demo project");
+    let set = orch
+        .store
+        .set_project_target(ids::PROJECT_HTUI, project.updated_at, Some(target.id))
+        .await
+        .expect("the project takes the target");
+    assert!(matches!(set, CasOutcome::Applied(_)), "{set:?}");
+    target.id
+}
+
+/// Whether any of `calls` names `run`'s container or volume.
+fn names_run(calls: &[Vec<String>], run: RunId) -> bool {
+    let name = run_name(run);
+    calls
+        .iter()
+        .any(|call| call.iter().any(|arg| arg.contains(&name)))
+}
+
+/// MOD-131 M3 (plan P44): a worker's production parts with `with_ssh_cli` and `with_ssh_helper`
+/// build `KindTargets` with an ssh_docker side. A driven run on an ssh_docker target is prepared
+/// in a container on the fake remote's docker (reached through the fake ssh), never on this
+/// box's docker, and its end, a failed first session, removes that container. The run containers
+/// of this server another process left on that remote's docker are held: the sweep releases the
+/// terminal one (`RUN_7`, `done`) and keeps the live one (`RUN_5`, `awaiting_approval`). In the
+/// same worker the docker side still answers through this box's fake docker, releasing `RUN_3`
+/// (`done`) and keeping `RUN_8` (`stopped`), and a later driven run on an ssh target still goes
+/// to the ssh side, touching neither docker.
+#[tokio::test]
+async fn production_parts_give_ssh_docker_runs_their_side_beside_ssh_and_docker_runs() {
+    if let Err(skip) = usable_git() {
+        println!("{skip}");
+        return;
+    }
+    let dir = short_dir();
+    let root = std::fs::canonicalize(dir.path()).expect("the directory exists");
+    let orch = driven_demo(&root).await;
+    let server = orch.store.server_id().to_owned();
+    let ssh = FakeSsh::new(root.join("ssh"));
+    let helper = write_fake_helper(&root.join("b"));
+    let remote = FakeDocker::new(root.join("rd"));
+    remote.add_image(IMAGE, DIGEST);
+    ssh.docker(SSH_DOCKER_HOST, &remote.program());
+    held_on(&remote, Some(&server), ids::RUN_7);
+    held_on(&remote, Some(&server), ids::RUN_5);
+    let docker = FakeDocker::new(root.join("docker"));
+    held_on(&docker, Some(&server), ids::RUN_3);
+    held_on(&docker, Some(&server), ids::RUN_8);
+    bind_ssh_docker_target(&orch).await;
+    let run = enqueue_fake(&orch, ids::HTUI_FEAT_3)
+        .await
+        .expect("an ssh_docker target is runnable on Linux");
+    let mut pids = PidDirs(vec![run]);
+    let mut runtime = production(Role::Worker, &root)
+        .with_docker_cli(DockerCli::at(docker.program()))
+        .with_ssh_cli(SshCli::at(ssh.program()).with_control_dir(root.join("c")))
+        .with_ssh_helper(helper);
+
+    // The first sweep claims the run, whose prepare opens its container on the remote and so
+    // builds the remote's docker host; the second's run-host arm then lists that docker's run
+    // containers.
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+
+    assert_eq!(runtime.isolator_builds(), 1);
+    let row = run_row(&orch.store, run).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+    assert!(
+        !row.failure
+            .as_deref()
+            .is_some_and(|failure| failure.starts_with("prepare")),
+        "{row:?}"
+    );
+    assert!(
+        remote
+            .calls()
+            .iter()
+            .any(|call| call.first().is_some_and(|verb| verb == "run")
+                && names_run(std::slice::from_ref(call), run)),
+        "the run's container is made on the remote: {:?}",
+        remote.calls()
+    );
+    assert!(
+        !names_run(&docker.calls(), run),
+        "this box's docker never sees the run: {:?}",
+        docker.calls()
+    );
+    assert_eq!(
+        remote.status(&run_name(run)),
+        None,
+        "the run's end removed it"
+    );
+    assert_eq!(
+        remote.status(&run_name(ids::RUN_7)),
+        None,
+        "the done run's container goes"
+    );
+    assert_eq!(
+        remote.status(&run_name(ids::RUN_5)).as_deref(),
+        Some("running"),
+        "the live run's container stays"
+    );
+    assert_eq!(docker.status(&run_name(ids::RUN_3)), None);
+    assert_eq!(
+        docker.status(&run_name(ids::RUN_8)).as_deref(),
+        Some("running")
+    );
+    assert_eq!(
+        runtime.ssh_helper_hashes().await,
+        1,
+        "the ssh_docker host's"
+    );
+
+    // A driven run on an ssh target in the same worker goes to the ssh side.
+    bind_ssh_target(&orch).await;
+    let on_ssh = enqueue_fake(&orch, ids::HTUI_FEAT_3)
+        .await
+        .expect("an ssh target is runnable on Linux");
+    pids.0.push(on_ssh);
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    let row = run_row(&orch.store, on_ssh).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+    assert!(
+        !row.failure
+            .as_deref()
+            .is_some_and(|failure| failure.starts_with("prepare")),
+        "{row:?}"
+    );
+    let in_run_dir = format!("htui-runs/{on_ssh}/");
+    assert!(
+        ssh.calls().iter().any(|call| call
+            .last()
+            .is_some_and(|command| command.contains(&in_run_dir))),
+        "{:?}",
+        ssh.calls()
+    );
+    assert!(
+        !remote_run_dir(&ssh, on_ssh).exists(),
+        "its end released it"
+    );
+    assert!(!names_run(&remote.calls(), on_ssh), "{:?}", remote.calls());
+    assert!(!names_run(&docker.calls(), on_ssh), "{:?}", docker.calls());
+    assert_eq!(
+        runtime.ssh_helper_hashes().await,
+        2,
+        "the ssh host's beside the ssh_docker host's"
     );
 }

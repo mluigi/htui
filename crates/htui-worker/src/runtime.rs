@@ -241,13 +241,15 @@ struct Built {
     repos: Option<BTreeMap<RepoId, RepoCheckout>>,
     isolator: Option<Arc<dyn Isolator>>,
     verifier: Option<Arc<dyn Verifier>>,
-    /// MOD-44 P32, MOD-131 P29: this box's targets, built beside [`Self::isolator`] from the same
-    /// repos and box: [`KindTargets`] over the docker side ([`production_targets`]) and the ssh
-    /// side ([`Self::ssh`]'s); `None` while an injected [`Shared::targets`] stands.
+    /// MOD-44 P32, MOD-131 P29, M3 P44: this box's targets, built beside [`Self::isolator`] from
+    /// the same repos and box: [`KindTargets`] over the docker side ([`production_targets`]), the
+    /// ssh side and the ssh_docker side (both [`Self::ssh`]'s); `None` while an injected
+    /// [`Shared::targets`] stands.
     targets: Option<Arc<dyn TargetOps>>,
     /// MOD-131 review O-M1, O-M2: this server's ssh side, built at the first build of the parts
-    /// and kept across repo-map rebuilds, so the runs its host opened or found survive them and
-    /// its helper is read once; a server switch, which resets [`Built`], drops it.
+    /// and kept across repo-map rebuilds, so the runs its hosts (ssh and, M3 P44, ssh_docker)
+    /// opened or found survive them and each host's helper is read once; a server switch, which
+    /// resets [`Built`], drops it.
     ssh: Option<SshProductionHost>,
     /// MOD-76 D4 (R-55): the stored `command_limits` [`Self::verifier`] was built from (`None`
     /// inside: no key).
@@ -289,11 +291,11 @@ struct Shared<P: ReplySink> {
     /// MOD-44 P32: where the production docker targets find the docker CLI;
     /// `None`, the production value, looks for `docker` on this process's `PATH`.
     docker: Option<DockerProgram>,
-    /// MOD-131 P29: where the production ssh targets find the ssh client; `None`, the production
-    /// value, looks for `ssh` on this process's `PATH`.
+    /// MOD-131 P29: where the production ssh and ssh_docker targets find the ssh client; `None`,
+    /// the production value, looks for `ssh` on this process's `PATH`.
     ssh: Option<SshProgram>,
-    /// MOD-131 P29: the helper the production ssh targets upload to each target; `None`, the
-    /// production value, is this process's own executable.
+    /// MOD-131 P29: the helper the production ssh and ssh_docker targets upload to each target;
+    /// `None`, the production value, is this process's own executable.
     ssh_helper: Option<PathBuf>,
     /// MOD-10 D15: the process's secret source, handed to every `Kit`'s `RunSecrets`; `None`
     /// refuses provider projects (`secrets_refused`) and leaves the rest untouched.
@@ -624,11 +626,13 @@ impl<P: ReplySink> Shared<P> {
     ///
     /// MOD-44 P32, MOD-131 P29: a repo-map rebuild also builds this box's targets from the same
     /// repos and box, unless [`RunRuntime::with_targets`] injected some: [`KindTargets`] over the
-    /// docker targets ([`production_targets`]) and the ssh targets, the
+    /// docker targets ([`production_targets`]), the ssh targets, the
     /// [`targets`](SshProductionHost::targets) of this server's [`SshProductionHost`] (this box's
-    /// hostname naming it when a target cannot be reached from it). That host is built once per
-    /// server and kept across rebuilds (review O-M2), and reads its helper only at the first open
-    /// of an ssh run (O-M1), never under this lock. Their scratch is
+    /// hostname naming it when a target cannot be reached from it), and (MOD-131 M3 P44) the
+    /// ssh_docker targets, its [`docker_targets`](SshProductionHost::docker_targets), which run
+    /// each run in a container on the remote's docker over the same ssh client. That host is
+    /// built once per server and kept across rebuilds (review O-M2), and reads its helper only at
+    /// the first open of an ssh or ssh_docker run (O-M1), never under this lock. Their scratch is
     /// `identity::config_root()/targets`, or `targets` beside the scratch root
     /// [`RunRuntime::with_scratch_root`] gave. A box that cannot run one kind gets, for that kind,
     /// targets that answer why ([`UnreachableTargets`](htui_orch::target::docker::UnreachableTargets)).
@@ -738,9 +742,11 @@ impl<P: ReplySink> Shared<P> {
                             .await
                         }
                     };
-                    let ssh = side.targets(checkouts);
+                    let ssh = side.targets(checkouts.clone());
+                    let ssh_docker = side.docker_targets(checkouts);
                     Some((
-                        Arc::new(KindTargets::new(docker, ssh)) as Arc<dyn TargetOps>,
+                        Arc::new(KindTargets::new(docker, ssh).with_ssh_docker(ssh_docker))
+                            as Arc<dyn TargetOps>,
                         side,
                     ))
                 }
@@ -1975,8 +1981,8 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
         self
     }
 
-    /// MOD-131 P29: a runtime whose production ssh targets run `cli` (a test's fake, or an ssh
-    /// that is not on the `PATH`) instead of looking for `ssh` on the `PATH`.
+    /// MOD-131 P29: a runtime whose production ssh and ssh_docker targets run `cli` (a test's
+    /// fake, or an ssh that is not on the `PATH`) instead of looking for `ssh` on the `PATH`.
     ///
     /// # Panics
     /// When called after the runtime has served.
@@ -1997,8 +2003,8 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
         self
     }
 
-    /// MOD-131 P29: a runtime whose production ssh targets upload `helper` to each target (a
-    /// test's fake helper) instead of this process's own executable.
+    /// MOD-131 P29: a runtime whose production ssh and ssh_docker targets upload `helper` to each
+    /// target (a test's fake helper) instead of this process's own executable.
     ///
     /// # Panics
     /// When called after the runtime has served.
@@ -2077,7 +2083,8 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
 
     /// How many times the production ssh side of this server read and hashed its helper (MOD-131
     /// review O-M1's test hook): 0 until the first open of a run on an ssh target, then 1, across
-    /// repo-map rebuilds.
+    /// repo-map rebuilds; its ssh_docker host counts apart (M3 P44), so 2 once both kinds opened
+    /// a run.
     pub async fn ssh_helper_hashes(&self) -> usize {
         let Parts::Production { built, .. } = &self.shared.parts else {
             return 0;
