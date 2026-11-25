@@ -144,6 +144,7 @@ class TaskLaneTest(unittest.TestCase):
         self.assertEqual(r["remaining"], [])
         self.assertEqual(r["verify"], "fix")
         self.assertEqual(lane.phases.count("Repair"), 1)
+        self.assertIn("Verify", lane.phases)
 
     def test_foundation_high_finding_gets_repair_and_recheck_of_repair_diff(self):
         lane = Lane(lane_args(task("T1", verify="foundation")),

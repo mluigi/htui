@@ -128,6 +128,7 @@ def base_of(rep):
 
 
 async def verify(t, rng, rnd):
+    phase("Verify")  # noqa: F821
     fix_round = ("This is a fix round: look hardest for behaviour the fix regressed next to the lines it touched."
                  if t.get("verify") == "fix-round" else "")
     return await stage_agent(

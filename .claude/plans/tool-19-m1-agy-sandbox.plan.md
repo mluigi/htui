@@ -7,7 +7,7 @@ Item: TOOL-19 (HANDOFF.md). PRD: the approved design spec
 under agy alone. M2 (stage engines, `hr-stage`, mixed modes) and M3 (unattended supervisor, fallback,
 run state) are later runs.
 
-Status: fact-checked 2026-11-25; implementation by `task-lane.js`, one lane, T1 → T4.
+Status: M1 landed 2026-11-25 (42011416..e0eb9d6d, review fix round after); live checks owed on the host.
 
 ## Shared decisions
 
@@ -55,7 +55,7 @@ Status: fact-checked 2026-11-25; implementation by `task-lane.js`, one lane, T1 
   and `plugin_data/` (mirrors `~/.claude/plugins/data`).
 - Per run, from `$HR_AGY_DIR` (= `<run_dir>/agy`), **read-write**: directories `brain`,
   `conversations`, `knowledge`, `implicit`, `annotations`, `cache`, `presence`, `log`, `crashes`,
-  `mcp`, `updater` (each `$HR_AGY_DIR/home/<name>`), and files `history.jsonl`, `cli.log`,
+  `mcp`, `updater` (each `$HR_AGY_DIR/home/<name>`), and files `history.jsonl` (not `cli.log`: a host symlink agy re-points into the per-run `log/`; review fix),
   `conversation_summaries.db`, `conversation_summaries.db-wal`, `conversation_summaries.db-shm`,
   `jetbox_summaries_proto.pb`, `jetski_state.pbtxt`, `last_check.timestamp` (each
   `$HR_AGY_DIR/home/<name>`, created empty). Per-run *directories in the run dir*, not tmpfs: a run's

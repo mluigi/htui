@@ -1762,6 +1762,8 @@ EOF
     local g="$HOME/.gemini" a="$HOME/.gemini/antigravity-cli" r="$HR_ROOT/MOD-5/agy" n d f
     printf 'x' >"$a/conversation_summaries.db"
     printf 'token\n' >"$a/antigravity-oauth-token"
+    # The host's cli.log is a symlink agy re-points into log/: never masked, never replaced.
+    mkdir -p "$a/log" && ln -s log/cli-1.log "$a/cli.log"
     run --separate-stderr "$HR" up MOD-5
     [[ $status -eq 0 ]]
     grep -qxF "HR_AGY_DIR=$r" "$HR_TEST_DOCKER_LOG.env"
@@ -1781,6 +1783,7 @@ EOF
     # Existing host data is never touched: only missing mount points are created.
     [[ "$(cat "$a/conversation_summaries.db")" == x ]]
     [[ "$(cat "$a/antigravity-oauth-token")" == token ]]
+    [[ -L "$a/cli.log" && "$(readlink "$a/cli.log")" == log/cli-1.log && ! -e "$r/home/cli.log" ]]
     [[ "$(cat "$a/settings.json")" == '{"fake": "agy settings"}' ]]
     grep -q '"other": "kept"' "$g/config/mcp_config.json"
 
@@ -1788,11 +1791,11 @@ EOF
     # (no ~/.gemini at all) gets the empty mount points.
     printf 'run db' >"$r/home/conversation_summaries.db"
     mkdir -p "$r/home/brain/c1" && printf 'step\n' >"$r/home/brain/c1/s"
-    rm -rf "$r/home/presence" "$r/home/cli.log" "$g"
+    rm -rf "$r/home/presence" "$r/home/jetski_state.pbtxt" "$g"
     run --separate-stderr "$HR" attach MOD-5 </dev/null
     [[ $status -eq 0 ]]
     [[ "$(cat "$r/home/conversation_summaries.db")" == 'run db' && "$(cat "$r/home/brain/c1/s")" == step ]]
-    [[ -d "$r/home/presence" && -f "$r/home/cli.log" && ! -s "$r/home/cli.log" ]]
+    [[ -d "$r/home/presence" && -f "$r/home/jetski_state.pbtxt" && ! -s "$r/home/jetski_state.pbtxt" ]]
     for n in "${HR_AGY_MASK_DIRS[@]}" "${HR_AGY_RO_DIRS[@]}" plugin_data; do [[ -d "$a/$n" && -O "$a/$n" ]]; done
     for n in "${HR_AGY_MASK_FILES[@]}"; do [[ -f "$a/$n" && -O "$a/$n" && ! -s "$a/$n" ]]; done
     [[ -d "$g/config" && -d "$g/claude-sync" ]]

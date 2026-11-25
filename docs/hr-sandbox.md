@@ -231,7 +231,10 @@ task lane through `run_workflow` with `task_lane.py`, and the review gate as one
 
   Re-run it after changing `~/.claude` (agents, skills, MCP servers). `attach --agy` also exits `2`
   when agy is not on the run's `PATH` (`mise install agy`, or set `HR_MISE_PATH`) or the sync script
-  is missing (`HR_AGY_SYNC` points at another one), and `3` when the check itself fails.
+  is missing (`HR_AGY_SYNC` points at another one), and `3` when the check itself fails. The check
+  reads the host's `PATH` for the run; a container that was already running keeps the `PATH` it
+  started with, so if agy was installed after that, `attach --agy` fails inside with `127`: run
+  `scripts/hr down <ITEM>`, then attach again.
 - **Check the Orchestrator once, live.** agy accepts the `orchestrator` setting above, but whether
   it applies it was not provable headless. In your first `--agy` session, look at the status line:
   it names the active planner. If it does not show `gemini-4-neon-medium`, correct the setting
@@ -566,7 +569,7 @@ runs rather than letting them pile up.
 | `~/.gemini` (agy, and gemini-cli's credentials, history and extensions) | an empty 16 MB `tmpfs` | nothing of the host's `~/.gemini` but the next rows: default deny |
 | `~/.gemini/antigravity-cli` (agy's login `antigravity-oauth-token`, `plugin_data/`) | same path | read-write, shared by all runs, except what the next rows mask: agy needs the login (it rewrites the token in place at start, so a refresh reaches the host), and `plugin_data/` is plugin state, as `~/.claude/plugins/data` |
 | `brain`, `conversations`, `knowledge`, `implicit`, `annotations`, `cache`, `presence`, `log`, `crashes`, `mcp`, `updater` in `~/.gemini/antigravity-cli` | `<run directory>/agy/home/<name>`, a directory each | read-write, per run: the run's conversations and what agy keeps across them, kept across container restarts and readable from the host; the host's own (several span every project) stay out |
-| `history.jsonl`, `cli.log`, `conversation_summaries.db` with its `-wal` and `-shm`, `jetbox_summaries_proto.pb`, `jetski_state.pbtxt`, `last_check.timestamp` in `~/.gemini/antigravity-cli` | `<run directory>/agy/home/<name>`, empty at first | read-write, per run: your prompt history and every project's conversation summaries stay out; the three summaries-db files go together, so the run's SQLite never meets the host's WAL |
+| `history.jsonl`, `conversation_summaries.db` with its `-wal` and `-shm`, `jetbox_summaries_proto.pb`, `jetski_state.pbtxt`, `last_check.timestamp` in `~/.gemini/antigravity-cli` | `<run directory>/agy/home/<name>`, empty at first | read-write, per run: your prompt history and every project's conversation summaries stay out; the three summaries-db files go together, so the run's SQLite never meets the host's WAL |
 | `~/.gemini/antigravity-cli/settings.json` | `<run directory>/agy/settings.json` | read-write, per run: copied from the host's when the run has none (at `up`, or at the first container start of an older run; `{}` when the host has none), never re-copied over the run's own; the host file is never writable from a run |
 | `~/.gemini/antigravity-cli/plugins`, `bin`, `builtin` | same paths | **read-only**: agy's code; a plugin or binary a run wrote would run in your next host agy session |
 | `~/.gemini/config` (plugins, hooks, `skills.json`, rules), `~/.gemini/claude-sync` | same paths | **read-only**, for the same reason; sync on the host ([agy in a run](#agy-in-a-run)) |
@@ -738,7 +741,9 @@ Known residuals:
   keeps code there would make it a route, as `~/.claude/plugins/data`), `keybindings.json`,
   `installation_id`, `import_manifest.json`, and any file a later agy version starts writing there:
   the masks list the names agy 1.5.17 writes, and a new one is shared until `scripts/hr` masks it.
-  Directories and files a run creates there are left on the host, too.
+  Directories and files a run creates there are left on the host, too. `cli.log` is one of them: agy
+  re-points that symlink into `log/` at every start, so after a run it points into the run's own
+  (per-run, so dangling on the host) `log/` until your next host agy session re-points it.
 - With read-only `plugins/` Claude cannot write its `.orphaned_at` markers into the plugin cache; it logs
   that at debug level and starts as usual (probed on a scratch config). A plugin install or update fails in
   a run: do it on the host.

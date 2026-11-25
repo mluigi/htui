@@ -201,7 +201,6 @@ services:
       - {type: bind, source: "${HR_AGY_DIR:?}/home/mcp",                           target: "${HR_HOME:?}/.gemini/antigravity-cli/mcp",                           bind: {create_host_path: false}}   # MCP tool-schema cache
       - {type: bind, source: "${HR_AGY_DIR:?}/home/updater",                       target: "${HR_HOME:?}/.gemini/antigravity-cli/updater",                       bind: {create_host_path: false}}   # the updater's downloads and state
       - {type: bind, source: "${HR_AGY_DIR:?}/home/history.jsonl",                 target: "${HR_HOME:?}/.gemini/antigravity-cli/history.jsonl",                 bind: {create_host_path: false}}   # prompt history, every project
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/cli.log",                       target: "${HR_HOME:?}/.gemini/antigravity-cli/cli.log",                       bind: {create_host_path: false}}   # the CLI log
       - {type: bind, source: "${HR_AGY_DIR:?}/home/conversation_summaries.db",     target: "${HR_HOME:?}/.gemini/antigravity-cli/conversation_summaries.db",     bind: {create_host_path: false}}   # summaries of every conversation
       - {type: bind, source: "${HR_AGY_DIR:?}/home/conversation_summaries.db-wal", target: "${HR_HOME:?}/.gemini/antigravity-cli/conversation_summaries.db-wal", bind: {create_host_path: false}}   # its WAL
       - {type: bind, source: "${HR_AGY_DIR:?}/home/conversation_summaries.db-shm", target: "${HR_HOME:?}/.gemini/antigravity-cli/conversation_summaries.db-shm", bind: {create_host_path: false}}   # its shared memory

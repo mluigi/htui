@@ -500,7 +500,9 @@ CLAUDE_RW_UNDER_RO=(plugins/data plugins/store)
 # antigravity-cli (the login, plugin_data) stays shared read-write, AGY_RO_DIRS are read-only, and
 # nothing else of ~/.gemini is in a run.
 AGY_MASK_DIRS=(brain conversations knowledge implicit annotations cache presence log crashes mcp updater)
-AGY_MASK_FILES=(history.jsonl cli.log conversation_summaries.db conversation_summaries.db-wal
+# cli.log is not masked: on the host it is a symlink agy re-points into log/ at every start, and a
+# bind would land on the link's target; log/ is per run, so a run's link points into its own log/.
+AGY_MASK_FILES=(history.jsonl conversation_summaries.db conversation_summaries.db-wal
     conversation_summaries.db-shm jetbox_summaries_proto.pb jetski_state.pbtxt last_check.timestamp)
 AGY_RO_DIRS=(plugins bin builtin)
 
