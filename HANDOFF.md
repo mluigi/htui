@@ -1152,6 +1152,19 @@ items it follows are done.
   `docs/decisions/tool/tool-17.md`. Next: capture the dying backend (e.g. `log_min_messages = debug1`
   only around the drop path, or a reproducer that loops create/copy/drop at gate concurrency), then
   decide between a server setting and a testkit change; a delayed nextest retry is a mitigation, not a fix.
+- [ ] **TOOL-19 - hr sandboxes on two engines: Claude Code and agy** (design
+  `docs/superpowers/specs/2026-11-25-hr-agy-engine-design.md`, approved 2026-11-25). With Claude alone the
+  weekly limit runs out by Tuesday-Friday; agy's quota should finish more items. Four modes from one sandbox:
+  Claude only (default, unchanged), agy only (`scripts/hr attach ITEM --agy`: Orchestrator, Neon Medium
+  planner + Hydrogen High executor, reviewer on Neon High via headless `agy -p`), Claude driving agy and agy
+  driving Claude (per-stage engines: `--stage`/`HR_STAGES`/`workflow-config.json` `stages`; headless children
+  through one helper; Claude children default to Sonnet 5.5). Opt-in cross-engine quota fallback;
+  `--unattended` supervisor that swaps the orchestrator engine on exhaustion and resumes from a per-step run
+  state, stopping after one milestone (or at close-out with `--to-end`; `--wait-reset` sleeps to the next
+  reset). agy tool parity: `~/.gemini` mounted with per-run masks and read-only config, a per-run MCP set
+  matching Claude's, `run_workflow` twin of `task-lane.js`, engine-aware skills. Existing `~/.claude`
+  residuals stay TOOL-12's. Phases: M1 sandbox + agy-only, M2 stage engines + mixed modes, M3 unattended
+  supervisor + fallback + run state. Not blocked.
 
 ## Summary
 
@@ -1160,4 +1173,4 @@ items it follows are done.
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
 | MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
-| TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |
+| TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |
