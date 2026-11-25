@@ -262,17 +262,59 @@ async fn revealing_an_unknown_requirement_says_so_on_the_tab() {
     assert!(detail_of(&frame, "W-PLT-1"), "the cursor stays: {frame}");
 }
 
+/// MOD-118 M3 R3: a reveal over the new-requirement modal keeps the Workspaces tab in front and
+/// the modal with its text, and says why on the modal's own line (D-L1), not on the pane it covers.
 #[tokio::test]
 async fn a_reveal_over_an_open_form_keeps_the_form() {
     let mut harness = platform().await;
     requirements_sub_tab(&mut harness).await;
-    // Up from W-PLT-1 onto its area, PLT.
-    harness.key("k");
-    harness.drive_to_end().await;
     harness.key("n");
     type_text(&mut harness, "Keys are short.");
     let open = harness.render();
-    assert!(open.contains(" New requirement in PLT "), "{open}");
+    assert!(open.contains("new requirement \u{b7} Platform"), "{open}");
+
+    reveal(&mut harness, r_sto_1()).await;
+    let frame = harness.render();
+    assert_eq!(harness.app().tabs.active_id(), Some(WorkspacesTab::ID));
+    assert!(
+        frame.contains("new requirement \u{b7} Platform"),
+        "the modal stays: {frame}"
+    );
+    assert!(
+        frame.contains("Keys are short."),
+        "the text is kept: {frame}"
+    );
+    let foot = frame
+        .lines()
+        .position(|line| line.contains("close the open field (Esc) first"))
+        .unwrap_or_else(|| panic!("the refusal is on screen: {frame}"));
+    let hint = frame
+        .lines()
+        .position(|line| line.contains("new requirement \u{b7} Platform"))
+        .expect("the title");
+    assert!(
+        foot > hint,
+        "said inside the modal, under its title: {frame}"
+    );
+    harness.key("esc");
+    harness.key("y");
+    let frame = harness.render();
+    assert!(
+        !frame.contains(CLOSE_THE_FIELD_FIRST),
+        "not left behind once the modal closes: {frame}"
+    );
+}
+
+/// The same over the amend form (`e`): the form and its text stay, the pane says why.
+#[tokio::test]
+async fn a_reveal_over_the_amend_form_keeps_the_form() {
+    let mut harness = platform().await;
+    requirements_sub_tab(&mut harness).await;
+    harness.key("e");
+    harness.key("end");
+    type_text(&mut harness, " Short.");
+    let open = harness.render();
+    assert!(open.contains("Amend W-PLT-1"), "{open}");
 
     reveal(&mut harness, r_sto_1()).await;
     let frame = harness.render();
@@ -281,11 +323,8 @@ async fn a_reveal_over_an_open_form_keeps_the_form() {
         detail_text(&frame).contains(CLOSE_THE_FIELD_FIRST),
         "{frame}"
     );
-    assert!(frame.contains(" New requirement in PLT "), "{frame}");
-    assert!(
-        frame.contains("Keys are short."),
-        "the text is kept: {frame}"
-    );
+    assert!(frame.contains("Amend W-PLT-1"), "{frame}");
+    assert!(frame.contains(" Short."), "the text is kept: {frame}");
 }
 
 /// MOD-64 review 7: by the time a tab refuses a reveal the search overlay has closed, and `Ctrl+F`

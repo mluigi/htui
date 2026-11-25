@@ -547,7 +547,7 @@ async fn offline_the_coverage_is_marked_from_the_mirror() {
 /// D12: from the sub-tab `a` adds an area, `e` amends with a deciding item and `W` withdraws once
 /// the key is typed back (a new requirement is the modal's, `workspaces_requirement_new.rs`).
 #[tokio::test]
-async fn area_new_nested_amend_and_withdraw_work_from_the_sub_tab() {
+async fn area_amend_and_withdraw_work_from_the_sub_tab() {
     let store = MemStore::demo();
     let mut harness = agy_tree(store.clone(), 120).await;
 
@@ -936,6 +936,7 @@ async fn f1_opens_help_from_a_form_and_the_form_stays() {
     harness.key("f1");
     assert!(harness.app().help_visible, "`F1` opens the box");
     let frame = harness.render();
+    assert!(frame.contains("Requirements: "), "{frame}");
     assert!(frame.contains("Form: "), "{frame}");
     harness.key("f1");
     assert!(!harness.app().help_visible, "`F1` closes it");
