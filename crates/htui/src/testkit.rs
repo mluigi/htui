@@ -411,6 +411,8 @@ impl Harness {
                         | StoreRequest::ToolInstallConfirm { .. }
                         // MOD-179 M2-D2: the latest-version read, off the runtime's cache.
                         | StoreRequest::ToolVersions { .. }
+                        // MOD-128 M2 D5: the readiness read, off the runtime's cache.
+                        | StoreRequest::BundleReadiness { .. }
                         | StoreRequest::AuthStart { .. }
                         | StoreRequest::AuthChoose { .. }
                         | StoreRequest::AuthOpen { .. }
