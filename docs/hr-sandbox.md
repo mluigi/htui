@@ -9,7 +9,8 @@ gets:
 - its own Postgres and Qdrant, on the same `localhost` ports as on the host;
 - the full toolchain (Rust 1.98.1, `sqlx-cli`, `cargo-insta`, `cargo-nextest`, `psql`) plus your
   own Claude Code, Gortex, serena, headroom and graphify, with the same skills, plugins, hooks and
-  MCP servers;
+  MCP servers; and, if you have it, Google's `agy` (Antigravity CLI) as a second engine
+  ([agy in a run](#agy-in-a-run));
 - no git credentials. Work leaves a sandbox only when you collect it on the host.
 
 The sandboxes keep runs apart from **accidents**. They are not a security boundary against a run
@@ -49,6 +50,11 @@ Linux only. The design, and why it is built this way, is in
   `~/.gortex/models/`.
 - **A git identity** (`git config user.name` and `user.email`) in this repo: the run commits as
   you.
+- **For `attach --agy` only:** `agy` installed through mise
+  (`~/.local/share/mise/installs/agy/latest/agy`; `up` adds it to the run's `PATH` when it is
+  there and never requires it), logged in on the host, and its config synced from `~/.claude` by
+  `~/.gemini/claude-sync/sync.py` (see [agy in a run](#agy-in-a-run)). Without agy nothing
+  changes: `up` still creates the empty `~/.gemini` mount points, and Claude runs never read them.
 - **`bats`** (through mise) if you want to run the tests.
 - **Disk.** A run's clone and `target/` take 10–40 GB. Runs live on `/media` by default; see
   [Where the data lives](#where-the-data-lives).
@@ -59,6 +65,7 @@ Linux only. The design, and why it is built this way, is in
 scripts/hr build              # once, and after a uid/gid or home change or a Dockerfile change
 scripts/hr up MOD-65          # clone, start the containers
 scripts/hr attach MOD-65      # claude inside the run; then /handoff-run MOD-65
+                              # or: scripts/hr attach MOD-65 --agy   (agy as the engine)
 # ... the run ends with: branch hr/MOD-65 ready — on host: scripts/hr collect MOD-65
 scripts/hr collect MOD-65
 git diff main...hr/MOD-65 -- .claude scripts docker    # what would run on the host
@@ -151,7 +158,7 @@ retrying.
 ## Working in a run
 
 ```
-scripts/hr attach [ITEM] [--shell] [--api-key]
+scripts/hr attach [ITEM] [--agy] [--shell] [--api-key]
 ```
 
 Starts the run's containers if `dev` is not running (after `down`, or a reboot), re-creating the
@@ -186,6 +193,64 @@ questions and the reviewer's key; it no longer waits on a route or plan confirm.
 
 The clone sits at the same path as your checkout (`~/projects/htui`), so absolute paths in docs,
 Claude's per-project memory and Gortex all line up.
+
+### agy in a run
+
+```
+scripts/hr attach MOD-65 --agy            # agy as orchestrator; then /handoff-run MOD-65
+scripts/hr attach MOD-65 --agy --shell    # a login shell, with HR_ENGINE=agy set
+```
+
+`--agy` opens `agy --dangerously-skip-permissions` in the clone instead of Claude, after the same
+Gortex guard. It runs as the Orchestrator (`--model "Orchestrator (Neon)"`) with
+`--settings '{"orchestrator":{"planner":"gemini-4-neon-medium","executor":"gemini-4-hydrogen-high"}}'`:
+Neon Medium plans, Hydrogen High executes. Both are for this session only; nothing is saved to the
+run's agy settings. `/handoff-run` then works as under Claude, with every rule, question and
+artifact as written; only its mechanics change
+(`.claude/skills/handoff-run/references/engine-agy.md`): subagents through `invoke_subagent`, the
+task lane through `run_workflow` with `task_lane.py`, and the review gate as one headless
+`gemini-4-neon-high` process (`agy -p` with the configured reviewer's prompt).
+
+- **The session tells the skill its engine** through `HR_ENGINE=agy`, set by `--agy` (also with
+  `--shell`). A Claude attach sets nothing: absent means Claude.
+- **The menu.** `scripts/hr` on its own, then `attach` and a run, asks one more question: `claude`,
+  `agy` or `shell`. A direct `attach` never asks.
+- **No API key, no headroom.** agy logs in with the shared `~/.gemini/antigravity-cli` login, so
+  `--agy --api-key` is a usage error (`2`). Headroom proxies Anthropic only: it never wraps an agy
+  session, even in a run made with `--headroom`.
+- **Sync agy's config first, once.** `~/.gemini/config` (agy's plugins, hooks, skills and rules,
+  generated from `~/.claude`) is read-only in a run, so a stale copy cannot be fixed from inside.
+  Before it starts anything, `attach --agy` runs
+  `python3 -I ~/.gemini/claude-sync/sync.py --dry-run --project <repo>` and refuses (`1`) unless its
+  first line is `already in sync`, printing the pending changes and the command that applies them.
+  Run that once on the host, then attach again:
+
+  ```
+  python3 -I ~/.gemini/claude-sync/sync.py --project ~/projects/htui
+  ```
+
+  Re-run it after changing `~/.claude` (agents, skills, MCP servers). `attach --agy` also exits `2`
+  when agy is not on the run's `PATH` (`mise install agy`, or set `HR_MISE_PATH`) or the sync script
+  is missing (`HR_AGY_SYNC` points at another one), and `3` when the check itself fails.
+- **Check the Orchestrator once, live.** agy accepts the `orchestrator` setting above, but whether
+  it applies it was not provable headless. In your first `--agy` session, look at the status line:
+  it names the active planner. If it does not show `gemini-4-neon-medium`, correct the setting
+  without a code change: `HR_AGY_ORCHESTRATOR` on the host replaces the value of the
+  `orchestrator` key, as a JSON object (anything else exits `2` before a container starts):
+
+  ```
+  HR_AGY_ORCHESTRATOR='{"planner":"gemini-4-neon-medium","executor":"gemini-4-hydrogen-high"}' \
+    scripts/hr attach MOD-65 --agy
+  ```
+
+  Model IDs come from `agy models` (`gemini-4-neon-{low,medium,high,xhigh}`,
+  `gemini-4-hydrogen-{low,medium,high,xhigh}`).
+
+A run sees only part of your `~/.gemini`, its own conversations and the MCP servers Claude has
+for this repo: see [What is inside a sandbox](#what-is-inside-a-sandbox-and-what-is-not). A run
+whose containers predate agy support has no `~/.gemini` in them (agy would start logged out):
+`scripts/hr down ITEM`, then `attach` recreates them with the mounts, which, like any compose
+change, empties the run's tmpfs Postgres and Qdrant.
 
 ### Databases
 
@@ -428,7 +493,8 @@ scripts/hr gc [--yes]
 
 | What | Where | Change with |
 |---|---|---|
-| Run directory: clone, `target/`, `claude.json`, `cargo-empty`, `claude-mask/`, `tmp/` (the container's `/tmp`) | `/media/projects/htui-hr/<ITEM>/` | `HR_ROOT`; `--ssd` → `HR_SSD_ROOT` (`~/htui-hr`) |
+| Run directory: clone, `target/`, `claude.json`, `cargo-empty`, `claude-mask/`, `agy/`, `tmp/` (the container's `/tmp`) | `/media/projects/htui-hr/<ITEM>/` | `HR_ROOT`; `--ssd` → `HR_SSD_ROOT` (`~/htui-hr`) |
+| The run's agy files: `settings.json` (its settings copy), `mcp_config.json` (its MCP set), `home/` (its conversations and the rest of its agy state) | `<run directory>/agy/` (`HR_AGY_DIR`) | — |
 | ID leases: `id-leases.tsv`, `id-leases.lock` | `/media/projects/htui-hr/.state/` (`/hr-state` inside, shared read-write) | `HR_STATE` — every run and the host must agree |
 | Run registry, its `.lock`, `.leases-initialized`, `.migrated` | `/media/projects/htui-hr/.runs/` (host only, never mounted) | `HR_RUNS` — never inside `HR_STATE` (exit `2`) |
 | Gortex store, extracted crate sources (`~/.cargo/registry/src`) | per-run Docker volumes, under `/var/lib/docker` | — |
@@ -451,6 +517,16 @@ only `up`:
   anything left there only draws a warning (`ignoring …/runs`); delete it by hand.
 
 `HR_IMAGE` renames the image (default `htui-hr-dev`).
+
+A run's agy conversations stay in its run directory, not in your `~/.gemini`: they survive a
+container restart and you can read them from the host without resuming them. Each conversation is
+a SQLite database, `<run directory>/agy/home/conversations/<id>.db` (open it read-only, e.g.
+`python3 -I` with `sqlite3.connect("file:…?mode=ro", uri=True)`; its `steps` table holds one row
+per prompt, model turn and tool call, payloads in protobuf), and its trajectory and artifacts are in
+`<run directory>/agy/home/brain/<id>/` (`.system_generated/messages/*.json` for the task-finished
+messages, `steps/<n>/output.txt` for full tool output). The id is the `conversation_id` a headless
+`agy --output-format json` prints; otherwise the newest file in `conversations/`. They are deleted
+with the run by `down --purge`: copy anything worth keeping first.
 
 The run directories are the big part. Watch both disks while runs are building:
 
@@ -487,6 +563,14 @@ runs rather than letting them pile up.
 | the rest of `~/.claude/projects`, and `file-history`, `paste-cache`, `shell-snapshots`, `session-env`, `session-data`, `sessions`, `daemon`, `jobs`, `backups`, `metrics`, `.remember`, `dev-mods` in `~/.claude` | an empty `tmpfs` each (256 MB for `projects`, 128 MB `file-history`, 64 MB `paste-cache`, 16 MB the rest) | per container, gone when it stops |
 | `~/.claude/history.jsonl`, `bash-commands.log`, `cost-tracker.log`, `security/log.txt` | an empty file each, from `claude-mask/` in the run directory | per run |
 | `~/.claude.json` | a private copy | changes inside do not flow back |
+| `~/.gemini` (agy, and gemini-cli's credentials, history and extensions) | an empty 16 MB `tmpfs` | nothing of the host's `~/.gemini` but the next rows: default deny |
+| `~/.gemini/antigravity-cli` (agy's login `antigravity-oauth-token`, `plugin_data/`) | same path | read-write, shared by all runs, except what the next rows mask: agy needs the login (it rewrites the token in place at start, so a refresh reaches the host), and `plugin_data/` is plugin state, as `~/.claude/plugins/data` |
+| `brain`, `conversations`, `knowledge`, `implicit`, `annotations`, `cache`, `presence`, `log`, `crashes`, `mcp`, `updater` in `~/.gemini/antigravity-cli` | `<run directory>/agy/home/<name>`, a directory each | read-write, per run: the run's conversations and what agy keeps across them, kept across container restarts and readable from the host; the host's own (several span every project) stay out |
+| `history.jsonl`, `cli.log`, `conversation_summaries.db` with its `-wal` and `-shm`, `jetbox_summaries_proto.pb`, `jetski_state.pbtxt`, `last_check.timestamp` in `~/.gemini/antigravity-cli` | `<run directory>/agy/home/<name>`, empty at first | read-write, per run: your prompt history and every project's conversation summaries stay out; the three summaries-db files go together, so the run's SQLite never meets the host's WAL |
+| `~/.gemini/antigravity-cli/settings.json` | `<run directory>/agy/settings.json` | read-write, per run: copied from the host's when the run has none (at `up`, or at the first container start of an older run; `{}` when the host has none), never re-copied over the run's own; the host file is never writable from a run |
+| `~/.gemini/antigravity-cli/plugins`, `bin`, `builtin` | same paths | **read-only**: agy's code; a plugin or binary a run wrote would run in your next host agy session |
+| `~/.gemini/config` (plugins, hooks, `skills.json`, rules), `~/.gemini/claude-sync` | same paths | **read-only**, for the same reason; sync on the host ([agy in a run](#agy-in-a-run)) |
+| `~/.gemini/config/mcp_config.json` | `<run directory>/agy/mcp_config.json` | read-only, per run: the run's MCP set (below) |
 | `~/.gortex` config, instructions, models | same path | read-only |
 | `~/.headroom`, `~/.serena`, `~/.cache/uv` | same path | read-write, shared. A run made with `--headroom` keeps its proxy's state and logs in `/tmp/headroom` instead, so a proxy never writes here |
 | this repo's `.remember/` | `.remember/` in the clone | read-write, shared |
@@ -498,16 +582,31 @@ path (`HR_HOST_REPO`, every character outside `A-Z a-z 0-9` turned into `-`). `/
 pasted images and shell snapshots of a run live in its `tmpfs` and are gone when the container
 stops.
 
+`up`, and every `attach` that starts the containers, creates each `~/.gemini` mount point that is
+missing on the host, owned by you (empty directories and files, `{}` for `settings.json` and
+`{"mcpServers": {}}` for `mcp_config.json`), and never changes one that exists.
+
+**agy's MCP servers in a run** are the ones Claude has for this repo, not all of agy's: the servers
+in the run's `claude.json` (global and this project's), minus this project's
+`disabledMcpServers`, taken from your `~/.gemini/config/mcp_config.json` with entries marked
+`"disabled": true` dropped (a missing or unreadable agy config gives none). Today that is Gortex
+only. `scripts/hr` writes it to `<run directory>/agy/mcp_config.json` (mode 600) at `up` and on
+every `attach` that starts the containers, so it follows the run's `claude.json` and your agy config
+from one container start to the next.
+
 **Not there:** `~/.gitconfig`, `~/.git-credentials`, `~/.ssh`, the rest of `~/.local`, the run
-registry, other projects' Claude transcripts and memory, your prompt history, `gh`, Docker, Node,
+registry, other projects' Claude transcripts and memory, your prompt history, the rest of
+`~/.gemini` (gemini-cli's `oauth_creds.json` and `google_accounts.json`, its `history`, `tmp`,
+`extensions`, `antigravity-ide`), your agy conversations and prompt history, `gh`, Docker, Node,
 and the MCP servers already disabled for this project. Commits carry
 your name and email from `git config user.*`, passed in as environment variables.
 
 Inside a run these are set: `HR_SANDBOX=1`, `HR_ITEM=<ITEM>`, `HR_STATE=/hr-state`,
 `USERNAME=htui-ci`, `HTUI_TEST_DATABASE_URL`, `HTUI_TEST_QDRANT_URL`, `HTUI_QDRANT_URL`,
 `UV_TOOL_DIR=/tmp/uv-tools`,
-`CARGO_INSTALL_ROOT=/tmp/cargo-install`, the git identity, and a `PATH` with the mise tool
-directories ahead of `~/.local/bin`, no `~/.cargo/bin`, and `/tmp/cargo-install/bin` last — a
+`CARGO_INSTALL_ROOT=/tmp/cargo-install`, the git identity, `HR_ENGINE=agy` in an `--agy` session
+only, and a `PATH` with the mise tool directories (agy's included, when installed) ahead of
+`~/.local/bin`, no `~/.cargo/bin`, and `/tmp/cargo-install/bin` last — a
 `cargo install` stays in its container and cannot shadow the toolchain. `~/.cargo/bin` is also an
 empty read-only `tmpfs`, because cargo looks for `cargo-<command>` there before `PATH`: `cargo sqlx`
 is always the image's. `SQLX_OFFLINE` comes from
@@ -578,6 +677,7 @@ read-write:
 |---|---|
 | `~/.claude` — by design, so runs have your login, settings, agents and commands (`plugins` and `skills` are read-only, `dev-mods` is masked) | add hooks or settings that execute in your next host Claude session, including `enabledPlugins` and a directory marketplace in `settings.json` that points at another shared path; read or use the login (`.credentials.json`) |
 | `~/.claude/projects/-home-mluigi-projects-htui` | read this project's host session transcripts; change its auto-memory, which your next host session loads |
+| `~/.gemini/antigravity-cli` — by design, so runs have your agy login and plugin state (its code is read-only and the run's conversation state is per run) | read or use the agy login (`antigravity-oauth-token`); change `plugin_data/`; write any file there that agy reads and the mounts do not mask (`keybindings.json`, and new files a later agy creates) — see the residuals below |
 | `~/.cache/uv` | plant packages that `uvx` runs on the host |
 | `~/.headroom`, `~/.serena` | change the state and configuration your host headroom and serena read. A `--headroom` run's own proxy does not write to `~/.headroom` (its state is in the container), but the host's hooks and CLI still read it |
 | this repo's `.remember/` | replace a file such as `now.md` with a symlink to a file in your checkout; the host remember plugin then writes into the checkout |
@@ -604,7 +704,16 @@ What stays protected:
   prompt `history.jsonl`, `bash-commands.log`, `cost-tracker.log` and the security plugin's
   `security/log.txt` (every project's) are masked in every run;
 - the rest of `~/.local`: only the four tool directories are mounted, read-only, so no keyrings,
-  uv or gh credentials, or editor undo histories reach a run.
+  uv or gh credentials, or editor undo histories reach a run;
+- agy's code and configuration: `antigravity-cli/plugins`, `bin` and `builtin`, `~/.gemini/config`
+  (plugins, hooks, `skills.json`, rules, `mcp_config.json`) and `~/.gemini/claude-sync` are
+  read-only, and `antigravity-cli/settings.json` is a per-run copy. A plugin, hook, rule, MCP server
+  or setting a run wrote would run in your next host agy session, so a run cannot write one;
+- the rest of `~/.gemini`: gemini-cli's credentials (`oauth_creds.json`, `google_accounts.json`),
+  its history, `tmp`, `extensions` and `antigravity-ide` are not mounted at all (`~/.gemini` is an
+  empty `tmpfs` with only the binds above), and agy's conversations, their summaries, its
+  cross-project state and your agy prompt history are masked by the run's own copies in
+  `<run directory>/agy/home`.
 
 What to do about it:
 
@@ -613,7 +722,9 @@ What to do about it:
 - After a run you distrust, inspect `~/.claude/settings.json` and the hooks it and your plugins
   register (`/hooks` in a host session), this project's auto-memory
   (`~/.claude/projects/-home-mluigi-projects-htui/memory/`), and look for symlinks in `.remember/`
-  (`find .remember -type l`).
+  (`find .remember -type l`). For agy: what changed in `~/.gemini/antigravity-cli` outside the
+  masked names (`ls -lt ~/.gemini/antigravity-cli`, newest first), `keybindings.json` and
+  `plugin_data/` in particular.
 
 Known residuals:
 
@@ -622,6 +733,12 @@ Known residuals:
   `plugins` and `skills` close the direct routes for a mod only (TOOL-10).
 - `plugins/data` stays read-write. It is empty for the plugins installed today; a plugin that puts code
   there (a venv) would make it a route too.
+- agy's `antigravity-cli` directory stays read-write apart from the masked names, so a run can still
+  change what your host agy reads from it: the login, `plugin_data/` (plugin state; a plugin that
+  keeps code there would make it a route, as `~/.claude/plugins/data`), `keybindings.json`,
+  `installation_id`, `import_manifest.json`, and any file a later agy version starts writing there:
+  the masks list the names agy 1.5.17 writes, and a new one is shared until `scripts/hr` masks it.
+  Directories and files a run creates there are left on the host, too.
 - With read-only `plugins/` Claude cannot write its `.orphaned_at` markers into the plugin cache; it logs
   that at debug level and starts as usual (probed on a scratch config). A plugin install or update fails in
   a run: do it on the host.
@@ -651,6 +768,22 @@ Known residuals:
 become ready in 30 s. Open a shell with `scripts/hr attach ITEM --shell` and read
 `/tmp/headroom/proxy.out`; `curl -s localhost:8787/readyz` shows its state. `headroom: command not
 found` there means `~/.local/bin/headroom` is missing on the host.
+
+**`agy config is out of sync with ~/.claude`** (`attach --agy`, exit `1`). The lines below it are
+what the sync would change. Run the `python3 -I … --project …` it names on the host, then attach
+again ([agy in a run](#agy-in-a-run)).
+
+**`agy not found on HR_MISE_PATH`** or **`agy config sync not found`** (exit `2`). Install agy with
+mise (or point `HR_MISE_PATH` at its directory), and keep the sync script at
+`~/.gemini/claude-sync/sync.py` (or set `HR_AGY_SYNC`).
+
+**`HR_AGY_ORCHESTRATOR is not a JSON object`** (exit `2`). The variable replaces the value of
+`orchestrator`, not the whole settings: `{"planner":"…","executor":"…"}`.
+
+**agy in a run is logged out, or has no MCP servers.** The run's containers predate agy support:
+`scripts/hr down ITEM`, then `attach`. If it is still logged out, log in to agy on the host; the
+login is shared. Missing servers: the run gets only the ones Claude has for this repo; a server
+added to `~/.claude.json` later reaches a run as described for Claude's MCP servers below.
 
 **`up` says `run scripts/hr build` or `rebuild`.** The image is missing, or was built for a
 different uid, gid or home directory. Run `scripts/hr build`.
@@ -732,9 +865,18 @@ save collide, an entry can land interleaved. This is a known, accepted limitatio
 ## Tests
 
 ```
-bats --filter-tags '!docker' tests/hr              # 85 cases (56 hr, 29 hr-mint); stub docker, fixture repos
+bats --filter-tags '!docker' tests/hr              # 114 cases (84 hr, 29 hr-mint, 1 task-lane); stub docker, fixture repos
 bats --filter-tags docker tests/hr/hr.bats         # D1–D5; real image and containers
+python3 -I -B -m unittest discover -s tests/hr -p 'test_task_lane.py'   # the task-lane case on its own
 ```
+
+The agy cases in `hr.bats` (50–60) check the `~/.gemini` layout in `compose.hr.yaml`, the host
+mount points and per-run agy files, the MCP set and the settings seed, and `attach --agy`: the
+command it runs, its preflight, `HR_AGY_ORCHESTRATOR`, `--shell` and `--api-key`, the menu, and a
+plain `attach` left unchanged. `task-lane.bats` runs `tests/hr/test_task_lane.py` (11 cases), which
+drives `.claude/skills/handoff-run/scripts/task_lane.py`, the agy `run_workflow` twin of
+`task-lane.js`, against fake `run_workflow` primitives. None of them starts agy or touches your
+`~/.gemini`: they use the fake home directory.
 
 The fast cases stub `docker`, use a fake home directory and never need a terminal. The Docker cases
 use your real `$HOME` mounts and a real Docker daemon, but still clone from a fixture repo whose
