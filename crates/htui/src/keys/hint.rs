@@ -858,8 +858,12 @@ mod tests {
                     .to_owned()
             )
         );
+        // MOD-118 M4 D14: an amend of a requirement itself declines the draft reject the form
+        // admits, so the box lists it only where the form holds a requirement draft.
         assert_eq!(
-            texts(keys.help_lines(views::REQUIREMENTS_FORM, bare)),
+            texts(keys.help_lines(views::REQUIREMENTS_FORM, |act| {
+                act != Act::DraftReject && bare(act)
+            })),
             [
                 "Requirements: m priority must · l priority later · Tab/Down next field \
                  · Shift+Tab/Up previous field",
@@ -870,6 +874,10 @@ mod tests {
                 "Form: Ctrl+s save",
                 "Global: Ctrl+c quit · F1 help · F9 about",
             ]
+        );
+        assert!(
+            texts(keys.help_lines(views::REQUIREMENTS_FORM, bare))
+                .contains(&"Item: Ctrl+r reject draft".to_owned())
         );
         assert_eq!(
             texts(keys.help_lines(views::RUNS_CONFIRM, bare)),

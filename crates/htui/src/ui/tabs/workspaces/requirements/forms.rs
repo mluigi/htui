@@ -12,12 +12,17 @@
 //! are the form's: the field moves and the save are acts the tab resolves on a
 //! [`FormOutcome::Pass`]. MOD-115 M2 D7: the priority resolves its keys through the keymap.
 //!
+//! MOD-118 M4 D14: an amend or withdraw *draft* is reviewed on the same forms. The amend form is
+//! prefilled with the head overlaid with the draft and has no deciding item (the proposing run's
+//! item decides); the withdraw form starts at the typed key. `ctrl-s` accepts what the form
+//! holds, and the reject act (`ctrl-r`, the item drafts') rejects the draft.
+//!
 //! MOD-115 M3 D6: the forms draw through `kit::form`, one label column for every field, the
 //! focused one marked by the kit's gutter in the tab's accent (MOD-85: no label in
 //! `theme.accent`), the priority a choice (`‹ must ›`), and each form's rule the help under the
 //! field it is about.
 
-use htui_core::model::{Priority, ProjectId, RequirementId};
+use htui_core::model::{DraftRef, Priority, ProjectId, RequirementId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -156,6 +161,15 @@ impl AreaForm {
     }
 }
 
+/// The requirement draft a form reviews (MOD-118 M4 D14): its reference, and who proposed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DraftNote {
+    /// The draft.
+    pub(crate) draft: DraftRef,
+    /// `<project slug>:<item key>`, for the pane title.
+    pub(crate) proposer: String,
+}
+
 /// What a requirement form saves (MOD-118 M3: a new requirement is the modal's, so an amend).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FormTarget {
@@ -167,6 +181,18 @@ pub(crate) enum FormTarget {
         key: String,
         /// The version the form opened on, or the head a stale answer showed: the compare-and-set
         /// token.
+        expected_version: i32,
+    },
+    /// MOD-118 M4 D14: an amend *draft*, accepted with what the form holds
+    /// (`AcceptRequirementDraft`); nothing is typed for the deciding item.
+    AmendDraft {
+        /// The draft and who proposed it.
+        note: DraftNote,
+        /// The requirement the draft amends.
+        id: RequirementId,
+        /// Its key, for the pane title.
+        key: String,
+        /// The version the draft was proposed against: shown, never sent (the store checks it).
         expected_version: i32,
     },
 }
@@ -238,14 +264,56 @@ impl RequirementForm {
         }
     }
 
-    /// The fields in `Tab` order.
+    /// MOD-118 M4 D14: the form reviewing an amend draft: the head's fields overlaid with the
+    /// draft's, on the body, with no deciding item.
+    pub(crate) fn amend_draft(
+        note: DraftNote,
+        id: RequirementId,
+        key: String,
+        expected_version: i32,
+        body: &str,
+        rationale: &str,
+        priority: Priority,
+    ) -> Self {
+        Self {
+            target: FormTarget::AmendDraft {
+                note,
+                id,
+                key,
+                expected_version,
+            },
+            ..Self::amend(
+                id,
+                String::new(),
+                expected_version,
+                body,
+                rationale,
+                priority,
+            )
+        }
+    }
+
+    /// The draft this form reviews, `None` for the amend of a requirement itself.
+    pub(crate) const fn draft(&self) -> Option<&DraftNote> {
+        match &self.target {
+            FormTarget::AmendDraft { note, .. } => Some(note),
+            FormTarget::Amend { .. } => None,
+        }
+    }
+
+    /// The fields in `Tab` order: a draft's has no deciding item (the proposing item decides).
     const fn order(&self) -> &'static [FormFocus] {
-        &[
-            FormFocus::Body,
-            FormFocus::Rationale,
-            FormFocus::Priority,
-            FormFocus::Deciding,
-        ]
+        match self.target {
+            FormTarget::Amend { .. } => &[
+                FormFocus::Body,
+                FormFocus::Rationale,
+                FormFocus::Priority,
+                FormFocus::Deciding,
+            ],
+            FormTarget::AmendDraft { .. } => {
+                &[FormFocus::Body, FormFocus::Rationale, FormFocus::Priority]
+            }
+        }
     }
 
     /// The next (`forward`) or previous field, wrapping (`form.next_field`, `form.prev_field`).
@@ -365,7 +433,8 @@ impl RequirementForm {
     /// `accent` marks the focused field (`ctx.accent()`). Only the priority is not typed into, so
     /// it alone is banded whole (the kit's browsing marker).
     pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, accent: Style, theme: &Theme) {
-        let deciding = 1;
+        // MOD-118 M4 D14: a draft's review has no deciding item to type.
+        let deciding = u16::from(self.draft().is_none());
         // MOD-115 M3 RV3 (review M2): the text areas are stacked, the label on a row of its own
         // and the text across the form's width under it. Repair: the two label rows are taken
         // out with the one-line fields' before the text rows are split, so a short pane still
@@ -399,8 +468,12 @@ impl RequirementForm {
             .field(Field::new(
                 "priority",
                 Value::Choice(label::priority(self.priority)),
-            ))
-            .field(Field::new("deciding item", Value::Text(&self.deciding)));
+            ));
+        let form = if self.draft().is_none() {
+            form.field(Field::new("deciding item", Value::Text(&self.deciding)))
+        } else {
+            form
+        };
         let focus = self
             .order()
             .iter()
@@ -437,10 +510,13 @@ pub(crate) enum WithdrawForm {
         key: String,
         /// The compare-and-set token.
         expected_version: i32,
-        /// The key stage 1 accepted, trimmed.
+        /// The key stage 1 accepted, trimmed; empty on a draft's review.
         deciding: String,
         /// What is typed.
         field: TextField,
+        /// MOD-118 M4 D14: the withdraw *draft* this form reviews, which starts at this stage:
+        /// the proposing item decides, so no deciding key is asked.
+        draft: Option<DraftNote>,
     },
 }
 
@@ -452,6 +528,31 @@ impl WithdrawForm {
             key,
             expected_version,
             field: TextField::new(),
+        }
+    }
+
+    /// MOD-118 M4 D14: the review of a withdraw draft: the typed key only.
+    pub(crate) fn review_draft(
+        note: DraftNote,
+        id: RequirementId,
+        key: String,
+        expected_version: i32,
+    ) -> Self {
+        Self::Typed {
+            id,
+            key,
+            expected_version,
+            deciding: String::new(),
+            field: TextField::new(),
+            draft: Some(note),
+        }
+    }
+
+    /// The draft this form reviews, `None` for the withdraw of a requirement itself.
+    pub(crate) const fn draft(&self) -> Option<&DraftNote> {
+        match self {
+            Self::Typed { draft, .. } => draft.as_ref(),
+            Self::Deciding { .. } => None,
         }
     }
 
@@ -522,6 +623,16 @@ impl WithdrawForm {
                 .focus(0),
             Self::Typed {
                 key,
+                field,
+                draft: Some(_),
+                ..
+            } => form()
+                .field(Field::new("key", Value::Text(field)).help(format!(
+                    "type {key} to accept this withdraw. {WITHDRAWN_STAYS}"
+                )))
+                .focus(0),
+            Self::Typed {
+                key,
                 deciding,
                 field,
                 ..
@@ -550,9 +661,9 @@ fn body_lines(body: &str, theme: &Theme) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
-    use htui_core::model::{Priority, RequirementId};
+    use htui_core::model::{DraftId, DraftRef, Priority, RequirementId};
 
-    use super::{FormFocus, FormOutcome, RequirementForm, body_lines};
+    use super::{DraftNote, FormFocus, FormOutcome, RequirementForm, WithdrawForm, body_lines};
     use crate::keys::{Act, KeyChord, Keys, load_str, views};
     use crate::ui::Theme;
 
@@ -717,5 +828,121 @@ mod tests {
         let lines = body_lines("First line.\nSecond line.", &Theme::default());
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(text, vec!["First line.", "Second line."]);
+    }
+
+    /// A note on draft 9 by `agy:FIX-1`.
+    fn note() -> DraftNote {
+        DraftNote {
+            draft: DraftRef {
+                number: 9,
+                id: DraftId::new(),
+            },
+            proposer: "agy:FIX-1".to_owned(),
+        }
+    }
+
+    /// `form` drawn into a 80 by 20 pane, as text.
+    fn drawn(render: impl FnOnce(&mut ratatui::Frame<'_>, ratatui::layout::Rect)) -> String {
+        let (width, height) = (80, 20);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                .expect("a terminal");
+        terminal
+            .draw(|frame| render(frame, frame.area()))
+            .expect("a frame");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// MOD-118 M4 D14: an amend draft's form has three fields, no deciding item, and says which
+    /// draft it reviews through its target.
+    #[test]
+    fn an_amend_draft_form_has_no_deciding_item() {
+        let mut form = RequirementForm::amend_draft(
+            note(),
+            RequirementId::new(),
+            "R-AREA-1".to_owned(),
+            2,
+            "The body.",
+            "The why.",
+            Priority::Later,
+        );
+        assert_eq!(form.draft().map(|note| note.draft.number), Some(9));
+        assert_eq!(
+            (form.body.text(), form.rationale.text(), form.priority),
+            ("The body.", "The why.", Priority::Later)
+        );
+        let mut seen = vec![form.focus];
+        for _ in 0..3 {
+            form.cycle(true);
+            seen.push(form.focus);
+        }
+        assert_eq!(
+            seen,
+            [
+                FormFocus::Body,
+                FormFocus::Rationale,
+                FormFocus::Priority,
+                FormFocus::Body
+            ],
+            "Tab never reaches a deciding field"
+        );
+        form.cycle(false);
+        assert_eq!(
+            form.focus,
+            FormFocus::Priority,
+            "and Shift+Tab wraps the other way"
+        );
+        assert_eq!(form.deciding(), "");
+
+        let theme = Theme::default();
+        let frame = drawn(|frame, area| form.render(frame, area, theme.base, &theme));
+        assert!(frame.contains("priority"), "{frame}");
+        assert!(!frame.contains("deciding item"), "{frame}");
+        // The amend of a requirement itself keeps the field.
+        let plain = RequirementForm::amend(
+            RequirementId::new(),
+            "R-A-1".to_owned(),
+            1,
+            "",
+            "",
+            Priority::Must,
+        );
+        assert!(plain.draft().is_none());
+        let frame = drawn(|frame, area| plain.render(frame, area, theme.base, &theme));
+        assert!(frame.contains("deciding item"), "{frame}");
+    }
+
+    /// MOD-118 M4 D14: a withdraw draft's form is the typed-key stage alone.
+    #[test]
+    fn a_withdraw_draft_starts_at_the_typed_key() {
+        let form =
+            WithdrawForm::review_draft(note(), RequirementId::new(), "R-AREA-1".to_owned(), 3);
+        assert!(matches!(form, WithdrawForm::Typed { ref deciding, .. } if deciding.is_empty()));
+        assert_eq!(
+            form.draft().map(|note| note.proposer.as_str()),
+            Some("agy:FIX-1")
+        );
+        assert_eq!(form.key(), "R-AREA-1");
+        let theme = Theme::default();
+        let frame = drawn(|frame, area| form.render(frame, area, "The body.", theme.base, &theme));
+        assert!(frame.contains("The body."), "{frame}");
+        assert!(
+            frame.contains("type R-AREA-1 to accept this withdraw"),
+            "{frame}"
+        );
+        assert!(!frame.contains("deciding item"), "{frame}");
+        // The withdraw of a requirement itself asks for its deciding item first.
+        let plain = WithdrawForm::new(RequirementId::new(), "R-AREA-1".to_owned(), 3);
+        assert!(plain.draft().is_none());
+        let frame = drawn(|frame, area| plain.render(frame, area, "The body.", theme.base, &theme));
+        assert!(frame.contains("deciding item"), "{frame}");
     }
 }

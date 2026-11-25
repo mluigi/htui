@@ -15,13 +15,20 @@
 //!   workspace-wide one the proposed project requirements (`↑↓`, `Space` keeps or drops one). `e`
 //!   edits the row's text, `r` rewrites again, `Esc` goes back to the description. `Enter` sends
 //!   everything kept in one `StoreRequest::MintRequirements`; nothing is written before it.
+//! - **A draft's review** (MOD-118 M4 D14): a `new` or `split` requirement draft opens on the
+//!   review ([`NewRequirementModal::open_draft`]), with no describe and no rewrite: one row per
+//!   draft part, each droppable (`Space`; a split has no head), its text editable (`e`) and its
+//!   priority (`m`/`l`). The operation, parent and area are the draft's: the keys that change them
+//!   are inert. `Enter` accepts the kept parts' texts (`AcceptRequirementDraft`), or rejects the
+//!   draft when none is kept; the reject act (`ctrl-r`) rejects it; `Esc` closes and leaves it
+//!   pending.
 
 use core::cell::Cell;
 
 use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 use htui_core::model::{
-    Priority, ProjectId, ProjectRef, Requirement, RequirementArea, RequirementAreaId,
-    RequirementId, RequirementState, Scope,
+    DraftRef, Priority, ProjectId, ProjectRef, Requirement, RequirementArea, RequirementAreaId,
+    RequirementDraftText, RequirementId, RequirementState, Scope, StoredRequirementDraft,
 };
 use htui_core::prompt::requirement_rewrite::{
     self, Choice, MemberChoice, Rewrite, RewritePrompt, RewriteScope,
@@ -29,14 +36,15 @@ use htui_core::prompt::requirement_rewrite::{
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 
 use super::tree::{self, Owner};
 use crate::app::{Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, views};
 use crate::requirements::{
-    BLANK_BODY, MINT_NAME, MintPart, ProjectRequirements, Refines, RequirementDraft,
-    RequirementText, RequirementWrite, RequirementsSnapshot, mint_refused, not_the_maintainer,
+    BLANK_BODY, DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME, MINT_NAME, MintPart, ProjectRequirements,
+    Refines, RequirementDraft, RequirementDraftReview, RequirementText, RequirementWrite,
+    RequirementsSnapshot, is_draft_decision, mint_refused, not_the_maintainer,
 };
 use crate::store_worker::{NO_LIGHT_MODEL, REQUIREMENT_REWRITE, StoreReply, StoreRequest};
 use crate::ui::cells::clip;
@@ -75,6 +83,11 @@ pub(crate) const STOPPED: &str = "the rewrite was stopped: your text as typed";
 /// `Space` on the head row.
 const HEAD_IS_KEPT: &str = "the new requirement is always created";
 
+/// MOD-118 M4 D14: `r`, `p`, `a` and `Tab` on a draft's review: what they would change is the
+/// draft's.
+const DRAFT_IS_FIXED: &str =
+    "a draft's operation, parent and area are fixed: accept it as it is, or reject it";
+
 /// The discard question over a typed description (D17).
 const DISCARD_QUESTION: &str = "discard this draft?";
 
@@ -102,6 +115,25 @@ const REVIEW_HINT: HintSpec = &[
     Hint::One(Act::ComposeRewrite, "rewrite"),
     Hint::Pair(Act::ListDown, Act::ListUp, "move"),
     Hint::One(Act::ComposeCancel, "back"),
+];
+
+/// MOD-118 M4 D14: the review of a requirement draft with a part kept.
+const DRAFT_REVIEW_HINT: HintSpec = &[
+    Hint::One(Act::ComposeCreate, "accept"),
+    Hint::One(Act::ComposeEdit, "edit"),
+    Hint::One(Act::ComposeKeep, "keep or drop"),
+    Hint::One(Act::DraftReject, "reject"),
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::ComposeCancel, "close"),
+];
+
+/// MOD-118 M4 D14: the same review with every part dropped: `Enter` rejects the draft.
+const DRAFT_NONE_KEPT_HINT: HintSpec = &[
+    Hint::Text("no part kept"),
+    Hint::One(Act::ComposeCreate, "rejects the draft"),
+    Hint::One(Act::ComposeKeep, "keep or drop"),
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::ComposeCancel, "close"),
 ];
 
 /// The hint while a row's text is edited.
@@ -247,6 +279,13 @@ pub(crate) struct ReviewRow {
     kept: bool,
     /// Why it cannot be kept (not the maintainer, no area), or `Ok`.
     keepable: Result<(), String>,
+    /// A draft part's own `position` (MOD-118 M4 D14); 0 in a typed review.
+    position: i16,
+    /// A draft part's rationale, sent as it is; empty in a typed review, whose head's is derived.
+    rationale: String,
+    /// A draft part's priority; in a typed review the batch's ([`NewRequirementModal::priority`])
+    /// decides and this is unused.
+    priority: Priority,
 }
 
 /// Lengths, never the text: the body is user prose.
@@ -258,7 +297,59 @@ impl core::fmt::Debug for ReviewRow {
             .field("body_len", &self.body.len())
             .field("kept", &self.kept)
             .field("keepable", &self.keepable)
+            .field("position", &self.position)
+            .field("rationale_len", &self.rationale.len())
+            .field("priority", &self.priority)
             .finish()
+    }
+}
+
+impl ReviewRow {
+    /// A row of a typed review: no draft part behind it.
+    const fn typed(
+        project: Option<ProjectId>,
+        area: Option<RequirementAreaId>,
+        body: String,
+        kept: bool,
+        keepable: Result<(), String>,
+    ) -> Self {
+        Self {
+            project,
+            area,
+            body,
+            kept,
+            keepable,
+            position: 0,
+            rationale: String::new(),
+            priority: Priority::Must,
+        }
+    }
+}
+
+/// What a draft's review holds besides its rows (MOD-118 M4 D14).
+#[derive(Debug, Clone)]
+struct DraftMode {
+    /// The draft as the store holds it: the texts a person edits are compared with it.
+    draft: StoredRequirementDraft,
+    /// `<project slug>:<item key>`, for the title.
+    proposer: String,
+    /// The key of what it refines, splits or amends; `None` for a `new` that refines nothing.
+    target_key: Option<String>,
+    /// The first line of that requirement's body, for the `Refines` line.
+    target_line: String,
+    /// One `(project slug, area code)` per part, in part order.
+    places: Vec<(String, String)>,
+}
+
+impl DraftMode {
+    /// `new in DRV`, `split W-PLT-1`: what the title and the lists word.
+    fn words(&self) -> String {
+        let place = self
+            .target_key
+            .clone()
+            .or_else(|| self.places.first().map(|(_, code)| code.clone()))
+            .unwrap_or_else(|| "?".to_owned());
+        tree::op_words(self.draft.op, &place)
     }
 }
 
@@ -340,8 +431,13 @@ pub(crate) struct NewRequirementModal {
     rewritten: bool,
     /// The batch is in flight.
     busy: bool,
+    /// What is in flight, by request name: the batch's mint or a draft's decision.
+    deciding: Option<&'static str>,
     /// The batch in flight as it was sent, which its refusal is read against (R3 B-L1).
     sent: Option<SentBatch>,
+    /// MOD-118 M4 D14: the requirement draft under review, `None` for a typed requirement. The
+    /// modal is then headless: every row is a draft part, droppable, with no head to keep.
+    draft: Option<DraftMode>,
     /// A question over the modal.
     ask: Option<Ask>,
     /// The review's first drawn row; the draw clamps it to the last page (R3 D-M2).
@@ -366,6 +462,10 @@ impl core::fmt::Debug for NewRequirementModal {
             .field("edited", &self.edited)
             .field("rewritten", &self.rewritten)
             .field("busy", &self.busy)
+            .field(
+                "draft",
+                &self.draft.as_ref().map(|mode| mode.draft.reference()),
+            )
             .field("held", &self.held.is_some())
             .field("ask", &self.ask)
             .finish_non_exhaustive()
@@ -596,12 +696,79 @@ impl NewRequirementModal {
             sent_description: String::new(),
             rewritten: false,
             busy: false,
+            deciding: None,
             sent: None,
+            draft: None,
             ask: None,
             scroll: Cell::new(0),
             follow: Cell::new(false),
             body: Cell::new(Rect::default()),
         }
+    }
+
+    /// MOD-118 M4 D14: opens on the review of a `new` or `split` requirement draft: no describe,
+    /// no rewrite request. The scope is the draft's owner's, the parent its target, and each draft
+    /// part a kept row at its own area, text, rationale and priority.
+    pub(crate) fn open_draft(
+        snapshot: &RequirementsSnapshot,
+        review: &RequirementDraftReview,
+        names: Names,
+        ctx: &Ctx<'_>,
+    ) -> Self {
+        let draft = &review.draft;
+        let owner = if snapshot
+            .workspace
+            .as_ref()
+            .is_some_and(|entry| entry.project_id == draft.project_id)
+        {
+            Owner::Workspace
+        } else {
+            Owner::Project(draft.project_id)
+        };
+        let mut modal = Self::open(snapshot, owner, Cursor::default(), names, ctx);
+        modal.begin_review(false);
+        modal.refines = draft.target_id;
+        modal.priority = draft
+            .parts
+            .first()
+            .map_or(Priority::Must, |part| part.priority);
+        modal.rows = draft
+            .parts
+            .iter()
+            .map(|part| ReviewRow {
+                project: Some(part.project_id),
+                area: Some(part.area_id),
+                body: part.body.clone(),
+                kept: true,
+                keepable: Ok(()),
+                position: part.position,
+                rationale: part.rationale.clone(),
+                priority: part.priority,
+            })
+            .collect();
+        modal.draft = Some(DraftMode {
+            draft: draft.clone(),
+            proposer: review.proposer.clone(),
+            target_key: review.target.as_ref().map(|row| row.key.clone()),
+            target_line: review
+                .target
+                .as_ref()
+                .map(|row| first_line(&row.body))
+                .unwrap_or_default(),
+            places: review.places.clone(),
+        });
+        modal
+    }
+
+    /// The draft this modal reviews, `None` for a typed requirement.
+    pub(crate) fn draft_ref(&self) -> Option<DraftRef> {
+        self.draft.as_ref().map(|mode| mode.draft.reference())
+    }
+
+    /// Whether this is a draft's review: no row is the head, so every one is droppable
+    /// (MOD-118 M4 D14, `OQ2`).
+    const fn headless(&self) -> bool {
+        self.draft.is_some()
     }
 
     /// R3 D-M1: a modal opened while its host still waits on a closed modal's cancelled rewrite
@@ -745,8 +912,10 @@ impl NewRequirementModal {
                 return ModalOutcome::Stay;
             }
             if self.busy {
-                if act == Act::ComposeCreate {
-                    self.said = Some(Said::Error(super::in_flight(MINT_NAME)));
+                if matches!(act, Act::ComposeCreate | Act::DraftReject) {
+                    self.said = Some(Said::Error(super::in_flight(
+                        self.deciding.unwrap_or(MINT_NAME),
+                    )));
                     return ModalOutcome::Stay;
                 }
                 continue;
@@ -767,8 +936,13 @@ impl NewRequirementModal {
     ) -> Option<ModalOutcome> {
         let review = self.stage == Stage::Review;
         match act {
-            Act::RequirementsPriorityMust if review => self.priority = Priority::Must,
-            Act::RequirementsPriorityLater if review => self.priority = Priority::Later,
+            Act::RequirementsPriorityMust if review => self.set_priority(Priority::Must),
+            Act::RequirementsPriorityLater if review => self.set_priority(Priority::Later),
+            // MOD-118 M4 D14: a typed review holds no draft and declines it.
+            Act::DraftReject if review => {
+                self.draft.as_ref()?;
+                self.send_decision(snapshot, None, ctx);
+            }
             Act::ListDown if review => {
                 self.cursor = (self.cursor + 1).min(self.rows.len().saturating_sub(1));
                 self.follow.set(true);
@@ -786,6 +960,100 @@ impl NewRequirementModal {
         Some(ModalOutcome::Stay)
     }
 
+    /// `m` or `l`: the typed review's batch priority, a draft's cursor part's.
+    fn set_priority(&mut self, priority: Priority) {
+        if self.headless() {
+            if let Some(row) = self.rows.get_mut(self.cursor) {
+                row.priority = priority;
+            }
+        } else {
+            self.priority = priority;
+        }
+    }
+
+    /// MOD-118 M4 D14: `Enter` on a draft's review: the kept parts' texts accepted, or the draft
+    /// rejected when no part is kept. A kept part with no text is refused before anything is sent.
+    fn decide(&mut self, snapshot: &RequirementsSnapshot, ctx: &mut Ctx<'_>) {
+        let Some(mode) = &self.draft else {
+            return;
+        };
+        let mut texts = Vec::new();
+        for (index, row) in self.rows.iter().enumerate().filter(|(_, row)| row.kept) {
+            if row.body.trim().is_empty() {
+                self.said = Some(Said::Error(format!(
+                    "part {} needs a body: edit it, or drop it",
+                    index + 1
+                )));
+                return;
+            }
+            // An unedited text is the draft's exactly; an edited one loses the editor's trailing
+            // newline, as the typed path's does.
+            let original = mode
+                .draft
+                .parts
+                .iter()
+                .find(|part| part.position == row.position)
+                .map(|part| part.body.as_str());
+            let body = if original == Some(row.body.as_str()) {
+                row.body.clone()
+            } else {
+                row.body.trim_end().to_owned()
+            };
+            texts.push(RequirementDraftText {
+                position: row.position,
+                body,
+                rationale: row.rationale.clone(),
+                priority: row.priority,
+            });
+        }
+        if texts.is_empty() {
+            self.send_decision(snapshot, None, ctx);
+        } else {
+            self.send_decision(snapshot, Some(texts), ctx);
+        }
+    }
+
+    /// Sends the draft's accept (with `texts`) or its reject (`None`), and marks it in flight.
+    fn send_decision(
+        &mut self,
+        snapshot: &RequirementsSnapshot,
+        texts: Option<Vec<RequirementDraftText>>,
+        ctx: &mut Ctx<'_>,
+    ) {
+        let Some(mode) = &self.draft else {
+            return;
+        };
+        let scope = Scope {
+            workspace_id: snapshot.workspace_id,
+            project_ids: snapshot
+                .projects
+                .iter()
+                .map(|entry| entry.project_id)
+                .collect(),
+        };
+        let draft = mode.draft.id;
+        let (request, name, said) = match texts {
+            Some(texts) => (
+                StoreRequest::AcceptRequirementDraft {
+                    scope,
+                    draft,
+                    texts,
+                },
+                DRAFT_ACCEPT_NAME,
+                "accepting\u{2026}",
+            ),
+            None => (
+                StoreRequest::RejectRequirementDraft { scope, draft },
+                DRAFT_REJECT_NAME,
+                "rejecting\u{2026}",
+            ),
+        };
+        ctx.request(request);
+        self.busy = true;
+        self.deciding = Some(name);
+        self.said = Some(Said::Info(said.to_owned()));
+    }
+
     /// A compose verb in the current stage; `None` when the stage has no use for it.
     fn on_verb(
         &mut self,
@@ -794,6 +1062,15 @@ impl NewRequirementModal {
         ctx: &mut Ctx<'_>,
     ) -> Option<ModalOutcome> {
         match (self.stage, verb) {
+            // MOD-118 M4 D14: `Esc` closes and leaves the draft pending; `Enter` decides it; what
+            // would change its operation, parent or area is inert.
+            (Stage::Review, Verb::Cancel) if self.headless() => return Some(ModalOutcome::Close),
+            (Stage::Review, Verb::Create) if self.headless() => self.decide(snapshot, ctx),
+            (Stage::Review, Verb::Rewrite | Verb::Refines | Verb::Area | Verb::Talk)
+                if self.headless() =>
+            {
+                self.said = Some(Said::Info(DRAFT_IS_FIXED.to_owned()));
+            }
             (Stage::Describe, Verb::ScopePrev | Verb::ScopeNext) => {
                 let scopes = scopes_of(snapshot);
                 let count = scopes.len().max(1);
@@ -1017,6 +1294,18 @@ impl NewRequirementModal {
         snapshot: &RequirementsSnapshot,
         ctx: &mut Ctx<'_>,
     ) -> ModalOutcome {
+        if self.busy && self.headless() {
+            // MOD-118 M4 D14: a refused decision (a stale head, a gate, a draft decided
+            // elsewhere) is said on the review, which keeps its texts.
+            if let StoreReply::Failed { request, message } = reply
+                && is_draft_decision(request)
+            {
+                self.busy = false;
+                self.deciding = None;
+                self.said = Some(Said::Error(message.clone()));
+            }
+            return ModalOutcome::Stay;
+        }
         if self.busy {
             match reply {
                 StoreReply::RequirementWritten {
@@ -1178,25 +1467,27 @@ impl NewRequirementModal {
             return;
         };
         self.refines = self.preset_refines(snapshot, scope, None);
-        let mut rows = vec![ReviewRow {
-            project: None,
-            area: self.head_area(snapshot, None),
-            body: self.sent_description.clone(),
-            kept: true,
-            keepable: Ok(()),
-        }];
+        let mut rows = vec![ReviewRow::typed(
+            None,
+            self.head_area(snapshot, None),
+            self.sent_description.clone(),
+            true,
+            Ok(()),
+        )];
         if scope == ScopeChoice::Workspace {
             rows.extend(
                 snapshot
                     .projects
                     .iter()
                     .filter(|entry| entry.maintainer)
-                    .map(|entry| ReviewRow {
-                        project: Some(entry.project_id),
-                        area: first_area(entry),
-                        body: String::new(),
-                        kept: false,
-                        keepable: self.keepable(entry),
+                    .map(|entry| {
+                        ReviewRow::typed(
+                            Some(entry.project_id),
+                            first_area(entry),
+                            String::new(),
+                            false,
+                            self.keepable(entry),
+                        )
                     }),
             );
         }
@@ -1213,13 +1504,13 @@ impl NewRequirementModal {
             return;
         };
         self.refines = self.preset_refines(snapshot, scope, rewrite.refines.as_deref());
-        let mut rows = vec![ReviewRow {
-            project: None,
-            area: self.head_area(snapshot, rewrite.area.as_deref()),
-            body: rewrite.body(),
-            kept: true,
-            keepable: Ok(()),
-        }];
+        let mut rows = vec![ReviewRow::typed(
+            None,
+            self.head_area(snapshot, rewrite.area.as_deref()),
+            rewrite.body(),
+            true,
+            Ok(()),
+        )];
         if scope == ScopeChoice::Workspace {
             for split in &rewrite.splits {
                 let Some(entry) = snapshot
@@ -1230,17 +1521,17 @@ impl NewRequirementModal {
                     continue;
                 };
                 let keepable = self.keepable(entry);
-                rows.push(ReviewRow {
-                    project: Some(entry.project_id),
-                    area: split
+                rows.push(ReviewRow::typed(
+                    Some(entry.project_id),
+                    split
                         .area
                         .as_deref()
                         .and_then(|code| area_by_code(entry, code))
                         .or_else(|| first_area(entry)),
-                    body: split.body(),
-                    kept: keepable.is_ok(),
+                    split.body(),
+                    keepable.is_ok(),
                     keepable,
-                });
+                ));
             }
         }
         self.rows = rows;
@@ -1314,10 +1605,11 @@ impl NewRequirementModal {
     /// `Space`: keeps or drops the proposed project requirement under the cursor; a row that
     /// cannot be kept says why.
     fn toggle_keep(&mut self) {
+        let headless = self.headless();
         let Some(row) = self.rows.get_mut(self.cursor) else {
             return;
         };
-        if row.project.is_none() {
+        if row.project.is_none() && !headless {
             self.said = Some(Said::Info(HEAD_IS_KEPT.to_owned()));
             return;
         }
@@ -1429,6 +1721,10 @@ impl NewRequirementModal {
             match self.stage {
                 Stage::Describe => DESCRIBE_HINT,
                 Stage::Rewriting => REWRITING_HINT,
+                Stage::Review if self.headless() && self.rows.iter().any(|row| row.kept) => {
+                    DRAFT_REVIEW_HINT
+                }
+                Stage::Review if self.headless() => DRAFT_NONE_KEPT_HINT,
                 Stage::Review => REVIEW_HINT,
                 Stage::Edit => EDIT_HINT,
             }
@@ -1447,7 +1743,15 @@ impl NewRequirementModal {
     ) {
         self.body.set(body);
         let theme = ctx.theme;
-        let title = format!("new requirement \u{b7} {}", self.names.name);
+        let title = match &self.draft {
+            Some(mode) => format!(
+                "{} \u{b7} {} \u{b7} {}",
+                mode.draft.reference(),
+                mode.words(),
+                mode.proposer
+            ),
+            None => format!("new requirement \u{b7} {}", self.names.name),
+        };
         let content = self.frame.render(
             frame,
             body,
@@ -1456,6 +1760,22 @@ impl NewRequirementModal {
             &self.hint(ctx.keys()),
             theme,
         );
+        // MOD-118 M4 D14: a draft's review is the one stage, so the kit's crumbs give way to it.
+        if self.headless() {
+            let crumbs = Rect {
+                y: content.y.saturating_sub(1),
+                height: 1,
+                ..content
+            };
+            frame.render_widget(Clear, crumbs);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("review", theme.title),
+                ])),
+                crumbs,
+            );
+        }
         let inner = Rect {
             x: content.x.saturating_add(1),
             width: content.width.saturating_sub(2),
@@ -1622,6 +1942,9 @@ impl NewRequirementModal {
         snapshot: &RequirementsSnapshot,
         ctx: &Ctx<'_>,
     ) -> (Vec<Line<'static>>, Vec<usize>) {
+        if self.headless() {
+            return self.draft_lines(width, ctx);
+        }
         let theme = ctx.theme;
         let keys = ctx.keys();
         let stack = views::COMPOSE_REQUIREMENT_REVIEW;
@@ -1761,14 +2084,142 @@ impl NewRequirementModal {
         (lines, rows)
     }
 
+    /// MOD-118 M4 D14: a draft's review: why the agent proposes it, what it refines, the parts
+    /// with the cursor's text under them; with the line each part is drawn on.
+    fn draft_lines(&self, width: usize, ctx: &Ctx<'_>) -> (Vec<Line<'static>>, Vec<usize>) {
+        let Some(mode) = &self.draft else {
+            return (Vec::new(), Vec::new());
+        };
+        let theme = ctx.theme;
+        let keys = ctx.keys();
+        let stack = views::COMPOSE_REQUIREMENT_REVIEW;
+        let mut lines = vec![Line::styled("Why the agent proposes it", theme.title)];
+        lines.extend(
+            mode.draft
+                .why
+                .lines()
+                .flat_map(|line| {
+                    let rows = wrapped(line, width);
+                    if rows.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        rows
+                    }
+                })
+                .map(|line| Line::styled(line, theme.base)),
+        );
+        lines.push(Line::default());
+        let refines = match &mode.target_key {
+            Some(key) => format!("Refines \u{2191} {key} {}", mode.target_line),
+            None => "Refines nothing: a top-level requirement".to_owned(),
+        };
+        lines.push(Line::styled(clip(&refines, width), theme.base));
+        lines.push(Line::default());
+        let kept = self.rows.iter().filter(|row| row.kept).count();
+        let changes = |act: Act, what: &str| {
+            keys.label(stack, act)
+                .map_or_else(String::new, |key| format!(" \u{b7} {key} {what}"))
+        };
+        lines.push(Line::styled(
+            clip(
+                &format!(
+                    "Parts \u{b7} {kept} of {} kept{}{}",
+                    self.rows.len(),
+                    changes(Act::ComposeKeep, "keeps or drops"),
+                    changes(Act::ComposeEdit, "edits")
+                ),
+                width,
+            ),
+            theme.title,
+        ));
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for (index, row) in self.rows.iter().enumerate() {
+            let (slug, code) = mode.places.get(index).cloned().unwrap_or_default();
+            let check = if row.kept { "[x]" } else { "[ ]" };
+            let later = if row.priority == Priority::Later {
+                " \u{b7} later"
+            } else {
+                ""
+            };
+            rows.push(lines.len());
+            lines.push(Line::from(vec![
+                self.marker(index, ctx),
+                Span::styled(
+                    clip(
+                        &format!("{check} {slug} {code} {}{later}", first_line(&row.body)),
+                        width.saturating_sub(1),
+                    ),
+                    if row.kept { theme.base } else { theme.dim },
+                ),
+            ]));
+        }
+        if let Some(row) = self.rows.get(self.cursor) {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                format!("Part {} of {}", self.cursor + 1, self.rows.len()),
+                theme.title,
+            ));
+            lines.extend(
+                row.body
+                    .lines()
+                    .flat_map(|line| {
+                        let rows = wrapped(line, width);
+                        if rows.is_empty() {
+                            vec![String::new()]
+                        } else {
+                            rows
+                        }
+                    })
+                    .map(|line| Line::styled(line, theme.base)),
+            );
+            if !row.rationale.trim().is_empty() {
+                lines.push(Line::default());
+                lines.push(Line::styled("Rationale", theme.title));
+                lines.extend(
+                    wrapped(&row.rationale, width)
+                        .into_iter()
+                        .map(|line| Line::styled(line, theme.dim)),
+                );
+            }
+            lines.push(Line::default());
+            let priority = keys.hint(
+                stack,
+                &[Hint::Pair(
+                    Act::RequirementsPriorityMust,
+                    Act::RequirementsPriorityLater,
+                    "",
+                )],
+            );
+            lines.push(Line::styled(
+                if priority.is_empty() {
+                    format!("priority {}", row.priority)
+                } else {
+                    format!("priority {} \u{b7} {priority}", row.priority)
+                },
+                theme.base,
+            ));
+        }
+        (lines, rows)
+    }
+
     /// Edit: which row, then the text area over the rest.
     fn render_edit(&self, frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
         let Some(edit) = &self.edit else {
             return;
         };
-        let what = match self.rows.get(self.cursor).and_then(|row| row.project) {
-            Some(project) => format!("editing the requirement for {}", self.names.slug(project)),
-            None => "editing the new requirement".to_owned(),
+        let what = match (
+            &self.draft,
+            self.rows.get(self.cursor).and_then(|row| row.project),
+        ) {
+            (Some(mode), _) => format!(
+                "editing part {} of {}",
+                self.cursor + 1,
+                mode.draft.reference()
+            ),
+            (None, Some(project)) => {
+                format!("editing the requirement for {}", self.names.slug(project))
+            }
+            (None, None) => "editing the new requirement".to_owned(),
         };
         let [head, _, text] = Layout::vertical([
             Constraint::Length(1),
@@ -2807,5 +3258,464 @@ mod tests {
         wheel.kind = MouseEventKind::ScrollDown;
         assert_eq!(modal.on_mouse(wheel, &mut bench.ctx()), Handled::Consumed);
         assert_eq!(modal.review_scroll(30, &rows, 10), 20);
+    }
+
+    /// MOD-118 M4 D14: the review of a `new` or `split` requirement draft on this modal.
+    mod drafts {
+        use super::*;
+        use crate::requirements::{DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME};
+        use crate::ui::tabs::workspaces::requirements::tests::{draft_id, review_of, with_drafts};
+        use crossterm::event::KeyModifiers;
+        use htui_core::model::RequirementDraftText;
+
+        /// The Platform bench with its snapshot holding the drafts 7 (a split of `W-PLT-1` into
+        /// `agy`'s `DRV` and `htui`'s `ENT`) and 9 (a new in `agy`'s `DRV`).
+        async fn bench() -> Bench {
+            let mut bench = Bench::new().await;
+            bench.snapshot = with_drafts(bench.snapshot.clone());
+            bench
+        }
+
+        /// The modal opened on draft `at`.
+        fn open_draft(bench: &Bench, at: u128) -> NewRequirementModal {
+            NewRequirementModal::open_draft(
+                &bench.snapshot,
+                &review_of(&bench.snapshot, at),
+                bench.names.clone(),
+                &bench.ctx(),
+            )
+        }
+
+        fn ctrl(bench: &Bench, modal: &mut NewRequirementModal, c: char) -> ModalOutcome {
+            bench.key_event(
+                modal,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            )
+        }
+
+        /// The one request the last key sent.
+        fn sent_one(bench: &Bench) -> StoreRequest {
+            let sent = bench.sent();
+            match &sent[..] {
+                [request] => request.clone(),
+                other => panic!("one request went out: {other:?}"),
+            }
+        }
+
+        fn kept(modal: &NewRequirementModal) -> Vec<bool> {
+            modal.rows.iter().map(|row| row.kept).collect()
+        }
+
+        /// The modal drawn at 110 by 40, as text.
+        fn drawn(bench: &Bench, modal: &NewRequirementModal) -> String {
+            let (width, height) = (110, 40);
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .expect("a terminal");
+            terminal
+                .draw(|frame| modal.render(frame, frame.area(), &bench.snapshot, &bench.ctx()))
+                .expect("a frame");
+            let buffer = terminal.backend().buffer();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol().to_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        #[tokio::test]
+        async fn a_draft_review_opens_without_describe_or_rewrite() {
+            let bench = bench().await;
+
+            let split = open_draft(&bench, 7);
+
+            assert_eq!(split.stage, Stage::Review);
+            assert!(
+                bench.sent().is_empty(),
+                "no rewrite request: nothing to describe"
+            );
+            assert!(split.turn.is_none() && split.held.is_none() && split.prompt.is_none());
+            assert_eq!(
+                split.scope,
+                Some(ScopeChoice::Workspace),
+                "the draft's owner"
+            );
+            assert_eq!(split.refines, Some(ids::REQ_PLT_1), "the draft's target");
+            assert_eq!(split.draft_ref().map(|draft| draft.number), Some(7));
+            assert!(split.headless());
+            assert_eq!(split.priority, Priority::Must);
+            assert_eq!(split.rows.len(), 2);
+            assert!(
+                split
+                    .rows
+                    .iter()
+                    .all(|row| row.kept && row.keepable.is_ok())
+            );
+            assert_eq!(
+                split
+                    .rows
+                    .iter()
+                    .map(|row| (row.project, row.area, row.position))
+                    .collect::<Vec<_>>(),
+                [
+                    (Some(ids::PROJECT_AGY), Some(ids::AREA_DRV), 0),
+                    (Some(ids::PROJECT_HTUI), Some(ids::AREA_ENT), 1)
+                ]
+            );
+            assert_eq!(split.rows[0].body, "Part 0 of draft 7.");
+
+            let new = open_draft(&bench, 9);
+            assert_eq!(new.scope, Some(ScopeChoice::Project(ids::PROJECT_AGY)));
+            assert_eq!(new.refines, None, "an unrefined new");
+            assert_eq!(new.rows.len(), 1);
+            // A typed modal is not headless, and its rows carry no draft part.
+            let typed = bench.open(Owner::Workspace, Cursor::default());
+            assert!(!typed.headless() && typed.draft_ref().is_none());
+        }
+
+        #[tokio::test]
+        async fn a_split_draft_has_no_head_and_every_part_is_droppable() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            assert_eq!(modal.cursor, 0);
+
+            bench.key(&mut modal, KeyCode::Char(' '));
+
+            assert_eq!(
+                kept(&modal),
+                [false, true],
+                "the first part is no head: it drops"
+            );
+            assert_eq!(modal.said(), None, "no `{HEAD_IS_KEPT}`");
+            bench.char(&mut modal, 'j');
+            bench.key(&mut modal, KeyCode::Char(' '));
+            assert_eq!(kept(&modal), [false, false]);
+            assert_eq!(modal.said(), None);
+            // The area key is inert on part 0 (it would be a head's).
+            let area_of = |modal: &NewRequirementModal| {
+                modal.rows.iter().map(|row| row.area).collect::<Vec<_>>()
+            };
+            let before = area_of(&modal);
+            bench.char(&mut modal, 'k');
+            bench.char(&mut modal, 'a');
+            assert_eq!(area_of(&modal), before);
+        }
+
+        #[tokio::test]
+        async fn space_drops_and_keeps_a_part() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            bench.char(&mut modal, 'j');
+            assert_eq!(modal.cursor, 1);
+
+            bench.key(&mut modal, KeyCode::Char(' '));
+            assert_eq!(kept(&modal), [true, false]);
+            bench.key(&mut modal, KeyCode::Char(' '));
+            assert_eq!(kept(&modal), [true, true], "Space keeps it again");
+            // A one-part draft's only part is droppable too.
+            let mut single = open_draft(&bench, 9);
+            bench.key(&mut single, KeyCode::Char(' '));
+            assert_eq!(kept(&single), [false]);
+        }
+
+        #[tokio::test]
+        async fn enter_sends_the_kept_parts_texts() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            bench.key(&mut modal, KeyCode::Char(' '));
+
+            bench.key(&mut modal, KeyCode::Enter);
+
+            let StoreRequest::AcceptRequirementDraft {
+                scope,
+                draft,
+                texts,
+            } = sent_one(&bench)
+            else {
+                panic!("the accept went out")
+            };
+            assert_eq!(draft, draft_id(7));
+            assert_eq!(scope.workspace_id, ids::WORKSPACE_PLATFORM);
+            assert_eq!(scope.project_ids, [ids::PROJECT_HTUI, ids::PROJECT_AGY]);
+            assert_eq!(
+                texts,
+                [RequirementDraftText {
+                    position: 1,
+                    body: "Part 1 of draft 7.".to_owned(),
+                    rationale: String::new(),
+                    priority: Priority::Must,
+                }],
+                "the dropped part has no text"
+            );
+            assert!(modal.busy());
+            assert_eq!(modal.said(), Some("accepting\u{2026}"));
+            // A second Enter says it is in flight and sends nothing.
+            bench.key(&mut modal, KeyCode::Enter);
+            assert!(bench.sent().is_empty());
+            assert_eq!(
+                modal.said(),
+                Some(
+                    crate::ui::tabs::workspaces::requirements::in_flight(DRAFT_ACCEPT_NAME)
+                        .as_str()
+                )
+            );
+        }
+
+        #[tokio::test]
+        async fn enter_with_no_part_kept_rejects() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            bench.key(&mut modal, KeyCode::Char(' '));
+            bench.char(&mut modal, 'j');
+            bench.key(&mut modal, KeyCode::Char(' '));
+            assert_eq!(kept(&modal), [false, false]);
+            let hint = modal.hint(&bench.keys);
+            assert!(hint.contains("no part kept"), "{hint}");
+            assert!(hint.contains("Enter rejects the draft"), "{hint}");
+
+            bench.key(&mut modal, KeyCode::Enter);
+
+            let StoreRequest::RejectRequirementDraft { scope, draft } = sent_one(&bench) else {
+                panic!("the reject went out")
+            };
+            assert_eq!(
+                (draft, scope.workspace_id),
+                (draft_id(7), ids::WORKSPACE_PLATFORM)
+            );
+            assert_eq!(modal.said(), Some("rejecting\u{2026}"));
+            assert!(modal.busy());
+            let _ = DRAFT_REJECT_NAME;
+        }
+
+        #[tokio::test]
+        async fn an_unedited_accept_sends_the_draft_s_text() {
+            let mut bench = bench().await;
+            // The draft's text, a trailing newline included, rationale and priority as proposed.
+            bench.snapshot.drafts[0].parts[0].body = "The driver pauses.\n".to_owned();
+            bench.snapshot.drafts[0].parts[0].rationale = "So a session can wait.".to_owned();
+            bench.snapshot.drafts[0].parts[0].priority = Priority::Later;
+            let mut modal = open_draft(&bench, 7);
+            assert_eq!(
+                modal.priority,
+                Priority::Later,
+                "the batch priority follows the first part"
+            );
+
+            bench.key(&mut modal, KeyCode::Enter);
+
+            let StoreRequest::AcceptRequirementDraft { texts, .. } = sent_one(&bench) else {
+                panic!("the accept went out")
+            };
+            let draft = &bench.snapshot.drafts[0];
+            assert_eq!(
+                texts,
+                draft
+                    .parts
+                    .iter()
+                    .map(|part| RequirementDraftText {
+                        position: part.position,
+                        body: part.body.clone(),
+                        rationale: part.rationale.clone(),
+                        priority: part.priority,
+                    })
+                    .collect::<Vec<_>>(),
+                "exactly the draft's"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_edit_and_a_priority_change_what_is_sent() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            bench.char(&mut modal, 'e');
+            assert_eq!(modal.stage, Stage::Edit);
+            bench.key(&mut modal, KeyCode::End);
+            bench.typed(&mut modal, " Edited.");
+            bench.key_event(
+                &mut modal,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            );
+            assert_eq!(modal.stage, Stage::Review);
+            // `l` is the cursor part's priority: part 0 only.
+            bench.char(&mut modal, 'l');
+            assert_eq!(
+                modal
+                    .rows
+                    .iter()
+                    .map(|row| row.priority)
+                    .collect::<Vec<_>>(),
+                [Priority::Later, Priority::Must]
+            );
+
+            bench.key(&mut modal, KeyCode::Enter);
+
+            let StoreRequest::AcceptRequirementDraft { texts, .. } = sent_one(&bench) else {
+                panic!("the accept went out")
+            };
+            assert_eq!(
+                texts
+                    .iter()
+                    .map(|text| (text.position, text.body.as_str(), text.priority))
+                    .collect::<Vec<_>>(),
+                [
+                    (0, "Part 0 of draft 7. Edited.", Priority::Later),
+                    (1, "Part 1 of draft 7.", Priority::Must)
+                ]
+            );
+            // A part edited to nothing is refused before anything is sent.
+            let mut blank = open_draft(&bench, 9);
+            blank.rows[0].body = "  ".to_owned();
+            bench.key(&mut blank, KeyCode::Enter);
+            assert!(bench.sent().is_empty());
+            assert_eq!(
+                blank.said(),
+                Some("part 1 needs a body: edit it, or drop it")
+            );
+        }
+
+        #[tokio::test]
+        async fn rewrite_refines_and_area_are_inert_for_a_draft() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            let before = (modal.refines, modal.rows.clone());
+            for key in ['r', 'p', 'a'] {
+                modal.said = None;
+                bench.char(&mut modal, key);
+                assert_eq!(modal.said(), Some(DRAFT_IS_FIXED), "`{key}`");
+                assert_eq!((modal.refines, modal.rows.clone()), before, "`{key}`");
+                assert_eq!(modal.stage, Stage::Review, "`{key}`");
+                assert!(bench.sent().is_empty(), "`{key}` sent nothing");
+            }
+            modal.said = None;
+            bench.key(&mut modal, KeyCode::Tab);
+            assert_eq!(modal.said(), Some(DRAFT_IS_FIXED), "the talk slot");
+            assert_eq!(modal.stage, Stage::Review);
+            assert!(modal.turn.is_none(), "no rewrite turn started");
+        }
+
+        #[tokio::test]
+        async fn ctrl_r_rejects_and_a_rebound_reject_key_works() {
+            let mut bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            assert_eq!(ctrl(&bench, &mut modal, 'r'), ModalOutcome::Stay);
+            let StoreRequest::RejectRequirementDraft { draft, .. } = sent_one(&bench) else {
+                panic!("the reject went out")
+            };
+            assert_eq!(draft, draft_id(7));
+            assert!(modal.busy());
+
+            bench.keys =
+                crate::keys::load_str("version = 2\n[backlog.item]\nreject_draft = [\"ctrl-j\"]\n")
+                    .expect("the file loads");
+            let mut modal = open_draft(&bench, 9);
+            ctrl(&bench, &mut modal, 'r');
+            assert!(bench.sent().is_empty(), "the old key does nothing");
+            assert!(!modal.busy());
+            ctrl(&bench, &mut modal, 'j');
+            let StoreRequest::RejectRequirementDraft { draft, .. } = sent_one(&bench) else {
+                panic!("the rebound key rejected")
+            };
+            assert_eq!(draft, draft_id(9));
+        }
+
+        /// A typed review declines the reject act the stack admits.
+        #[tokio::test]
+        async fn a_typed_review_declines_ctrl_r() {
+            let bench = Bench::new().await;
+            let mut modal = bench.open(Owner::Workspace, Cursor::default());
+            bench.fallback(&mut modal, "Runs pause.");
+
+            let outcome = ctrl(&bench, &mut modal, 'r');
+
+            // As a chord no stack binds at all: the modal's rest, which passes it to the shell.
+            assert_eq!(outcome, ctrl(&bench, &mut modal, 'x'));
+            assert!(bench.sent().is_empty());
+            assert_eq!(modal.stage, Stage::Review);
+            assert!(!modal.busy());
+        }
+
+        #[tokio::test]
+        async fn esc_closes_a_draft_review_and_leaves_the_draft_pending() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+
+            assert_eq!(bench.key(&mut modal, KeyCode::Esc), ModalOutcome::Close);
+
+            assert!(bench.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_refused_decision_is_said_on_the_review_and_keeps_its_texts() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+            bench.char(&mut modal, 'l');
+            bench.key(&mut modal, KeyCode::Enter);
+            let _ = bench.sent();
+
+            bench.reply(
+                &mut modal,
+                &StoreReply::Failed {
+                    request: DRAFT_ACCEPT_NAME,
+                    message: "constraint: nope".to_owned(),
+                },
+            );
+
+            assert!(!modal.busy());
+            assert_eq!(modal.said(), Some("constraint: nope"));
+            assert_eq!(modal.rows[0].priority, Priority::Later, "the texts stay");
+            // And it can be sent again.
+            bench.key(&mut modal, KeyCode::Enter);
+            assert!(matches!(
+                sent_one(&bench),
+                StoreRequest::AcceptRequirementDraft { .. }
+            ));
+        }
+
+        #[tokio::test]
+        async fn a_draft_review_draws_its_title_crumb_hint_and_parts() {
+            let bench = bench().await;
+            let mut modal = open_draft(&bench, 7);
+
+            let frame = drawn(&bench, &modal);
+
+            assert!(
+                frame.contains("draft:7 \u{b7} split W-PLT-1 \u{b7} agy:FIX-1"),
+                "{frame}"
+            );
+            assert!(!frame.contains("describe"), "no describe crumb: {frame}");
+            assert!(frame.contains("review"), "{frame}");
+            assert!(frame.contains("Why the agent proposes it"), "{frame}");
+            assert!(frame.contains("Why one."), "{frame}");
+            assert!(frame.contains("Refines \u{2191} W-PLT-1"), "{frame}");
+            assert!(frame.contains("Parts \u{b7} 2 of 2 kept"), "{frame}");
+            assert!(frame.contains("[x] agy DRV Part 0 of draft 7."), "{frame}");
+            assert!(frame.contains("[x] htui ENT Part 1 of draft 7."), "{frame}");
+            for hint in ["Enter accept", "Ctrl+r reject", "Esc close"] {
+                assert!(frame.contains(hint), "`{hint}`: {frame}");
+            }
+            bench.key(&mut modal, KeyCode::Char(' '));
+            let frame = drawn(&bench, &modal);
+            assert!(frame.contains("Parts \u{b7} 1 of 2 kept"), "{frame}");
+            assert!(frame.contains("[ ] agy DRV Part 0 of draft 7."), "{frame}");
+        }
+
+        #[tokio::test]
+        async fn the_typed_path_draws_as_it_did() {
+            let bench = Bench::new().await;
+            let mut modal = bench.open(Owner::Workspace, Cursor::default());
+            bench.fallback(&mut modal, "Runs pause.");
+
+            let frame = drawn(&bench, &modal);
+
+            assert!(frame.contains("new requirement \u{b7} Platform"), "{frame}");
+            assert!(
+                frame.contains("describe \u{203a} rewrite \u{203a} review"),
+                "{frame}"
+            );
+            assert!(!frame.contains("Ctrl+r"), "no reject hint: {frame}");
+        }
     }
 }

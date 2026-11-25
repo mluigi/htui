@@ -1108,7 +1108,9 @@ pub const HELP_PROPOSAL: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
-/// Requirements, the requirement form (mint and amend).
+/// Requirements, the requirement form (mint and amend). `backlog.item.reject_draft` is the
+/// form's on a requirement draft (MOD-118 M4 D14, the item form's precedent); an amend of a
+/// requirement itself declines it.
 pub const REQUIREMENTS_FORM: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::Requirements,
@@ -1118,6 +1120,7 @@ pub const REQUIREMENTS_FORM: Stack<'static> = Stack::new(&[
         ],
     ),
     FIELD,
+    Layer::only(Context::BacklogItem, &[Act::DraftReject]),
     CHOICE,
     FORM_ALL,
     MODAL,
@@ -1132,10 +1135,12 @@ pub const AREA_FORM: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
-/// Requirements, the withdraw form (both stages).
+/// Requirements, the withdraw form (both stages). `backlog.item.reject_draft` is the form's on a
+/// requirement draft (MOD-118 M4 D14); a withdraw of a requirement itself declines it.
 pub const REQUIREMENTS_WITHDRAW: Stack<'static> = Stack::new(&[
     Layer::view(Context::Requirements, &[]),
     FIELD,
+    Layer::only(Context::BacklogItem, &[Act::DraftReject]),
     FORM_SAVE,
     MODAL,
 ]);
@@ -1812,6 +1817,9 @@ pub const COMPOSE_REQUIREMENT_REVIEW: Stack<'static> = Stack::new(&[
             Act::RequirementsPriorityLater,
         ],
     ),
+    // MOD-118 M4 D14: `backlog.item.reject_draft` rejects the requirement draft the review holds;
+    // a review of a typed requirement declines it.
+    Layer::only(Context::BacklogItem, &[Act::DraftReject]),
     LIST,
     PANE_SCROLL,
     MODAL,
@@ -2360,6 +2368,42 @@ mod tests {
             rebound.label(ITEM_FORM, Act::DraftReject).as_deref(),
             Some("Ctrl+j")
         );
+    }
+
+    /// MOD-118 M4 D14: a requirement draft is rejected by the item drafts' act, `ctrl-r`, which
+    /// joins the new-requirement review and the amend and withdraw forms as it joins the item
+    /// form (no act and no stack of its own, so no other key moves), and a rebinding moves it in
+    /// every stack at once.
+    #[test]
+    fn reject_draft_is_the_requirement_review_s_and_forms_too() {
+        let stacks = [
+            COMPOSE_REQUIREMENT_REVIEW,
+            REQUIREMENTS_FORM,
+            REQUIREMENTS_WITHDRAW,
+        ];
+        for stack in stacks {
+            assert_eq!(resolve(stack, "ctrl-r"), [Act::DraftReject]);
+        }
+        // The saves stay what they were.
+        assert_eq!(resolve(REQUIREMENTS_FORM, "ctrl-s"), [Act::FormSave]);
+        assert_eq!(resolve(REQUIREMENTS_WITHDRAW, "ctrl-s"), [Act::FormSave]);
+        assert_eq!(resolve(COMPOSE_REQUIREMENT_REVIEW, "ctrl-s"), []);
+        assert_eq!(
+            resolve(AREA_FORM, "ctrl-r"),
+            [],
+            "the area form has no draft"
+        );
+        let rebound =
+            crate::keys::load_str("version = 2\n[backlog.item]\nreject_draft = [\"ctrl-j\"]\n")
+                .expect("the file loads");
+        for stack in stacks {
+            assert_eq!(rebound.actions(stack, chord("ctrl-j")), [Act::DraftReject]);
+            assert_eq!(rebound.actions(stack, chord("ctrl-r")), []);
+            assert_eq!(
+                rebound.label(stack, Act::DraftReject).as_deref(),
+                Some("Ctrl+j")
+            );
+        }
     }
 
     /// MOD-115 M2 T6 (blueprint D-15): `MODAL` admits neither the pane keys (B2) nor the tab

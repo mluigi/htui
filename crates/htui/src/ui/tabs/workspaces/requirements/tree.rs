@@ -666,7 +666,12 @@ pub(crate) fn draft_words(
         .map(|row| row.key.clone())
         .or_else(|| draft.parts.first().map(|part| part.area_code.clone()))
         .unwrap_or_else(|| "?".to_owned());
-    match draft.op {
+    op_words(draft.op, &place)
+}
+
+/// `new in <place>`, `amend <place>`, `withdraw <place>`, `split <place>`.
+pub(crate) fn op_words(op: RequirementDraftOp, place: &str) -> String {
+    match op {
         RequirementDraftOp::New => format!("new in {place}"),
         RequirementDraftOp::Amend => format!("amend {place}"),
         RequirementDraftOp::Withdraw => format!("withdraw {place}"),

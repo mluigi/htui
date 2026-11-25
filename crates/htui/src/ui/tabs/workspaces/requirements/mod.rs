@@ -29,6 +29,14 @@
 //! the tree, but never folds (D7). A link card's detail and writes are its own requirement's,
 //! not its row's anchor, and another owner's card refuses `n`, `e` and `W` (R1 F2). The view is
 //! part of the place (`graph|<row>`, D9), so a jump from the graph comes back to it.
+//!
+//! MOD-118 M4 D13, D14: a pending requirement draft is a `✎` row ([`tree`]); `Enter` on it, like
+//! the waiting list's, reveals it ([`RevealTarget::RequirementDraft`]), the tab calls
+//! [`RequirementsView::review_draft`] and the worker's answer opens the review by operation: a
+//! `new` or `split` on M3's modal ([`NewRequirementModal::open_draft`]), an `amend` on the amend
+//! form and a `withdraw` on the withdraw form, each prefilled with the draft. `ctrl-s` (the
+//! modal's `Enter`) accepts what the review holds, the item drafts' reject key rejects, `Esc`
+//! closes it and leaves the draft pending.
 
 mod canvas;
 pub(crate) mod detail;
@@ -41,10 +49,11 @@ use core::cell::{Cell, RefCell};
 
 use crossterm::event::{KeyEvent, MouseEvent};
 use htui_core::model::{
-    ProjectId, ProjectRef, RequirementArea, RequirementId, RequirementState, Scope, WorkspaceId,
-    WorkspaceSummary,
+    DraftId, DraftRef, DraftStatus, ProjectId, ProjectRef, RequirementArea, RequirementDraftOp,
+    RequirementDraftText, RequirementId, RequirementState, Scope, StoredRequirementDraft,
+    WorkspaceId, WorkspaceSummary,
 };
-use htui_core::store::{invalid_area_code, requirement_withdrawn};
+use htui_core::store::{StoreError, draft_decided, invalid_area_code, requirement_withdrawn};
 use htui_store::DATABASE_UNREACHABLE;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -54,9 +63,10 @@ use ratatui::widgets::Paragraph;
 use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, is_plain, views};
 use crate::requirements::{
-    BLANK_AREA_TITLE, BLANK_BODY, DECIDING_KEY_NEEDED, DETAIL_NAME, MINT_NAME, READ_NAME,
-    REQUEST_NAMES, RequirementDetail, RequirementText, RequirementWrite, RequirementsSnapshot,
-    is_tab_write, not_the_maintainer,
+    BLANK_AREA_TITLE, BLANK_BODY, DECIDING_KEY_NEEDED, DETAIL_NAME, DRAFT_REVIEW_NAME, MINT_NAME,
+    READ_NAME, REQUEST_NAMES, RequirementDetail, RequirementDraftReview, RequirementText,
+    RequirementWrite, RequirementsSnapshot, is_draft_decision, is_draft_request, is_tab_write,
+    not_the_maintainer,
 };
 use crate::store_worker::{REQUIREMENT_REWRITE, StoreReply, StoreRequest};
 use crate::ui::kit::compose::RewriteTurn;
@@ -71,7 +81,9 @@ use crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST;
 use crate::ui::{FieldOutcome, TextField, Theme};
 
 use canvas::{ANOTHER_WORKSPACE, GraphCanvas};
-use forms::{AreaForm, FormFocus, FormOutcome, FormTarget, RequirementForm, WithdrawForm};
+use forms::{
+    AreaForm, DraftNote, FormFocus, FormOutcome, FormTarget, RequirementForm, WithdrawForm,
+};
 use graph::{GraphNode, Projection, Side};
 use new::{Cursor, ModalOutcome, Names, NewRequirementModal, SentBatch};
 pub(crate) use tree::Owner;
@@ -184,6 +196,21 @@ pub(crate) const PRIORITY_HINT: HintSpec = &[Hint::Pair(
     "priority",
 )];
 
+/// MOD-118 M4 D14: the hint row on the amend form reviewing a draft: the save accepts.
+const DRAFT_FORM_HINT: HintSpec = &[
+    Hint::One(Act::FormNextField, "field"),
+    Hint::One(Act::FormSave, "accept"),
+    Hint::One(Act::DraftReject, "reject"),
+    Hint::One(Act::FieldCancel, "close"),
+];
+
+/// MOD-118 M4 D14: the hint row on the withdraw form reviewing a draft.
+const DRAFT_WITHDRAW_HINT: HintSpec = &[
+    Hint::One(Act::FieldSubmit, "accept"),
+    Hint::One(Act::DraftReject, "reject"),
+    Hint::One(Act::FieldCancel, "close"),
+];
+
 /// The hint row on the withdraw form.
 const WITHDRAW_HINT: HintSpec = &[
     Hint::One(Act::FieldSubmit, "next"),
@@ -225,6 +252,35 @@ fn requirement_changed_elsewhere(head: i32, save: Option<&str>) -> String {
     match save {
         Some(save) => format!("{kept} and {save} saves over it"),
         None => kept,
+    }
+}
+
+/// MOD-118 M4 D14: a review whose target has moved on since the version the draft was proposed
+/// against; the accept would be refused, and `ctrl-s` shows the store's sentence.
+fn draft_is_stale(key: &str, head: i32, base: i32) -> String {
+    format!(
+        "{key} is at version {head} now; this draft is against {base}: reject it, or ask for a new \
+         one"
+    )
+}
+
+/// MOD-118 M4 D14, as the Backlog's `decided_elsewhere`: an accept or a reject refused because the
+/// draft was decided, or deleted, elsewhere; the sentence that closes its review.
+fn decided_elsewhere(message: &str, draft: DraftRef) -> Option<String> {
+    let decided = [DraftStatus::Accepted, DraftStatus::Rejected]
+        .into_iter()
+        .map(|status| draft_decided(draft, status))
+        .find(|said| StoreError::Constraint(said.clone()).to_string() == message);
+    let gone = StoreError::NotFound {
+        entity: "requirement_draft",
+        id: draft.id.to_string(),
+    }
+    .to_string()
+        == message;
+    match (decided, gone) {
+        (Some(said), _) => Some(format!("{said}; its review is closed")),
+        (None, true) => Some(format!("{draft} is gone; its review is closed")),
+        (None, false) => None,
     }
 }
 
@@ -338,6 +394,10 @@ pub(crate) struct RequirementsView {
     orphan: Option<RewriteTurn>,
     /// R3 D-L2: a closed modal's batch still in flight: its answer is said as a notice.
     minting: Option<SentBatch>,
+    /// MOD-118 M4 D14: the requirement draft whose review was asked for: only its answer opens.
+    review_asked: Option<DraftId>,
+    /// MOD-118 M4 D14: a review answered before the first read landed, opened by it.
+    review_waiting: Option<Box<RequirementDraftReview>>,
 }
 
 impl RequirementsView {
@@ -463,7 +523,25 @@ impl RequirementsView {
 
     /// Whether a refused `request` is this view's to say (D-absorb): its reads and its writes.
     pub(crate) fn absorbs(request: &str) -> bool {
-        REQUEST_NAMES[..2].contains(&request) || is_tab_write(request)
+        REQUEST_NAMES[..2].contains(&request) || is_tab_write(request) || is_draft_request(request)
+    }
+
+    /// MOD-118 M4 D14: whether the `?` box lists `act`: the draft reject, while a draft is under
+    /// review (a requirement's own form and the typed review decline it).
+    pub(crate) fn offers(&self, act: Act) -> bool {
+        act == Act::DraftReject && self.holds_draft().is_some()
+    }
+
+    /// The requirement draft the open modal or form reviews.
+    fn holds_draft(&self) -> Option<DraftRef> {
+        if let Some(compose) = &self.compose {
+            return compose.draft_ref();
+        }
+        match &self.mode {
+            Mode::Requirement(form) => form.draft().map(|note| note.draft),
+            Mode::Withdraw(form) => form.draft().map(|note| note.draft),
+            Mode::Browse | Mode::Filter { .. } | Mode::NewArea(_) => None,
+        }
     }
 
     /// The owner a reveal decided on a read landed in, taken.
@@ -1129,6 +1207,8 @@ impl RequirementsView {
                 Some(Act::FormSave) => self.save(ctx),
                 Some(Act::FormNextField) => self.focus_step(true),
                 Some(Act::FormPrevField) => self.focus_step(false),
+                // MOD-118 M4 D14: the item drafts' reject; a requirement's own form declines it.
+                Some(Act::DraftReject) if self.holds_draft().is_some() => self.reject_draft(ctx),
                 _ => return modal_rest(stack, chord),
             },
         }
@@ -1185,6 +1265,18 @@ impl RequirementsView {
                 let rationale = RequirementText::new(form.rationale.text());
                 let priority = form.priority;
                 let request = match &form.target {
+                    // MOD-118 M4 D14: the draft's accept, with what the form holds; the proposing
+                    // item decides, so no deciding key is asked.
+                    FormTarget::AmendDraft { note, .. } => StoreRequest::AcceptRequirementDraft {
+                        scope,
+                        draft: note.draft.id,
+                        texts: vec![RequirementDraftText {
+                            position: 0,
+                            body,
+                            rationale: rationale.as_str().to_owned(),
+                            priority,
+                        }],
+                    },
                     FormTarget::Amend {
                         id,
                         expected_version,
@@ -1236,6 +1328,7 @@ impl RequirementsView {
                     expected_version: *expected_version,
                     deciding,
                     field: TextField::new(),
+                    draft: None,
                 });
             }
             Mode::Withdraw(WithdrawForm::Typed {
@@ -1244,17 +1337,26 @@ impl RequirementsView {
                 expected_version,
                 deciding,
                 field,
+                draft,
             }) => {
                 if field.text() != Some(key.as_str()) {
                     field.clear();
                     self.notice = Some(Notice::Error(NOT_THE_REQUIREMENT_KEY.to_owned()));
                     return;
                 }
-                let request = StoreRequest::WithdrawRequirement {
-                    scope,
-                    id: *id,
-                    expected_version: *expected_version,
-                    deciding: deciding.clone(),
+                let request = match draft {
+                    // MOD-118 M4 D14: a withdraw takes no text.
+                    Some(note) => StoreRequest::AcceptRequirementDraft {
+                        scope,
+                        draft: note.draft.id,
+                        texts: Vec::new(),
+                    },
+                    None => StoreRequest::WithdrawRequirement {
+                        scope,
+                        id: *id,
+                        expected_version: *expected_version,
+                        deciding: deciding.clone(),
+                    },
                 };
                 self.send(request, ctx);
             }
@@ -1267,6 +1369,225 @@ impl RequirementsView {
         self.busy = Some(request.name());
         self.notice = Some(Notice::Info(SAVING.to_owned()));
         ctx.request(request);
+    }
+
+    /// MOD-118 M4 D14: the reject act on a form reviewing a draft.
+    fn reject_draft(&mut self, ctx: &Ctx<'_>) {
+        if let Some(busy) = self.busy {
+            self.notice = Some(Notice::Error(in_flight(busy)));
+            return;
+        }
+        let (Some(scope), Some(draft)) = (self.scope.clone(), self.holds_draft()) else {
+            return;
+        };
+        self.send(
+            StoreRequest::RejectRequirementDraft {
+                scope,
+                draft: draft.id,
+            },
+            ctx,
+        );
+    }
+
+    /// MOD-118 M4 D14: asks for the review of `draft`, which the Workspaces tab's reveal calls
+    /// once it has shown this sub-tab; only that draft's answer opens a review.
+    pub(crate) fn review_draft(&mut self, draft: DraftRef, ctx: &Ctx<'_>) {
+        let scope = self.scope.clone().unwrap_or_else(|| ctx.scope.clone());
+        self.review_asked = Some(draft.id);
+        self.review_waiting = None;
+        self.notice = None;
+        ctx.request(StoreRequest::RequirementDraftReview {
+            scope,
+            draft: draft.id,
+        });
+    }
+
+    /// The entry the held read puts `draft` under: the scope row's when it is the draft's project,
+    /// else the project's when the read holds it.
+    fn owner_of_draft(&self, draft: &StoredRequirementDraft) -> Option<Owner> {
+        let snapshot = self.snapshot.as_ref()?;
+        if snapshot
+            .workspace
+            .as_ref()
+            .is_some_and(|entry| entry.project_id == draft.project_id)
+        {
+            return Some(Owner::Workspace);
+        }
+        snapshot
+            .project(draft.project_id)
+            .map(|entry| Owner::Project(entry.project_id))
+    }
+
+    /// MOD-118 M4 D14: opens the waiting review by its operation, once the read is held: a `new`
+    /// or `split` on the modal, an `amend` or `withdraw` on its form, prefilled; the draft's row is
+    /// selected behind it. A review that finds a form or the modal open says so and opens nothing.
+    fn open_review(&mut self, ctx: &Ctx<'_>) {
+        if self.snapshot.is_none() {
+            return;
+        }
+        let Some(review) = self.review_waiting.take() else {
+            return;
+        };
+        if self.form_open() {
+            self.notice = Some(Notice::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
+            return;
+        }
+        let draft = &review.draft;
+        let owner = self.owner_of_draft(draft);
+        if let Some(owner) = owner {
+            self.set_owner(owner);
+            self.landed = Some(owner);
+            if self.rows().contains(&Row::Draft(draft.id)) {
+                self.put_cursor(Row::Draft(draft.id));
+            }
+        }
+        let names = self.names();
+        match draft.op {
+            RequirementDraftOp::New | RequirementDraftOp::Split => {
+                let Some(snapshot) = self.snapshot.as_ref() else {
+                    return;
+                };
+                let mut compose = Box::new(NewRequirementModal::open_draft(
+                    snapshot, &review, names, ctx,
+                ));
+                if let Some(turn) = self.orphan.take() {
+                    compose.adopt(turn);
+                }
+                self.compose = Some(compose);
+                self.notice = None;
+            }
+            RequirementDraftOp::Amend | RequirementDraftOp::Withdraw => {
+                let Some(head) = &review.target else {
+                    self.notice = Some(Notice::Error(format!(
+                        "{} has no requirement to review",
+                        draft.reference()
+                    )));
+                    return;
+                };
+                let note = DraftNote {
+                    draft: draft.reference(),
+                    proposer: review.proposer.clone(),
+                };
+                let base = draft.base_version.unwrap_or(head.version);
+                self.mode = if draft.op == RequirementDraftOp::Amend {
+                    Mode::Requirement(RequirementForm::amend_draft(
+                        note,
+                        head.id,
+                        head.key.clone(),
+                        base,
+                        draft.body.as_deref().unwrap_or(&head.body),
+                        draft.rationale.as_deref().unwrap_or(&head.rationale),
+                        draft.priority.unwrap_or(head.priority),
+                    ))
+                } else {
+                    Mode::Withdraw(WithdrawForm::review_draft(
+                        note,
+                        head.id,
+                        head.key.clone(),
+                        base,
+                    ))
+                };
+                self.notice = review
+                    .stale
+                    .then(|| Notice::Error(draft_is_stale(&head.key, head.version, base)));
+            }
+        }
+    }
+
+    /// MOD-118 M4 D15: a decision landed. The review of that draft, if open, closes; the snapshot
+    /// is the re-read's; the status line says what was minted or revised (or that it was
+    /// rejected), and the waiting list is read again so its row goes. The cursor lands on the first
+    /// requirement the accept wrote.
+    fn decided(
+        &mut self,
+        draft: DraftRef,
+        accepted: Option<&[String]>,
+        reread: Option<&RequirementsSnapshot>,
+        ctx: &mut Ctx<'_>,
+    ) {
+        let reviewing = self.holds_draft().is_some_and(|held| held.id == draft.id);
+        if reviewing {
+            if self.compose.is_some() {
+                self.close_compose(ctx);
+            } else {
+                self.mode = Mode::Browse;
+            }
+            self.busy = None;
+        }
+        let said = match accepted {
+            Some(keys) => format!("{draft} accepted: {}", keys.join(", ")),
+            None => format!("{draft} rejected"),
+        };
+        ctx.emit(Action::Error(said.clone()));
+        match reread {
+            Some(snapshot) => {
+                if self.is_ours(snapshot) {
+                    self.snapshot = Some(snapshot.clone());
+                    self.recovered();
+                }
+                self.notice = Some(Notice::Info(said));
+                let first = accepted.and_then(<[String]>::first).and_then(|key| {
+                    self.snapshot.as_ref().and_then(|snapshot| {
+                        snapshot
+                            .workspace
+                            .iter()
+                            .chain(&snapshot.projects)
+                            .flat_map(|entry| entry.requirements.iter())
+                            .find(|row| row.key == *key)
+                            .map(|row| row.id)
+                    })
+                });
+                match first {
+                    Some(id) => {
+                        if let Revealed::Landed(owner) = self.reveal(id, "", ctx) {
+                            self.landed = Some(owner);
+                        }
+                    }
+                    None => self.reselect(ctx),
+                }
+            }
+            None => {
+                let cycle = ctx
+                    .keys()
+                    .label(views::WORKSPACES_REQUIREMENTS, Act::PaneNextSubtab);
+                self.notice = Some(Notice::Error(landed_unread(
+                    &said,
+                    "the store did not answer the re-read",
+                    cycle.as_deref(),
+                )));
+            }
+        }
+        Self::reread_waiting(ctx);
+    }
+
+    /// MOD-118 M4 D15: after a draft is decided, one `Waiting` read for the scope, whose reply the
+    /// top bar and the waiting list take whatever its address, so the row goes at once.
+    fn reread_waiting(ctx: &Ctx<'_>) {
+        if !ctx.scope.is_empty() {
+            ctx.request(StoreRequest::Waiting {
+                scope: ctx.scope.clone(),
+            });
+        }
+    }
+
+    /// MOD-118 M4 D14: a decision of the form's draft was refused: said on the form, which keeps
+    /// its text; a draft decided or gone elsewhere closes the form instead.
+    fn decision_refused(&mut self, request: &'static str, message: &str, ctx: &Ctx<'_>) {
+        if self.busy != Some(request) {
+            return;
+        }
+        self.busy = None;
+        match self
+            .holds_draft()
+            .and_then(|draft| decided_elsewhere(message, draft))
+        {
+            Some(said) => {
+                self.mode = Mode::Browse;
+                self.notice = Some(Notice::Info(said));
+                Self::reread_waiting(ctx);
+            }
+            None => self.notice = Some(Notice::Error(message.to_owned())),
+        }
     }
 
     /// MOD-59 D4: the write in flight landed (the old tab's `land`).
@@ -1339,6 +1660,8 @@ impl RequirementsView {
             let _ = self.restore_row_now(row, key, ctx);
         }
         self.reselect(ctx);
+        // MOD-118 M4 D14: a review that arrived before this read opens now.
+        self.open_review(ctx);
     }
 
     /// Makes `row` visible, puts the cursor on it and re-reads its requirement's detail.
@@ -1530,6 +1853,27 @@ impl RequirementsView {
             StoreReply::Failed { request, message } if *request == DETAIL_NAME => {
                 self.detail_error = Some(message.clone());
             }
+            // MOD-118 M4 D14, D15: the draft reviews' answers.
+            StoreReply::RequirementDraftReview(review) => {
+                if self.review_asked != Some(review.draft.id) {
+                    return;
+                }
+                self.review_asked = None;
+                self.review_waiting = Some(review.clone());
+                self.open_review(ctx);
+            }
+            StoreReply::RequirementDraftDecided {
+                draft,
+                accepted,
+                snapshot,
+            } => self.decided(*draft, accepted.as_deref(), snapshot.as_deref(), ctx),
+            StoreReply::Failed { request, message } if *request == DRAFT_REVIEW_NAME => {
+                self.review_asked = None;
+                self.notice = Some(Notice::Error(message.clone()));
+            }
+            StoreReply::Failed { request, message } if is_draft_decision(request) => {
+                self.decision_refused(request, message, ctx);
+            }
             StoreReply::Failed { request, message }
                 if is_tab_write(request) && self.busy == Some(*request) =>
             {
@@ -1560,6 +1904,26 @@ impl RequirementsView {
             }
             StoreReply::Failed { request, .. } if *request == MINT_NAME && compose.busy() => {
                 compose.on_reply(reply, snapshot, ctx);
+                true
+            }
+            // MOD-118 M4 D14: a draft's decision refused is said on its review, which keeps its
+            // texts; a draft decided or gone elsewhere closes it.
+            StoreReply::Failed { request, message }
+                if is_draft_decision(request) && compose.busy() =>
+            {
+                let elsewhere = compose
+                    .draft_ref()
+                    .and_then(|draft| decided_elsewhere(message, draft));
+                match elsewhere {
+                    Some(said) => {
+                        self.close_compose(ctx);
+                        self.notice = Some(Notice::Info(said));
+                        Self::reread_waiting(ctx);
+                    }
+                    None => {
+                        compose.on_reply(reply, snapshot, ctx);
+                    }
+                }
                 true
             }
             StoreReply::RequirementWritten {
@@ -1862,7 +2226,14 @@ impl RequirementsView {
             Mode::Filter { .. } => Line::styled(keys.hint(stack, FILTER_HINT), theme.dim),
             Mode::NewArea(_) => Line::styled(keys.hint(stack, FORM_HINT), theme.dim),
             Mode::Requirement(form) => {
-                let mut text = keys.hint(stack, FORM_HINT);
+                let mut text = keys.hint(
+                    stack,
+                    if form.draft().is_some() {
+                        DRAFT_FORM_HINT
+                    } else {
+                        FORM_HINT
+                    },
+                );
                 if form.focus == FormFocus::Priority {
                     let priority = keys.hint(stack, PRIORITY_HINT);
                     if !priority.is_empty() {
@@ -1875,7 +2246,17 @@ impl RequirementsView {
                 }
                 Line::styled(text, theme.dim)
             }
-            Mode::Withdraw(_) => Line::styled(keys.hint(stack, WITHDRAW_HINT), theme.dim),
+            Mode::Withdraw(form) => Line::styled(
+                keys.hint(
+                    stack,
+                    if form.draft().is_some() {
+                        DRAFT_WITHDRAW_HINT
+                    } else {
+                        WITHDRAW_HINT
+                    },
+                ),
+                theme.dim,
+            ),
         };
         (line.width() > 0).then_some(line)
     }
@@ -2114,11 +2495,28 @@ impl RequirementsView {
                     expected_version,
                     ..
                 } => format!("Amend {key} (v{expected_version})"),
+                // MOD-118 M4 D14: `draft:9 · amend W-PLT-1 · agy:FIX-1`.
+                FormTarget::AmendDraft { note, key, .. } => {
+                    format!("{} \u{b7} amend {key} \u{b7} {}", note.draft, note.proposer)
+                }
             },
-            Mode::Withdraw(form) => format!("Withdraw {}", form.key()),
+            Mode::Withdraw(form) => match form.draft() {
+                Some(note) => format!(
+                    "{} \u{b7} withdraw {} \u{b7} {}",
+                    note.draft,
+                    form.key(),
+                    note.proposer
+                ),
+                None => format!("Withdraw {}", form.key()),
+            },
             Mode::Browse | Mode::Filter { .. } => match (self.selected, snapshot) {
                 (Some(Row::Area(id)), Some(snapshot)) => tree::area(snapshot, id)
                     .map_or_else(String::new, |row| format!("{} {}", row.code, row.title)),
+                (Some(Row::Draft(id)), Some(snapshot)) => snapshot
+                    .drafts
+                    .iter()
+                    .find(|draft| draft.id == id)
+                    .map_or_else(String::new, |draft| draft.reference().to_string()),
                 (_, Some(snapshot)) => anchor
                     .and_then(|id| snapshot.requirement(id))
                     .map_or_else(String::new, |row| row.key.clone()),
@@ -2180,6 +2578,14 @@ impl RequirementsView {
                 .map(|entry| detail::area_lines(area, entry, width, theme))
                 .unwrap_or_default();
         }
+        if let Row::Draft(id) = selected {
+            return snapshot
+                .drafts
+                .iter()
+                .find(|draft| draft.id == id)
+                .map(|draft| draft_lines(snapshot, draft, usize::from(width), theme))
+                .unwrap_or_default();
+        }
         let Some(id) = self.subject(selected) else {
             return Vec::new();
         };
@@ -2192,6 +2598,64 @@ impl RequirementsView {
             }
         }
     }
+}
+
+/// MOD-118 M4 D13: the lower pane on a draft row: what the agent proposes and why, as the review
+/// will hold it.
+fn draft_lines(
+    snapshot: &RequirementsSnapshot,
+    draft: &StoredRequirementDraft,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let text = |text: &str| -> Vec<Line<'static>> {
+        text.lines()
+            .flat_map(|line| {
+                let rows = wrapped(line, width);
+                if rows.is_empty() {
+                    vec![String::new()]
+                } else {
+                    rows
+                }
+            })
+            .map(|line| Line::styled(line, theme.base))
+            .collect()
+    };
+    let mut lines = vec![Line::styled(
+        format!(
+            "{} \u{b7} {}",
+            draft.reference(),
+            tree::draft_words(draft, snapshot)
+        ),
+        theme.title,
+    )];
+    if let Some(who) = snapshot.proposers.get(&draft.id) {
+        lines.push(Line::styled(format!("proposed by {who}"), theme.dim));
+    }
+    lines.push(Line::default());
+    lines.extend(text(&draft.why));
+    let mut field = |name: &str, value: Option<&str>| {
+        if let Some(value) = value {
+            lines.push(Line::default());
+            lines.push(Line::styled(name.to_owned(), theme.title));
+            lines.extend(text(value));
+        }
+    };
+    field("Body", draft.body.as_deref());
+    field("Rationale", draft.rationale.as_deref());
+    field(
+        "Priority",
+        draft.priority.map(htui_core::model::Priority::as_str),
+    );
+    for part in &draft.parts {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            format!("Part {} \u{b7} {}", part.position + 1, part.area_code),
+            theme.title,
+        ));
+        lines.extend(text(&part.body));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -2333,12 +2797,65 @@ pub(crate) mod tests {
                 &[(ids::PROJECT_AGY, ids::AREA_DRV, "DRV")],
             ),
         ];
+        // The amend changes the body and the priority and leaves the rationale as it is.
+        snapshot.drafts[1].body = Some("A tighter body.".to_owned());
+        snapshot.drafts[1].priority = Some(htui_core::model::Priority::Later);
         snapshot.proposers = snapshot
             .drafts
             .iter()
             .map(|draft| (draft.id, "agy:FIX-1".to_owned()))
             .collect();
         snapshot
+    }
+
+    /// `snapshot` and draft 10, a withdraw of `R-STO-1`.
+    pub(crate) fn with_withdraw_draft(mut snapshot: RequirementsSnapshot) -> RequirementsSnapshot {
+        let draft = pending(
+            10,
+            htui_core::model::RequirementDraftOp::Withdraw,
+            ids::PROJECT_HTUI,
+            Some(ids::REQ_STO_1),
+            &[],
+        );
+        snapshot.proposers.insert(draft.id, "agy:FIX-1".to_owned());
+        snapshot.drafts.push(draft);
+        snapshot
+    }
+
+    /// The worker's review of draft `at` of `snapshot`: its target as the snapshot holds it, a
+    /// split's places, this user a maintainer.
+    pub(crate) fn review_of(
+        snapshot: &RequirementsSnapshot,
+        at: u128,
+    ) -> requirements::RequirementDraftReview {
+        let draft = snapshot
+            .drafts
+            .iter()
+            .find(|draft| draft.id == draft_id(at))
+            .cloned()
+            .expect("the fixture holds the draft");
+        let slug = |project| {
+            if project == ids::PROJECT_AGY {
+                "agy"
+            } else {
+                "htui"
+            }
+        };
+        requirements::RequirementDraftReview {
+            proposer: "agy:FIX-1".to_owned(),
+            target: draft
+                .target_id
+                .and_then(|id| snapshot.requirement(id).cloned()),
+            owner_slug: "htui".to_owned(),
+            places: draft
+                .parts
+                .iter()
+                .map(|part| (slug(part.project_id).to_owned(), part.area_code.clone()))
+                .collect(),
+            stale: false,
+            maintainer: true,
+            draft,
+        }
     }
 
     /// A view on `snapshot`, `htui`'s tree, R-ENT-1 selected.
@@ -4702,5 +5219,657 @@ pub(crate) mod tests {
         assert_eq!(view.view, View::Graph);
         assert!(matches!(view.mode, Mode::Browse), "the typing ended");
         assert_eq!(view.filter, "STO", "the filter stays applied");
+    }
+
+    /// MOD-118 M4 D13, D14, D15: the requirement drafts on the sub-tab: the reveal, the reviews
+    /// by operation, the accept and the reject, and what a decision leaves behind.
+    mod drafts {
+        use super::{
+            Bench, bench, draft_id, errors, requests, review_of, with_drafts, with_withdraw_draft,
+        };
+        use crate::app::{Action, Handled, RevealTarget};
+        use crate::requirements::{DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME, RequirementsSnapshot};
+        use crate::store_worker::{StoreReply, StoreRequest};
+        use crate::ui::tabs::workspaces::requirements::forms::{
+            FormFocus, FormTarget, WithdrawForm,
+        };
+        use crate::ui::tabs::workspaces::requirements::tree::Row;
+        use crate::ui::tabs::workspaces::requirements::{
+            Mode, Notice, RequirementsView, draft_is_stale,
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use htui_core::fixtures::ids;
+        use htui_core::model::{
+            DraftStatus, Priority, RequirementDraftText, RequirementState, Scope,
+        };
+        use htui_core::store::{StoreError, draft_decided, requirement_draft_stale};
+
+        /// `ctrl-<c>`.
+        fn ctrl(bench: &Bench, view: &mut RequirementsView, c: char) {
+            view.on_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+                &mut bench.ctx(),
+            );
+        }
+
+        /// A bench and a view on the snapshot holding drafts 7 (a split), 8 (an amend of R-ENT-1),
+        /// 9 (a new in agy's DRV) and 10 (a withdraw of R-STO-1).
+        async fn drafted() -> (RequirementsSnapshot, Bench, RequirementsView) {
+            let (snapshot, bench) = bench().await;
+            let snapshot = with_withdraw_draft(with_drafts(snapshot));
+            let view = bench.view(snapshot.clone());
+            (snapshot, bench, view)
+        }
+
+        /// The review of draft `at` asked for and answered, as the tab's reveal does.
+        fn reviewed(
+            snapshot: &RequirementsSnapshot,
+            bench: &Bench,
+            view: &mut RequirementsView,
+            at: u128,
+        ) {
+            let draft = snapshot
+                .drafts
+                .iter()
+                .find(|d| d.id == draft_id(at))
+                .expect("held");
+            view.review_draft(draft.reference(), &bench.ctx());
+            let sent = bench.emit.take();
+            assert!(
+                matches!(
+                    requests(&sent)[..],
+                    [StoreRequest::RequirementDraftReview { draft: asked, .. }] if *asked == draft.id
+                ),
+                "{sent:?}"
+            );
+            bench.reply(
+                view,
+                &StoreReply::RequirementDraftReview(Box::new(review_of(snapshot, at))),
+            );
+        }
+
+        /// The one request the last key sent.
+        fn sent_one(bench: &Bench) -> StoreRequest {
+            let sent = bench.emit.take();
+            match requests(&sent)[..] {
+                [request] => request.clone(),
+                ref other => panic!("one request went out: {other:?} of {sent:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn enter_on_a_draft_row_reveals_it_as_the_waiting_list_does() {
+            let (_, bench, mut view) = drafted().await;
+            view.selected = Some(Row::Draft(draft_id(8)));
+
+            assert_eq!(bench.key(&mut view, KeyCode::Enter), Handled::Consumed);
+
+            let actions = bench.emit.take();
+            let [Action::Reveal(RevealTarget::RequirementDraft { draft, key })] = &actions[..]
+            else {
+                panic!("the reveal went out: {actions:?}")
+            };
+            assert_eq!((draft.number, key.as_str()), (8, "draft:8"));
+            assert_eq!(draft.id, draft_id(8));
+            assert!(
+                matches!(view.mode, Mode::Browse),
+                "opened by the answer, not by the key"
+            );
+        }
+
+        #[tokio::test]
+        async fn only_the_asked_for_review_opens() {
+            let (snapshot, bench, mut view) = drafted().await;
+            let asked = snapshot.drafts[1].reference();
+            view.review_draft(asked, &bench.ctx());
+            let _ = bench.emit.take();
+
+            bench.reply(
+                &mut view,
+                &StoreReply::RequirementDraftReview(Box::new(review_of(&snapshot, 7))),
+            );
+            assert!(
+                !view.composing() && matches!(view.mode, Mode::Browse),
+                "another draft's"
+            );
+
+            bench.reply(
+                &mut view,
+                &StoreReply::RequirementDraftReview(Box::new(review_of(&snapshot, 8))),
+            );
+            assert!(matches!(view.mode, Mode::Requirement(_)));
+            // And an answer nobody asked for, after it, opens nothing.
+            bench.key(&mut view, KeyCode::Esc);
+            bench.reply(
+                &mut view,
+                &StoreReply::RequirementDraftReview(Box::new(review_of(&snapshot, 8))),
+            );
+            assert!(matches!(view.mode, Mode::Browse));
+        }
+
+        /// A new or a split opens M3's modal on its review, with nothing sent and nothing to
+        /// describe.
+        #[tokio::test]
+        async fn a_new_or_split_draft_opens_the_modal() {
+            let (snapshot, bench, mut view) = drafted().await;
+            for at in [7, 9] {
+                reviewed(&snapshot, &bench, &mut view, at);
+                assert!(view.composing(), "draft {at}");
+                assert_eq!(
+                    view.compose.as_ref().and_then(|modal| modal.draft_ref()),
+                    Some(
+                        snapshot
+                            .drafts
+                            .iter()
+                            .find(|d| d.id == draft_id(at))
+                            .expect("held")
+                            .reference()
+                    )
+                );
+                assert!(bench.emit.take().is_empty(), "opening sends nothing");
+                bench.key(&mut view, KeyCode::Esc);
+                assert!(!view.composing(), "`Esc` closes it");
+                assert!(
+                    bench.emit.take().is_empty(),
+                    "and sends nothing: the draft stays pending"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_amend_draft_form_is_prefilled_from_the_head_overlaid_with_the_draft() {
+            let (snapshot, bench, mut view) = drafted().await;
+
+            reviewed(&snapshot, &bench, &mut view, 8);
+
+            let Mode::Requirement(form) = &view.mode else {
+                panic!("the amend form opened: {:?}", view.mode)
+            };
+            let FormTarget::AmendDraft {
+                note,
+                id,
+                key,
+                expected_version,
+            } = &form.target
+            else {
+                panic!("a draft's form: {:?}", form.target)
+            };
+            assert_eq!(
+                (note.draft.number, note.proposer.as_str()),
+                (8, "agy:FIX-1")
+            );
+            assert_eq!(
+                (*id, key.as_str(), *expected_version),
+                (ids::REQ_ENT_1, "R-ENT-1", 2)
+            );
+            // The draft changes the body and the priority; the rationale is the head's.
+            assert_eq!(form.body.text(), "A tighter body.");
+            assert_eq!(form.rationale.text(), "Keys are what people type.");
+            assert_eq!(form.priority, Priority::Later);
+            assert_eq!(form.focus, FormFocus::Body);
+            assert_eq!(view.notice, None, "the head has not moved");
+            // The row's owner is selected behind the form, and the tab told to select its entry.
+            assert_eq!(view.selected, Some(Row::Draft(draft_id(8))));
+            assert_eq!(
+                view.take_landed(),
+                Some(super::Owner::Project(ids::PROJECT_HTUI))
+            );
+        }
+
+        #[tokio::test]
+        async fn an_amend_draft_save_sends_accept_without_a_deciding_key() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 8);
+            // No deciding field to cycle to: Tab goes Body, Rationale, Priority, Body.
+            for _ in 0..3 {
+                bench.key(&mut view, KeyCode::Tab);
+            }
+            let Mode::Requirement(form) = &view.mode else {
+                panic!("{:?}", view.mode)
+            };
+            assert_eq!(form.focus, FormFocus::Body, "three fields only");
+            bench.key(&mut view, KeyCode::End);
+            bench.typed(&mut view, " More.");
+
+            super::save(&bench, &mut view);
+
+            let StoreRequest::AcceptRequirementDraft {
+                scope,
+                draft,
+                texts,
+            } = sent_one(&bench)
+            else {
+                panic!("the accept went out")
+            };
+            assert_eq!(scope, bench.scope);
+            assert_eq!(draft, draft_id(8));
+            assert_eq!(
+                texts,
+                [RequirementDraftText {
+                    position: 0,
+                    body: "A tighter body. More.".to_owned(),
+                    rationale: "Keys are what people type.".to_owned(),
+                    priority: Priority::Later,
+                }]
+            );
+            assert_eq!(view.busy, Some(DRAFT_ACCEPT_NAME));
+        }
+
+        #[tokio::test]
+        async fn a_blank_body_is_refused_before_the_accept_is_sent() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 8);
+            let Mode::Requirement(form) = &mut view.mode else {
+                panic!("{:?}", view.mode)
+            };
+            form.body = crate::ui::TextArea::with_text("  ");
+
+            super::save(&bench, &mut view);
+
+            assert!(requests(&bench.emit.take()).is_empty());
+            assert_eq!(
+                view.notice,
+                Some(Notice::Error(crate::requirements::BLANK_BODY.to_owned()))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_withdraw_draft_skips_the_deciding_key() {
+            let (snapshot, bench, mut view) = drafted().await;
+
+            reviewed(&snapshot, &bench, &mut view, 10);
+
+            let Mode::Withdraw(form) = &view.mode else {
+                panic!("the withdraw form opened: {:?}", view.mode)
+            };
+            assert!(
+                matches!(form, WithdrawForm::Typed { .. }),
+                "straight to the typed key"
+            );
+            assert_eq!(form.key(), "R-STO-1");
+            assert_eq!(form.draft().map(|note| note.draft.number), Some(10));
+            // The wrong key is refused as ever.
+            bench.typed(&mut view, "R-STO-2");
+            bench.key(&mut view, KeyCode::Enter);
+            assert!(requests(&bench.emit.take()).is_empty());
+            assert_eq!(
+                view.notice,
+                Some(Notice::Error(
+                    super::super::NOT_THE_REQUIREMENT_KEY.to_owned()
+                ))
+            );
+            // The right one accepts, with no text and no deciding key.
+            bench.typed(&mut view, "R-STO-1");
+            bench.key(&mut view, KeyCode::Enter);
+            let StoreRequest::AcceptRequirementDraft { draft, texts, .. } = sent_one(&bench) else {
+                panic!("the accept went out")
+            };
+            assert_eq!((draft, texts), (draft_id(10), Vec::new()));
+            assert_eq!(view.busy, Some(DRAFT_ACCEPT_NAME));
+        }
+
+        /// The head moved on since the draft was proposed: the review says so, and `ctrl-s` still
+        /// sends: the store's refusal lands in the notice, the form keeping its text.
+        #[tokio::test]
+        async fn a_stale_accept_lands_in_the_notice() {
+            let (snapshot, bench, mut view) = drafted().await;
+            let mut review = review_of(&snapshot, 8);
+            review.stale = true;
+            review.target.as_mut().expect("a target").version = 3;
+            let draft = snapshot.drafts[1].reference();
+            view.review_draft(draft, &bench.ctx());
+            let _ = bench.emit.take();
+            bench.reply(
+                &mut view,
+                &StoreReply::RequirementDraftReview(Box::new(review)),
+            );
+            assert_eq!(
+                view.notice,
+                Some(Notice::Error(draft_is_stale("R-ENT-1", 3, 2))),
+                "{}",
+                draft_is_stale("R-ENT-1", 3, 2)
+            );
+            assert_eq!(
+                draft_is_stale("R-ENT-1", 3, 2),
+                "R-ENT-1 is at version 3 now; this draft is against 2: reject it, or ask for a \
+                 new one"
+            );
+
+            super::save(&bench, &mut view);
+            let _ = sent_one(&bench);
+            let said =
+                StoreError::Constraint(requirement_draft_stale(draft, "R-ENT-1", 2, 3)).to_string();
+            bench.reply(
+                &mut view,
+                &StoreReply::Failed {
+                    request: DRAFT_ACCEPT_NAME,
+                    message: said.clone(),
+                },
+            );
+
+            assert_eq!(view.notice, Some(Notice::Error(said)));
+            assert_eq!(view.busy, None);
+            let Mode::Requirement(form) = &view.mode else {
+                panic!("the form stays: {:?}", view.mode)
+            };
+            assert_eq!(form.body.text(), "A tighter body.", "its text is kept");
+        }
+
+        #[tokio::test]
+        async fn ctrl_r_rejects_a_draft_in_either_form_and_a_requirement_s_own_declines_it() {
+            let (snapshot, bench, mut view) = drafted().await;
+            for at in [8, 10] {
+                reviewed(&snapshot, &bench, &mut view, at);
+                ctrl(&bench, &mut view, 'r');
+                let StoreRequest::RejectRequirementDraft { scope, draft } = sent_one(&bench) else {
+                    panic!("the reject went out for draft {at}")
+                };
+                assert_eq!((scope, draft), (bench.scope.clone(), draft_id(at)));
+                assert_eq!(view.busy, Some(DRAFT_REJECT_NAME));
+                // Busy: another reject says so and sends nothing.
+                ctrl(&bench, &mut view, 'r');
+                assert!(requests(&bench.emit.take()).is_empty());
+                view.busy = None;
+                bench.key(&mut view, KeyCode::Esc);
+                assert!(matches!(view.mode, Mode::Browse), "draft {at}");
+                let _ = bench.emit.take();
+            }
+
+            // `e` on a requirement: no draft behind the form, so the key does nothing.
+            view.selected = Some(Row::Requirement(ids::REQ_ENT_1));
+            bench.key(&mut view, KeyCode::Char('e'));
+            assert!(matches!(view.mode, Mode::Requirement(_)));
+            ctrl(&bench, &mut view, 'r');
+            assert!(
+                bench.emit.take().is_empty(),
+                "an amend of a requirement itself"
+            );
+            assert!(view.busy.is_none());
+            assert!(!view.offers(crate::keys::Act::DraftReject));
+        }
+
+        #[tokio::test]
+        async fn the_reject_key_is_offered_while_a_draft_is_under_review() {
+            let (snapshot, bench, mut view) = drafted().await;
+            assert!(!view.offers(crate::keys::Act::DraftReject));
+            reviewed(&snapshot, &bench, &mut view, 8);
+            assert!(view.offers(crate::keys::Act::DraftReject));
+            assert!(
+                !view.offers(crate::keys::Act::FormSave),
+                "only the reject is situational"
+            );
+            bench.key(&mut view, KeyCode::Esc);
+            reviewed(&snapshot, &bench, &mut view, 7);
+            assert!(
+                view.offers(crate::keys::Act::DraftReject),
+                "the modal's too"
+            );
+            let hint = view
+                .keys_line(&bench.keys, &bench.theme)
+                .map(|line| line.to_string());
+            drop(hint);
+        }
+
+        /// The form's hint row names the accept and the reject keys.
+        #[tokio::test]
+        async fn the_draft_form_hints_accept_and_reject() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 8);
+            let line = view
+                .keys_line(&bench.keys, &bench.theme)
+                .expect("a hint")
+                .to_string();
+            assert!(
+                line.contains("Ctrl+s accept") && line.contains("Ctrl+r reject"),
+                "{line}"
+            );
+            bench.key(&mut view, KeyCode::Esc);
+            reviewed(&snapshot, &bench, &mut view, 10);
+            let line = view
+                .keys_line(&bench.keys, &bench.theme)
+                .expect("a hint")
+                .to_string();
+            assert!(
+                line.contains("Enter accept") && line.contains("Ctrl+r reject"),
+                "{line}"
+            );
+        }
+
+        /// A decision closes the review, takes the re-read, says so on the status line and the
+        /// pane, and asks for the waiting list again; an accept lands on what it wrote.
+        #[tokio::test]
+        async fn a_decision_closes_the_form_and_reads_the_waiting_list_again() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 8);
+            super::save(&bench, &mut view);
+            let _ = bench.emit.take();
+            let mut fresh = snapshot.clone();
+            fresh.drafts.retain(|draft| draft.id != draft_id(8));
+            let draft = snapshot.drafts[1].reference();
+
+            bench.reply(
+                &mut view,
+                &StoreReply::RequirementDraftDecided {
+                    draft,
+                    accepted: Some(vec!["R-ENT-1".to_owned()]),
+                    snapshot: Some(Box::new(fresh)),
+                },
+            );
+
+            assert!(matches!(view.mode, Mode::Browse));
+            assert_eq!(view.busy, None);
+            let actions = bench.emit.take();
+            assert_eq!(errors(&actions), ["draft:8 accepted: R-ENT-1"]);
+            assert!(
+                requests(&actions).iter().any(|request| matches!(
+                    request,
+                    StoreRequest::Waiting { scope } if *scope == bench.scope
+                )),
+                "the waiting list is read again: {actions:?}"
+            );
+            assert_eq!(
+                view.notice,
+                Some(Notice::Info("draft:8 accepted: R-ENT-1".to_owned()))
+            );
+            assert_eq!(view.snapshot.as_ref().map(|s| s.drafts.len()), Some(3));
+            assert_eq!(
+                view.selected,
+                Some(Row::Requirement(ids::REQ_ENT_1)),
+                "on what it wrote"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_rejection_says_so_and_closes_the_modal() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 7);
+            ctrl(&bench, &mut view, 'r');
+            let StoreRequest::RejectRequirementDraft { draft, .. } = sent_one(&bench) else {
+                panic!("the reject went out")
+            };
+            assert_eq!(draft, draft_id(7));
+
+            bench.reply(
+                &mut view,
+                &StoreReply::RequirementDraftDecided {
+                    draft: snapshot.drafts[0].reference(),
+                    accepted: None,
+                    snapshot: None,
+                },
+            );
+
+            assert!(!view.composing());
+            let actions = bench.emit.take();
+            assert_eq!(errors(&actions), ["draft:7 rejected"]);
+            assert!(
+                requests(&actions)
+                    .iter()
+                    .any(|request| matches!(request, StoreRequest::Waiting { .. }))
+            );
+            // The re-read failed: said, with the way back, and the held read stays.
+            let Some(Notice::Error(said)) = &view.notice else {
+                panic!("{:?}", view.notice)
+            };
+            assert!(said.starts_with("draft:7 rejected"), "{said}");
+            assert!(said.contains("re-read"), "{said}");
+        }
+
+        /// A refusal on the modal is said on its review, which keeps its texts; a draft decided
+        /// elsewhere closes it.
+        #[tokio::test]
+        async fn a_refused_decision_stays_on_the_modal_and_a_decided_draft_closes_it() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 7);
+            bench.key(&mut view, KeyCode::Enter);
+            let _ = sent_one(&bench);
+            bench.reply(
+                &mut view,
+                &StoreReply::Failed {
+                    request: DRAFT_ACCEPT_NAME,
+                    message: StoreError::Constraint(crate::requirements::not_the_maintainer(
+                        "htui",
+                    ))
+                    .to_string(),
+                },
+            );
+            assert!(view.composing(), "the review stays");
+            assert!(
+                super::modal_said(&view)
+                    .is_some_and(|said| said.contains("only the owner of htui")),
+                "{:?}",
+                super::modal_said(&view)
+            );
+
+            bench.key(&mut view, KeyCode::Enter);
+            let _ = sent_one(&bench);
+            let decided = StoreError::Constraint(draft_decided(
+                snapshot.drafts[0].reference(),
+                DraftStatus::Rejected,
+            ))
+            .to_string();
+            bench.reply(
+                &mut view,
+                &StoreReply::Failed {
+                    request: DRAFT_ACCEPT_NAME,
+                    message: decided,
+                },
+            );
+            assert!(!view.composing(), "closed: decided elsewhere");
+            assert_eq!(
+                view.notice,
+                Some(Notice::Info(
+                    "draft:7 is already rejected; its review is closed".to_owned()
+                ))
+            );
+            assert!(
+                requests(&bench.emit.take())
+                    .iter()
+                    .any(|request| matches!(request, StoreRequest::Waiting { .. }))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_form_refused_with_a_decided_draft_closes() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 8);
+            super::save(&bench, &mut view);
+            let _ = sent_one(&bench);
+            let gone = StoreError::NotFound {
+                entity: "requirement_draft",
+                id: draft_id(8).to_string(),
+            }
+            .to_string();
+
+            bench.reply(
+                &mut view,
+                &StoreReply::Failed {
+                    request: DRAFT_ACCEPT_NAME,
+                    message: gone,
+                },
+            );
+
+            assert!(matches!(view.mode, Mode::Browse));
+            assert_eq!(
+                view.notice,
+                Some(Notice::Info(
+                    "draft:8 is gone; its review is closed".to_owned()
+                ))
+            );
+        }
+
+        /// A review answered before the first read landed waits for it.
+        #[tokio::test]
+        async fn a_review_that_beats_the_read_opens_with_it() {
+            let (snapshot, bench) = bench().await;
+            let snapshot = with_drafts(snapshot);
+            let mut view = bench.view(snapshot.clone());
+            view.snapshot = None;
+            let draft = snapshot.drafts[1].reference();
+            view.review_draft(draft, &bench.ctx());
+            let _ = bench.emit.take();
+
+            bench.reply(
+                &mut view,
+                &StoreReply::RequirementDraftReview(Box::new(review_of(&snapshot, 8))),
+            );
+            assert!(matches!(view.mode, Mode::Browse), "no read to open it over");
+
+            bench.reply(&mut view, &StoreReply::Requirements(Box::new(snapshot)));
+            assert!(matches!(view.mode, Mode::Requirement(_)));
+        }
+
+        /// A review refused (offline, a draft gone) is a notice.
+        #[tokio::test]
+        async fn a_refused_review_is_a_notice() {
+            let (snapshot, bench, mut view) = drafted().await;
+            let draft = snapshot.drafts[1].reference();
+            view.review_draft(draft, &bench.ctx());
+            let _ = bench.emit.take();
+
+            bench.reply(
+                &mut view,
+                &StoreReply::Failed {
+                    request: crate::requirements::DRAFT_REVIEW_NAME,
+                    message: htui_store::DATABASE_UNREACHABLE.to_owned(),
+                },
+            );
+
+            assert_eq!(
+                view.notice,
+                Some(Notice::Error(htui_store::DATABASE_UNREACHABLE.to_owned()))
+            );
+            assert!(view.review_asked.is_none());
+            assert!(RequirementsView::absorbs(DRAFT_ACCEPT_NAME));
+            assert!(RequirementsView::absorbs(DRAFT_REJECT_NAME));
+            assert!(RequirementsView::absorbs(
+                crate::requirements::DRAFT_REVIEW_NAME
+            ));
+        }
+
+        /// A form with a draft's text open: the reveal keeps its text and says why nothing moved
+        /// (the sub-tab's `refuse_over_form`), the modal's own line too.
+        #[tokio::test]
+        async fn an_open_review_keeps_its_text_against_a_reveal() {
+            let (snapshot, bench, mut view) = drafted().await;
+            reviewed(&snapshot, &bench, &mut view, 8);
+            assert!(view.refuse_over_form());
+            assert_eq!(
+                view.notice,
+                Some(Notice::Error(
+                    crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST.to_owned()
+                ))
+            );
+            bench.key(&mut view, KeyCode::Esc);
+            reviewed(&snapshot, &bench, &mut view, 7);
+            assert!(view.refuse_over_form());
+            assert_eq!(
+                super::modal_said(&view),
+                Some(crate::ui::tabs::registry::CLOSE_THE_FIELD_FIRST)
+            );
+        }
+
+        /// Unused outside these cases.
+        #[allow(dead_code)]
+        fn _types(_: (RequirementState, Scope)) {}
     }
 }
