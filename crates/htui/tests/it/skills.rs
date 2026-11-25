@@ -3640,7 +3640,7 @@ async fn tools_view() {
     // MOD-128 M2 T4: the harness has no agent runtime, so both reads are refused: the row says
     // `unknown`, the record says why, and the latest release is unknown too.
     assert!(
-        line_with(&frame, "  Gortex ").contains("ready: unknown"),
+        line_with(&frame, "  Gortex ").contains("\u{b7} unknown \u{25cf} on"),
         "{frame}"
     );
     assert!(
@@ -3689,6 +3689,10 @@ async fn the_tools_view_reads_the_box_once_and_t_reads_it_again() {
     assert!(
         frame.contains("unknown (no agent runtime in this build)"),
         "{frame}"
+    );
+    assert!(
+        !frame.contains("still in flight"),
+        "the answers landed, so the second `t`'s notice is gone: {frame}"
     );
     let lowered = frame.to_lowercase();
     for banned in ["start", "launch", "not configured"] {

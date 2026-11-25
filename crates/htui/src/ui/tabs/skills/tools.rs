@@ -95,6 +95,9 @@ const VERSIONS_NAME: &str = "tool_versions";
 /// A read in flight, or not yet answered.
 const READING: &str = "reading\u{2026}";
 
+/// [`READING`] without its ellipsis, for a list row that the clip ends in one of its own.
+const READING_WORD: &str = "reading";
+
 /// `tools_probe` while a read is still out: the runtime would join it, so nothing is sent.
 const STILL_READING: &str = "the readiness read is still in flight";
 
@@ -438,13 +441,21 @@ impl ToolsView {
                 Ok(switches) => self.switched(*project, switches),
                 Err(why) => self.switched_unread(why, ctx.keys()),
             },
-            StoreReply::BundleReadiness(rows) => self.ready.answered(rows.clone()),
-            StoreReply::ToolVersions(rows) => self.latest.answered(rows.clone()),
+            StoreReply::BundleReadiness(rows) => {
+                self.ready.answered(rows.clone());
+                self.read_ended();
+            }
+            StoreReply::ToolVersions(rows) => {
+                self.latest.answered(rows.clone());
+                self.read_ended();
+            }
             StoreReply::Failed { request, message } if *request == READINESS_NAME => {
                 self.ready.refused(message);
+                self.read_ended();
             }
             StoreReply::Failed { request, message } if *request == VERSIONS_NAME => {
                 self.latest.refused(message);
+                self.read_ended();
             }
             StoreReply::Failed { request, message } if *request == READ_NAME => {
                 self.unavailable = Some(message.clone());
@@ -597,6 +608,17 @@ impl ToolsView {
         ctx.request(StoreRequest::ToolVersions { refresh });
     }
 
+    /// A read ended, answered or refused: once neither is out, [`STILL_READING`] is no longer
+    /// true, so it goes. Any other notice is left alone.
+    fn read_ended(&mut self) {
+        if !self.ready.reading
+            && !self.latest.reading
+            && self.notice == Some(Notice::Info(STILL_READING.to_owned()))
+        {
+            self.notice = None;
+        }
+    }
+
     /// `tools_probe`: both reads again, fresh; not while one is out.
     fn probe(&mut self, ctx: &Ctx<'_>) {
         if self.ready.reading || self.latest.reading {
@@ -653,10 +675,12 @@ impl ToolsView {
         }
     }
 
-    /// The state word an entry's list row shows: the reason of an `unknown` is the record's.
+    /// The state word an entry's list row shows: the reason of an `unknown` is the record's. The
+    /// row's clip ends in an ellipsis of its own, so a read not answered yet is `reading`, not
+    /// [`READING`].
     fn ready_word(&self, key: &str) -> String {
         match self.look(key) {
-            Look::Pending => READING.to_owned(),
+            Look::Pending => READING_WORD.to_owned(),
             Look::Refused(_) | Look::Missing => {
                 Readiness::Unknown { why: String::new() }.word().to_owned()
             }
@@ -1050,12 +1074,21 @@ fn unknown(why: &str) -> String {
 }
 
 impl ToolsView {
-    /// An entry's list row: its name, how ready it is (right after the name, so the 32-cell list
-    /// still shows it), its state and where it comes from, its roles, and whether it is the
-    /// mandatory reader.
+    /// An entry's list row: its name, how ready it is, its state with a marker in front (`\u{25cf}` on,
+    /// `\u{25cb}` off) and where it comes from, its roles, and whether it is the mandatory reader.
+    ///
+    /// The order is what the 32-cell list keeps: it shows 28 cells of text and then the clip's
+    /// ellipsis, and the worst pair, an 8-letter name beside `wrong surface` or `not installed`,
+    /// takes 26 of them. So the name and the whole word come first, bare of a label, then the
+    /// marker, the first thing kept after the word, then what may clip.
     fn entry_row(&self, entry: &EffectiveEntry<'_>) -> String {
+        let marker = if entry.state.on {
+            '\u{25cf}'
+        } else {
+            '\u{25cb}'
+        };
         let mut row = format!(
-            "  {} \u{b7} ready: {} \u{b7} {} \u{b7} {}",
+            "  {} \u{b7} {} {marker} {} \u{b7} {}",
             entry.entry.name,
             self.ready_word(entry.key),
             state_text(entry.state, true),
@@ -1529,7 +1562,7 @@ mod tests {
         let texts = row_texts(&view);
         assert_eq!(
             texts[0],
-            "  Gortex \u{b7} ready: reading\u{2026} \u{b7} on \u{b7} default for coding \u{b7} \
+            "  Gortex \u{b7} reading \u{25cf} on \u{b7} default for coding \u{b7} \
              reader, excerpt \u{b7} mandatory reader"
         );
         assert_eq!(
@@ -1547,7 +1580,7 @@ mod tests {
         );
         assert_eq!(
             texts[4],
-            "  Graphify \u{b7} ready: reading\u{2026} \u{b7} off \u{b7} default \u{b7} architecture"
+            "  Graphify \u{b7} reading \u{25cb} off \u{b7} default \u{b7} architecture"
         );
         assert_eq!(
             texts[5],
@@ -1582,9 +1615,10 @@ mod tests {
                 entry.key
             );
         }
-        assert!(row_texts(&view)[0].starts_with(
-            "  Gortex \u{b7} ready: reading\u{2026} \u{b7} off \u{b7} default \u{b7}"
-        ));
+        assert!(
+            row_texts(&view)[0]
+                .starts_with("  Gortex \u{b7} reading \u{25cb} off \u{b7} default \u{b7}")
+        );
         let (title, _) = view.detail(&bench.theme, 80);
         assert_eq!(title, "for notes (research)");
     }
@@ -2040,7 +2074,7 @@ mod tests {
         view.on_shown(&bench.ctx());
         assert!(bench.probes().is_empty(), "a scope change asks nothing");
         assert!(
-            row_texts(&view)[0].contains("ready: warming"),
+            row_texts(&view)[0].starts_with("  Gortex \u{b7} warming \u{25cf} on"),
             "{:?}",
             row_texts(&view)
         );
@@ -2070,7 +2104,7 @@ mod tests {
         );
         // The previous rows stay, and the record says it is reading again.
         assert!(
-            row_texts(&view)[0].contains("ready: ready"),
+            row_texts(&view)[0].starts_with("  Gortex \u{b7} ready \u{25cf} on"),
             "{:?}",
             row_texts(&view)
         );
@@ -2095,13 +2129,132 @@ mod tests {
             &StoreReply::ToolVersions(vec![latest("gortex", Ok("0.64.11"))]),
             &mut bench.ctx(),
         );
-        assert!(row_texts(&view)[0].contains("ready: warming"));
+        assert!(row_texts(&view)[0].starts_with("  Gortex \u{b7} warming \u{25cf} on"));
         assert!(!record(&view, &bench, 100).contains("reading"));
+        assert_eq!(
+            view.notice, None,
+            "the answers landed: nothing is in flight"
+        );
         press(&mut view, &bench, KeyCode::Char('t'));
         assert_eq!(
             bench.probes(),
             [("bundle_readiness", true), ("tool_versions", true)]
         );
+    }
+
+    /// MOD-128 M2 F2: the `still in flight` notice is true while a read is out and no longer: it
+    /// goes with the last answer (a refusal is an answer too), and another notice is left alone.
+    #[test]
+    fn the_still_in_flight_notice_goes_when_the_answers_land() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let mut view = shown_view(&bench);
+        let ready = || statuses_with(status("gortex", Readiness::Ready, Some("0.64.11")));
+        let versions = || StoreReply::ToolVersions(vec![latest("gortex", Ok("0.64.11"))]);
+        view.on_reply(&ready(), &mut bench.ctx());
+        view.on_reply(&versions(), &mut bench.ctx());
+
+        press(&mut view, &bench, KeyCode::Char('t'));
+        press(&mut view, &bench, KeyCode::Char('t'));
+        assert_eq!(view.notice, Some(Notice::Info(STILL_READING.to_owned())));
+        view.on_reply(&ready(), &mut bench.ctx());
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info(STILL_READING.to_owned())),
+            "the latest versions are still out"
+        );
+        view.on_reply(&versions(), &mut bench.ctx());
+        assert_eq!(view.notice, None, "both answered: nothing is in flight");
+
+        // A refusal ends a read as well.
+        press(&mut view, &bench, KeyCode::Char('t'));
+        press(&mut view, &bench, KeyCode::Char('t'));
+        assert_eq!(view.notice, Some(Notice::Info(STILL_READING.to_owned())));
+        for request in [READINESS_NAME, VERSIONS_NAME] {
+            view.on_reply(
+                &StoreReply::Failed {
+                    request,
+                    message: "no agent runtime in this build".to_owned(),
+                },
+                &mut bench.ctx(),
+            );
+        }
+        assert_eq!(view.notice, None, "both refused: nothing is in flight");
+
+        // Another notice is not this one's to clear.
+        press(&mut view, &bench, KeyCode::Char('t'));
+        press(&mut view, &bench, KeyCode::Char('t'));
+        press(&mut view, &bench, KeyCode::Char(' '));
+        let saving = Some(Notice::Info(SAVING.to_owned()));
+        assert_eq!(view.notice, saving);
+        view.on_reply(&ready(), &mut bench.ctx());
+        view.on_reply(&versions(), &mut bench.ctx());
+        assert_eq!(view.notice, saving, "the write's notice stays");
+    }
+
+    /// MOD-128 M2 F2: at the list's 32 cells (30 inside the border) the row keeps the entry's name
+    /// and the whole readiness word for the worst pair, the longest name beside each of the six
+    /// words, and the state's marker straight after the word; what follows is the clip's.
+    #[test]
+    fn the_list_row_keeps_the_name_and_the_whole_word_at_the_list_width() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let (key, name) = bundled()
+            .entries
+            .iter()
+            .map(|(key, entry)| (key.as_str(), entry.name.as_str()))
+            .max_by_key(|(_, name)| name.chars().count())
+            .expect("the catalogue has entries");
+        assert!(name.chars().count() >= 8, "the longest name is {name}");
+        let cases = [
+            (Readiness::NotInstalled, None),
+            (Readiness::NotRunning, Some("0.64.11")),
+            (Readiness::Warming, Some("0.64.11")),
+            (
+                Readiness::WrongSurface {
+                    found: "0.63.0".to_owned(),
+                    want: ">=0.64.11, <0.65.0".to_owned(),
+                },
+                Some("0.63.0"),
+            ),
+            (Readiness::Ready, Some("0.64.11")),
+            (
+                Readiness::Unknown {
+                    why: "the daemon did not answer in 5000 ms".to_owned(),
+                },
+                Some("0.64.11"),
+            ),
+        ];
+        for (readiness, installed) in cases {
+            let word = readiness.word();
+            let mut view = shown_view(&bench);
+            view.on_reply(
+                &statuses_with(status(key, readiness, installed)),
+                &mut bench.ctx(),
+            );
+            let on = view
+                .shown()
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.state.on);
+            let marker = if on { '\u{25cf}' } else { '\u{25cb}' };
+            let frame = drawn(&view, &bench, 100, 30);
+            let lists: Vec<String> = frame
+                .lines()
+                .map(|line| line.chars().take(32).collect::<String>())
+                .filter(|list| list.contains(&format!("  {name} ")))
+                .collect();
+            let [list] = lists.as_slice() else {
+                panic!("one list row for {name}: {lists:?}\n{frame}");
+            };
+            assert_eq!(
+                (list.chars().next(), list.chars().nth(31)),
+                (Some('\u{2502}'), Some('\u{2502}')),
+                "the list is 32 cells wide: {list}"
+            );
+            assert!(
+                list.contains(&format!("  {name} \u{b7} {word} {marker}")),
+                "{word}: the name, the whole word and the marker show: {list}"
+            );
+        }
     }
 
     /// Before the first answer the rows and the record say `reading…`, and no version is
@@ -2111,8 +2264,13 @@ mod tests {
         let bench = Bench::new(vec![ids::PROJECT_HTUI]);
         let view = shown_view(&bench);
         assert!(
-            row_texts(&view)[0].contains("ready: reading\u{2026}"),
+            row_texts(&view)[0].starts_with("  Gortex \u{b7} reading \u{25cf} on"),
             "{:?}",
+            row_texts(&view)
+        );
+        assert!(
+            !row_texts(&view)[0].contains('\u{2026}'),
+            "the row's own clip ellipsis must not follow another: {:?}",
             row_texts(&view)
         );
         let record = record(&view, &bench, 100);
@@ -2171,7 +2329,7 @@ mod tests {
             let row = row_texts(&view).swap_remove(0);
             assert!(
                 row.starts_with(&format!(
-                    "  Gortex \u{b7} ready: {word} \u{b7} on \u{b7} default for coding"
+                    "  Gortex \u{b7} {word} \u{25cf} on \u{b7} default for coding"
                 )),
                 "{row}"
             );
@@ -2208,7 +2366,7 @@ mod tests {
             &mut bench.ctx(),
         );
         assert!(
-            row_texts(&view)[0].starts_with("  Gortex \u{b7} ready: unknown \u{b7} on"),
+            row_texts(&view)[0].starts_with("  Gortex \u{b7} unknown \u{25cf} on"),
             "{:?}",
             row_texts(&view)
         );

@@ -4,17 +4,17 @@ expression: frame
 ---
 Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings        0 waiting ·  ?  keys
 ╭─────────‹ Env presets  Tools ╮╭─ for vulkan-tutorials (software) ────────────╮
-│▌  Gortex · ready: reading… ·…││Gortex · on · default for coding              ┃
+│▌  Gortex · reading ● on · de…││Gortex · on · default for coding              ┃
 │     mcp · on · default · mcp…││Code-intelligence graph: the reader an agent  ┃
 │     daemon · on · follows it…││navigates indexed source through              ┃
 │     binary · on · follows it…││                                              ┃
-│   Graphify · ready: reading……││ready           reading…                      ┃
+│   Graphify · reading ○ off ·…││ready           reading…                      ┃
 │     mcp · off · follows its …││installed       reading…                      ┃
 │     binary · off · follows i…││latest          reading…                      ┃
-│   Headroom · ready: reading……││llm provider    reading…                      ┃
+│   Headroom · reading ○ off ·…││llm provider    reading…                      ┃
 │     mcp · off · follows its …││                                              │
 │     binary · off · follows i…││roles           reader, excerpt · mandatory   │
-│   Serena · ready: reading… ·…││                reader                        │
+│   Serena · reading ○ off · d…││                reader                        │
 │     mcp · off · follows its …││install         gortex                        │
 │     binary · off · follows i…││languages       c, cpp, csharp, go, java,     │
 │                              ││                javascript, markdown, python, │
