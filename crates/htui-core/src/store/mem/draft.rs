@@ -26,7 +26,7 @@ use crate::store::{
     follow_up_of_another_item, item_kind_not_in_project, new_requirement_draft_shape_refusal,
     new_requirement_draft_text_refusal, references_no_row, requirement_draft_area_refusal,
     requirement_draft_cap_reached, requirement_draft_shape, requirement_draft_stale,
-    requirement_draft_title,
+    requirement_draft_texts, requirement_draft_title,
 };
 
 impl DraftStore for MemStore {
@@ -543,27 +543,32 @@ impl State {
         texts.sort_by_key(|text| text.position);
         let (minted, revised) = match draft.op {
             RequirementDraftOp::New | RequirementDraftOp::Split => {
-                let batch = texts
-                    .iter()
-                    .filter_map(|text| {
-                        let part = draft
-                            .parts
-                            .iter()
-                            .find(|part| part.position == text.position)?;
-                        Some((
-                            part.area_id,
-                            NewRequirement {
-                                id: RequirementId::new(),
-                                body: text.body.clone(),
-                                rationale: text.rationale.clone(),
-                                priority: text.priority,
-                                created_by: decided_by,
-                                box_id,
-                                refines_id: draft.target_id,
-                            },
-                        ))
-                    })
-                    .collect();
+                let mut batch = Vec::with_capacity(texts.len());
+                for text in &texts {
+                    // Found: `accept_requirement_draft_texts_refusal` named only existing parts.
+                    let part = draft
+                        .parts
+                        .iter()
+                        .find(|part| part.position == text.position)
+                        .ok_or_else(|| {
+                            StoreError::Constraint(requirement_draft_texts(
+                                draft.reference(),
+                                &format!("position {} is not a part of this draft", text.position),
+                            ))
+                        })?;
+                    batch.push((
+                        part.area_id,
+                        NewRequirement {
+                            id: RequirementId::new(),
+                            body: text.body.clone(),
+                            rationale: text.rationale.clone(),
+                            priority: text.priority,
+                            created_by: decided_by,
+                            box_id,
+                            refines_id: draft.target_id,
+                        },
+                    ));
+                }
                 (self.mint_requirements(batch, now)?, None)
             }
             RequirementDraftOp::Amend | RequirementDraftOp::Withdraw => (
