@@ -47,16 +47,20 @@ pub struct SshLocator {
 impl SshLocator {
     /// The locator of `host`, as `user`, on `port`.
     ///
+    /// Both names reach the remote login shell's line through ssh (and a `ProxyCommand`'s
+    /// `%h`/`%r`), so they hold no character any shell treats specially.
+    ///
     /// # Errors
-    /// [`ssh_host_refused`] for a host that is empty, longer than 255 characters, holds
-    /// whitespace or a control character, or starts with `-`; [`ssh_user_refused`] for a user
-    /// that breaks the same rules or holds an `@`; [`ssh_port_refused`] for port 0.
+    /// [`ssh_host_refused`] for a host that is empty, longer than 255 characters, holds anything
+    /// but ASCII letters, digits and `._:%[]-`, or starts with `-`; [`ssh_user_refused`] for a
+    /// user that breaks the same rules with ASCII letters, digits and `._-`; [`ssh_port_refused`]
+    /// for port 0.
     pub fn new(host: &str, user: Option<&str>, port: Option<u16>) -> Result<Self, String> {
-        if !name_ok(host) {
+        if !name_ok(host, "._:%[]-") {
             return Err(ssh_host_refused(host));
         }
         if let Some(user) = user
-            && (!name_ok(user) || user.contains('@'))
+            && !name_ok(user, "._-")
         {
             return Err(ssh_user_refused(user));
         }
@@ -115,13 +119,14 @@ impl SshLocator {
     }
 }
 
-/// Whether `name` is a host (or, without `@`, a user) as plan P1 takes it.
-fn name_ok(name: &str) -> bool {
-    (1..=NAME_MAX).contains(&name.chars().count())
+/// Whether `name` is a host or a user as plan P1 takes it: 1 to [`NAME_MAX`] of ASCII letters,
+/// digits and the characters of `also`, not starting with `-`.
+fn name_ok(name: &str, also: &str) -> bool {
+    (1..=NAME_MAX).contains(&name.len())
         && !name.starts_with('-')
-        && !name
+        && name
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            .all(|c| c.is_ascii_alphanumeric() || also.contains(c))
 }
 
 /// Where one `ssh` call goes: `host`, as `user` (`-l`), on `port` (`-p`). Built from an
@@ -280,8 +285,8 @@ pub fn ssh_program_not_found(program: &str, dest: &SshDest) -> String {
 #[must_use]
 pub fn ssh_host_refused(host: &str) -> String {
     format!(
-        "\"{}\" cannot be an ssh host: a host is what follows `ssh`, 1 to 255 characters with no \
-         whitespace or control character, not starting with `-`",
+        "\"{}\" cannot be an ssh host: a host is what follows `ssh`, 1 to 255 of ASCII letters, \
+         digits and `._:%[]-`, not starting with `-`",
         escape_controls(host)
     )
 }
@@ -290,8 +295,8 @@ pub fn ssh_host_refused(host: &str) -> String {
 #[must_use]
 pub fn ssh_user_refused(user: &str) -> String {
     format!(
-        "\"{}\" cannot be an ssh user: a user is 1 to 255 characters with no whitespace, control \
-         character or `@`, not starting with `-`",
+        "\"{}\" cannot be an ssh user: a user is 1 to 255 of ASCII letters, digits and `._-`, \
+         not starting with `-`",
         escape_controls(user)
     )
 }

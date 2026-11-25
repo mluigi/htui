@@ -52,9 +52,10 @@ ssh target, a machine this box reaches by ssh`, and the fields are:
 - `user` (optional): the login name, `-l`; left blank, ssh's configuration decides;
 - `port` (optional): `-p`; left blank, ssh's configuration decides.
 
-`Enter` (`field.submit`) adds, `Esc` (`field.cancel`) cancels. A host or user that is empty,
-longer than 255 characters, holds whitespace or a control character, or starts with `-` is
-refused, a user with `@` too, and a port that is not a number from 1 to 65535 (see
+`Enter` (`field.submit`) adds, `Esc` (`field.cancel`) cancels. A host that is empty, longer
+than 255 characters, holds anything but ASCII letters, digits and `._:%[]-`, or starts with `-`
+is refused, a user alike with ASCII letters, digits and `._-` (no shell metacharacter reaches the
+remote's login shell), and a port that is not a number from 1 to 65535 (see
 [Sentences](#sentences)). The add stores the target unbound and selects it (`added target <name> ·
 p probes it`); it does not probe and does not connect.
 
@@ -113,8 +114,8 @@ What the add, the probe, and later a run, say when something is refused. `<dest>
 
 | When | Sentence |
 |---|---|
-| A bad host | `"<host>" cannot be an ssh host: a host is what follows `ssh`, 1 to 255 characters with no whitespace or control character, not starting with `-`` |
-| A bad user | `"<user>" cannot be an ssh user: a user is 1 to 255 characters with no whitespace, control character or `@`, not starting with `-`` |
+| A bad host | `"<host>" cannot be an ssh host: a host is what follows `ssh`, 1 to 255 of ASCII letters, digits and `._:%[]-`, not starting with `-`` |
+| A bad user | `"<user>" cannot be an ssh user: a user is 1 to 255 of ASCII letters, digits and `._-`, not starting with `-`` |
 | A bad port | `<port> cannot be an ssh port: a port is a number from 1 to 65535` |
 | No `ssh` on this box | `no usable ssh client on this box (<detail>): htui reaches ssh targets through it` |
 | Unknown host key | `the host key of <dest> is not known on this box: run `<login command>` once by hand to check and accept it` |

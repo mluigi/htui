@@ -17,7 +17,7 @@ use htui_agent::docker::probe::{ChildProbe, ProbeRequest, record_probe};
 use htui_agent::ssh::cli::SshCli;
 use htui_agent::ssh::host::{HelperBinary, SshHost};
 use htui_agent::ssh::probe::{
-    RemotePlatform, login_command, login_hints_for, platform, probe_target,
+    CANARY, RemotePlatform, login_command, login_hints_for, platform, probe_target,
 };
 use htui_agent::ssh::testkit::FakeSsh;
 use htui_agent::ssh::{
@@ -36,9 +36,6 @@ use crate::write_executable::write_executable;
 
 const HOST: &str = "devbox";
 const ARCH: &str = std::env::consts::ARCH;
-
-/// The canary argument of plan P8 step 2, as it must come back.
-const CANARY: &str = "a'b \"c\" $d `e` \\f";
 
 fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 11, 24, 9, 30, 0)
@@ -621,15 +618,16 @@ async fn login_hints_name_the_port_and_user_when_set() {
     assert_eq!(hints[0].command, "'/opt/my ssh/ssh' -t -- devbox");
     assert_eq!(hints[0].command, login_command(program, &bare));
 
-    let full = SshLocator::new("dev box.example", Some("o'neil"), Some(2222));
+    let full = SshLocator::new("dev box.example", Some("dev.ops"), Some(2222));
     assert!(full.is_err(), "a host with a space is refused");
-    let full = SshLocator::new("dev.example", Some("o'neil"), Some(2222)).expect("a locator");
+    assert!(
+        SshLocator::new("dev.example", Some("o'neil"), Some(2222)).is_err(),
+        "a user with a quote is refused"
+    );
+    let full = SshLocator::new("dev.example", Some("dev.ops"), Some(2222)).expect("a locator");
     let hints = login_hints_for(Path::new("ssh"), &full, &rows, &agents);
     assert_eq!(hints.len(), 1, "{hints:?}");
-    assert_eq!(
-        hints[0].command,
-        r"ssh -t -p 2222 -l 'o'\''neil' -- dev.example"
-    );
+    assert_eq!(hints[0].command, "ssh -t -p 2222 -l dev.ops -- dev.example");
 }
 
 /// The agent worker spawns the probe (T5), so its future must be `Send`.

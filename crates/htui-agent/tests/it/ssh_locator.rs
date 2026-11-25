@@ -84,6 +84,75 @@ fn a_user_is_a_host_without_an_at() {
     }
 }
 
+/// The host and the user reach the remote login shell's line through ssh's own parsing (and a
+/// `ProxyCommand`'s `%h`/`%r`), so they hold no shell metacharacter at all (plan P1).
+#[test]
+fn a_host_and_a_user_hold_no_shell_metacharacter() {
+    for host in [
+        "build.example.org",
+        "[::1]",
+        "fe80::1%eth0",
+        "[fe80::1%eth0]",
+        "a.b-c_d:22",
+        "UPPER9",
+    ] {
+        assert!(SshLocator::new(host, None, None).is_ok(), "{host:?}");
+    }
+    for host in [
+        "h;id",
+        "h$x",
+        "h`id`",
+        "h'x",
+        "h\"x",
+        "h|x",
+        "h&x",
+        "h(x)",
+        "h<x>",
+        "h*",
+        "h?",
+        "h\\x",
+        "h~",
+        "h/x",
+        "h=x",
+        "h,x",
+        "h+x",
+        "h#x",
+        "h!x",
+        "h{x}",
+        "u@h",
+        "ünïcødé",
+        "-h",
+    ] {
+        assert_eq!(
+            SshLocator::new(host, None, None),
+            Err(ssh_host_refused(host)),
+            "{host:?}"
+        );
+    }
+    for user in ["dev", "dev.ops-1", "dev_2", "D"] {
+        assert!(SshLocator::new("h", Some(user), None).is_ok(), "{user:?}");
+    }
+    for user in [
+        "o'neil", "d$v", "d;v", "d`v`", "d\"v", "d:v", "d%v", "d[v]", "d/v", "d\\v", "dév", "-dev",
+        "d v",
+    ] {
+        assert_eq!(
+            SshLocator::new("h", Some(user), None),
+            Err(ssh_user_refused(user)),
+            "{user:?}"
+        );
+    }
+    // A stored locator is held to the same characters.
+    assert_eq!(
+        SshLocator::of(&target(json!({"host": "h;id"}))),
+        Err(ssh_host_refused("h;id"))
+    );
+    assert_eq!(
+        SshLocator::of(&target(json!({"host": "h", "user": "a$b"}))),
+        Err(ssh_user_refused("a$b"))
+    );
+}
+
 #[test]
 fn a_port_is_one_to_65535() {
     assert!(SshLocator::new("h", None, Some(1)).is_ok());

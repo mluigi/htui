@@ -28,7 +28,8 @@ use crate::shell::quote;
 use crate::target_channel::{ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel as _};
 
 /// The quoting canary of plan P8 step 2: a POSIX login shell hands it to `printf` unchanged.
-const CANARY: &str = "a'b \"c\" $d `e` \\f";
+/// `\\` and `\'` catch fish, whose single quotes read them as escapes.
+pub const CANARY: &str = r#"a'b "c" $d `e` \f \\ \'"#;
 
 /// Prints the remote's kernel name, machine and node name, one per line.
 const UNAME_SCRIPT: &str = "uname -s && uname -m && uname -n";

@@ -6,11 +6,13 @@
 //! [`login_command`]: crate::docker::container::login_command
 
 /// `word` as one POSIX shell word: as it is when it holds only characters no shell treats
-/// specially (ASCII letters, digits and `/._:@=+-,%`), else single-quoted, with each `'` written
-/// `'\''`. The empty word is `''`.
+/// specially (ASCII letters, digits and `/._:@=+-,%`) and does not start with `=` (zsh's EQUALS
+/// expands `=cmd` to a command's path), else single-quoted, with each `'` written `'\''`. The
+/// empty word is `''`.
 #[must_use]
 pub fn quote(word: &str) -> String {
     let plain = !word.is_empty()
+        && !word.starts_with('=')
         && word
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/._:@=+-,%".contains(c));
