@@ -17,8 +17,9 @@ use serde_json::Value;
 use crate::model::link::{ArtifactLinkKind, LinkGraph, LinkKind};
 use crate::model::{
     DocumentHead, Draft, DraftStatus, GateOutcome, Item, ItemFilter, ItemId, ItemKind, ItemState,
-    Note, ProjectId, ReadReach, Repo, Resolution, RunId, RunKind, RunMode, RunStatus,
-    RunStepSummary, RunSummary, Status, StepId, StepStatus, VerifyOutcome,
+    Note, ProjectId, ReadReach, Repo, RequirementDraftOp, RequirementId, Resolution, RunId,
+    RunKind, RunMode, RunStatus, RunStepSummary, RunSummary, Status, StepId, StepStatus,
+    StoredRequirementDraft, VerifyOutcome,
 };
 use crate::prompt::render::{one_line_title, stub_line};
 use crate::scrub::{Scrubber, Unmasked};
@@ -26,6 +27,7 @@ use crate::store::{DraftStore, StoreError, WorkerStore};
 
 pub mod document;
 pub mod requirement;
+pub mod requirement_propose;
 pub mod transcript;
 
 /// `item_query`'s page size when the caller names none.
@@ -177,6 +179,15 @@ pub struct ItemView {
     /// rule 3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_draft: Option<FromDraftView>,
+    /// The requirement drafts the reading session's own run proposed, by number (MOD-118 M4 D10);
+    /// empty, and absent, for any other reader. No other session reads a requirement draft
+    /// (`R-ID-6`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requirement_drafts: Vec<RequirementDraftView>,
+    /// Whether requirement drafts were shed from the end of `requirement_drafts` to stay within
+    /// [`READ_BUDGET`]; they go before `drafts` do.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub requirement_drafts_truncated: bool,
 }
 
 /// One draft of the reading session's own run (MOD-112 M5 D10).
@@ -196,6 +207,39 @@ pub struct DraftView {
     /// The minted item's canonical key, once accepted; `slug:KEY` outside the reach.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
+    /// The rejection's reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The proposing step, as a note's author reads (`R-ID-6`).
+    pub author: Author,
+}
+
+/// One requirement draft of the reading session's own run (MOD-118 M4 D10): what the agent
+/// proposed, by its `why` and not its body (the agent wrote both), and what became of it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RequirementDraftView {
+    /// The draft's reference, `draft:9`.
+    pub draft: String,
+    /// `new`, `amend`, `withdraw` or `split`.
+    pub kind: RequirementDraftOp,
+    /// The slug of the project or scope row the draft is about: the reach's, else the store's.
+    pub scope: String,
+    /// The requirement an `amend`, `withdraw` or `split` is about: canonical in the reach, else
+    /// `slug:KEY`; absent once that requirement is gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The version an `amend` or `withdraw` was proposed against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
+    /// `requirement_draft.status`.
+    pub status: DraftStatus,
+    /// The keys an accepted `new` or `split` minted, in part order, canonical as `key` is; a part
+    /// a person dropped has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    /// The version an accepted `amend` or `withdraw` wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_written: Option<i32>,
     /// The rejection's reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -596,7 +640,8 @@ fn fit_runs_page(page: &mut RunsPage) {
 }
 
 /// [`fit`] for the whole item, one list a pass: links, document links, steps of the last run
-/// back, the own run's drafts from the end (review R1 L6), notes past the first (`notes_next`
+/// back, the own run's requirement drafts, then its drafts, from the end (review R1 L6), notes
+/// past the first (`notes_next`
 /// names the last kept; `notes` is the page's source, newest first), document kinds; and last
 /// the title, the one text with no cap of its own.
 fn fit_item(view: &mut ItemView, notes: &[Note]) {
@@ -610,6 +655,10 @@ fn fit_item(view: &mut ItemView, notes: &[Note]) {
             return true;
         }
         if shed_steps(&mut view.runs, over) {
+            return true;
+        }
+        if shed_tail(&mut view.requirement_drafts, 0, over) {
+            view.requirement_drafts_truncated = true;
             return true;
         }
         if shed_tail(&mut view.drafts, 0, over) {
@@ -831,6 +880,10 @@ async fn whole_item<S: WorkerStore>(
         Some(run) => draft_views(store, reach, run, &steps).await?,
         None => Vec::new(),
     };
+    let requirement_drafts = match own_run {
+        Some(run) => requirement_draft_views(store, reach, run, &steps).await?,
+        None => Vec::new(),
+    };
     let from_draft = DraftStore::draft_of_item(store, item.id)
         .await?
         .and_then(|draft| {
@@ -864,6 +917,8 @@ async fn whole_item<S: WorkerStore>(
         drafts,
         drafts_truncated: false,
         from_draft,
+        requirement_drafts,
+        requirement_drafts_truncated: false,
     };
     fit_item(&mut view, &all_notes);
     Ok(ItemRead::Whole(Box::new(view)))
@@ -922,6 +977,71 @@ async fn draft_views<S: WorkerStore>(
         });
     }
     Ok(views)
+}
+
+/// The requirement drafts of `run`, by number, each with its scope's slug, its target's key, its
+/// minted keys and its proposing step as author (MOD-118 M4 D10).
+async fn requirement_draft_views<S: WorkerStore>(
+    store: &S,
+    reach: &ReadReach,
+    run: RunId,
+    steps: &HashMap<StepId, &RunStepSummary>,
+) -> Result<Vec<RequirementDraftView>, ReadRefusal> {
+    let drafts: Vec<StoredRequirementDraft> =
+        DraftStore::run_requirement_drafts(store, run).await?;
+    let mut slugs: HashMap<ProjectId, String> = HashMap::new();
+    let mut views = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let scope = slug_of(store, reach, &mut slugs, draft.project_id).await?;
+        let key = match (draft.op, draft.target_id) {
+            (
+                RequirementDraftOp::Amend
+                | RequirementDraftOp::Withdraw
+                | RequirementDraftOp::Split,
+                Some(target),
+            ) => requirement_key(store, reach, &mut slugs, target).await?,
+            _ => None,
+        };
+        let mut keys = Vec::new();
+        for minted in draft.parts.iter().filter_map(|part| part.minted_id) {
+            keys.extend(requirement_key(store, reach, &mut slugs, minted).await?);
+        }
+        let author = match draft.step_id {
+            Some(step) => author(Some(step), steps),
+            None => Author::Agent {
+                phase: None,
+                attempt: None,
+                agent: None,
+            },
+        };
+        views.push(RequirementDraftView {
+            draft: draft.reference().to_string(),
+            kind: draft.op,
+            scope,
+            key,
+            version: draft.base_version,
+            status: draft.status,
+            keys,
+            version_written: draft.applied_version,
+            reason: draft.reason,
+            author,
+        });
+    }
+    Ok(views)
+}
+
+/// The canonical key of requirement `id` in the reach, else `slug:KEY`; `None` once it is gone.
+async fn requirement_key<S: WorkerStore>(
+    store: &S,
+    reach: &ReadReach,
+    slugs: &mut HashMap<ProjectId, String>,
+    id: RequirementId,
+) -> Result<Option<String>, ReadRefusal> {
+    let Some(row) = store.requirement(id).await? else {
+        return Ok(None);
+    };
+    let slug = slug_of(store, reach, slugs, row.project_id).await?;
+    Ok(Some(reach.canonical_key(row.project_id, &slug, &row.key)))
 }
 
 /// The slug of `project`: the reach's (a scope row's is `@ws`), else the store's, else its id;
@@ -2475,6 +2595,8 @@ mod tests {
             drafts: (1..=crate::model::DRAFTS_PER_RUN).map(draft).collect(),
             drafts_truncated: false,
             from_draft: None,
+            requirement_drafts: Vec::new(),
+            requirement_drafts_truncated: false,
         };
         assert!(
             json_len(&view) > READ_BUDGET,
@@ -2496,6 +2618,94 @@ mod tests {
         assert_eq!(view.notes_next, None);
         let json = serde_json::to_value(&view).expect("json");
         assert_eq!(json["drafts_truncated"], true);
+    }
+
+    /// MOD-118 M4 D10: an item past the budget sheds its own run's requirement drafts from the
+    /// end, marked `requirement_drafts_truncated`, before an item draft or a note goes.
+    #[test]
+    fn fit_item_sheds_requirement_drafts_before_drafts_and_notes() {
+        let requirement_draft = |number: usize| RequirementDraftView {
+            draft: format!("draft:{number}"),
+            kind: RequirementDraftOp::Split,
+            scope: "@platform".to_owned(),
+            key: Some("W-PLT-1".to_owned()),
+            version: None,
+            status: DraftStatus::Accepted,
+            keys: (1..=8).map(|n| format!("agy:R-DRV-{n}")).collect(),
+            version_written: None,
+            reason: Some("r".repeat(crate::model::draft::DRAFT_REASON_MAX)),
+            author: Author::Person,
+        };
+        let draft = DraftView {
+            draft: "draft:99".to_owned(),
+            project: "htui".to_owned(),
+            kind: Some("FEAT".to_owned()),
+            title: "t".to_owned(),
+            status: DraftStatus::Pending,
+            item: None,
+            reason: None,
+            author: Author::Person,
+        };
+        let note = |body: String| NoteView {
+            at: DateTime::UNIX_EPOCH,
+            author: Author::Person,
+            body,
+            truncated: false,
+        };
+        let mut view = ItemView {
+            key: "ANA-2".to_owned(),
+            project: "htui".to_owned(),
+            title: "a title".to_owned(),
+            title_truncated: false,
+            status: Status::Open,
+            state: ItemState::of(Status::Open, None),
+            resolution: None,
+            body: "b".repeat(ITEM_BODY_BYTES),
+            body_truncated: false,
+            links: Vec::new(),
+            links_truncated: false,
+            document_links: Vec::new(),
+            document_links_truncated: false,
+            documents: Vec::new(),
+            documents_truncated: false,
+            notes: vec![note("n".repeat(6 * 1024)), note("o".repeat(6 * 1024))],
+            notes_next: None,
+            runs: Vec::new(),
+            runs_next: None,
+            drafts: vec![draft],
+            drafts_truncated: false,
+            from_draft: None,
+            requirement_drafts: (1..=crate::model::REQUIREMENT_DRAFTS_PER_RUN)
+                .map(requirement_draft)
+                .collect(),
+            requirement_drafts_truncated: false,
+        };
+        assert!(
+            json_len(&view) > READ_BUDGET,
+            "the item starts past the budget"
+        );
+        fit_item(&mut view, &[]);
+        assert!(json_len(&view) <= READ_BUDGET, "{} bytes", json_len(&view));
+        assert!(view.requirement_drafts_truncated);
+        assert!(
+            !view.requirement_drafts.is_empty()
+                && view.requirement_drafts.len() < crate::model::REQUIREMENT_DRAFTS_PER_RUN,
+            "{} requirement drafts kept",
+            view.requirement_drafts.len()
+        );
+        assert_eq!(
+            view.requirement_drafts[0].draft, "draft:1",
+            "the tail goes, the first stay"
+        );
+        assert_eq!(
+            view.drafts.len(),
+            1,
+            "no item draft goes while a requirement draft can"
+        );
+        assert!(!view.drafts_truncated);
+        assert_eq!(view.notes.len(), 2, "no note goes either");
+        let json = serde_json::to_value(&view).expect("json");
+        assert_eq!(json["requirement_drafts_truncated"], true);
     }
 
     /// MOD-112 M5 D10: a run's 20 drafts with 256-byte titles fit beside an item already at the
