@@ -4323,12 +4323,15 @@ async fn probe_one_target(
 /// The probe of an ssh target from this box (MOD-131 P12, D1): one probe answers once, whichever
 /// box bound the target.
 ///
-/// 1. The host: this box's ssh client and helper ([`SshHost::on_this_box`]).
+/// 1. The host: this box's ssh client and helper ([`SshHost::on_this_box`]). Its failure (no
+///    ssh client, not Linux, no helper) is this box's, not the remote's, so it is answered and
+///    **never** written: under D1 it would mark the shared target unreachable for every box.
 /// 2. An unbound target's remote is asked what it is ([`platform`]), then bound to a new machine
 ///    box owned by this box's user and named by its `uname -n` (`bind_remote_box`). A refused
-///    platform, or a host that could not be found, is answered and **not** written while the
-///    target is unbound: there is no box to record it against; on a bound target it is recorded
-///    as the probe's failure, by this box.
+///    locator or platform is answered and **not** written while the target is unbound: there is
+///    no box to record it against; on a bound target it is recorded as the probe's failure, by
+///    this box. A bind refused because another box bound the target meanwhile goes on against
+///    that box ([`bound_meanwhile`]).
 /// 3. The probe ([`probe_target`]), then the record by this box ([`record_probe`]), its login
 ///    hints the ssh command a person types ([`login_hints_for`]).
 ///
@@ -4362,7 +4365,8 @@ async fn probe_one_ssh_target(
     let text = |err: StoreError| err.to_string();
     let mut target = writer.target(*id).await.map_err(text)?;
     name.clone_from(&target.name);
-    // A failure before the probe ran: recorded on a bound target, only answered on an unbound one.
+    // A failure reaching the remote before the probe ran: recorded on a bound target, only
+    // answered on an unbound one.
     let failed = |target: htui_core::model::Target, why: String| async move {
         if target.box_id.is_none() {
             return Err(why);
@@ -4378,18 +4382,14 @@ async fn probe_one_ssh_target(
             .map_err(|err| unrecorded(Some(&why), &text(err)))?;
         Err(why)
     };
-    // 1. The host.
-    let host = match SshHost::on_this_box(
+    // 1. The host: its failure is this box's, never recorded on the shared target.
+    let host = SshHost::on_this_box(
         *here,
         writer.server_id(),
         program.clone(),
         helper.map(std::path::Path::to_path_buf),
     )
-    .await
-    {
-        Ok(host) => host,
-        Err(why) => return failed(target, why).await,
-    };
+    .await?;
     let locator = match SshLocator::of(&target) {
         Ok(locator) => locator,
         Err(why) => return failed(target, why).await,
@@ -4411,9 +4411,14 @@ async fn probe_one_ssh_target(
                 os_family: OsFamily::Linux,
                 target: *id,
             })
-            .await
-            .map_err(text)?;
-        target = attached.target;
+            .await;
+        target = match attached {
+            Ok(attached) => attached.target,
+            Err(refused) => match writer.target(*id).await {
+                Ok(reread) => bound_meanwhile(refused, reread).map_err(text)?,
+                Err(_) => return Err(text(refused)),
+            },
+        };
         boxes = box_rows(writer).await.map_err(text)?;
     }
     // 3. The binding, the request, the probe and the record.
@@ -4465,6 +4470,21 @@ async fn probe_one_ssh_target(
         status: written.status(bound.as_ref(), host_row.as_ref()),
         agents_written,
     })
+}
+
+/// MOD-131 R1 (F3): a bind of an unbound ssh target was `refused`, and `reread` is the target
+/// read again after it. Two boxes probing one unbound target at once both ask the remote and both
+/// bind; the second is refused (`target_bound_elsewhere`). When the target is now bound, and not
+/// retired, the probe goes on against that box: the target as read again. Otherwise the refusal.
+fn bound_meanwhile(
+    refused: StoreError,
+    reread: htui_core::model::Target,
+) -> Result<htui_core::model::Target, StoreError> {
+    if reread.box_id.is_some() && reread.retired_at.is_none() {
+        Ok(reread)
+    } else {
+        Err(refused)
+    }
 }
 
 /// What a target probe answers when its record failed (MOD-44 R1 S-L5): the probe's own error
@@ -7374,6 +7394,99 @@ fn failed(request: &'static str, err: &StoreError) -> StoreReply {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// MOD-131 R1 (F3): a bind lost to another box's probe of the same unbound target.
+    mod bound_meanwhile {
+        use super::super::bound_meanwhile;
+        use htui_core::fixtures::ids;
+        use htui_core::model::{
+            BoxId, NewRemoteBox, NewTarget, OsFamily, Target, TargetId, TargetKind,
+        };
+        use htui_core::store::traits::target_bound_elsewhere;
+        use htui_core::store::{MemStore, ReadStore as _, StoreError, WriteStore as _};
+        use serde_json::json;
+
+        /// An ssh target, unbound.
+        async fn unbound(store: &MemStore) -> Target {
+            store
+                .create_target(NewTarget {
+                    id: TargetId::new(),
+                    name: "devbox".to_owned(),
+                    kind: TargetKind::Ssh,
+                    locator: json!({ "host": "devbox" }),
+                })
+                .await
+                .expect("an ssh target")
+        }
+
+        /// `target` bound by this box to a new remote box: the target and that box's id.
+        async fn bound(store: &MemStore, target: &Target) -> (Target, BoxId) {
+            let attached = store
+                .bind_remote_box(NewRemoteBox {
+                    id: BoxId::new(),
+                    owner: ids::BOX,
+                    hostname: "dev-remote".to_owned(),
+                    os_family: OsFamily::Linux,
+                    target: target.id,
+                })
+                .await
+                .expect("bound");
+            (attached.target, attached.child.id)
+        }
+
+        /// The refusal a second bind gets, from the store itself.
+        async fn second_bind(store: &MemStore, target: &Target) -> StoreError {
+            store
+                .bind_remote_box(NewRemoteBox {
+                    id: BoxId::new(),
+                    owner: ids::BOX,
+                    hostname: "dev-remote-2".to_owned(),
+                    os_family: OsFamily::Linux,
+                    target: target.id,
+                })
+                .await
+                .expect_err("a bound target is not bound twice")
+        }
+
+        /// The target another box bound between this probe's platform check and its bind: the
+        /// probe goes on against that box.
+        #[tokio::test]
+        async fn a_target_bound_meanwhile_is_probed_on_its_box() {
+            let store = MemStore::demo();
+            let target = unbound(&store).await;
+            let (_, remote) = bound(&store, &target).await;
+            let refused = second_bind(&store, &target).await;
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&target_bound_elsewhere("devbox", remote)),
+                "{refused}"
+            );
+            let reread = store.target(target.id).await.expect("the target");
+            let goes_on = bound_meanwhile(refused, reread).expect("the probe goes on");
+            assert_eq!(goes_on.box_id, Some(remote));
+        }
+
+        /// A refusal while the target is still unbound, or retired since, stays the answer.
+        #[tokio::test]
+        async fn an_unbound_or_retired_target_keeps_the_refusal() {
+            let store = MemStore::demo();
+            let target = unbound(&store).await;
+            let refused = StoreError::Constraint("refused".to_owned());
+            let reread = store.target(target.id).await.expect("the target");
+            assert_eq!(
+                bound_meanwhile(refused, reread)
+                    .expect_err("still unbound")
+                    .to_string(),
+                StoreError::Constraint("refused".to_owned()).to_string()
+            );
+
+            let (mut retired, _) = bound(&store, &target).await;
+            retired.retired_at = Some(chrono::Utc::now());
+            let refused = StoreError::Constraint("refused".to_owned());
+            assert!(bound_meanwhile(refused, retired).is_err());
+        }
+    }
+
     /// MOD-44 R1 S-L5: a probe whose record failed.
     mod unrecorded {
         use super::super::unrecorded;

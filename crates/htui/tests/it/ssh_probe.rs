@@ -8,7 +8,9 @@
 //! names this box as its prober.
 #![cfg(all(feature = "testkit", target_os = "linux"))]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -20,15 +22,18 @@ use htui::target_settings::TargetsSnapshot;
 use htui::testkit::SectionBench;
 use htui::ui::tabs::settings::TargetsSection;
 use htui_agent::box_probe::child::{CHILD_PROBE_PROTOCOL, ChildAgentOutcome, ChildProbeReport};
+use htui_agent::box_probe::hardware::{FixedHardware, Hardware};
+use htui_agent::docker::no_helper;
+use htui_agent::probe::{ProbeEnv, platform_key};
 use htui_agent::registry::DriverFactory;
 use htui_agent::ssh::cli::SshCli;
 use htui_agent::ssh::probe::login_command;
 use htui_agent::ssh::testkit::FakeSsh;
-use htui_agent::ssh::{SshLocator, remote_platform_mismatch};
+use htui_agent::ssh::{SshLocator, no_ssh_cli, remote_platform_mismatch};
 use htui_core::fixtures::{demo_data, ids};
 use htui_core::model::{
     Agent, AgentBox, BoxId, BoxKind, BoxProbe, BoxRecord, NewRemoteBox, NewTarget, OsFamily,
-    ProbedTool, Target, TargetId, TargetKind, TargetStatus,
+    ProbedTool, Target, TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetStatus,
 };
 use htui_core::store::{MemStore, ReadStore, WriteStore};
 use htui_store::Backend;
@@ -142,6 +147,32 @@ impl Rig {
                 template.display()
             ),
         );
+    }
+
+    /// A runtime that finds `ssh` on a `PATH` holding nothing, with the helper as this box's
+    /// `htui`: this box has no ssh client.
+    fn runtime_without_ssh(&self) -> AgentRuntime {
+        let bin = self.scratch.path().join("empty-bin");
+        std::fs::create_dir_all(&bin).expect("the empty bin");
+        let mut vars = BTreeMap::new();
+        vars.insert("PATH".to_owned(), bin.to_string_lossy().into_owned());
+        let env = ProbeEnv {
+            cwd: self.scratch.path().to_path_buf(),
+            platform: platform_key(),
+            home: None,
+            vars,
+            versions: true,
+            version_timeout: Duration::from_secs(5),
+        };
+        let hardware = Arc::new(FixedHardware(Hardware {
+            os_version: "Test OS 1".to_owned(),
+            cpu: "Test CPU".to_owned(),
+            ram_mb: Some(2048),
+            display_vendors: Vec::new(),
+        }));
+        AgentRuntime::new(DriverFactory::new())
+            .with_probe_env(env, hardware)
+            .with_ssh_helper(&self.helper)
     }
 
     /// A runtime driving the fake as its ssh and the helper as this box's `htui`.
@@ -486,5 +517,67 @@ async fn ssh_docker_and_enrolled_probes_are_still_refused() {
         let message = refused(&mut runtime, &backend, target.id).await;
         assert!(message.contains(&probe_kind_refused(name)), "{message}");
     }
+    assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
+}
+
+/// R1 (F3): a bound target, its last probe a failure recorded by another box.
+async fn bound_and_probed_elsewhere(store: &MemStore, other: BoxId) -> Target {
+    let target = ssh_target(store).await;
+    bind(store, &target, other).await;
+    store
+        .record_target_probe(&TargetProbe {
+            target: target.id,
+            at: Utc::now(),
+            by: other,
+            outcome: TargetProbeOutcome::Failed {
+                error: "the remote said no".to_owned(),
+            },
+        })
+        .await
+        .expect("the other box's probe");
+    store.target(target.id).await.expect("the target")
+}
+
+/// R1 (F3), D1: this box without an ssh client cannot probe, and says so; the shared target is
+/// left as the last probe recorded it, since the failure is this box's, not the remote's.
+#[tokio::test]
+async fn no_ssh_client_here_is_answered_not_recorded() {
+    let rig = Rig::new();
+    let (store, other) = with_other_box();
+    let backend = Backend::memory(store.clone());
+    let before = bound_and_probed_elsewhere(&store, other).await;
+    let mut runtime = rig.runtime_without_ssh();
+
+    let report = probed(&mut runtime, &backend, before.id).await;
+    let why = report.outcome.expect_err("no ssh client here");
+    assert!(why.contains(&no_ssh_cli("no `ssh` on PATH")), "{why}");
+    let after = store.target(before.id).await.expect("the target");
+    assert_eq!(after.probe_error, before.probe_error);
+    assert_eq!(after.probed_by, Some(other));
+    assert_eq!(after.probed_at, before.probed_at);
+    assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
+}
+
+/// R1 (F3), D1: a helper this box cannot read is this box's failure: answered, not recorded on
+/// the shared target.
+#[tokio::test]
+async fn a_missing_helper_here_is_answered_not_recorded() {
+    let rig = Rig::new();
+    let (store, other) = with_other_box();
+    let backend = Backend::memory(store.clone());
+    let before = bound_and_probed_elsewhere(&store, other).await;
+    let mut runtime = rig
+        .runtime()
+        .with_ssh_helper(rig.scratch.path().join("no-such-htui"));
+
+    let report = probed(&mut runtime, &backend, before.id).await;
+    let why = report.outcome.expect_err("no helper here");
+    let sentence = no_helper("\u{0}");
+    let (head, tail) = sentence.split_once('\u{0}').expect("the detail's place");
+    assert!(why.starts_with(head) && why.ends_with(tail), "{why}");
+    let after = store.target(before.id).await.expect("the target");
+    assert_eq!(after.probe_error, before.probe_error);
+    assert_eq!(after.probed_by, Some(other));
+    assert_eq!(after.probed_at, before.probed_at);
     assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
 }
