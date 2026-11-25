@@ -1752,7 +1752,7 @@ mod section {
         assert!(row(&snapshot, "devbox").bound.is_none());
         let (bench, mut section) = bench_on(&snapshot, "devbox").await;
         bench.key(&mut section, "d");
-        let frame = self::frame(&bench, &section);
+        let frame = frame(&bench, &section);
         assert!(
             flat(&frame).contains(&flat(&retire_unbound_question("devbox"))),
             "{frame}"
