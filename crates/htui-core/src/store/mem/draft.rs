@@ -17,7 +17,9 @@ use crate::model::{
     RequirementPatch, RequirementUpdate, RunId, RunStep, RunStepCommit, Scope,
     StoredRequirementDraft, UserId, WaitingDraft,
 };
-use crate::store::draft::draft_reason_refusal;
+use crate::store::draft::{
+    RequirementDraftRevision, draft_reason_refusal, requirement_draft_revision,
+};
 use crate::store::error::{Result, StoreError};
 use crate::store::{
     DraftStore, StepFence, accept_requirement_draft_text_refusal,
@@ -637,28 +639,29 @@ impl State {
                 head.version,
             )));
         }
-        let (patch, kind) = match (draft.op, texts) {
-            (RequirementDraftOp::Amend, [text]) => (
-                RequirementPatch {
-                    body: Some(text.body.clone()),
-                    rationale: Some(text.rationale.clone()),
-                    priority: Some(text.priority),
-                    author_id: decided_by,
-                    box_id,
-                    reason: "amended".to_owned(),
-                },
-                CitationKind::Amends,
-            ),
-            _ => (
-                RequirementPatch {
-                    author_id: decided_by,
-                    box_id,
-                    reason: "withdrawn".to_owned(),
-                    ..RequirementPatch::default()
-                },
-                CitationKind::Withdraws,
-            ),
-        };
+        let (patch, kind) =
+            match requirement_draft_revision(draft, texts).map_err(StoreError::Constraint)? {
+                RequirementDraftRevision::Amend(text) => (
+                    RequirementPatch {
+                        body: Some(text.body.clone()),
+                        rationale: Some(text.rationale.clone()),
+                        priority: Some(text.priority),
+                        author_id: decided_by,
+                        box_id,
+                        reason: "amended".to_owned(),
+                    },
+                    CitationKind::Amends,
+                ),
+                RequirementDraftRevision::Withdraw => (
+                    RequirementPatch {
+                        author_id: decided_by,
+                        box_id,
+                        reason: "withdrawn".to_owned(),
+                        ..RequirementPatch::default()
+                    },
+                    CitationKind::Withdraws,
+                ),
+            };
         match self.revise_requirement(target, base, patch, (proposing, kind), now)? {
             RequirementUpdate::Updated(row) => Ok(row),
             RequirementUpdate::Diverged { head, .. } => Err(StoreError::Constraint(

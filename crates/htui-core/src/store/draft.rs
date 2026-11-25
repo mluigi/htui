@@ -616,6 +616,45 @@ pub fn accept_requirement_draft_texts_refusal(
     }
 }
 
+/// What an accepted `amend` or `withdraw` writes on its target (MOD-118 M4 D7), as
+/// [`requirement_draft_revision`] reads it off the draft's operation and the texts accepted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RequirementDraftRevision<'a> {
+    /// An `amend`: the body, rationale and priority of its one text, reason `amended`, citing the
+    /// proposing item with `amends`.
+    Amend(&'a RequirementDraftText),
+    /// A `withdraw`: no text, reason `withdrawn`, citing the proposing item with `withdraws`.
+    Withdraw,
+}
+
+/// MOD-118 M4 D7: the revision an accepted `amend` (one text, for position 0) or `withdraw` (no
+/// text) writes. Every other pairing of an operation and its texts is the
+/// [`requirement_draft_texts`] refusal, which is also what
+/// [`accept_requirement_draft_texts_refusal`] answers upstream: the arms are named so that no
+/// malformed amend, nor a `new` or a `split` that should never get here, can be written as a
+/// withdraw if that guard is ever loosened. Shared by both stores.
+///
+/// # Errors
+///
+/// The refusal sentence, for the store to wrap in its constraint error.
+pub fn requirement_draft_revision<'a>(
+    draft: &StoredRequirementDraft,
+    texts: &'a [RequirementDraftText],
+) -> std::result::Result<RequirementDraftRevision<'a>, String> {
+    let refuse = |what: &str| Err(requirement_draft_texts(draft.reference(), what));
+    match (draft.op, texts) {
+        (RequirementDraftOp::Amend, [text]) if text.position == 0 => {
+            Ok(RequirementDraftRevision::Amend(text))
+        }
+        (RequirementDraftOp::Withdraw, []) => Ok(RequirementDraftRevision::Withdraw),
+        (RequirementDraftOp::Amend, _) => refuse("an amend draft takes one text, for position 0"),
+        (RequirementDraftOp::Withdraw, _) => refuse("a withdraw draft takes no text"),
+        (op @ (RequirementDraftOp::New | RequirementDraftOp::Split), _) => {
+            refuse(&format!("a {op} draft revises no requirement"))
+        }
+    }
+}
+
 /// MOD-118 M4 D7: why a person's text in an accept may not be written: its body (blank, a NUL or
 /// over [`REQUIREMENT_DRAFT_TEXT_MAX`] bytes) or its rationale (a NUL or over the cap), the first
 /// in `texts`' order. The field names the part (`part 2 body`), except an `amend`'s (`body`), as
@@ -865,6 +904,79 @@ mod tests {
             new_requirement_draft_shape_refusal(&withdraw).as_deref(),
             Some("a withdraw draft takes no body, rationale or priority")
         );
+    }
+
+    fn stored_draft(op: RequirementDraftOp) -> StoredRequirementDraft {
+        StoredRequirementDraft {
+            id: DraftId::new(),
+            number: 9,
+            op,
+            project_id: ProjectId::new(),
+            target_id: Some(RequirementId::new()),
+            base_version: Some(1),
+            body: None,
+            rationale: None,
+            priority: None,
+            why: "because".to_owned(),
+            parts: Vec::new(),
+            run_id: RunId::new(),
+            step_id: None,
+            status: DraftStatus::Pending,
+            applied_version: None,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn text_at(position: i16) -> RequirementDraftText {
+        RequirementDraftText {
+            position,
+            body: "a body".to_owned(),
+            rationale: String::new(),
+            priority: Priority::Must,
+        }
+    }
+
+    /// Review R1 M1: an accepted revise names its two shapes, and every other pairing of an
+    /// operation and its texts is the shape refusal, so a loosened guard upstream can never turn
+    /// a malformed amend into a withdraw.
+    #[test]
+    fn an_accepted_revision_is_an_amend_with_its_text_or_a_bare_withdraw() {
+        let amend = stored_draft(RequirementDraftOp::Amend);
+        let withdraw = stored_draft(RequirementDraftOp::Withdraw);
+        let one = [text_at(0)];
+        assert_eq!(
+            requirement_draft_revision(&amend, &one),
+            Ok(RequirementDraftRevision::Amend(&one[0]))
+        );
+        assert_eq!(
+            requirement_draft_revision(&withdraw, &[]),
+            Ok(RequirementDraftRevision::Withdraw)
+        );
+
+        let refused =
+            |draft: &StoredRequirementDraft, texts: &[RequirementDraftText], what: &str| {
+                assert_eq!(
+                    requirement_draft_revision(draft, texts),
+                    Err(requirement_draft_texts(draft.reference(), what)),
+                    "{} with {} texts",
+                    draft.op,
+                    texts.len()
+                );
+            };
+        let amend_words = "an amend draft takes one text, for position 0";
+        refused(&amend, &[], amend_words);
+        refused(&amend, &[text_at(1)], amend_words);
+        refused(&amend, &[text_at(0), text_at(1)], amend_words);
+        refused(&withdraw, &one, "a withdraw draft takes no text");
+        for op in [RequirementDraftOp::New, RequirementDraftOp::Split] {
+            let draft = stored_draft(op);
+            let what = format!("a {op} draft revises no requirement");
+            refused(&draft, &[], &what);
+            refused(&draft, &one, &what);
+        }
     }
 
     #[test]

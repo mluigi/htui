@@ -24,7 +24,9 @@ use htui_core::model::{
     RequirementDraftPart, RequirementDraftText, RequirementId, RequirementState, RequirementUpdate,
     RunId, Scope, StepId, StoredRequirementDraft, UserId, WaitingDraft,
 };
-use htui_core::store::draft::draft_reason_refusal;
+use htui_core::store::draft::{
+    RequirementDraftRevision, draft_reason_refusal, requirement_draft_revision,
+};
 use htui_core::store::{
     Result, StepFence, StoreError, accept_requirement_draft_text_refusal,
     accept_requirement_draft_texts_refusal, draft_decided, draft_needs_an_item_run,
@@ -637,8 +639,8 @@ async fn revise_for_draft(
         )));
     };
     let proposing = proposing.ok_or_else(|| StoreError::Constraint(draft_needs_an_item_run()))?;
-    let edit = match (draft.op, texts) {
-        (RequirementDraftOp::Amend, [text]) => RequirementEdit {
+    let edit = match requirement_draft_revision(draft, texts).map_err(StoreError::Constraint)? {
+        RequirementDraftRevision::Amend(text) => RequirementEdit {
             body: Some(text.body.clone()),
             rationale: Some(text.rationale.clone()),
             priority: Some(text.priority),
@@ -649,7 +651,7 @@ async fn revise_for_draft(
             decided_by: proposing,
             kind: CitationKind::Amends,
         },
-        _ => RequirementEdit {
+        RequirementDraftRevision::Withdraw => RequirementEdit {
             body: None,
             rationale: None,
             priority: None,
