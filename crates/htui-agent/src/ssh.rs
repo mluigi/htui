@@ -17,6 +17,9 @@
 //! - [`remote_docker`] runs an ssh_docker target's `docker` calls on the remote's CLI through
 //!   the ssh client ([`DockerCli::over_ssh`](crate::docker::cli::DockerCli::over_ssh)), and
 //!   tells ssh's failures and the remote daemon's from docker's answer.
+//! - [`docker::SshDockerHost`] is the side of a box's ssh_docker targets: each run's place on
+//!   the remote machine ([`host::SshHost`]'s) and its container on the docker there, which every
+//!   session hops into; [`docker::SshDockerLocator`] is such a target's locator.
 //! - `testkit` (feature `test-support`, Unix) is a fake ssh CLI for tests without an sshd.
 
 use std::fmt;
@@ -28,6 +31,7 @@ use crate::docker::escape_controls;
 
 pub mod channel;
 pub mod cli;
+pub mod docker;
 pub mod host;
 pub mod launch;
 pub mod probe;

@@ -37,6 +37,7 @@ mod replay;
 mod shell_quote;
 mod ssh_channel;
 mod ssh_docker_cli;
+mod ssh_docker_host;
 mod ssh_host;
 mod ssh_launch;
 mod ssh_live;
