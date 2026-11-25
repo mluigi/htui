@@ -3,7 +3,8 @@
 //! cursor and refreshes on every tick with no request of its own. `Enter` reveals the row's step;
 //! the Runs pane stays the one place that answers (PRD scope). A `close-out` row opens its
 //! checklist (MOD-135 M2 D7). A `draft` row's `Enter` reveals the draft instead, which the
-//! Backlog opens as a prefilled item form (MOD-112 M5 D12).
+//! Backlog opens as a prefilled item form (MOD-112 M5 D12), or, for a requirement draft, the
+//! Workspaces tab opens as its review form (MOD-118 M4 D12).
 //!
 //! Drawn on the MOD-115 kit: [`Modal`] is the frame, `kit::list` the rows (the `▌` gutter and the
 //! selection band mark the cursor), `kit::empty` the empty state, and the key hint sits on the
@@ -143,6 +144,11 @@ impl WaitingList {
                 item: row.item,
                 key: draft.to_string(),
             },
+            // MOD-118 M4 D12: a requirement draft opens in the Workspaces tab, not the Backlog.
+            WaitingReason::RequirementDraft(draft) => RevealTarget::RequirementDraft {
+                draft,
+                key: draft.to_string(),
+            },
             WaitingReason::CloseOut => RevealTarget::CloseOut {
                 item: row.item,
                 key: row.item_key.clone(),
@@ -252,10 +258,11 @@ fn step_text(row: &WaitingRow) -> &str {
 /// it, ` - <key> collects it` through the Runs pane's browse stack, so a rebound key is the one
 /// named, or ` - ` and where to bind one.
 ///
-/// MOD-112 M5 D12: a `draft` row names the list's own open key, ` - <key>: accept or reject`,
-/// since `Enter` there opens the draft's form; nothing when that key is unbound.
+/// MOD-112 M5 D12: a `draft` row (an item's, or MOD-118 M4 D11's requirement's) names the list's
+/// own open key, ` - <key>: accept or reject`, since `Enter` there opens the draft's form; nothing
+/// when that key is unbound.
 fn shown_text<'a>(row: &'a WaitingRow, keys: &Keys) -> Cow<'a, str> {
-    if let WaitingReason::Draft(_) = row.reason {
+    if let WaitingReason::Draft(_) | WaitingReason::RequirementDraft(_) = row.reason {
         return keys
             .label(views::WAITING_LIST, Act::WaitingOpen)
             .map_or(Cow::Borrowed(&row.text), |key| {
@@ -1007,6 +1014,79 @@ mod tests {
             }
             other => panic!("expected Close then Reveal: {other:?}"),
         }
+    }
+
+    /// A requirement draft `requirement_propose` made from `key`'s plan step (MOD-118 M4 D11).
+    fn requirement_draft(key: &str, item: ItemId, number: i64) -> WaitingRow {
+        let draft = DraftRef {
+            number,
+            id: DraftId::new(),
+        };
+        WaitingRow {
+            reason: WaitingReason::RequirementDraft(draft),
+            text: format!("{draft} \u{b7} @platform \u{b7} amend W-PLT-1 \u{b7} Fix"),
+            ..gate(key, item)
+        }
+    }
+
+    /// MOD-118 M4 D12: `Enter` on a requirement draft row closes the list and reveals the
+    /// requirement draft, keyed by its reference, for the Workspaces tab's review form.
+    #[test]
+    fn enter_on_a_requirement_draft_row_reveals_it() {
+        let row = requirement_draft("ANA-2", ids::HTUI_ANA_2, 9);
+        let WaitingReason::RequirementDraft(proposed) = row.reason else {
+            panic!("a requirement draft row")
+        };
+        let bench = Bench::over(Some(view(vec![row])));
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        match bench.emit.take().as_slice() {
+            [
+                Action::Overlay(OverlayAction::Close),
+                Action::Reveal(target),
+            ] => {
+                assert_eq!(
+                    *target,
+                    RevealTarget::RequirementDraft {
+                        draft: proposed,
+                        key: "draft:9".to_owned(),
+                    }
+                );
+                assert_eq!(target.key(), "draft:9");
+            }
+            other => panic!("expected Close then Reveal: {other:?}"),
+        }
+    }
+
+    /// D11: a requirement draft row names the open key as an item draft row does.
+    #[test]
+    fn a_requirement_draft_row_names_the_open_key() {
+        let row = requirement_draft("ANA-2", ids::HTUI_ANA_2, 9);
+        assert_eq!(
+            shown_text(&row, Keys::compiled()),
+            "draft:9 \u{b7} @platform \u{b7} amend W-PLT-1 \u{b7} Fix - Enter: \
+             accept or reject"
+        );
+        let unbound = crate::keys::load_str("version = 2\n[waiting]\nopen = []\n").expect("loads");
+        assert_eq!(
+            shown_text(&row, &unbound),
+            "draft:9 \u{b7} @platform \u{b7} amend W-PLT-1 \u{b7} Fix",
+            "an unbound open key is not named"
+        );
+    }
+
+    /// D11: the list draws a requirement draft row beside an item draft row, both labelled
+    /// `draft`.
+    #[test]
+    fn a_requirement_draft_row_is_drawn_beside_an_item_draft() {
+        let bench = Bench::over(Some(view(vec![
+            draft("ANA-2", ids::HTUI_ANA_2, 7),
+            requirement_draft("ANA-2", ids::HTUI_ANA_2, 9),
+        ])));
+        insta::assert_snapshot!(
+            "waiting_list_requirement_draft",
+            bench.render(&WaitingList::new())
+        );
     }
 
     /// D12: a permission row beside a draft still reveals its step.

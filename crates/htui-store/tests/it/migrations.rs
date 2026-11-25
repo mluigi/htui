@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 72 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 74 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -43,7 +43,8 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0050_item_drafts.sql` (MOD-112 M5) adds `item_draft`, and `0054_component_catalogue.sql`
 /// (MOD-117 M1) adds `component_kind` and `component_catalogue`, and
 /// `0055_workspace_components.sql` (MOD-117 M2) adds `component` and `component_use`, and
-/// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`.
+/// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`, and
+/// then the two of `0058_requirement_drafts.sql` (MOD-118 M4).
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -143,6 +144,9 @@ const TABLES: &[&str] = &[
     "bundle_entry",
     "bundle_part",
     "bundle_switch",
+    // 0058_requirement_drafts.sql (MOD-118 M4)
+    "requirement_draft",
+    "requirement_draft_part",
 ];
 
 #[tokio::test]
@@ -166,7 +170,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -193,8 +197,8 @@ async fn migrations_apply_on_a_clean_database() {
          0049_liveness_evidence.sql, MOD-112 M5's 0050_item_drafts.sql, MOD-166 M2's \
          0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql, MOD-44 M1's \
          0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
-         0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql and MOD-131 M1's \
-         0057_target_probed_by.sql, in ordinal order"
+         0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql, MOD-131 M1's \
+         0057_target_probed_by.sql and MOD-118 M4's 0058_requirement_drafts.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -212,7 +216,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        72,
+        74,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -233,13 +237,15 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-112 M5's 0050_item_drafts.sql adds item_draft \
          and MOD-117 M1's 0054_component_catalogue.sql adds component_kind and component_catalogue \
          and MOD-117 M2's 0055_workspace_components.sql adds component and component_use \
-         and MOD-128 M1's 0056_bundle.sql adds bundle_entry, bundle_part and bundle_switch"
+         and MOD-128 M1's 0056_bundle.sql adds bundle_entry, bundle_part and bundle_switch \
+         and MOD-118 M4's 0058_requirement_drafts.sql adds requirement_draft and \
+         requirement_draft_part"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 72 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 74 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -256,7 +262,8 @@ async fn migrations_apply_on_a_clean_database() {
          0050_item_drafts.sql (item_draft) and MOD-117 M1's 0054_component_catalogue.sql \
          (component_kind, component_catalogue) and MOD-117 M2's \
          0055_workspace_components.sql (component, component_use) and MOD-128 M1's \
-         0056_bundle.sql (bundle_entry, bundle_part, bundle_switch) and nothing else, \
+         0056_bundle.sql (bundle_entry, bundle_part, bundle_switch) and MOD-118 M4's \
+         0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and nothing else, \
          got {present:?}"
     );
 
@@ -4828,8 +4835,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(57),
-        "fifty-seven embedded migrations, none applied (through MOD-131 M1's 0057_target_probed_by.sql)"
+        MigrationState::Pending(58),
+        "fifty-eight embedded migrations, none applied (through MOD-118 M4's 0058_requirement_drafts.sql)"
     );
 
     db.drop_db().await;
@@ -4929,8 +4936,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(57),
-        "fifty-seven embedded migrations, through MOD-131 M1's 0057_target_probed_by.sql"
+        MigrationState::Pending(58),
+        "fifty-eight embedded migrations, through MOD-118 M4's 0058_requirement_drafts.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4938,8 +4945,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(57),
-        "every one of the fifty-seven, through MOD-131 M1's 0057_target_probed_by.sql, is pending"
+        HeadlessError::MigrationsPending(58),
+        "every one of the fifty-eight, through MOD-118 M4's 0058_requirement_drafts.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4961,8 +4968,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(57),
-        "every one of the fifty-seven, through MOD-131 M1's 0057_target_probed_by.sql, is pending"
+        HeadlessError::MigrationsPending(58),
+        "every one of the fifty-eight, through MOD-118 M4's 0058_requirement_drafts.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5113,8 +5120,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        57,
-        "the later applies migrate nothing: the fifty-seven embedded migrations (through MOD-131 M1's 0057_target_probed_by.sql) are applied once"
+        58,
+        "the later applies migrate nothing: the fifty-eight embedded migrations (through MOD-118 M4's 0058_requirement_drafts.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -11985,6 +11992,747 @@ async fn migration_0050_creates_item_draft() {
         .await
         .expect("delete the run");
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item_draft")
+        .fetch_one(pool)
+        .await
+        .expect("count drafts");
+    assert_eq!(left, 0, "the run's drafts went with it");
+
+    db.drop_db().await;
+}
+
+/// A raw `requirement_draft` row for `0058_requirement_drafts.sql`'s test: the columns a case
+/// varies; `project`, the run and the step are the insert's arguments.
+#[derive(Clone)]
+struct RawRequirementDraft {
+    op: String,
+    target: Option<uuid::Uuid>,
+    base: Option<i32>,
+    body: Option<String>,
+    rationale: Option<String>,
+    priority: Option<String>,
+    why: String,
+}
+
+impl RawRequirementDraft {
+    /// A row of `op` with a why and nothing else.
+    fn of(op: &str) -> Self {
+        Self {
+            op: op.to_owned(),
+            target: None,
+            base: None,
+            body: None,
+            rationale: None,
+            priority: None,
+            why: "because".to_owned(),
+        }
+    }
+
+    /// An `amend` of `target` at version 1 that sets the body.
+    fn amend(target: uuid::Uuid) -> Self {
+        Self {
+            target: Some(target),
+            base: Some(1),
+            body: Some("a better body".to_owned()),
+            ..Self::of("amend")
+        }
+    }
+
+    /// A `withdraw` of `target` at version 1.
+    fn withdraw(target: uuid::Uuid) -> Self {
+        Self {
+            target: Some(target),
+            base: Some(1),
+            ..Self::of("withdraw")
+        }
+    }
+
+    /// A `split` of `target`.
+    fn split(target: uuid::Uuid) -> Self {
+        Self {
+            target: Some(target),
+            ..Self::of("split")
+        }
+    }
+}
+
+/// Inserts `draft` as a pending `requirement_draft` of `project`, proposed by `run`'s `step`, and
+/// answers its id and number.
+async fn insert_requirement_draft(
+    pool: &sqlx::PgPool,
+    project: uuid::Uuid,
+    (run, step): (uuid::Uuid, uuid::Uuid),
+    draft: &RawRequirementDraft,
+) -> Result<(uuid::Uuid, i64), sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO requirement_draft (id, op, project_id, target_id, base_version, body, \
+                                        rationale, priority, why, run_id, step_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id, number",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(&draft.op)
+    .bind(project)
+    .bind(draft.target)
+    .bind(draft.base)
+    .bind(&draft.body)
+    .bind(&draft.rationale)
+    .bind(&draft.priority)
+    .bind(&draft.why)
+    .bind(run)
+    .bind(step)
+    .fetch_one(pool)
+    .await
+}
+
+/// Inserts a part of `draft` at `position` in `area` with `body`, `rationale` and `priority`
+/// (the columns' defaults when `None`).
+async fn insert_requirement_draft_part(
+    pool: &sqlx::PgPool,
+    draft: uuid::Uuid,
+    position: i16,
+    area: uuid::Uuid,
+    (body, rationale, priority): (&str, Option<&str>, Option<&str>),
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO requirement_draft_part (draft_id, position, area_id, body, rationale, \
+                                             priority) \
+         VALUES ($1, $2, $3, $4, COALESCE($5, ''), COALESCE($6, 'must'))",
+    )
+    .bind(draft)
+    .bind(position)
+    .bind(area)
+    .bind(body)
+    .bind(rationale)
+    .bind(priority)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// MOD-118 M4 D1: `0058_requirement_drafts.sql` over a v57 schema holding a project, an item
+/// run and its step, requirements and areas in two projects. Each operation's shape is admitted;
+/// every CHECK refuses the one bad row it names (`23514`); the draft numbers come from
+/// `item_draft`'s sequence, so an item draft and a requirement draft never share a number;
+/// a part's position, texts, priority and minted requirement are checked and its minted
+/// requirement is unique; the cascades (the target, the area, the minted requirement, the run
+/// and the project) hold; and the comments say it is not mirrored and every column carries a
+/// `MOD-118 M4 D1:` comment.
+#[tokio::test]
+async fn migration_0058_creates_requirement_draft() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(57, &db.pool)
+        .await
+        .expect("apply 0001 through 0057");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod118m4").await;
+    let pk = plant_project_kind(pool, user, "drafts").await;
+    let other = plant_project_kind(pool, user, "others").await;
+    let box_id = insert_box(pool, user).await;
+    let item = plant_item(pool, pk, 1, "open", None, user).await;
+    let run = insert_item_run(
+        pool,
+        pk.0,
+        item,
+        "graph",
+        "running",
+        "2026-11-25T00:00:00Z",
+        box_id,
+        user,
+    )
+    .await
+    .expect("plant a v57 item run");
+    let step = insert_role_step(pool, run, 0, "step", None, None)
+        .await
+        .expect("plant a v57 step");
+    let area = insert_requirement_area(pool, pk.0, "ENT").await;
+    let other_area = insert_requirement_area(pool, other.0, "DRV").await;
+    let head = try_requirement(
+        pool,
+        pk.0,
+        area,
+        "ENT",
+        Some(1),
+        "R-ENT-1",
+        None,
+        None,
+        user,
+    )
+    .await
+    .expect("plant a requirement");
+    let minted = try_requirement(
+        pool,
+        pk.0,
+        area,
+        "ENT",
+        Some(2),
+        "R-ENT-2",
+        None,
+        None,
+        user,
+    )
+    .await
+    .expect("plant a second requirement");
+
+    MIGRATOR.run_to(58, pool).await.expect("apply 0058");
+    let proposer = (run, step);
+
+    // The shared number space: an item draft, a requirement draft, an item draft.
+    let (_, item_one) = insert_draft(pool, pk, proposer, "an item draft", "why")
+        .await
+        .expect("an item draft is admitted");
+    let (new_draft, number) =
+        insert_requirement_draft(pool, pk.0, proposer, &RawRequirementDraft::of("new"))
+            .await
+            .expect("a new draft with no target is admitted");
+    let (_, item_two) = insert_draft(pool, pk, proposer, "another item draft", "why")
+        .await
+        .expect("a second item draft is admitted");
+    assert_eq!(
+        (number, item_two),
+        (item_one + 1, item_one + 2),
+        "one sequence numbers both kinds of draft: draft:<n> names one draft"
+    );
+    let (status, created): (String, bool) = sqlx::query_as(
+        "SELECT status, created_at IS NOT NULL FROM requirement_draft WHERE id = $1",
+    )
+    .bind(new_draft)
+    .fetch_one(pool)
+    .await
+    .expect("read the draft");
+    assert_eq!(
+        (status.as_str(), created),
+        ("pending", true),
+        "a new row is pending and stamped"
+    );
+
+    // Each operation's shape is admitted.
+    let refining = RawRequirementDraft {
+        target: Some(head),
+        ..RawRequirementDraft::of("new")
+    };
+    insert_requirement_draft(pool, pk.0, proposer, &refining)
+        .await
+        .expect("a new draft that refines a requirement");
+    let (amend, _) =
+        insert_requirement_draft(pool, pk.0, proposer, &RawRequirementDraft::amend(head))
+            .await
+            .expect("an amend of the body");
+    for (what, draft) in [
+        (
+            "an amend of the rationale alone",
+            RawRequirementDraft {
+                body: None,
+                rationale: Some(String::new()),
+                ..RawRequirementDraft::amend(head)
+            },
+        ),
+        (
+            "an amend of the priority alone",
+            RawRequirementDraft {
+                body: None,
+                priority: Some("later".to_owned()),
+                ..RawRequirementDraft::amend(head)
+            },
+        ),
+        ("a withdraw", RawRequirementDraft::withdraw(head)),
+    ] {
+        insert_requirement_draft(pool, pk.0, proposer, &draft)
+            .await
+            .unwrap_or_else(|err| panic!("{what} is admitted: {err}"));
+    }
+    let (split, _) =
+        insert_requirement_draft(pool, pk.0, proposer, &RawRequirementDraft::split(head))
+            .await
+            .expect("a split of a requirement");
+
+    // Each CHECK refuses the one bad row it names; Postgres tests them in name order.
+    for (draft, constraint, what) in [
+        (
+            RawRequirementDraft::of("merge"),
+            "chk_requirement_draft_op",
+            "an unknown op",
+        ),
+        (
+            RawRequirementDraft {
+                body: None,
+                ..RawRequirementDraft::amend(head)
+            },
+            "chk_requirement_draft_shape",
+            "an amend with nothing to change",
+        ),
+        (
+            RawRequirementDraft {
+                base: None,
+                ..RawRequirementDraft::amend(head)
+            },
+            "chk_requirement_draft_shape",
+            "an amend with no base version",
+        ),
+        (
+            RawRequirementDraft {
+                target: None,
+                ..RawRequirementDraft::amend(head)
+            },
+            "chk_requirement_draft_shape",
+            "an amend with no target",
+        ),
+        (
+            RawRequirementDraft {
+                body: Some("x".to_owned()),
+                ..RawRequirementDraft::withdraw(head)
+            },
+            "chk_requirement_draft_shape",
+            "a withdraw with a body",
+        ),
+        (
+            RawRequirementDraft {
+                base: None,
+                ..RawRequirementDraft::withdraw(head)
+            },
+            "chk_requirement_draft_shape",
+            "a withdraw with no base version",
+        ),
+        (
+            RawRequirementDraft {
+                base: Some(1),
+                ..RawRequirementDraft::split(head)
+            },
+            "chk_requirement_draft_shape",
+            "a split with a base version",
+        ),
+        (
+            RawRequirementDraft {
+                target: None,
+                ..RawRequirementDraft::split(head)
+            },
+            "chk_requirement_draft_shape",
+            "a split with no target",
+        ),
+        (
+            RawRequirementDraft {
+                base: Some(1),
+                ..RawRequirementDraft::of("new")
+            },
+            "chk_requirement_draft_shape",
+            "a new draft with a base version",
+        ),
+        (
+            RawRequirementDraft {
+                body: Some("x".to_owned()),
+                ..RawRequirementDraft::of("new")
+            },
+            "chk_requirement_draft_shape",
+            "a new draft with a body beside its part",
+        ),
+        (
+            RawRequirementDraft {
+                priority: Some("urgent".to_owned()),
+                ..RawRequirementDraft::amend(head)
+            },
+            "chk_requirement_draft_priority",
+            "an unknown priority",
+        ),
+        (
+            RawRequirementDraft {
+                body: Some("   ".to_owned()),
+                ..RawRequirementDraft::amend(head)
+            },
+            "chk_requirement_draft_body",
+            "a blank body",
+        ),
+        (
+            RawRequirementDraft {
+                body: Some("x".repeat(16 * 1024 + 1)),
+                ..RawRequirementDraft::amend(head)
+            },
+            "chk_requirement_draft_body",
+            "a body over 16 KiB",
+        ),
+        (
+            RawRequirementDraft {
+                rationale: Some("x".repeat(16 * 1024 + 1)),
+                ..RawRequirementDraft::amend(head)
+            },
+            "chk_requirement_draft_rationale",
+            "a rationale over 16 KiB",
+        ),
+        (
+            RawRequirementDraft {
+                why: "   ".to_owned(),
+                ..RawRequirementDraft::of("new")
+            },
+            "chk_requirement_draft_why",
+            "a blank why",
+        ),
+        (
+            RawRequirementDraft {
+                why: "x".repeat(2049),
+                ..RawRequirementDraft::of("new")
+            },
+            "chk_requirement_draft_why",
+            "a why over 2 KiB",
+        ),
+    ] {
+        let err = insert_requirement_draft(pool, pk.0, proposer, &draft)
+            .await
+            .expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+    insert_requirement_draft(
+        pool,
+        pk.0,
+        proposer,
+        &RawRequirementDraft {
+            body: Some("x".repeat(16 * 1024)),
+            rationale: Some("x".repeat(16 * 1024)),
+            why: "x".repeat(2048),
+            ..RawRequirementDraft::amend(head)
+        },
+    )
+    .await
+    .expect("texts at their caps are admitted");
+
+    // The decision columns: a status moves with its decider and time, `applied_version` follows
+    // an accepted amend or withdraw, `reason` a rejection.
+    let update = async |sql: &'static str, id: uuid::Uuid, extra: Option<uuid::Uuid>| {
+        sqlx::query(sql)
+            .bind(id)
+            .bind(extra)
+            .execute(pool)
+            .await
+            .map(|_| ())
+    };
+    for (sql, id, extra, constraint, what) in [
+        (
+            "UPDATE requirement_draft SET status = 'maybe', decided_by = $2, \
+             decided_at = clock_timestamp() WHERE id = $1",
+            amend,
+            Some(user),
+            "chk_requirement_draft_status",
+            "an unknown status",
+        ),
+        (
+            "UPDATE requirement_draft SET status = 'rejected' WHERE id = $1 AND $2::uuid IS NULL",
+            amend,
+            None,
+            "chk_requirement_draft_decided",
+            "a decided draft with no decider or time",
+        ),
+        (
+            "UPDATE requirement_draft SET decided_by = $2 WHERE id = $1",
+            amend,
+            Some(user),
+            "chk_requirement_draft_decided",
+            "a pending draft with a decider",
+        ),
+        (
+            "UPDATE requirement_draft SET applied_version = 2 WHERE id = $1 AND $2::uuid IS NULL",
+            amend,
+            None,
+            "chk_requirement_draft_applied",
+            "a pending draft with an applied version",
+        ),
+        (
+            "UPDATE requirement_draft SET reason = 'no' WHERE id = $1 AND $2::uuid IS NULL",
+            amend,
+            None,
+            "chk_requirement_draft_reason",
+            "a pending draft with a reason",
+        ),
+        (
+            "UPDATE requirement_draft SET status = 'accepted', applied_version = 2, \
+             decided_by = $2, decided_at = clock_timestamp() WHERE id = $1",
+            new_draft,
+            Some(user),
+            "chk_requirement_draft_applied",
+            "an accepted new draft with an applied version",
+        ),
+        (
+            "UPDATE requirement_draft SET status = 'rejected', decided_by = $2, \
+             decided_at = clock_timestamp(), reason = repeat('x', 1025) WHERE id = $1",
+            amend,
+            Some(user),
+            "chk_requirement_draft_reason",
+            "a reason over 1 KiB",
+        ),
+        (
+            "UPDATE requirement_draft SET status = 'accepted', reason = 'no', decided_by = $2, \
+             decided_at = clock_timestamp() WHERE id = $1",
+            amend,
+            Some(user),
+            "chk_requirement_draft_reason",
+            "an accepted draft with a reason",
+        ),
+    ] {
+        let err = update(sql, id, extra).await.expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+    update(
+        "UPDATE requirement_draft SET status = 'accepted', applied_version = 2, decided_by = $2, \
+         decided_at = clock_timestamp() WHERE id = $1",
+        amend,
+        Some(user),
+    )
+    .await
+    .expect("an accepted amend with an applied version is admitted");
+    update(
+        "UPDATE requirement_draft SET status = 'rejected', decided_by = $2, \
+         decided_at = clock_timestamp(), reason = repeat('x', 1024) WHERE id = $1",
+        split,
+        Some(user),
+    )
+    .await
+    .expect("a rejection with a 1 KiB reason is admitted");
+
+    // Parts: the defaults, the position, the texts, the priority, one row per position, and a
+    // minted requirement named by at most one part.
+    insert_requirement_draft_part(pool, new_draft, 0, area, ("a requirement", None, None))
+        .await
+        .expect("a part with the defaults is admitted");
+    let (rationale, priority, minted_id): (String, String, Option<uuid::Uuid>) = sqlx::query_as(
+        "SELECT rationale, priority, minted_id FROM requirement_draft_part WHERE draft_id = $1",
+    )
+    .bind(new_draft)
+    .fetch_one(pool)
+    .await
+    .expect("read the part");
+    assert_eq!(
+        (rationale.as_str(), priority.as_str(), minted_id),
+        ("", "must", None),
+        "a part defaults to no rationale, `must` and nothing minted"
+    );
+    for (position, area_id, texts, constraint, what) in [
+        (
+            8,
+            area,
+            ("x".to_owned(), "", "must"),
+            "chk_requirement_draft_part_position",
+            "a ninth position",
+        ),
+        (
+            -1,
+            area,
+            ("x".to_owned(), "", "must"),
+            "chk_requirement_draft_part_position",
+            "a negative position",
+        ),
+        (
+            1,
+            area,
+            ("  ".to_owned(), "", "must"),
+            "chk_requirement_draft_part_body",
+            "a blank body",
+        ),
+        (
+            1,
+            area,
+            ("x".repeat(16 * 1024 + 1), "", "must"),
+            "chk_requirement_draft_part_body",
+            "a body over 16 KiB",
+        ),
+        (
+            1,
+            area,
+            ("x".to_owned(), "", "urgent"),
+            "chk_requirement_draft_part_priority",
+            "an unknown priority",
+        ),
+        (
+            0,
+            area,
+            ("x".to_owned(), "", "must"),
+            "requirement_draft_part_pkey",
+            "a second part at one position",
+        ),
+        (
+            1,
+            uuid::Uuid::now_v7(),
+            ("x".to_owned(), "", "must"),
+            "requirement_draft_part_area_id_fkey",
+            "a part naming no area",
+        ),
+    ] {
+        let err = insert_requirement_draft_part(
+            pool,
+            new_draft,
+            position,
+            area_id,
+            (&texts.0, Some(texts.1), Some(texts.2)),
+        )
+        .await
+        .expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+    let long_rationale = "x".repeat(16 * 1024 + 1);
+    let err =
+        insert_requirement_draft_part(pool, new_draft, 1, area, ("x", Some(&long_rationale), None))
+            .await
+            .expect_err("a rationale over 16 KiB");
+    assert_refused_by(
+        err,
+        "chk_requirement_draft_part_rationale",
+        "a rationale over 16 KiB",
+    );
+    insert_requirement_draft_part(pool, split, 0, area, ("first", Some("why"), Some("later")))
+        .await
+        .expect("a split's first part");
+    insert_requirement_draft_part(pool, split, 1, other_area, ("second", None, None))
+        .await
+        .expect("a split's part in another project's area");
+    insert_requirement_draft_part(pool, split, 7, area, ("eighth", None, None))
+        .await
+        .expect("a part at the last position");
+
+    let mint = async |draft: uuid::Uuid, position: i16, requirement: uuid::Uuid| {
+        sqlx::query(
+            "UPDATE requirement_draft_part SET minted_id = $3 \
+              WHERE draft_id = $1 AND position = $2",
+        )
+        .bind(draft)
+        .bind(position)
+        .bind(requirement)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    };
+    mint(split, 0, minted)
+        .await
+        .expect("a part naming its minted requirement");
+    let err = mint(split, 1, minted)
+        .await
+        .expect_err("two parts minting one requirement");
+    assert_refused_by(
+        err,
+        "uq_requirement_draft_part_minted",
+        "two parts minting one requirement",
+    );
+
+    let comments = async |table: &str| -> (Option<String>, Vec<String>) {
+        let on_table = sqlx::query_scalar("SELECT obj_description($1::regclass, 'pg_class')")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .expect("read the table comment");
+        let uncommented = sqlx::query_scalar(
+            "SELECT a.attname::text FROM pg_attribute a \
+              WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped \
+                AND coalesce(col_description(a.attrelid, a.attnum), '') \
+                    NOT LIKE 'MOD-118 M4 D1: %' \
+              ORDER BY a.attnum",
+        )
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .expect("read the column comments");
+        (on_table, uncommented)
+    };
+    for table in ["requirement_draft", "requirement_draft_part"] {
+        let (on_table, uncommented) = comments(table).await;
+        assert!(
+            on_table
+                .as_deref()
+                .is_some_and(|text| text.ends_with("Not mirrored.")),
+            "{table}'s comment says it is not mirrored, got {on_table:?}"
+        );
+        assert!(
+            uncommented.is_empty(),
+            "every column of {table} has a comment starting `MOD-118 M4 D1: `, these do not: \
+             {uncommented:?}"
+        );
+    }
+
+    // The cascades. A part follows its area; a minted requirement's deletion clears `minted_id`.
+    let parts_of = async |draft: uuid::Uuid| -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM requirement_draft_part WHERE draft_id = $1")
+            .bind(draft)
+            .fetch_one(pool)
+            .await
+            .expect("count parts")
+    };
+    assert_eq!(parts_of(split).await, 3, "the split has three parts");
+    sqlx::query("DELETE FROM requirement_area WHERE id = $1")
+        .bind(other_area)
+        .execute(pool)
+        .await
+        .expect("delete the other project's area");
+    assert_eq!(
+        parts_of(split).await,
+        2,
+        "deleting a part's area deletes the part"
+    );
+    sqlx::query("DELETE FROM requirement WHERE id = $1")
+        .bind(minted)
+        .execute(pool)
+        .await
+        .expect("delete the minted requirement");
+    let minted_after: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT minted_id FROM requirement_draft_part WHERE draft_id = $1 AND position = 0",
+    )
+    .bind(split)
+    .fetch_one(pool)
+    .await
+    .expect("read the part");
+    assert_eq!(
+        minted_after, None,
+        "deleting the minted requirement clears minted_id and keeps the part"
+    );
+
+    let drafts = async |sql: &'static str, id: uuid::Uuid| -> i64 {
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("count drafts")
+    };
+    let of_target = "SELECT count(*) FROM requirement_draft WHERE target_id = $1";
+    assert!(
+        drafts(of_target, head).await > 0,
+        "drafts name the head as their target"
+    );
+    sqlx::query("DELETE FROM requirement WHERE id = $1")
+        .bind(head)
+        .execute(pool)
+        .await
+        .expect("delete the target requirement");
+    assert_eq!(
+        drafts(of_target, head).await,
+        0,
+        "deleting a target deletes the drafts that name it"
+    );
+    assert_eq!(
+        parts_of(split).await,
+        0,
+        "and the parts of a draft that went"
+    );
+
+    // The owner project: a draft goes with it.
+    let (owned, _) =
+        insert_requirement_draft(pool, other.0, proposer, &RawRequirementDraft::of("new"))
+            .await
+            .expect("a draft of the other project");
+    sqlx::query("DELETE FROM project WHERE id = $1")
+        .bind(other.0)
+        .execute(pool)
+        .await
+        .expect("delete the other project");
+    assert_eq!(
+        drafts(
+            "SELECT count(*) FROM requirement_draft WHERE id = $1",
+            owned
+        )
+        .await,
+        0,
+        "deleting the project deletes its drafts"
+    );
+
+    sqlx::query("DELETE FROM run WHERE id = $1")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("delete the run");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM requirement_draft")
         .fetch_one(pool)
         .await
         .expect("count drafts");

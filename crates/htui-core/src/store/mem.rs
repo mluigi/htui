@@ -560,8 +560,14 @@ struct State {
     /// its run (`ON DELETE CASCADE`); a deleted kind or item leaves it none (`SET NULL`). No
     /// fixture loads one.
     drafts: Vec<crate::model::Draft>,
-    /// The last `item_draft.number` handed out, the identity column's counter.
+    /// The last `item_draft.number` handed out, the identity column's counter. MOD-118 M4 D2: the
+    /// requirement drafts number from it too, as `requirement_draft.number` takes
+    /// `nextval('item_draft_number_seq')`, so `draft:<n>` names one draft of either kind.
     draft_numbers: i64,
+    /// MOD-118 M4 D3: `requirement_draft` with its parts, by id. Goes with its project, its run
+    /// and its target (`ON DELETE CASCADE`); a part goes with its area, and a part's
+    /// `minted_id` with its requirement (`SET NULL`). No fixture loads one.
+    requirement_drafts: BTreeMap<crate::model::DraftId, crate::model::StoredRequirementDraft>,
     /// MOD-117 M1 plan D4: `component_kind`, by id. Global; `MemStore::from_demo` applies the
     /// bundled catalogue, as `PgStore::bootstrap` seeds it (plan D10).
     component_kinds: BTreeMap<crate::model::ComponentKindId, crate::model::ComponentKind>,
@@ -764,6 +770,7 @@ impl MemStore {
             run_collects: BTreeMap::new(),
             drafts: Vec::new(),
             draft_numbers: 0,
+            requirement_drafts: BTreeMap::new(),
             component_kinds: BTreeMap::new(),
             component_catalogue: None,
             components: BTreeMap::new(),
@@ -7311,6 +7318,31 @@ impl State {
                 .is_some_and(|kind| kinds.get(&kind).is_some_and(|k| k.project_id == id))
             {
                 row.kind_id = None;
+            }
+        }
+        // MOD-118 M4 D3: a requirement draft goes with its project, its run and its target (all
+        // `ON DELETE CASCADE`), a part with its area (`ON DELETE CASCADE`), and one that survives
+        // loses a minted requirement that did not (`SET NULL`). The step is the run's, so a gone
+        // step means a gone run.
+        self.requirement_drafts.retain(|_, row| {
+            row.project_id != id
+                && !gone.runs.contains(&row.run_id)
+                && row
+                    .target_id
+                    .is_none_or(|target| !gone.requirements.contains(&target))
+        });
+        for row in self.requirement_drafts.values_mut() {
+            row.parts
+                .retain(|part| !gone.requirement_areas.contains(&part.area_id));
+            // Defensive: a surviving part's area survives, and the requirement it minted lives in
+            // that area, so this cannot match here; it mirrors Pg's `ON DELETE SET NULL`.
+            for part in &mut row.parts {
+                if part
+                    .minted_id
+                    .is_some_and(|minted| gone.requirements.contains(&minted))
+                {
+                    part.minted_id = None;
+                }
             }
         }
         self.lease_owners.retain(|id, _| !gone.runs.contains(id));

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO requirement_draft_part (draft_id, position, area_id, body, rationale,\n                                                   priority)\n               SELECT $1, u.position, u.area_id, u.body, u.rationale, u.priority\n                 FROM UNNEST($2::smallint[], $3::uuid[], $4::text[], $5::text[], $6::text[])\n                        AS u(position, area_id, body, rationale, priority)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int2Array",
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8d4c560cef84c87c7d06f6bede765e1037db86b0020848c484d467aa5ca79b3e"
+}

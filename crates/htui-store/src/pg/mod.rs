@@ -15,6 +15,7 @@ mod index_changes;
 mod indexer_lease;
 mod read;
 mod relay;
+mod requirement_draft;
 mod rows;
 mod worker_log;
 mod workspace_reads;

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE requirement_draft\n              SET status = 'accepted', decided_by = $2, decided_at = clock_timestamp(),\n                  applied_version = $3\n            WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b5852446bb64ff3f7de9845a387564bc184c53c3661fff105428d0e02ebed683"
+}

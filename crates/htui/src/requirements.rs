@@ -49,20 +49,31 @@
 //! takes the worker offline, so that re-read is the mirror's, which may not hold the mint yet; a
 //! re-read refused outright puts its own refusal in the notice in place of the hedge.
 //!
+//! **Requirement drafts** (MOD-118 M4): the snapshot also holds the pending drafts touching its
+//! projects, which an agent proposed through `requirement_propose` and no read but this one and
+//! the proposing run's `item_read` shows. A person reviews one ([`StoreRequest::RequirementDraftReview`]),
+//! accepts it with the texts the form or the modal holds ([`StoreRequest::AcceptRequirementDraft`])
+//! or rejects it ([`StoreRequest::RejectRequirementDraft`]); both decisions answer
+//! [`StoreReply::RequirementDraftDecided`]. Each passes the maintainer gate on the projects it
+//! touches, every spec read before any is claimed, after every input check (D15).
+//!
 //! The worker fills the author and the box from [`Backend::this_user`] and [`Backend::box_info`];
 //! the render side never holds a `UserId` (`R-NF-3`). Nothing here reads the clock: the store
 //! stamps every instant.
 
 use htui_core::model::{
-    CitationKind, CoverageRow, CoverageState, ItemCitation, ItemFilter, ItemId, NewRequirement,
-    NewRequirementArea, Priority, ProjectId, Requirement, RequirementArea, RequirementAreaId,
+    AcceptRequirementDraft, CitationKind, CoverageRow, CoverageState, DraftId, DraftRef,
+    DraftStatus, ItemCitation, ItemFilter, ItemId, NewRequirement, NewRequirementArea, Priority,
+    ProjectId, Requirement, RequirementArea, RequirementAreaId, RequirementDraftOp,
     RequirementFilter, RequirementId, RequirementPatch, RequirementRevision, RequirementSpec,
-    RequirementState, RequirementUpdate, Scope, UserId, WorkspaceId, WorkspaceSummary,
+    RequirementState, RequirementUpdate, RunId, Scope, StoredRequirementDraft, UserId, WorkspaceId,
+    WorkspaceSummary,
 };
 use htui_core::store::{
-    CasOutcome, ReadStore as _, Result, StoreError, WriteStore as _, already_exists,
-    invalid_area_code, requirement_batch_empty, requirement_child_area,
-    requirement_refines_outside_reach, requirement_withdrawn,
+    CasOutcome, DraftStore as _, ReadStore as _, Result, StoreError, WriteStore as _,
+    accept_requirement_draft_text_refusal, accept_requirement_draft_texts_refusal, already_exists,
+    draft_decided, invalid_area_code, requirement_batch_empty, requirement_child_area,
+    requirement_draft_stale, requirement_refines_outside_reach, requirement_withdrawn,
 };
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 use std::collections::HashMap;
@@ -127,6 +138,13 @@ pub struct RequirementsSnapshot {
     /// Whether the backend has a writer: `false` offline, where every write key answers
     /// `DATABASE_UNREACHABLE` without a request.
     pub writable: bool,
+    /// MOD-118 M4 D13: the pending requirement drafts whose project, or any part's project, is the
+    /// scope row or one of the scope's projects, by number. None offline (the table is not
+    /// mirrored).
+    pub drafts: Vec<StoredRequirementDraft>,
+    /// Who proposed each draft of `drafts`: `<project slug>:<item key>` of the proposing run's
+    /// item. A draft whose run or item is gone has no entry.
+    pub proposers: HashMap<DraftId, String>,
 }
 
 /// One scope project's side of the tab.
@@ -272,12 +290,33 @@ pub struct ItemCitations {
     pub writable: bool,
 }
 
-/// The ten request names, in [`StoreRequest`] order.
+/// One pending requirement draft with what its review shows (MOD-118 M4 D15): what
+/// [`StoreRequest::RequirementDraftReview`] answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequirementDraftReview {
+    /// The draft, pending.
+    pub draft: StoredRequirementDraft,
+    /// `<project slug>:<item key>` of the item whose run proposed it; `an agent` when that run or
+    /// item is gone.
+    pub proposer: String,
+    /// The target as it is now (an amend's or a withdraw's head, a split's parent, what a `new`
+    /// refines); `None` for a `new` that refines nothing.
+    pub target: Option<Requirement>,
+    /// The slug of the draft's `project_id`: the owner the gate checks first. A workspace's scope
+    /// row is `@<workspace slug>`.
+    pub owner_slug: String,
+    /// One `(project slug, area code)` per part, in part order: where each is written.
+    pub places: Vec<(String, String)>,
+    /// Whether the target has moved on since the version the draft was proposed against.
+    pub stale: bool,
+}
+
+/// The thirteen request names, in [`StoreRequest`] order.
 ///
-/// The views' `Failed` matches read from here. [`StoreRequest::name`]'s arms spell the same ten as
-/// literals, and the `request_names_match_the_name_arms` test pins them to this list, so a name
-/// changed in one place and not the other fails there.
-pub const REQUEST_NAMES: [&str; 10] = [
+/// The views' `Failed` matches read from here. [`StoreRequest::name`]'s arms spell the same
+/// thirteen as literals, and the `request_names_match_the_name_arms` test pins them to this list,
+/// so a name changed in one place and not the other fails there.
+pub const REQUEST_NAMES: [&str; 13] = [
     // Reads: the tab's two, then the sub-tab's.
     "requirements",
     "requirement_detail",
@@ -291,6 +330,10 @@ pub const REQUEST_NAMES: [&str; 10] = [
     "cite_requirement",
     "uncite_requirement",
     "reconfirm_citation",
+    // MOD-118 M4 D15: the requirement drafts' review and its two decisions.
+    "requirement_draft_review",
+    "accept_requirement_draft",
+    "reject_requirement_draft",
 ];
 
 /// The tab's snapshot read: a refused read leaves the tab with no tree.
@@ -317,6 +360,27 @@ pub fn is_tab_write(name: &str) -> bool {
 #[must_use]
 pub fn is_citation_write(name: &str) -> bool {
     REQUEST_NAMES[7..10].contains(&name)
+}
+
+/// The requirement drafts' review read (MOD-118 M4 D15).
+pub const DRAFT_REVIEW_NAME: &str = REQUEST_NAMES[10];
+
+/// The requirement drafts' accept (MOD-118 M4 D15).
+pub const DRAFT_ACCEPT_NAME: &str = REQUEST_NAMES[11];
+
+/// The requirement drafts' reject (MOD-118 M4 D15).
+pub const DRAFT_REJECT_NAME: &str = REQUEST_NAMES[12];
+
+/// Whether `name` is one of the requirement drafts' two decisions.
+#[must_use]
+pub fn is_draft_decision(name: &str) -> bool {
+    REQUEST_NAMES[11..13].contains(&name)
+}
+
+/// Whether `name` is one of the three requirement draft requests.
+#[must_use]
+pub fn is_draft_request(name: &str) -> bool {
+    REQUEST_NAMES[10..13].contains(&name)
 }
 
 /// A mint or amend whose body is blank after `trim`.
@@ -543,6 +607,7 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
             &citations,
         )
     };
+    let (drafts, proposers) = drafts_touching(backend, &read).await?;
     Ok(RequirementsSnapshot {
         workspace_id: scope.workspace_id,
         workspace,
@@ -552,7 +617,90 @@ pub async fn snapshot(backend: &Backend, scope: &Scope) -> Result<RequirementsSn
         outside,
         outside_owners,
         writable: backend.writer().is_some(),
+        drafts,
+        proposers,
     })
+}
+
+/// MOD-118 M4 D13: the pending requirement drafts touching `projects` (the scope row and the
+/// scope's projects) and who proposed each, read through the writer: the table is online only, so
+/// offline holds none. As the waiting list's draft read, a failure but [`StoreError::Unreachable`]
+/// leaves the sub-tab its tree and no draft rows; an unreachable one propagates so the worker goes
+/// offline. A proposer's label that cannot be read is left out the same way ([`proposers_of`]).
+async fn drafts_touching(
+    backend: &Backend,
+    projects: &[ProjectId],
+) -> Result<(Vec<StoredRequirementDraft>, HashMap<DraftId, String>)> {
+    let Some(writer) = backend.writer() else {
+        return Ok((Vec::new(), HashMap::new()));
+    };
+    let drafts = match writer.requirement_drafts_touching(projects).await {
+        Ok(drafts) => drafts,
+        Err(err @ StoreError::Unreachable(_)) => return Err(err),
+        Err(err) => {
+            tracing::warn!(%err, "the requirements' draft read failed; listing none");
+            return Ok((Vec::new(), HashMap::new()));
+        }
+    };
+    let proposers = proposers_of(&drafts, |run| proposer_of(backend, run)).await?;
+    Ok((drafts, proposers))
+}
+
+/// Who proposed each of `drafts`, by `lookup` once per run. The label is a cosmetic: a lookup
+/// that fails but with [`StoreError::Unreachable`] leaves that run's drafts with none (a row then
+/// says nothing of who proposed it) rather than blanking the whole snapshot; an unreachable one
+/// propagates, as the draft read's does.
+async fn proposers_of<F, Fut>(
+    drafts: &[StoredRequirementDraft],
+    mut lookup: F,
+) -> Result<HashMap<DraftId, String>>
+where
+    F: FnMut(RunId) -> Fut,
+    Fut: Future<Output = Result<Option<String>>>,
+{
+    let mut proposers = HashMap::new();
+    let mut by_run: HashMap<RunId, Option<String>> = HashMap::new();
+    for draft in drafts {
+        let label = match by_run.get(&draft.run_id) {
+            Some(label) => label.clone(),
+            None => {
+                let label = match lookup(draft.run_id).await {
+                    Ok(label) => label,
+                    Err(err @ StoreError::Unreachable(_)) => return Err(err),
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            run = %draft.run_id,
+                            "a draft's proposer lookup failed; listing its drafts with none"
+                        );
+                        None
+                    }
+                };
+                by_run.insert(draft.run_id, label.clone());
+                label
+            }
+        };
+        if let Some(label) = label {
+            proposers.insert(draft.id, label);
+        }
+    }
+    Ok(proposers)
+}
+
+/// `<project slug>:<item key>` of the item `run` belongs to, as the draft rows and the review's
+/// title name who proposed; `None` when the run or its item is gone (or the run is a chat's).
+async fn proposer_of(backend: &Backend, run: RunId) -> Result<Option<String>> {
+    let Some(item) = backend.run(run).await?.and_then(|row| row.item_id) else {
+        return Ok(None);
+    };
+    let Some(item) = backend.item(item).await? else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "{}:{}",
+        project_label(backend, item.project_id).await?,
+        item.key
+    )))
 }
 
 /// R1 F7: the refiners of the scope row's requirements that no entry holds (a project that
@@ -753,8 +901,9 @@ impl RequirementWrite {
 ///
 /// # Errors
 /// Whatever the seam reports; offline, [`StoreError::Unreachable`] with `DATABASE_UNREACHABLE`
-/// for the seven writes; [`StoreError::Constraint`] for a refused input or a user who is not the
-/// maintainer; [`StoreError::Backend`] for a request that is not one of this module's ten.
+/// for the seven writes and the three draft requests; [`StoreError::Constraint`] for a refused
+/// input or a user who is not the maintainer; [`StoreError::Backend`] for a request that is not
+/// one of this module's thirteen.
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
     match request {
         StoreRequest::Requirements(scope) => Ok(StoreReply::Requirements(Box::new(
@@ -948,7 +1097,71 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             writer.reconfirm(*item, *requirement, *kind).await?;
             answer_citations(backend, *item).await
         }
-        // `try_serve` routes exactly this module's ten variants here, so the last arm is
+        StoreRequest::RequirementDraftReview { draft, .. } => {
+            let writer = write_access(backend)?;
+            let found = pending_requirement_draft(&writer, *draft).await?;
+            Ok(StoreReply::RequirementDraftReview(Box::new(
+                review_of(backend, found).await?,
+            )))
+        }
+        StoreRequest::AcceptRequirementDraft {
+            scope,
+            draft,
+            texts,
+        } => {
+            let writer = write_access(backend)?;
+            let found = pending_requirement_draft(&writer, *draft).await?;
+            // Every input check before the gate, in the store's order (D7), so a refused accept
+            // claims no spec (blueprint F-9).
+            if let Some(refusal) = accept_requirement_draft_texts_refusal(&found, texts)
+                .or_else(|| accept_requirement_draft_text_refusal(found.op, texts))
+            {
+                return Err(StoreError::Constraint(refusal));
+            }
+            refuse_a_moved_head(backend, &found).await?;
+            // The draft's project, and for a mint every kept part's: a split's parts are the
+            // members' projects, and the person may keep only some of them.
+            let kept = texts.iter().filter_map(|text| {
+                found
+                    .parts
+                    .iter()
+                    .find(|part| part.position == text.position)
+                    .map(|part| part.project_id)
+            });
+            let projects: Vec<ProjectId> = [found.project_id].into_iter().chain(kept).collect();
+            let me = backend.this_user().await?;
+            gate_all(backend, &writer, &projects, me).await?;
+            let box_id = backend.box_info().await?.map(|row| row.box_id);
+            let accepted = writer
+                .accept_requirement_draft(AcceptRequirementDraft {
+                    draft: *draft,
+                    decided_by: me,
+                    box_id,
+                    texts: texts.clone(),
+                })
+                .await?;
+            let keys = accepted
+                .minted
+                .iter()
+                .chain(&accepted.revised)
+                .map(|row| row.key.clone())
+                .collect();
+            Ok(decided(backend, scope, accepted.draft.reference(), Some(keys)).await)
+        }
+        StoreRequest::RejectRequirementDraft { scope, draft } => {
+            let writer = write_access(backend)?;
+            let found = pending_requirement_draft(&writer, *draft).await?;
+            // OQ3: a reject takes the accept's check, over every part's project.
+            let projects: Vec<ProjectId> = [found.project_id]
+                .into_iter()
+                .chain(found.parts.iter().map(|part| part.project_id))
+                .collect();
+            let me = backend.this_user().await?;
+            gate_all(backend, &writer, &projects, me).await?;
+            let rejected = writer.reject_requirement_draft(*draft, me, None).await?;
+            Ok(decided(backend, scope, rejected.reference(), None).await)
+        }
+        // `try_serve` routes exactly this module's thirteen variants here, so the last arm is
         // unreachable from the shell; a caller that reached it anyway is better told which request
         // it sent than killed.
         other => Err(StoreError::Backend(format!(
@@ -1008,23 +1221,8 @@ async fn mint_batch(
     }
     let me = backend.this_user().await?;
     let box_id = backend.box_info().await?.map(|row| row.box_id);
-    // Every spec read before any is claimed (MOD-39 F-9): a foreign owner anywhere refuses the
-    // batch with nothing claimed.
-    let mut unowned = Vec::new();
-    for (project, _) in &projects {
-        match writer.requirement_spec(*project).await? {
-            Some(spec) if spec.owner_id != me => {
-                return Err(StoreError::Constraint(not_the_maintainer(
-                    &project_label(backend, *project).await?,
-                )));
-            }
-            Some(_) => {}
-            None => unowned.push(*project),
-        }
-    }
-    for project in unowned {
-        gate_after_read(backend, writer, project, me, None).await?;
-    }
+    let named: Vec<ProjectId> = projects.iter().map(|(project, _)| *project).collect();
+    gate_all(backend, writer, &named, me).await?;
     let ids: Vec<RequirementId> = batch.iter().map(|_| RequirementId::new()).collect();
     let elements = batch
         .iter()
@@ -1242,6 +1440,142 @@ async fn gate_after_read(
     }
 }
 
+/// Every spec of `projects` read before any is claimed (MOD-39 F-9): a foreign owner anywhere
+/// refuses the write with nothing claimed, and only then are the unowned specs claimed for `me`.
+/// A project named twice is checked once.
+async fn gate_all(
+    backend: &Backend,
+    writer: &Writer,
+    projects: &[ProjectId],
+    me: UserId,
+) -> Result<()> {
+    let mut seen: Vec<ProjectId> = Vec::new();
+    let mut unowned = Vec::new();
+    for &project in projects {
+        if seen.contains(&project) {
+            continue;
+        }
+        seen.push(project);
+        match writer.requirement_spec(project).await? {
+            Some(spec) if spec.owner_id != me => {
+                return Err(StoreError::Constraint(not_the_maintainer(
+                    &project_label(backend, project).await?,
+                )));
+            }
+            Some(_) => {}
+            None => unowned.push(project),
+        }
+    }
+    for project in unowned {
+        gate_after_read(backend, writer, project, me, None).await?;
+    }
+    Ok(())
+}
+
+/// MOD-118 M4 D7, D15: the requirement draft `id`, pending: `NotFound` (`requirement_draft`) for
+/// an unknown one, the store's [`draft_decided`] refusal for an accepted or rejected one.
+async fn pending_requirement_draft(writer: &Writer, id: DraftId) -> Result<StoredRequirementDraft> {
+    let draft = writer
+        .requirement_draft(id)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "requirement_draft",
+            id: id.to_string(),
+        })?;
+    if draft.status != DraftStatus::Pending {
+        return Err(StoreError::Constraint(draft_decided(
+            draft.reference(),
+            draft.status,
+        )));
+    }
+    Ok(draft)
+}
+
+/// MOD-118 M4 D7: an `amend` or `withdraw` draft whose target has moved on since the version it
+/// was proposed against is refused in the store's words ([`requirement_draft_stale`]); one whose
+/// target is withdrawn at that version in [`requirement_withdrawn`]'s. The store refuses both
+/// after the gate would have claimed a spec, so the worker reads them first (blueprint F-9).
+async fn refuse_a_moved_head(backend: &Backend, draft: &StoredRequirementDraft) -> Result<()> {
+    let (Some(target), Some(base)) = (draft.target_id, draft.base_version) else {
+        return Ok(());
+    };
+    if !matches!(
+        draft.op,
+        RequirementDraftOp::Amend | RequirementDraftOp::Withdraw
+    ) {
+        return Ok(());
+    }
+    let head = backend
+        .requirement(target)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "requirement",
+            id: target.to_string(),
+        })?;
+    if head.version != base {
+        return Err(StoreError::Constraint(requirement_draft_stale(
+            draft.reference(),
+            &head.key,
+            base,
+            head.version,
+        )));
+    }
+    if head.state == RequirementState::Withdrawn {
+        return Err(StoreError::Constraint(requirement_withdrawn(&head.key)));
+    }
+    Ok(())
+}
+
+/// MOD-118 M4 D15: what the review of `draft` shows, read from the backend.
+async fn review_of(
+    backend: &Backend,
+    draft: StoredRequirementDraft,
+) -> Result<RequirementDraftReview> {
+    let proposer = proposer_of(backend, draft.run_id)
+        .await?
+        .unwrap_or_else(|| "an agent".to_owned());
+    let target = match draft.target_id {
+        Some(id) => backend.requirement(id).await?,
+        None => None,
+    };
+    let owner_slug = project_label(backend, draft.project_id).await?;
+    let mut places = Vec::with_capacity(draft.parts.len());
+    for part in &draft.parts {
+        places.push((
+            project_label(backend, part.project_id).await?,
+            part.area_code.clone(),
+        ));
+    }
+    let stale = matches!(
+        (draft.base_version, &target),
+        (Some(base), Some(head)) if head.version != base
+    );
+    Ok(RequirementDraftReview {
+        draft,
+        proposer,
+        target,
+        owner_slug,
+        places,
+        stale,
+    })
+}
+
+/// MOD-118 M4 D15: the reply to a decision that applied, with the scope re-read. A re-read that
+/// fails leaves `snapshot` `None`: the decision landed either way, and the view reads again when
+/// it is switched back to.
+async fn decided(
+    backend: &Backend,
+    scope: &Scope,
+    draft: DraftRef,
+    accepted: Option<Vec<String>>,
+) -> StoreReply {
+    StoreReply::RequirementDraftDecided {
+        draft,
+        accepted,
+        snapshot: snapshot(backend, scope).await.ok().map(Box::new),
+    }
+}
+
 /// The scope re-read after a tab write (MOD-59 D1, D5): `RequirementWritten` naming what `landed`
 /// wrote, or `RequirementsStale` when an amend or withdraw missed its version. The worker
 /// re-reads rather than handing the view the row the outcome carries: the view renders a tree, and
@@ -1282,12 +1616,13 @@ async fn answer_citations(backend: &Backend, item: ItemId) -> Result<StoreReply>
 mod tests {
     use super::{
         BLANK_AREA_TITLE, BLANK_BODY, CITATIONS_NAME, DECIDING_KEY_NEEDED, DETAIL_NAME,
-        ItemCitations, READ_NAME, REQUEST_NAMES, Refines, RequirementDetail, RequirementDraft,
-        RequirementText, RequirementWrite, RequirementsSnapshot, batch_answered_no_row,
-        decision_citation_not_cited, decision_citation_stays, gate_after_read, is_citation_write,
-        is_tab_write, matches_filter, mint_refused, no_deciding_item, not_the_maintainer,
-        part_out_of_reach_of_earlier, refines_a_later_element, requirement_of_another_project,
-        serve, written,
+        DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME, DRAFT_REVIEW_NAME, ItemCitations, READ_NAME,
+        REQUEST_NAMES, Refines, RequirementDetail, RequirementDraft, RequirementText,
+        RequirementWrite, RequirementsSnapshot, batch_answered_no_row, decision_citation_not_cited,
+        decision_citation_stays, gate_after_read, is_citation_write, is_draft_decision,
+        is_draft_request, is_tab_write, matches_filter, mint_refused, no_deciding_item,
+        not_the_maintainer, part_out_of_reach_of_earlier, refines_a_later_element,
+        requirement_of_another_project, serve, written,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use chrono::TimeDelta;
@@ -1311,6 +1646,11 @@ mod tests {
     /// The demo with a second user created a day before the fixture's, so `MemStore::this_user`
     /// (the earliest row) is the stranger and `htui`'s spec owner, `ids::USER`, is not.
     fn stranger_first() -> Backend {
+        Backend::memory(stranger_store())
+    }
+
+    /// [`stranger_first`]'s store, for a test that proposes drafts before it wraps it.
+    fn stranger_store() -> MemStore {
         let mut data = fixtures::demo_data();
         let at = fixtures::demo_at(0, 0) - TimeDelta::days(1);
         data.users.push(AppUser {
@@ -1320,7 +1660,7 @@ mod tests {
             created_at: at,
             updated_at: at,
         });
-        Backend::memory(MemStore::from_demo(data))
+        MemStore::from_demo(data)
     }
 
     /// The Platform workspace's scope: `htui` then `agy`, by `workspace_project.position`.
@@ -3070,6 +3410,19 @@ mod tests {
                 requirement,
                 kind,
             }),
+            StoreRequest::RequirementDraftReview {
+                scope: scope.clone(),
+                draft: htui_core::model::DraftId::new(),
+            },
+            StoreRequest::AcceptRequirementDraft {
+                scope: scope.clone(),
+                draft: htui_core::model::DraftId::new(),
+                texts: Vec::new(),
+            },
+            StoreRequest::RejectRequirementDraft {
+                scope: scope.clone(),
+                draft: htui_core::model::DraftId::new(),
+            },
         ];
         let names: Vec<&str> = samples.iter().map(StoreRequest::name).collect();
         assert_eq!(names, REQUEST_NAMES);
@@ -3078,7 +3431,14 @@ mod tests {
         for (index, name) in REQUEST_NAMES.iter().enumerate() {
             assert_eq!(is_tab_write(name), (3..7).contains(&index), "{name}");
             assert_eq!(is_citation_write(name), (7..10).contains(&index), "{name}");
+            // MOD-118 M4 D15: the drafts' three join neither, and the view absorbs them all.
+            assert_eq!(is_draft_request(name), (10..13).contains(&index), "{name}");
+            assert_eq!(is_draft_decision(name), (11..13).contains(&index), "{name}");
         }
+        assert_eq!(
+            [DRAFT_REVIEW_NAME, DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME],
+            REQUEST_NAMES[10..]
+        );
         assert!(!is_tab_write("templates") && !is_citation_write("templates"));
 
         // MOD-59 D4: each outcome names the write it answers, the name the tab's `busy` holds.
@@ -3438,5 +3798,694 @@ mod tests {
                 "not a requirement request: workspaces".to_owned()
             ))
         );
+    }
+
+    /// MOD-118 M4 T5: the requirement drafts on the worker's side: the snapshot's draft rows, the
+    /// review's read, and the accept and the reject through the maintainer gate (D15).
+    mod drafts {
+        use super::{amend as amend_request, keys, platform_scope, read, serve, stranger_store};
+        use crate::requirements::{
+            DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME, DRAFT_REVIEW_NAME, not_the_maintainer,
+            proposers_of,
+        };
+        use crate::store_worker::{self, StoreReply, StoreRequest};
+        use htui_core::fixtures::ids;
+        use htui_core::model::{
+            DraftId, DraftStatus, NewRequirementDraft, NewRequirementDraftPart, NewRunStep,
+            Priority, ProjectId, RequirementAreaId, RequirementDraftOp, RequirementDraftText,
+            RunId, Scope, StepId, StepRole, StoredRequirementDraft,
+        };
+        use htui_core::store::mem::MemFault;
+        use htui_core::store::{
+            DraftStore as _, MemStore, ReadStore as _, StepFence, StoreError, WriteStore as _,
+            draft_decided, requirement_draft_stale, requirement_draft_texts,
+        };
+        use htui_store::{Backend, CacheStore};
+        use std::cell::RefCell;
+
+        /// A step of `RUN_4`, the open run of `htui`'s `FEAT-1`: what every draft here is proposed
+        /// by.
+        async fn step_of(store: &MemStore) -> StepId {
+            store
+                .create_step(NewRunStep {
+                    id: StepId::new(),
+                    run_id: ids::RUN_4,
+                    position: 0,
+                    attempt: 1,
+                    fanout_index: 0,
+                    phase_name: "prd".to_owned(),
+                    agent_id: Some(ids::AGENT_CLAUDE),
+                    model: Some("opus".to_owned()),
+                    role: StepRole::Step,
+                    parent_step_id: None,
+                    node_key: None,
+                })
+                .await
+                .expect("the step lands")
+                .id
+        }
+
+        fn new_draft(
+            step: StepId,
+            op: RequirementDraftOp,
+            project: ProjectId,
+        ) -> NewRequirementDraft {
+            NewRequirementDraft {
+                id: DraftId::new(),
+                op,
+                project_id: project,
+                target_id: None,
+                base_version: None,
+                body: None,
+                rationale: None,
+                priority: None,
+                why: "The agent explains.\nA second line.".to_owned(),
+                parts: Vec::new(),
+                step,
+            }
+        }
+
+        fn part(area: RequirementAreaId, body: &str) -> NewRequirementDraftPart {
+            NewRequirementDraftPart {
+                area_id: area,
+                body: body.to_owned(),
+                rationale: "Because.".to_owned(),
+                priority: Priority::Later,
+            }
+        }
+
+        async fn propose(store: &MemStore, new: NewRequirementDraft) -> StoredRequirementDraft {
+            store
+                .propose_requirement_draft(StepFence::Unleased, new)
+                .await
+                .expect("the draft lands")
+        }
+
+        /// A split of `W-PLT-1` into `agy`'s `DRV` and `htui`'s `ENT`.
+        async fn split_of(store: &MemStore, step: StepId) -> StoredRequirementDraft {
+            let mut new = new_draft(step, RequirementDraftOp::Split, ids::PROJECT_SCOPE_PLATFORM);
+            new.target_id = Some(ids::REQ_PLT_1);
+            new.parts = vec![
+                part(ids::AREA_DRV, "The driver pauses a session."),
+                part(ids::AREA_ENT, "An entity can be paused."),
+            ];
+            propose(store, new).await
+        }
+
+        /// A split with `agy`'s part alone.
+        async fn agy_split_of(store: &MemStore, step: StepId) -> StoredRequirementDraft {
+            let mut new = new_draft(step, RequirementDraftOp::Split, ids::PROJECT_SCOPE_PLATFORM);
+            new.target_id = Some(ids::REQ_PLT_1);
+            new.parts = vec![part(ids::AREA_DRV, "The driver resumes a session.")];
+            propose(store, new).await
+        }
+
+        /// An amend of `R-ENT-1` at the version it has now.
+        async fn amend_of(store: &MemStore, step: StepId) -> StoredRequirementDraft {
+            let head = Backend::memory(store.clone())
+                .requirement(ids::REQ_ENT_1)
+                .await
+                .expect("the read")
+                .expect("the demo's R-ENT-1");
+            let mut new = new_draft(step, RequirementDraftOp::Amend, ids::PROJECT_HTUI);
+            new.target_id = Some(head.id);
+            new.base_version = Some(head.version);
+            new.body = Some("Every item has one key.".to_owned());
+            propose(store, new).await
+        }
+
+        /// A withdraw of `R-STO-1` at the version it has now.
+        async fn withdraw_of(store: &MemStore, step: StepId) -> StoredRequirementDraft {
+            let head = Backend::memory(store.clone())
+                .requirement(ids::REQ_STO_1)
+                .await
+                .expect("the read")
+                .expect("the demo's R-STO-1");
+            let mut new = new_draft(step, RequirementDraftOp::Withdraw, ids::PROJECT_HTUI);
+            new.target_id = Some(head.id);
+            new.base_version = Some(head.version);
+            propose(store, new).await
+        }
+
+        fn text(position: i16, body: &str) -> RequirementDraftText {
+            RequirementDraftText {
+                position,
+                body: body.to_owned(),
+                rationale: String::new(),
+                priority: Priority::Must,
+            }
+        }
+
+        fn accept(
+            scope: &Scope,
+            draft: &StoredRequirementDraft,
+            texts: Vec<RequirementDraftText>,
+        ) -> StoreRequest {
+            StoreRequest::AcceptRequirementDraft {
+                scope: scope.clone(),
+                draft: draft.id,
+                texts,
+            }
+        }
+
+        fn reject(scope: &Scope, draft: &StoredRequirementDraft) -> StoreRequest {
+            StoreRequest::RejectRequirementDraft {
+                scope: scope.clone(),
+                draft: draft.id,
+            }
+        }
+
+        fn review(scope: &Scope, draft: &StoredRequirementDraft) -> StoreRequest {
+            StoreRequest::RequirementDraftReview {
+                scope: scope.clone(),
+                draft: draft.id,
+            }
+        }
+
+        async fn reviewed(
+            backend: &Backend,
+            scope: &Scope,
+            draft: &StoredRequirementDraft,
+        ) -> crate::requirements::RequirementDraftReview {
+            match serve(backend, &review(scope, draft)).await {
+                Ok(StoreReply::RequirementDraftReview(review)) => *review,
+                other => panic!("the review answered {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn the_snapshot_holds_the_drafts_touching_its_projects() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let split = split_of(&store, step).await;
+            let amend = amend_of(&store, step).await;
+            let mut agy_new = new_draft(step, RequirementDraftOp::New, ids::PROJECT_AGY);
+            agy_new.parts = vec![part(ids::AREA_DRV, "A new driver rule.")];
+            let agy_new = propose(&store, agy_new).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+
+            let snapshot = read(&backend, &scope).await;
+
+            let numbers: Vec<i64> = snapshot.drafts.iter().map(|draft| draft.number).collect();
+            assert_eq!(numbers, [split.number, amend.number, agy_new.number]);
+            for draft in &snapshot.drafts {
+                assert_eq!(
+                    snapshot.proposers.get(&draft.id).map(String::as_str),
+                    Some("htui:FEAT-1"),
+                    "{draft:?}"
+                );
+            }
+
+            // `htui` alone: the split touches it through the scope row and its own part, the amend
+            // through its project; `agy`'s own `new` touches neither.
+            let htui = Scope {
+                workspace_id: scope.workspace_id,
+                project_ids: vec![ids::PROJECT_HTUI],
+            };
+            let narrow = read(&backend, &htui).await;
+            let numbers: Vec<i64> = narrow.drafts.iter().map(|draft| draft.number).collect();
+            assert_eq!(numbers, [split.number, amend.number]);
+        }
+
+        #[tokio::test]
+        async fn a_decided_draft_is_no_longer_in_the_snapshot() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let kept = amend_of(&store, step).await;
+            let decided = withdraw_of(&store, step).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+            serve(&backend, &reject(&scope, &decided))
+                .await
+                .expect("the reject lands");
+
+            let snapshot = read(&backend, &scope).await;
+
+            let numbers: Vec<i64> = snapshot.drafts.iter().map(|draft| draft.number).collect();
+            assert_eq!(numbers, [kept.number]);
+        }
+
+        #[tokio::test]
+        async fn offline_the_snapshot_holds_no_drafts() {
+            let root = tempfile::tempdir().expect("temp root");
+            let cache = CacheStore::open(root.path(), "requirements-no-drafts", 1)
+                .await
+                .expect("open a throwaway mirror");
+            let backend = Backend::Offline { cache, since: None };
+            let scope = Scope {
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+            };
+
+            let snapshot = read(&backend, &scope).await;
+
+            assert!(!snapshot.writable);
+            assert!(snapshot.drafts.is_empty() && snapshot.proposers.is_empty());
+        }
+
+        /// The proposer label is a cosmetic: a lookup that fails for any reason but an unreachable
+        /// store leaves that run's drafts without one, and one lookup serves a run's every draft.
+        #[tokio::test]
+        async fn a_failed_proposer_lookup_leaves_that_run_s_drafts_unlabelled() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let labelled = amend_of(&store, step).await;
+            let mut unlabelled = withdraw_of(&store, step).await;
+            let elsewhere = RunId::new();
+            unlabelled.run_id = elsewhere;
+            let mut sibling = unlabelled.clone();
+            sibling.id = DraftId::new();
+            let drafts = [labelled.clone(), unlabelled.clone(), sibling.clone()];
+            let asked = RefCell::new(Vec::new());
+
+            let proposers = proposers_of(&drafts, |run| {
+                asked.borrow_mut().push(run);
+                std::future::ready(if run == elsewhere {
+                    Err(StoreError::Backend("the run read failed".to_owned()))
+                } else {
+                    Ok(Some("htui:FEAT-1".to_owned()))
+                })
+            })
+            .await
+            .expect("a label that cannot be read does not fail the snapshot");
+
+            assert_eq!(
+                proposers.get(&labelled.id).map(String::as_str),
+                Some("htui:FEAT-1")
+            );
+            assert_eq!(proposers.get(&unlabelled.id), None);
+            assert_eq!(proposers.get(&sibling.id), None);
+            assert_eq!(*asked.borrow(), [ids::RUN_4, elsewhere], "once per run");
+        }
+
+        /// A store that cannot be reached still takes the worker offline: the label read does not
+        /// swallow it, whether it is the lookup's or the store's own.
+        #[tokio::test]
+        async fn an_unreachable_proposer_lookup_still_propagates() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let draft = amend_of(&store, step).await;
+            let gone = StoreError::Unreachable("the socket is gone".to_owned());
+            let reply = gone.clone();
+
+            let asked = proposers_of(&[draft], |_| std::future::ready(Err(reply.clone()))).await;
+
+            assert_eq!(asked.err(), Some(gone));
+
+            let backend = Backend::memory(store.clone());
+            let scope = platform_scope(&backend).await;
+            store.set_fault(MemFault::Run, true);
+            assert!(
+                matches!(
+                    serve(&backend, &StoreRequest::Requirements(scope)).await,
+                    Err(StoreError::Unreachable(_))
+                ),
+                "the snapshot's own read of the run goes offline"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_review_names_the_target_s_head_and_marks_it_stale() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let amend = amend_of(&store, step).await;
+            let split = split_of(&store, step).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+
+            let review = reviewed(&backend, &scope, &amend).await;
+
+            assert_eq!(review.draft, amend);
+            assert_eq!(review.proposer, "htui:FEAT-1");
+            assert_eq!(review.owner_slug, "htui");
+            assert!(review.places.is_empty());
+            assert_eq!(
+                review
+                    .target
+                    .as_ref()
+                    .map(|row| (row.key.as_str(), row.version)),
+                Some(("R-ENT-1", 2))
+            );
+            assert!(!review.stale);
+
+            // A split names where each part is written, and its parent.
+            let review_of_split = reviewed(&backend, &scope, &split).await;
+            assert_eq!(review_of_split.owner_slug, "@platform");
+            assert_eq!(
+                review_of_split.places,
+                [
+                    ("agy".to_owned(), "DRV".to_owned()),
+                    ("htui".to_owned(), "ENT".to_owned())
+                ]
+            );
+            assert_eq!(
+                review_of_split.target.as_ref().map(|row| row.key.as_str()),
+                Some("W-PLT-1")
+            );
+
+            // The head moves on: the review says so and shows the head as it is now.
+            serve(&backend, &amend_request(&scope, ids::REQ_ENT_1, 2, "ANA-2"))
+                .await
+                .expect("the amend lands");
+            let moved = reviewed(&backend, &scope, &amend).await;
+            assert!(moved.stale, "{moved:?}");
+            assert_eq!(moved.target.as_ref().map(|row| row.version), Some(3));
+            assert_eq!(moved.draft.base_version, Some(2), "the draft keeps its own");
+        }
+
+        #[tokio::test]
+        async fn accept_is_gated_on_every_kept_project() {
+            let store = stranger_store();
+            let step = step_of(&store).await;
+            let split = split_of(&store, step).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+            let before = keys(&read(&backend, &scope).await, ids::PROJECT_AGY);
+
+            // The texts are checked before the gate: a split keeps at least one part.
+            assert_eq!(
+                serve(&backend, &accept(&scope, &split, Vec::new()))
+                    .await
+                    .err(),
+                Some(StoreError::Constraint(requirement_draft_texts(
+                    split.reference(),
+                    "a split draft takes a text for each part it keeps, at least one"
+                )))
+            );
+
+            // `htui`'s spec is `ids::USER`'s: keeping its part is refused, and `agy`'s and the
+            // scope row's unowned specs stay unclaimed: every spec is read before any is claimed.
+            let both = vec![text(0, "Driver text."), text(1, "Entity text.")];
+            assert_eq!(
+                serve(&backend, &accept(&scope, &split, both)).await.err(),
+                Some(StoreError::Constraint(not_the_maintainer("htui")))
+            );
+            for project in [ids::PROJECT_AGY, ids::PROJECT_SCOPE_PLATFORM] {
+                assert_eq!(
+                    backend.requirement_spec(project).await.expect("the read"),
+                    None,
+                    "nothing claimed"
+                );
+            }
+            let snapshot = read(&backend, &scope).await;
+            assert_eq!(keys(&snapshot, ids::PROJECT_AGY), before, "nothing minted");
+            assert_eq!(snapshot.drafts.len(), 1, "the draft is still pending");
+
+            // Dropping `htui`'s part leaves only `agy`'s, which the stranger may claim.
+            let reply = serve(
+                &backend,
+                &accept(&scope, &split, vec![text(0, "Driver text.")]),
+            )
+            .await
+            .expect("agy's part alone passes");
+            let StoreReply::RequirementDraftDecided { accepted, .. } = reply else {
+                panic!("the accept answered {reply:?}")
+            };
+            assert_eq!(accepted.as_deref(), Some(&["R-DRV-2".to_owned()][..]));
+            let me = backend.this_user().await.expect("this user");
+            let spec = backend
+                .requirement_spec(ids::PROJECT_AGY)
+                .await
+                .expect("the read")
+                .expect("the accept claimed agy's spec");
+            assert_eq!(spec.owner_id, me);
+        }
+
+        #[tokio::test]
+        async fn reject_is_gated_on_every_part_project() {
+            let store = stranger_store();
+            let step = step_of(&store).await;
+            let split = split_of(&store, step).await;
+            let agy_only = agy_split_of(&store, step).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+
+            // OQ3: a reject takes the accept's check over every part, kept or not.
+            assert_eq!(
+                serve(&backend, &reject(&scope, &split)).await.err(),
+                Some(StoreError::Constraint(not_the_maintainer("htui")))
+            );
+            assert_eq!(
+                backend
+                    .requirement_spec(ids::PROJECT_AGY)
+                    .await
+                    .expect("the read"),
+                None,
+                "nothing claimed"
+            );
+            assert_eq!(read(&backend, &scope).await.drafts.len(), 2);
+
+            let reply = serve(&backend, &reject(&scope, &agy_only))
+                .await
+                .expect("agy's draft is the stranger's to reject");
+            let StoreReply::RequirementDraftDecided {
+                draft, accepted, ..
+            } = reply
+            else {
+                panic!("the reject answered {reply:?}")
+            };
+            assert_eq!((draft, accepted), (agy_only.reference(), None));
+        }
+
+        #[tokio::test]
+        async fn accept_answers_the_keys_and_re_reads() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let split = split_of(&store, step).await;
+            let amend = amend_of(&store, step).await;
+            let withdraw = withdraw_of(&store, step).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+
+            // A split mints the kept parts in position order, in one write.
+            let reply = serve(
+                &backend,
+                &accept(
+                    &scope,
+                    &split,
+                    vec![text(0, "Driver text."), text(1, "Entity text.")],
+                ),
+            )
+            .await
+            .expect("the split lands");
+            let StoreReply::RequirementDraftDecided {
+                draft,
+                accepted,
+                snapshot,
+            } = reply
+            else {
+                panic!("the accept answered {reply:?}")
+            };
+            assert_eq!(draft, split.reference());
+            assert_eq!(
+                accepted,
+                Some(vec!["R-DRV-2".to_owned(), "R-ENT-3".to_owned()])
+            );
+            let snapshot = snapshot.expect("the re-read");
+            assert!(snapshot.is_for(&scope));
+            assert!(keys(&snapshot, ids::PROJECT_AGY).contains(&"R-DRV-2".to_owned()));
+            assert!(keys(&snapshot, ids::PROJECT_HTUI).contains(&"R-ENT-3".to_owned()));
+            let numbers: Vec<i64> = snapshot.drafts.iter().map(|row| row.number).collect();
+            assert_eq!(
+                numbers,
+                [amend.number, withdraw.number],
+                "the split is decided"
+            );
+
+            // An amend answers the key it revised, and the re-read holds the person's text.
+            let reply = serve(
+                &backend,
+                &accept(&scope, &amend, vec![text(0, "Every item has one key.")]),
+            )
+            .await
+            .expect("the amend lands");
+            let StoreReply::RequirementDraftDecided {
+                accepted, snapshot, ..
+            } = reply
+            else {
+                panic!("the accept answered {reply:?}")
+            };
+            assert_eq!(accepted, Some(vec!["R-ENT-1".to_owned()]));
+            let head = snapshot
+                .expect("the re-read")
+                .requirement(ids::REQ_ENT_1)
+                .cloned()
+                .expect("R-ENT-1");
+            assert_eq!(
+                (head.version, head.body.as_str()),
+                (3, "Every item has one key.")
+            );
+
+            // A withdraw takes no text.
+            let reply = serve(&backend, &accept(&scope, &withdraw, Vec::new()))
+                .await
+                .expect("the withdraw lands");
+            let StoreReply::RequirementDraftDecided {
+                accepted, snapshot, ..
+            } = reply
+            else {
+                panic!("the accept answered {reply:?}")
+            };
+            assert_eq!(accepted, Some(vec!["R-STO-1".to_owned()]));
+            let withdrawn = snapshot
+                .expect("the re-read")
+                .requirement(ids::REQ_STO_1)
+                .map(|row| row.state);
+            assert_eq!(
+                withdrawn,
+                Some(htui_core::model::RequirementState::Withdrawn)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stale_accept_is_refused_in_the_store_s_words_and_writes_nothing() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let amend = amend_of(&store, step).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+            serve(&backend, &amend_request(&scope, ids::REQ_ENT_1, 2, "ANA-2"))
+                .await
+                .expect("the head moves to version 3");
+
+            let refused = serve(
+                &backend,
+                &accept(&scope, &amend, vec![text(0, "Every item has one key.")]),
+            )
+            .await
+            .err();
+
+            assert_eq!(
+                refused,
+                Some(StoreError::Constraint(requirement_draft_stale(
+                    amend.reference(),
+                    "R-ENT-1",
+                    2,
+                    3
+                )))
+            );
+            let StoreReply::Failed { request, message } = store_worker::serve(
+                &backend,
+                &accept(&scope, &amend, vec![text(0, "Every item has one key.")]),
+            )
+            .await
+            else {
+                panic!("the worker answers Failed")
+            };
+            assert_eq!(request, DRAFT_ACCEPT_NAME);
+            assert!(message.contains("is at version 3"), "{message}");
+            let snapshot = read(&backend, &scope).await;
+            assert_eq!(snapshot.drafts.len(), 1, "the draft stays pending");
+            assert_eq!(
+                snapshot.requirement(ids::REQ_ENT_1).map(|row| row.version),
+                Some(3),
+                "no revision written"
+            );
+        }
+
+        #[tokio::test]
+        async fn reject_answers_decided() {
+            let store = MemStore::demo();
+            let step = step_of(&store).await;
+            let amend = amend_of(&store, step).await;
+            let backend = Backend::memory(store);
+            let scope = platform_scope(&backend).await;
+
+            let reply = serve(&backend, &reject(&scope, &amend))
+                .await
+                .expect("the reject lands");
+            let StoreReply::RequirementDraftDecided {
+                draft,
+                accepted,
+                snapshot,
+            } = reply
+            else {
+                panic!("the reject answered {reply:?}")
+            };
+            assert_eq!((draft, accepted), (amend.reference(), None));
+            assert!(snapshot.expect("the re-read").drafts.is_empty());
+
+            // Decided is decided, for either decision and for the review.
+            let decided =
+                StoreError::Constraint(draft_decided(amend.reference(), DraftStatus::Rejected));
+            for request in [
+                reject(&scope, &amend),
+                accept(&scope, &amend, vec![text(0, "Text.")]),
+                review(&scope, &amend),
+            ] {
+                assert_eq!(
+                    serve(&backend, &request).await.err(),
+                    Some(decided.clone()),
+                    "{}",
+                    request.name()
+                );
+            }
+            let unknown = DraftId::new();
+            for request in [
+                StoreRequest::RejectRequirementDraft {
+                    scope: scope.clone(),
+                    draft: unknown,
+                },
+                StoreRequest::RequirementDraftReview {
+                    scope: scope.clone(),
+                    draft: unknown,
+                },
+            ] {
+                assert_eq!(
+                    serve(&backend, &request).await.err(),
+                    Some(StoreError::NotFound {
+                        entity: "requirement_draft",
+                        id: unknown.to_string(),
+                    }),
+                    "{}",
+                    request.name()
+                );
+            }
+            assert_eq!(
+                [DRAFT_REVIEW_NAME, DRAFT_ACCEPT_NAME, DRAFT_REJECT_NAME],
+                [
+                    "requirement_draft_review",
+                    "accept_requirement_draft",
+                    "reject_requirement_draft"
+                ]
+            );
+        }
+
+        /// The three requests are refused offline before anything is read, like every write.
+        #[tokio::test]
+        async fn offline_every_draft_request_is_refused() {
+            let root = tempfile::tempdir().expect("temp root");
+            let cache = CacheStore::open(root.path(), "requirements-draft-offline", 1)
+                .await
+                .expect("open a throwaway mirror");
+            let backend = Backend::Offline { cache, since: None };
+            let scope = Scope {
+                workspace_id: ids::WORKSPACE_PLATFORM,
+                project_ids: vec![ids::PROJECT_HTUI],
+            };
+            let draft = DraftId::new();
+            for request in [
+                StoreRequest::RequirementDraftReview {
+                    scope: scope.clone(),
+                    draft,
+                },
+                StoreRequest::AcceptRequirementDraft {
+                    scope: scope.clone(),
+                    draft,
+                    texts: Vec::new(),
+                },
+                StoreRequest::RejectRequirementDraft { scope, draft },
+            ] {
+                assert_eq!(
+                    serve(&backend, &request).await.err(),
+                    Some(StoreError::Unreachable(
+                        htui_store::DATABASE_UNREACHABLE.to_owned()
+                    )),
+                    "{}",
+                    request.name()
+                );
+            }
+        }
     }
 }

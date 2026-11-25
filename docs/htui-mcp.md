@@ -94,6 +94,7 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `requirement_read` | `key` | `{"key", "project", "state", "priority", "version", "body", "rationale", "refines", "refinements", "citations", "citations_total"}` ([below](#requirements)) |
 | `transcript_read` | `step` (a step `id` from `item_read`), `cursor` (optional) | `{"step", "phase", "attempt", "fanout", "status", "agent", "events": [{"seq", "turn", "kind", "role", "text", "truncated"}…], "next_cursor"}` ([below](#step-transcripts)) |
 | `item_create` | `title` (at most 256 bytes), `body` (optional, at most 16384 bytes; empty when omitted), `kind` (a kind of the target project by prefix or name, any case: `FEAT`, `feature`), `project` (optional, a slug of the workspace: `api`, `@shop`; the run's own project when omitted) | `{"draft": "draft:7", "draft_id", "project", "kind", "title", "status": "pending"}`: a draft, not an item ([below](#drafts)) |
+| `requirement_propose` | `kind` (`new`, `amend`, `withdraw` or `split`), `why` (at most 2048 bytes), `key` and `version` (an `amend` or `withdraw`: the requirement and the version `requirement_read` answered; a `split` names `key` only), `scope` (a `new`'s, a slug of the workspace: `api`, `@shop`; the run's own project when omitted), `area` (a `new`'s area code), `refines` (a requirement key a `new` refines), `body`, `rationale` and `priority` (`must` or `later`; a `new`'s or an `amend`'s), `parts` (a `split`'s one to eight `{"project", "area", "body", "rationale"?, "priority"?}`) | `{"draft": "draft:9", "draft_id", "kind", "status": "pending", "scope", "key"?, "version"?, "parts"?: [{"project", "area"}]}`: a requirement draft, not a change ([below](#requirement-drafts)) |
 
 **`box_profile`** describes the box the session runs on. When the project's `box_hostname` switch
 is off, the JSON has no `hostname` key and the text starts at `os:`, exactly like the prompt's
@@ -202,7 +203,7 @@ JSON-RPC error (`-32602`, `unknown tool: <name>`).
 | `item_query`, `item_read` | always |
 | `document_read`, `requirement_query`, `requirement_read` | always |
 | `transcript_read` | the session has an item |
-| `item_create` | the session has an item |
+| `item_create`, `requirement_propose` | the session has an item |
 
 What that gives each kind of session:
 
@@ -214,7 +215,7 @@ What that gives each kind of session:
   `document_read`, `requirement_query` and `requirement_read`, plus `permission_prompt` for
   `claude-cli`.
 - **A promoted step's chat** has the step's item, so it also gets `note_add`, `item_status`,
-  `item_link`, `transcript_read` and `item_create`, and `document_write` when the phase's output kind can be read from the run's
+  `item_link`, `transcript_read`, `item_create` and `requirement_propose`, and `document_write` when the phase's output kind can be read from the run's
   snapshot (a snapshot that does not decode withholds that one tool, never the chat). A chat never
   gets `command_run`.
 
@@ -482,6 +483,64 @@ keeps pointing at the draft, and the draft at its item.
   (`backlog.item.reject_draft`) rejects it; `Esc` leaves it pending. A draft accepted or rejected
   elsewhere meanwhile refuses the accept or the reject: the form closes with a notice and the
   waiting list is read again.
+
+### Requirement drafts
+
+An agent never edits a requirement either (`R-AGT-8`). `requirement_propose` proposes a change as a
+**requirement draft**, which a person accepts or rejects. It numbers in the item drafts' space, so
+`draft:9` names exactly one draft of either kind, and it is none of the requirements: no
+`requirement_read`, `requirement_query`, coverage, prompt section, index or status move sees it
+until a person accepts it. Four kinds:
+
+- **`new`** writes a requirement under a scope: `scope` (a project of the workspace, `@shop` for the
+  workspace's own; the run's project when omitted), `area` (an area code of that scope; omitted when
+  `refines` names a requirement of the same scope, it takes that one's area), `body`, and
+  optionally `rationale`, `priority` (`must` when omitted) and `refines`, the requirement it
+  refines: nested under a requirement of its own scope, or, in a project, under the workspace's.
+- **`amend`** changes the `body`, `rationale` or `priority` of `key`, any of the three; it names the
+  `version` the agent read.
+- **`withdraw`** retires `key` at `version`.
+- **`split`** refines the workspace requirement `key` with one to eight `parts`, new requirements in
+  projects of the workspace (never its scope row), each with its `project`, `area` and `body`.
+
+A field the kind does not take is refused (`invalid arguments: withdraw does not take body`), and
+`why` is required for every kind: the person deciding reads it first.
+
+- **Order of refusals.** One sentence each, the first that applies: the arguments (`invalid
+  arguments: kind is new, amend, withdraw or split, not <kind>`, `… <kind> needs key and version`,
+  `… amend needs a body, a rationale or a priority to change`, `… split needs 1 to 8 parts, not
+  <n>`, `… priority is must or later, not <text>`), then a blank text (`invalid arguments: why is
+  empty`, `… parts[1].body is empty`), then the caps (`refused: body is <n> bytes, the limit is
+  16384`; `why` 2048), then the reach (`out of scope: project <slug> is not in this workspace`, a key
+  as `requirement_read` refuses it), then the area (`invalid arguments: <slug> has no area <code>;
+  its areas: DRV`, or `; it has no areas yet`), then the refinement rules (a split of a project
+  requirement: `invalid arguments: split refines a workspace requirement; R-API-1 is a project's`; a
+  split part in the scope row; a refinement outside its reach, `refused: <key> cannot be refined
+  here: …`; a nested `new` in another area than its parent's), then a withdrawn requirement
+  (`refused: requirement W-PLT-1 is withdrawn`), then a stale version (`refused: W-PLT-1 is at
+  version 3, not 2: read it again`), then the store's own: a run may propose at most 20
+  requirement drafts, of every status and apart from the item drafts, and the 21st answers
+  `refused: this run has proposed 20 requirement drafts, the most a run may`; a session whose lease
+  is lost answers `fenced: lease lost`. Every text is scrubbed first, as an item draft's is.
+- **`item_read` shows the run's requirement drafts.** On the session's own item, the answer carries
+  `requirement_drafts`, the drafts this run proposed in number order: each `{"draft": "draft:9",
+  "kind", "scope", "key"?, "version"?, "status", "keys"?, "version_written"?, "reason"?, "author"}`.
+  `key` and `version` name what an `amend`, `withdraw` or `split` was about; `keys` are the
+  requirements an accepted `new` or `split` minted, `version_written` the version an accepted
+  `amend` or `withdraw` wrote, `reason` a rejection's. The `why` and the texts are the agent's own
+  and are not repeated. Past the 48 KiB budget requirement drafts go from the end, before `drafts`
+  do, marked `requirement_drafts_truncated: true`. No other run's session sees them, and no
+  `notes:` or `runs:` page carries them.
+- **Accepting.** A requirement draft waits on the waiting-on-you list as a `draft` row on the
+  proposing item and step (`htui waiting --json` marks it `draft_of: "requirement"`), and as a row
+  in the Workspaces tab's requirements sub-tab. `Enter` on either opens the review: for a `new` or
+  a `split`, the new-requirement modal at its review step; for an `amend` or a `withdraw`, the
+  amend or withdraw form. The operation, target, parent, area and version are the draft's and
+  fixed; the text is editable. In a `split`, `↑↓` and `Space` keep or drop each part, and `Ctrl+S`
+  or `Enter` accepts the kept ones, minting them in one write. Dropping every part rejects the
+  draft. The reject key (`backlog.item.reject_draft`, `Ctrl+R` by default) rejects it, and `Esc`
+  leaves it pending. Accepting and rejecting need the requirement's maintainer, as editing the
+  requirement does.
 
 ## The output instruction in the prompt
 

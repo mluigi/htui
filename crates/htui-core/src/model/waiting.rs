@@ -14,6 +14,7 @@ use crate::model::ids::{ItemId, ProjectId, RepoId, RunId, StepId};
 use crate::model::integration::IntegrateMode;
 use crate::model::item::Item;
 use crate::model::relay::StepPermission;
+use crate::model::requirement_draft::RequirementDraftOp;
 use crate::model::run::{Run, RunStep};
 use crate::model::scope::Scope;
 
@@ -230,7 +231,8 @@ impl WaitingPermission {
     }
 }
 
-/// One row of [`crate::store::DraftStore::pending_drafts`] (MOD-112 M5 D11): a pending draft
+/// One row of [`crate::store::DraftStore::pending_drafts`] (MOD-112 M5 D11) or of
+/// [`crate::store::DraftStore::pending_requirement_drafts`] (MOD-118 M4 D4): a pending draft
 /// proposed by a step of an item run in scope, with what the `draft` waiting row words, sorts and
 /// labels it by. The row is the **proposing** item's and step's; the target rides in the text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,6 +273,24 @@ pub struct WaitingDraft {
     pub title: String,
     /// `item_draft.created_at`: the row's `since`.
     pub created_at: DateTime<Utc>,
+    /// Which kind of draft the row is (MOD-118 M4 D3). A requirement draft's `target_slug` is
+    /// its owner's slug, its `kind_prefix` is `None` and its `title` the first line of its `why`
+    /// (cut at 256 bytes on a char boundary).
+    pub subject: DraftSubject,
+}
+
+/// What a [`WaitingDraft`] proposes (MOD-118 M4 D3): an item, or a change to the requirements.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DraftSubject {
+    /// An item draft (MOD-112 M5).
+    Item,
+    /// A requirement draft.
+    Requirement {
+        /// What it does.
+        op: RequirementDraftOp,
+        /// Where: the target requirement's key, or for an unrefined `new` its part's area code.
+        place: String,
+    },
 }
 
 impl WaitingDraft {

@@ -39,7 +39,7 @@ use htui_core::model::{
     CatalogueUpdateReport, ComponentCatalogueState, ComponentId, ComponentKind, ComponentKindId,
     ComponentKindSpec, ComponentPort, NewComponent, NewComponentKind, UseChoice,
 };
-use htui_core::model::{Draft, DraftId, DraftRef};
+use htui_core::model::{Draft, DraftId, DraftRef, RequirementDraftText};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
     QueueMove, QueueOverview, QueueSetting, WorkerLogLine,
@@ -83,8 +83,8 @@ use crate::prompt_settings::{self, SettingsSnapshot};
 use crate::queue_overview;
 use crate::queue_settings::{self, QueueSettingsSnapshot};
 use crate::requirements::{
-    self, ItemCitations, RequirementDetail, RequirementDraft, RequirementText, RequirementWrite,
-    RequirementsSnapshot,
+    self, ItemCitations, RequirementDetail, RequirementDraft, RequirementDraftReview,
+    RequirementText, RequirementWrite, RequirementsSnapshot,
 };
 use crate::run_worker::{LiveChats, RunRuntime, RunServed, TuiRuns as _};
 use crate::secrets_settings::{self, IdentityEntry, Redacted, SecretCheck, SecretsSnapshot};
@@ -1663,6 +1663,35 @@ pub enum StoreRequest {
         /// The citation kind.
         kind: CitationKind,
     },
+    /// MOD-118 M4 D15: one pending requirement draft with what its review shows (its proposer,
+    /// the target's head, the owner's slug, whether the head moved on). Answered with
+    /// [`StoreReply::RequirementDraftReview`]; offline, refused with `DATABASE_UNREACHABLE`.
+    RequirementDraftReview {
+        /// The workspace the sub-tab shows; the worker reads nothing by it.
+        scope: Scope,
+        /// The draft.
+        draft: DraftId,
+    },
+    /// MOD-118 M4 D7, D15: accepts a pending requirement draft with the person's texts (one per
+    /// kept part), gated on the draft's project and every kept part's. Answered with
+    /// [`StoreReply::RequirementDraftDecided`]; a refusal (a stale head, a decided draft) is an
+    /// error and writes nothing.
+    AcceptRequirementDraft {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// The draft.
+        draft: DraftId,
+        /// The texts, as [`RequirementDraftText`] shapes them per operation.
+        texts: Vec<RequirementDraftText>,
+    },
+    /// MOD-118 M4 D15: rejects a pending requirement draft, gated on the draft's project and every
+    /// part's (OQ3). Answered with [`StoreReply::RequirementDraftDecided`].
+    RejectRequirementDraft {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// The draft.
+        draft: DraftId,
+    },
     /// MOD-163 D21: one project's memory entries, live (`active | suspect`) unless `all`, for the
     /// Hierarchy memory pane. Answered with [`StoreReply::Memory`]; `entries: None` offline (the
     /// table is not mirrored).
@@ -2149,7 +2178,8 @@ impl StoreRequest {
             Self::FollowUp { .. } => "follow_up",
             // MOD-72 plan D4.
             Self::ToolCalls { .. } => "tool_calls",
-            // The ten of `requirements::REQUEST_NAMES`, in that order (MOD-39 plan P2).
+            // The thirteen of `requirements::REQUEST_NAMES`, in that order (MOD-39 plan P2,
+            // MOD-118 M4 D15).
             Self::Requirements(..) => "requirements",
             Self::RequirementDetail(..) => "requirement_detail",
             Self::ItemRequirements(..) => "item_requirements",
@@ -2160,6 +2190,9 @@ impl StoreRequest {
             Self::CiteRequirement { .. } => "cite_requirement",
             Self::UnciteRequirement { .. } => "uncite_requirement",
             Self::ReconfirmCitation { .. } => "reconfirm_citation",
+            Self::RequirementDraftReview { .. } => "requirement_draft_review",
+            Self::AcceptRequirementDraft { .. } => "accept_requirement_draft",
+            Self::RejectRequirementDraft { .. } => "reject_requirement_draft",
             // The nine of `memory::REQUEST_NAMES`, in that order (MOD-163 D21, MOD-166 M3 D6).
             Self::MemoryEntries { .. } => "memory_entries",
             Self::CreateMemoryEntry { .. } => "create_memory_entry",
@@ -2803,6 +2836,21 @@ pub enum StoreReply {
         /// What the write did.
         outcome: RequirementWrite,
     },
+    /// Answer to [`StoreRequest::RequirementDraftReview`] (MOD-118 M4 D15): the draft with what
+    /// its review shows.
+    RequirementDraftReview(Box<RequirementDraftReview>),
+    /// Answer to [`StoreRequest::AcceptRequirementDraft`] and [`StoreRequest::RejectRequirementDraft`]
+    /// (MOD-118 M4 D15): the decision landed. Self-naming, as [`StoreReply::RequirementWritten`]
+    /// is: the sub-tab lands it on this variant alone.
+    RequirementDraftDecided {
+        /// The draft decided.
+        draft: DraftRef,
+        /// The keys the accept minted or revised, in order; `None` for a rejection.
+        accepted: Option<Vec<String>>,
+        /// The scope re-read after the decision; `None` when only the re-read failed (the
+        /// decision landed either way).
+        snapshot: Option<Box<RequirementsSnapshot>>,
+    },
     /// Answer to [`StoreRequest::RequirementDetail`].
     RequirementDetail(Box<RequirementDetail>),
     /// Answer to [`StoreRequest::ItemRequirements`] and to every citation write that applied.
@@ -3337,10 +3385,16 @@ pub(crate) async fn serve_waiting(
         Some(writer) => permissions_or_unknown(read_permissions(writer, &read).await)?,
         None => None,
     };
-    // MOD-112 M5 D11: `item_draft` is not mirrored, so offline lists no drafts.
+    // MOD-112 M5 D11 and MOD-118 M4 D11: `item_draft` and `requirement_draft` are not mirrored,
+    // so offline lists no drafts; online the item drafts come first, then the requirement drafts.
     let drafts = match &writer {
         Some(writer) => {
-            drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?
+            let mut drafts =
+                drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?;
+            drafts.extend(drafts_or_none(
+                htui_core::store::DraftStore::pending_requirement_drafts(writer, &read).await,
+            )?);
+            drafts
         }
         None => Vec::new(),
     };
@@ -3723,7 +3777,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             })
             .await?
         }
-        // The ten requirement requests, or-ed for the reason the arms above are: a guard does not
+        // The thirteen requirement requests, or-ed for the reason the arms above are: a guard does not
         // count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-39 plan
         // P1).
         StoreRequest::Requirements(..)
@@ -3735,7 +3789,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::WithdrawRequirement { .. }
         | StoreRequest::CiteRequirement { .. }
         | StoreRequest::UnciteRequirement { .. }
-        | StoreRequest::ReconfirmCitation { .. } => requirements::serve(backend, request).await?,
+        | StoreRequest::ReconfirmCitation { .. }
+        | StoreRequest::RequirementDraftReview { .. }
+        | StoreRequest::AcceptRequirementDraft { .. }
+        | StoreRequest::RejectRequirementDraft { .. } => {
+            requirements::serve(backend, request).await?
+        }
         // The nine memory requests, or-ed for the reason the arms above are (MOD-15 M3 plan F-12,
         // MOD-163 D21, MOD-166 M3 D6).
         StoreRequest::MemoryEntries { .. }
@@ -10067,6 +10126,107 @@ mod tests {
                 text: format!("draft:{} · agy · FEAT · Split the parser", draft.number),
                 since: draft.created_at,
             }]
+        );
+        assert_eq!(view.working, 2, "the proposing run is still working");
+    }
+
+    /// MOD-118 M4 D11: the list also reads the scope's pending requirement drafts, one `draft`
+    /// row each on its proposing item and step, after the item drafts of that step.
+    #[tokio::test]
+    async fn serve_waiting_lists_a_pending_requirement_draft() {
+        let store = MemStore::demo();
+        let step = store
+            .create_step(htui_core::model::NewRunStep {
+                id: StepId::new(),
+                run_id: ids::RUN_4,
+                position: 0,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "prd".to_owned(),
+                agent_id: Some(ids::AGENT_CLAUDE),
+                model: Some("opus".to_owned()),
+                role: htui_core::model::StepRole::Step,
+                parent_step_id: None,
+                node_key: None,
+            })
+            .await
+            .expect("create_step")
+            .id;
+        let item_draft = htui_core::store::DraftStore::propose_draft(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewDraft {
+                id: DraftId::new(),
+                project_id: ids::PROJECT_AGY,
+                kind_id: ids::KIND_AGY_FEAT,
+                title: "Split the parser".to_owned(),
+                body: String::new(),
+                step,
+            },
+        )
+        .await
+        .expect("the item draft lands");
+        let target = htui_core::store::WorkerStore::requirement(&store, ids::REQ_PLT_1)
+            .await
+            .expect("the read")
+            .expect("the demo's W-PLT-1");
+        let amend = htui_core::store::DraftStore::propose_requirement_draft(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewRequirementDraft {
+                id: DraftId::new(),
+                op: htui_core::model::RequirementDraftOp::Amend,
+                project_id: target.project_id,
+                target_id: Some(target.id),
+                base_version: Some(target.version),
+                body: Some("A tighter body.".to_owned()),
+                rationale: None,
+                priority: None,
+                why: "Tighten the wording.\nSecond line.".to_owned(),
+                parts: Vec::new(),
+                step,
+            },
+        )
+        .await
+        .expect("the requirement draft lands");
+        let backend = Backend::memory(store);
+        let scope = platform_scope(&backend).await;
+        let StoreReply::Waiting { view, .. } =
+            serve(&backend, &StoreRequest::Waiting { scope }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let drafted: Vec<(WaitingReason, &str)> = view
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.reason,
+                    WaitingReason::Draft(_) | WaitingReason::RequirementDraft(_)
+                )
+            })
+            .map(|row| (row.reason, row.text.as_str()))
+            .collect();
+        assert_eq!(
+            drafted,
+            [
+                (
+                    WaitingReason::Draft(item_draft.reference()),
+                    format!(
+                        "draft:{} · agy · FEAT · Split the parser",
+                        item_draft.number
+                    )
+                    .as_str()
+                ),
+                (
+                    WaitingReason::RequirementDraft(amend.reference()),
+                    format!(
+                        "draft:{} · @platform · amend W-PLT-1 · Tighten the wording.",
+                        amend.number
+                    )
+                    .as_str()
+                ),
+            ]
         );
         assert_eq!(view.working, 2, "the proposing run is still working");
     }

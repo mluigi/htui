@@ -87,8 +87,8 @@ use chrono::{DateTime, Utc};
 use core::cell::Cell;
 use crossterm::event::{KeyEvent, MouseEvent};
 use htui_core::model::{
-    ProjectId, ProjectRef, RunStatus, Scope, StopMode, TargetId, WorkspaceId, WorkspaceLifecycle,
-    WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
+    DraftRef, ProjectId, ProjectRef, RunStatus, Scope, StopMode, TargetId, WorkspaceId,
+    WorkspaceLifecycle, WorkspaceRunCounts, WorkspaceStop, WorkspaceSummary,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -693,6 +693,41 @@ impl WorkspacesTab {
         if !self.requirements.show(&summary, Self::owner_of(entry), ctx) && read {
             self.requirements.read(ctx);
         }
+    }
+
+    /// MOD-118 M4 D14: a requirement draft lands on the requirements sub-tab, on the open
+    /// workspace (the waiting list holds this workspace's drafts), and its review is asked for:
+    /// the sub-tab opens it by the draft's operation when the worker answers. An open form, the
+    /// tab's or the sub-tab's, keeps its text and says why nothing moved.
+    fn reveal_draft(&mut self, draft: DraftRef, ctx: &mut Ctx<'_>) -> bool {
+        if self.question.is_some() || !matches!(self.mode, Mode::Browse) {
+            ctx.emit(Action::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
+            return true;
+        }
+        if self.requirements.refuse_over_form() {
+            return true;
+        }
+        if self.subtab != SubTab::Requirements {
+            self.subtab = SubTab::Requirements;
+            self.scroll.reset();
+            self.components.reset();
+        }
+        // The user's entry of the open workspace stays; any other cursor goes to the workspace's
+        // own row, which holds the scope row's requirements and every draft of its splits.
+        let workspace = ctx.scope.workspace_id;
+        let stays = self
+            .cursor
+            .is_some_and(|entry| entry.workspace() == workspace && self.holds(entry));
+        if !stays {
+            let entry = Entry::Workspace(workspace);
+            if self.holds(entry) {
+                self.user_placed = true;
+                self.select(entry);
+            }
+        }
+        self.sync_requirements(false, ctx);
+        self.requirements.review_draft(draft, ctx);
+        true
     }
 
     /// D13: the cursor onto the entry of the requirements view's `owner`, in the workspace it
@@ -2287,10 +2322,13 @@ impl Tab for WorkspacesTab {
             }
             // MOD-118 M1: the requirements sub-tab's reads and writes, and a reveal one of them
             // decided in another entry.
+            // MOD-118 M4 D14, D15: and a requirement draft's review and decision.
             StoreReply::Requirements(_)
             | StoreReply::RequirementWritten { .. }
             | StoreReply::RequirementsStale(_)
-            | StoreReply::RequirementDetail(_) => {
+            | StoreReply::RequirementDetail(_)
+            | StoreReply::RequirementDraftReview(_)
+            | StoreReply::RequirementDraftDecided { .. } => {
                 self.requirements.on_reply(reply, ctx);
                 if let Some(owner) = self.requirements.take_landed() {
                     self.land_requirements(owner);
@@ -2648,6 +2686,11 @@ impl Tab for WorkspacesTab {
         })
     }
 
+    /// MOD-118 M4 D14: the requirement drafts' reject key acts while the sub-tab reviews one.
+    fn offers(&self, act: Act) -> bool {
+        self.subtab == SubTab::Requirements && self.requirements.offers(act)
+    }
+
     /// The about panel labels the browse keys whatever is up: the shown sub-tab's (MOD-117 M2
     /// D13, MOD-118 M1 D11).
     fn browse_stack(&self) -> Stack<'static> {
@@ -2805,8 +2848,12 @@ impl Tab for WorkspacesTab {
     /// and decides. An open form, the tab's or the sub-tab's, keeps its text and says why nothing
     /// moved.
     fn reveal(&mut self, target: &RevealTarget, ctx: &mut Ctx<'_>) -> bool {
-        let RevealTarget::Requirement { id, key } = target else {
-            return false;
+        let (id, key) = match target {
+            RevealTarget::Requirement { id, key } => (id, key),
+            RevealTarget::RequirementDraft { draft, .. } => {
+                return self.reveal_draft(*draft, ctx);
+            }
+            _ => return false,
         };
         if self.question.is_some() || !matches!(self.mode, Mode::Browse) {
             ctx.emit(Action::Error(CLOSE_THE_FIELD_FIRST.to_owned()));

@@ -14,7 +14,7 @@ use htui_core::model::{
     RunStep, Scope, SnapshotPhase, StepId, StepStatus, WaitingCandidate, WaitingCollect,
     WaitingPermission, latest_graph_run,
 };
-use htui_core::model::{DraftRef, WaitingDraft};
+use htui_core::model::{DraftRef, DraftSubject, RequirementDraftOp, WaitingDraft};
 use htui_core::store::{Result as StoreResult, StepFence, StoreError};
 use htui_orch::command::{answer_gate_enabled, cancel_enabled, nothing_to_collect, select_enabled};
 use htui_orch::land::short_hash;
@@ -734,6 +734,11 @@ pub enum WaitingReason {
     /// item and step: accept or reject it. Declared last; the reference keeps two drafts of one
     /// step two rows (a row is `(item, run, step, reason)`) and sorts them by number.
     Draft(DraftRef),
+    /// MOD-118 M4 D11: a pending requirement draft an agent proposed through `requirement_propose`,
+    /// on its proposing item and step: review it, then accept or reject it. Declared after
+    /// [`Self::Draft`], so one step's item drafts sort before its requirement drafts, each by
+    /// number; owns no run, as a `Draft` row.
+    RequirementDraft(DraftRef),
 }
 
 impl WaitingReason {
@@ -750,7 +755,7 @@ impl WaitingReason {
             Self::Collect => "collect",
             Self::Interrupted => "interrupted",
             Self::Permission => "permission",
-            Self::Draft(_) => "draft",
+            Self::Draft(_) | Self::RequirementDraft(_) => "draft",
         }
     }
 }
@@ -905,8 +910,9 @@ fn collect_clause(collect: &WaitingCollect) -> String {
 /// `active` is `Backend::active_runs` over the same scope. Each row's [`WaitingRow::since`] is the
 /// stamp of the row its reason waits on (MOD-92 D5). `keys` prints each row's
 /// [`WaitingRow::display_key`] (MOD-147 D11). `drafts` are the pending drafts of the scope
-/// (MOD-112 M5 D11), one [`WaitingReason::Draft`] row each on its proposing step; empty offline,
-/// where drafts are not mirrored.
+/// (MOD-112 M5 D11) and its pending requirement drafts (MOD-118 M4 D11), one
+/// [`WaitingReason::Draft`] or [`WaitingReason::RequirementDraft`] row each on its proposing step
+/// by the draft's [`DraftSubject`]; empty offline, where drafts are not mirrored.
 #[must_use]
 pub fn waiting(
     scope: &Scope,
@@ -1184,7 +1190,10 @@ pub fn waiting(
     // MOD-112 M5 D11: one row per pending draft, on the proposing item and step; the target
     // rides in the text.
     for d in drafts {
-        let reason = WaitingReason::Draft(d.draft);
+        let reason = match d.subject {
+            DraftSubject::Item => WaitingReason::Draft(d.draft),
+            DraftSubject::Requirement { .. } => WaitingReason::RequirementDraft(d.draft),
+        };
         let key = RowKey {
             project: project_at(d.project),
             key_prefix: d.key_prefix.as_str(),
@@ -1231,7 +1240,10 @@ pub fn waiting(
         .filter(|row| {
             !matches!(
                 row.reason,
-                WaitingReason::Landing | WaitingReason::CloseOut | WaitingReason::Draft(_)
+                WaitingReason::Landing
+                    | WaitingReason::CloseOut
+                    | WaitingReason::Draft(_)
+                    | WaitingReason::RequirementDraft(_)
             )
         })
         .filter_map(|row| row.run)
@@ -1246,15 +1258,29 @@ pub fn waiting(
 }
 
 /// A `draft` row's text (MOD-112 M5 D11): `draft:7 · <target slug> · <kind prefix, or "?" once
-/// the kind is deleted> · <title on one line>`.
+/// the kind is deleted> · <title on one line>`. A requirement draft's (MOD-118 M4 D11) is
+/// `draft:9 · <owner slug> · <what> · <why's first line>`, `<what>` being `new in <place>`,
+/// `amend <place>`, `withdraw <place>` or `split <place>`; the owner of a workspace's own
+/// requirement is its scope row, whose slug is `@<workspace>`.
 fn draft_text(draft: &WaitingDraft) -> String {
     let title = draft.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!(
-        "{} · {} · {} · {title}",
-        draft.draft,
-        draft.target_slug,
-        draft.kind_prefix.as_deref().unwrap_or("?"),
-    )
+    match &draft.subject {
+        DraftSubject::Item => format!(
+            "{} · {} · {} · {title}",
+            draft.draft,
+            draft.target_slug,
+            draft.kind_prefix.as_deref().unwrap_or("?"),
+        ),
+        DraftSubject::Requirement { op, place } => {
+            let what = match op {
+                RequirementDraftOp::New => format!("new in {place}"),
+                RequirementDraftOp::Amend => format!("amend {place}"),
+                RequirementDraftOp::Withdraw => format!("withdraw {place}"),
+                RequirementDraftOp::Split => format!("split {place}"),
+            };
+            format!("{} · {} · {what} · {title}", draft.draft, draft.target_slug)
+        }
+    }
 }
 
 /// A row's place in the list: plan D9 (project position, item key, run creation, step position),
@@ -1465,7 +1491,7 @@ mod tests {
         StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission,
         latest_graph_run,
     };
-    use htui_core::model::{DraftId, DraftRef, WaitingDraft};
+    use htui_core::model::{DraftId, DraftRef, DraftSubject, RequirementDraftOp, WaitingDraft};
     use htui_core::store::{MemStore, ReadStore as _, StoreError, WriteStore as _};
     use htui_orch::conformance::Orchestrate as _;
     use htui_orch::fake::{FakeOrchestrator, ScriptedStep};
@@ -2001,7 +2027,7 @@ mod tests {
                 _,
             ) => run.updated_at,
             (WaitingReason::Unblock, None, _) => candidate.item.updated_at,
-            (WaitingReason::Draft(draft), _, _) => {
+            (WaitingReason::Draft(draft) | WaitingReason::RequirementDraft(draft), _, _) => {
                 panic!("{draft} is no candidate's row: its since is the draft's `created_at`")
             }
             _ => panic!("no D5 rule for a {reason:?} row over {run:?} and {step:?}"),
@@ -3073,7 +3099,8 @@ mod tests {
             | WaitingReason::CloseOut
             | WaitingReason::Collect
             | WaitingReason::Permission
-            | WaitingReason::Draft(_) => None,
+            | WaitingReason::Draft(_)
+            | WaitingReason::RequirementDraft(_) => None,
         };
         let id = |candidate: &WaitingCandidate, index: usize| Some(step_of(candidate, index).id);
 
@@ -3341,6 +3368,7 @@ mod tests {
             kind_prefix: kind.map(str::to_owned),
             title: title.to_owned(),
             created_at: demo_at(2, 0) + Duration::minutes(created_minute),
+            subject: DraftSubject::Item,
         }
     }
 
@@ -3477,6 +3505,172 @@ mod tests {
 
         let view = drafted(1, std::slice::from_ref(&proposed));
         assert_eq!(view.rows[0].text, "draft:2 · agy · ? · Two lines");
+    }
+
+    /// MOD-118 M4 D3: pending requirement draft `number` of `step`, owned by `owner`, doing `op` at
+    /// `place`, its `why` as the title, proposed `created_minute` minutes into day 2.
+    fn requirement_draft(
+        (item, run, step): (&Item, &Run, &RunStep),
+        number: i64,
+        owner: &str,
+        (op, place): (RequirementDraftOp, &str),
+        (why, created_minute): (&str, i64),
+    ) -> WaitingDraft {
+        WaitingDraft {
+            kind_prefix: None,
+            subject: DraftSubject::Requirement {
+                op,
+                place: place.to_owned(),
+            },
+            ..draft(item, run, step, number, (owner, None, why), created_minute)
+        }
+    }
+
+    /// MOD-118 M4 D11: a requirement draft is a `draft` row of the proposing item and step, worded
+    /// with its owner, its op and its place, and its reason is its own variant.
+    #[test]
+    fn a_requirement_draft_is_a_draft_row_on_its_proposing_step() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let proposed = requirement_draft(
+            (&item, &run, &live),
+            9,
+            "@platform",
+            (RequirementDraftOp::Amend, "W-PLT-1"),
+            ("Tighten the wording.", 30),
+        );
+
+        let view = drafted(1, std::slice::from_ref(&proposed));
+
+        assert_eq!(
+            view.rows,
+            [WaitingRow {
+                item: item.id,
+                item_key: "FEAT-1".to_owned(),
+                project: ids::PROJECT_HTUI,
+                display_key: "FEAT-1".to_owned(),
+                run: Some(run.id),
+                step: Some(live.id),
+                step_label: "prd 0.1".to_owned(),
+                reason: WaitingReason::RequirementDraft(proposed.draft),
+                text: "draft:9 · @platform · amend W-PLT-1 · Tighten the wording.".to_owned(),
+                since: proposed.created_at,
+            }]
+        );
+        assert_eq!(view.rows[0].reason.label(), "draft");
+    }
+
+    /// D11: each op words its place its own way, and the why collapses onto one line.
+    #[test]
+    fn a_requirement_draft_row_words_each_op() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let on = (&item, &run, &live);
+        let drafts = [
+            requirement_draft(
+                on,
+                1,
+                "agy",
+                (RequirementDraftOp::New, "DRV"),
+                ("Two\n  words\r\n", 1),
+            ),
+            requirement_draft(
+                on,
+                2,
+                "agy",
+                (RequirementDraftOp::Withdraw, "R-DRV-3"),
+                ("Gone", 2),
+            ),
+            requirement_draft(
+                on,
+                3,
+                "@platform",
+                (RequirementDraftOp::Split, "W-PLT-1"),
+                ("Per project", 3),
+            ),
+        ];
+
+        let texts: Vec<String> = drafted(1, &drafts)
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "draft:1 · agy · new in DRV · Two words",
+                "draft:2 · agy · withdraw R-DRV-3 · Gone",
+                "draft:3 · @platform · split W-PLT-1 · Per project",
+            ]
+        );
+    }
+
+    /// D11, fact-check amendment: `RowKey` ends in the reason, so one step's two draft kinds do not
+    /// interleave by number: item drafts first by number, then requirement drafts by number,
+    /// whatever the creation order or the order the store listed them in.
+    #[test]
+    fn item_and_requirement_drafts_of_one_step_are_two_rows_by_number() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let on = (&item, &run, &live);
+        let items = [
+            draft(&item, &run, &live, 7, ("htui", Some("FEAT"), "Seventh"), 1),
+            draft(&item, &run, &live, 2, ("htui", Some("FIX"), "Second"), 9),
+        ];
+        let requirements = [
+            requirement_draft(
+                on,
+                6,
+                "htui",
+                (RequirementDraftOp::Withdraw, "R-ENT-2"),
+                ("Sixth", 2),
+            ),
+            requirement_draft(
+                on,
+                3,
+                "htui",
+                (RequirementDraftOp::Amend, "R-ENT-1"),
+                ("Third", 8),
+            ),
+        ];
+
+        let mut listed: Vec<WaitingDraft> = requirements.to_vec();
+        listed.extend(items);
+        let texts: Vec<String> = drafted(1, &listed)
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "draft:2 · htui · FIX · Second",
+                "draft:7 · htui · FEAT · Seventh",
+                "draft:3 · htui · amend R-ENT-1 · Third",
+                "draft:6 · htui · withdraw R-ENT-2 · Sixth",
+            ]
+        );
+    }
+
+    /// D11: an agent still running after it proposed a requirement is working; the row owns no run.
+    #[test]
+    fn a_requirement_draft_row_owns_no_run() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let proposed = requirement_draft(
+            (&item, &run, &live),
+            1,
+            "htui",
+            (RequirementDraftOp::New, "ENT"),
+            ("A", 0),
+        );
+
+        let view = drafted(1, std::slice::from_ref(&proposed));
+        assert_eq!((view.working, view.waiting()), (1, 1));
     }
 
     #[test]

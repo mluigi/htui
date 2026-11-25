@@ -26,6 +26,20 @@ the merged-tree Postgres gate, the Windows build, one status read while a daemon
 read of the four tools. Open for the maintainer: Serena's `--agent-interface tools` flag and the Graphify/Headroom
 version floors. MOD-129, MOD-177, MOD-178 and MOD-180 are no longer blocked.
 
+**Current status (2026-11-25):** **MOD-118 is done** (`docs/decisions/mod/mod-118.md`; built on `hr/MOD-118`, four
+milestones): requirements live in Workspaces. A requirements sub-tab per workspace (`W-`) and per project shows a nested
+tree with coverage glyphs, covering items, "split into ⇢" and "↑ from" rows and history jumps; `v` turns it into a rataflow
+graph; `N` opens a resizable describe → light-model rewrite → review modal that mints requirements, and a workspace
+requirement's project splits, in one transaction; agents propose changes with `requirement_propose` (new, amend,
+withdraw, split), stored as requirement drafts that no read, prompt or coverage sees until a person accepts them from the
+waiting-on-you list or the sub-tab (keep or drop each split part). Migration `0058_requirement_drafts` (online-only; the
+numbers share the `draft:<n>` space), the 21st MCP tool, no new key. Gate on `01670b53`: 11,788/11,788 (one load flake
+passed on retry); the fix round ran its own checks only, so the full gate is owed on the host with: the graph at the real
+terminal sizes (dotted edges and the cursor border at 80 columns), one rewrite with the real `light_model`,
+`requirement_rewrite` runs absent from every search hit and transcript read (`R-ID-6`), a batch deadlock (`40P01`) read as
+an ordinary failed write, a real agent session using `requirement_propose` once per kind and a person accepting it, the
+`0058` renumber behind whatever lands first, and the Windows build.
+
 **Current status (2026-11-24):** **MOD-44 is done** (`docs/decisions/mod/mod-44.md`; M1, M2 and M3 merged on
 main): a `docker` target runs an item's agents in a per-run container on this box (Linux). Settings ›
 Targets adds, probes and retires one and prints each agent's login command; the Workspaces picker warns about a target
@@ -58,7 +72,6 @@ items it follows are done.
 **Wave 1 (together)**
 
 - MOD-131: opus
-- MOD-118: sonnet
 - MOD-145: opus
 - MOD-167: opus
 - MOD-136: opus
@@ -70,6 +83,7 @@ items it follows are done.
 - MOD-177: opus
 - MOD-178: opus
 - MOD-180: opus
+- MOD-114: sonnet
 
 **Wave 2**
 
@@ -782,75 +796,6 @@ items it follows are done.
   `item.resolution` (`shipped` → `done`), write-ups to `summary` documents and each analysis doc to
   the `verdict` document, and scan body `R-` IDs once into `addresses` citations.
 
-- [ ] **MOD-118 - Requirements in Workspaces: nesting, splits, graph** (from the UI redesign review,
-  `docs/ui-redesign-findings-2026-10-15.md` §4.1 Requirements). `R-ENT-14`, `R-ENT-15`, `R-TUI-14`, `R-TUI-17`, `R-ID-6`.
-  Requirements move from their own tab into Workspaces, per workspace and per project: a tree with
-  nesting (`R-TUI-2` → `R-TUI-2.1`; workspace ones `W-<AREA>-<N>`, `docs/ANA-35.md` §7.7), each covering
-  item and linked requirement a selectable row that jumps
-  there (history), a graph view (`v`); new requirements through the describe → rewrite → review
-  modal, scope picked, "refines" guessed; a workspace requirement split into project requirements
-  (keep or drop each), shown as "split into ⇢" and "↑ from" rows, its coverage derived from theirs;
-  agent proposals and edits as drafts a person accepts. MOD-116 is done (`docs/decisions/mod/mod-116.md`); MOD-149 is done (`docs/decisions/mod/mod-149.md`: `W-` keys, nesting,
-  `refines_id`, `requirement_coverage_state`, not authoritative offline; seed fixtures cannot hold nested rows yet).
-  ANA-36 §7.2 adds design input: `requirement_propose` (amends, withdraws) and `draft_update` as the
-  modal chats' tools, validated in the write tool with typed refusals.
-  **Phase 1 landed (hr/MOD-118, 2026-11-19, `45071426..499a8368`):** routed PRD
-  (`.claude/prds/mod-118-requirements-in-workspaces.prd.md`, four milestones; gate: talk it through and `draft_update` go
-  to MOD-119, a basic rataflow graph here). M1 (`.claude/plans/mod-118-m1-requirements-subtab.plan.md`): Workspaces
-  sub-tabs (`h`/`l`/`[`/`]`); the requirements sub-tab per workspace (`W-`) and per project, a nested tree with
-  coverage glyphs (`ReadStore::project_requirement_coverage` on every store, `CoverageState::of_set`), `↳` covering
-  items (`! suspect` marked), "split into ⇢" and "↑ from" rows, Enter jumps as history steps (`History::jump`; a jump to
-  another workspace's parent moves the cursor, never opens); the Requirements tab removed (Settings is now tab 4); the
-  demo fixture holds nested and split rows (`W-PLT-1`, `R-DRV-1`, child counters). A keys.toml that loaded before
-  still loads (`views::MERGED`, validator `met_in_merge`). Review R1 applied (F0-F10, F12); lows left: the sub-tab hint
-  and the re-read notice name the cycle key by default chord, not `reachable_chord`; `restore` sends an extra
-  `RequirementDetail`; the mirror's batch read is two statements. Also fixed `0dbe3be8`: htui-orch's lib tests had
-  not compiled since the MOD-143 merge. Drafted, not yet fact-checked: M2 graph, M3 modal and batch mint, M4
-  `requirement_propose` drafts (`.claude/plans/mod-118-m{2,3,4}-*.plan.md`, maintainer decisions recorded; M4 runs
-  after M3). **Rebased onto main after MOD-44 and MOD-117 (2026-11-24, `575c7389`, `b2fe7cbb`).** The strip reads overview, components,
-  requirements (MOD-117's sub-tab sits between), so the requirements sub-tab is two `l` away and `h` from the overview
-  wraps to it; snapshots read against main's copies. The detail pane asks for its title first (as on Backlog and Skills),
-  so at 80 columns the workspace name stays and the strip windows around the active chip. Full gate green on `b2fe7cbb` (11,058 tests and the slow sweep;
-  Postgres and Qdrant ran).
-  **Phase 2 landed (hr/MOD-118, 2026-11-24, `f4ec80ac..a0d5e467`):** the requirements graph
-  (`.claude/plans/mod-118-m2-requirements-graph.plan.md`, fact-checked at `dbc5db79`). `v` (`requirements.toggle_view`,
-  catalogue 274) turns the sub-tab into a rataflow graph of the entry: refines (solid) and covered-by (dotted) edges
-  down the page, one node per item, other owners' requirements one hop as leaves, htui's own layout with components
-  side by side (`requirements/graph.rs`), zoom 1 centred on the cursor and clamped so a graph that fits is drawn whole
-  (`requirements/canvas.rs`); one `Row` cursor for both views, `j`/`k`/`g`/`G` walk nodes in tree order, `Enter` as the
-  tree's row, the view part of the place (`graph|<row>`, `⌫` returns to the graph). Maintainer decisions: the `v` hint
-  leads the hint row (11 browse snapshots moved by their hint row alone); on a link card (`⇢`/`↑ from` node) the
-  detail and `n`/`e`/`W` are the card's requirement's, writes on another owner's card refused with a notice naming the
-  open key. Review R1: F1, F2, L4-L6, L8 applied (`610514ca..a0d5e467`); lows accepted: the projection is rebuilt
-  every frame, a restore in the graph opens tree folds, a row-less tree place does not record the view. Gate on
-  `a0d5e467`: 11,109/11,110, the one failure `cache::the_spawned_refresher_passes_and_follows_the_scope` (known load
-  flake, passed alone; no htui-store change), slow sweep, Postgres and Qdrant ran.
-  **Phase 3 landed (hr/MOD-118, 2026-11-25, `7fe8221d..fd3303ae`):** the new-requirement modal
-  (`.claude/plans/mod-118-m3-requirement-modal.plan.md`, fact-checked at `2c73105c`). `N`/`n` (`requirements.new`,
-  catalogue 293) on the sub-tab, tree or graph, opens the shared compose kit (`ui/kit/compose.rs`: `[compose]`, 15
-  acts; `Ctrl ←→↑↓`, border drag and `F11`, one size saved under `compose`, never the maximised one, floor 60×16):
-  describe with a scope picker → one light-model help turn (`StoreRequest::RequirementRewrite`, phase
-  `requirement_rewrite`, 60 refresh ticks) answering a JSON block htui renders as `# Must`/`# How to check`/`# Open
-  questions` with a guessed parent, area and per-project splits → review (`p`, `a`, `e`, `r`, `m`/`l`, `Space` keeps a
-  split) → `Enter` sends `MintRequirements`, which `WriteStore::mint_requirements` lands in one transaction or not at
-  all (conformance 460, two Pg race tests); no light model, failure, timeout or an unreadable reply reviews the text as
-  typed. `Tab` is MOD-119's talk-it-through slot (a notice); the field form no longer mints, amend stays. Review R1
-  (4 areas, 4 mediums, about 25 lows) applied in `1f9e7551..fd3303ae`: the maximised size is never saved and a saved
-  size is floored; a rewrite abandoned before acceptance is still cancelled (orphan turn, held re-rewrite); the review
-  keeps the cursor on screen; an out-of-reach split part is refused before any claim. Lows accepted: the timeout counts
-  only the active tab's ticks; specs claimed before a store refusal stay claimed (as the single mint); the
-  batch-vs-withdraw race test may be one-sided. Gate on `fd3303ae`: 11,498/11,499, the one failure
-  `cache::the_spawned_refresher_passes_and_follows_the_scope` (known load flake, passed alone), Postgres and Qdrant ran.
-  **To finish:**
-  1. `/handoff-run MOD-118` resumes at M4 (`.claude/plans/mod-118-m4-requirement-drafts.plan.md`, drafted, not
-     fact-checked): fact-check it against the merged tree first. Its pins have moved: the key catalogue is 293
-     (`requirements.new` at 292), `Context::ALL` 59, `DECLARED` 134, view stacks 127, conformance `CASES` 460, and its
-     migration is `0056` or later; drafts are reviewed through M3's modal (`requirements/new.rs`, the compose kit).
-  2. M4 gets its gate, the reviewer and one fix round, then the item's close-out.
-  3. Owed on the host: the graph on real workspaces at the maintainer's terminal sizes (dotted edges and the cursor
-     border at 80 columns); one rewrite with the real `light_model` (the JSON followed, 60 s enough for a cold CLI
-     start); `requirement_rewrite` chat runs absent from every search hit and transcript read (`R-ID-6`); a batch
-     deadlock (`40P01`) read as an ordinary failed write; and the merged-tree gate.
 - [ ] **MOD-119 - Backlog redesign: list options, new-item modal, run setup** (from the UI redesign
   review, `docs/ui-redesign-findings-2026-10-15.md` §4.2, §4.2a). `R-TUI-2`, `R-TUI-3`, `R-TUI-17`, `R-ORCH-15`, `R-ORCH-1`. IDE
   proportions (list about 24%); `h` shows or hides done items, `g` cycles grouping (project, kind,
@@ -868,7 +813,7 @@ items it follows are done.
   ANA-36 §7.2 adds design input: `draft_update` as the new-item modal chat's tool, validated in the write
   tool.
   **From MOD-118 (PRD gate Q1, 2026-11-19):** talk it through and `draft_update` serve requirements too; MOD-118 M3
-  builds the shared describe → rewrite → review modal (`ui/kit/compose.rs`, one saved size) with a `Tab` slot this
+  built (`docs/decisions/mod/mod-118.md`) the shared describe → rewrite → review modal (`ui/kit/compose.rs`, one saved size) with a `Tab` slot this
   item fills.
 - [ ] **MOD-120 - Graphs redesign: item, run and template graphs** (from the UI redesign review,
   `docs/ui-redesign-findings-2026-10-15.md` §5). `R-TUI-4`, `R-TUI-5`, `R-TUI-7`, `R-TUI-14`. All graphs on rataflow: zoom 1
@@ -1198,6 +1143,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 70 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-118 requirements in Workspaces, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 3 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash) |

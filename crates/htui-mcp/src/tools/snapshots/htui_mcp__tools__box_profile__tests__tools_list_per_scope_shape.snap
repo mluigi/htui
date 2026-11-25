@@ -706,6 +706,140 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         ],
         "title": "CreateArgs"
       }
+    },
+    {
+      "name": "requirement_propose",
+      "description": "Proposes a requirement change — new, amend, withdraw or split — as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference. Read the requirement with requirement_read first: amend and withdraw name its version.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "What the proposal does: `new` writes a requirement, `amend` changes the body, rationale or priority of one, `withdraw` retires one, `split` refines a workspace requirement with new project requirements."
+          },
+          "why": {
+            "type": "string",
+            "description": "Why the change is proposed, at most 2048 bytes; the person deciding reads it first."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requirement an `amend` or `withdraw` changes, or a `split` splits: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version of `key` as requirement_read answered it, for an `amend` or a `withdraw`; a newer one is refused.",
+            "default": null
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s scope, by slug: `api`, or `@shop` for workspace `shop`'s own requirements; this run's project when omitted.",
+            "default": null
+          },
+          "area": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s area code in its scope, such as `ENT`; omitted, it takes the area of the requirement it refines in the same scope.",
+            "default": null
+          },
+          "refines": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requirement a `new` refines, by key as `key` is written: nested under it in the same scope, or a project requirement refining a workspace one.",
+            "default": null
+          },
+          "body": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s body, or an `amend`'s new body, at most 16384 bytes.",
+            "default": null
+          },
+          "rationale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s rationale, or an `amend`'s new rationale (empty clears it), at most 16384 bytes.",
+            "default": null
+          },
+          "priority": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s priority, or an `amend`'s new priority: `must` or `later`; `must` for a `new` when omitted.",
+            "default": null
+          },
+          "parts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "description": "The project the requirement lives in, by slug.",
+                  "type": "string"
+                },
+                "area": {
+                  "description": "The area code in that project.",
+                  "type": "string"
+                },
+                "body": {
+                  "description": "The requirement's body, at most 16384 bytes.",
+                  "type": "string"
+                },
+                "rationale": {
+                  "description": "The requirement's rationale; empty when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "priority": {
+                  "description": "`must` or `later`; `must` when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "area",
+                "body"
+              ]
+            },
+            "description": "A `split`'s new project requirements, one to eight, each in a project of the workspace (never its scope row)."
+          }
+        },
+        "required": [
+          "kind",
+          "why"
+        ],
+        "title": "ProposeArgs"
+      }
     }
   ],
   "phase step": [
@@ -1170,6 +1304,140 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "kind"
         ],
         "title": "CreateArgs"
+      }
+    },
+    {
+      "name": "requirement_propose",
+      "description": "Proposes a requirement change — new, amend, withdraw or split — as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference. Read the requirement with requirement_read first: amend and withdraw name its version.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "What the proposal does: `new` writes a requirement, `amend` changes the body, rationale or priority of one, `withdraw` retires one, `split` refines a workspace requirement with new project requirements."
+          },
+          "why": {
+            "type": "string",
+            "description": "Why the change is proposed, at most 2048 bytes; the person deciding reads it first."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requirement an `amend` or `withdraw` changes, or a `split` splits: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version of `key` as requirement_read answered it, for an `amend` or a `withdraw`; a newer one is refused.",
+            "default": null
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s scope, by slug: `api`, or `@shop` for workspace `shop`'s own requirements; this run's project when omitted.",
+            "default": null
+          },
+          "area": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s area code in its scope, such as `ENT`; omitted, it takes the area of the requirement it refines in the same scope.",
+            "default": null
+          },
+          "refines": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requirement a `new` refines, by key as `key` is written: nested under it in the same scope, or a project requirement refining a workspace one.",
+            "default": null
+          },
+          "body": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s body, or an `amend`'s new body, at most 16384 bytes.",
+            "default": null
+          },
+          "rationale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s rationale, or an `amend`'s new rationale (empty clears it), at most 16384 bytes.",
+            "default": null
+          },
+          "priority": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s priority, or an `amend`'s new priority: `must` or `later`; `must` for a `new` when omitted.",
+            "default": null
+          },
+          "parts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "description": "The project the requirement lives in, by slug.",
+                  "type": "string"
+                },
+                "area": {
+                  "description": "The area code in that project.",
+                  "type": "string"
+                },
+                "body": {
+                  "description": "The requirement's body, at most 16384 bytes.",
+                  "type": "string"
+                },
+                "rationale": {
+                  "description": "The requirement's rationale; empty when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "priority": {
+                  "description": "`must` or `later`; `must` when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "area",
+                "body"
+              ]
+            },
+            "description": "A `split`'s new project requirements, one to eight, each in a project of the workspace (never its scope row)."
+          }
+        },
+        "required": [
+          "kind",
+          "why"
+        ],
+        "title": "ProposeArgs"
       }
     }
   ],
@@ -1662,6 +1930,140 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
           "kind"
         ],
         "title": "CreateArgs"
+      }
+    },
+    {
+      "name": "requirement_propose",
+      "description": "Proposes a requirement change — new, amend, withdraw or split — as a draft a person accepts or rejects; answers the draft's `draft:<n>` reference. Read the requirement with requirement_read first: amend and withdraw name its version.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "What the proposal does: `new` writes a requirement, `amend` changes the body, rationale or priority of one, `withdraw` retires one, `split` refines a workspace requirement with new project requirements."
+          },
+          "why": {
+            "type": "string",
+            "description": "Why the change is proposed, at most 2048 bytes; the person deciding reads it first."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requirement an `amend` or `withdraw` changes, or a `split` splits: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version of `key` as requirement_read answered it, for an `amend` or a `withdraw`; a newer one is refused.",
+            "default": null
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s scope, by slug: `api`, or `@shop` for workspace `shop`'s own requirements; this run's project when omitted.",
+            "default": null
+          },
+          "area": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s area code in its scope, such as `ENT`; omitted, it takes the area of the requirement it refines in the same scope.",
+            "default": null
+          },
+          "refines": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requirement a `new` refines, by key as `key` is written: nested under it in the same scope, or a project requirement refining a workspace one.",
+            "default": null
+          },
+          "body": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s body, or an `amend`'s new body, at most 16384 bytes.",
+            "default": null
+          },
+          "rationale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s rationale, or an `amend`'s new rationale (empty clears it), at most 16384 bytes.",
+            "default": null
+          },
+          "priority": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `new`'s priority, or an `amend`'s new priority: `must` or `later`; `must` for a `new` when omitted.",
+            "default": null
+          },
+          "parts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "description": "The project the requirement lives in, by slug.",
+                  "type": "string"
+                },
+                "area": {
+                  "description": "The area code in that project.",
+                  "type": "string"
+                },
+                "body": {
+                  "description": "The requirement's body, at most 16384 bytes.",
+                  "type": "string"
+                },
+                "rationale": {
+                  "description": "The requirement's rationale; empty when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "priority": {
+                  "description": "`must` or `later`; `must` when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "project",
+                "area",
+                "body"
+              ]
+            },
+            "description": "A `split`'s new project requirements, one to eight, each in a project of the workspace (never its scope row)."
+          }
+        },
+        "required": [
+          "kind",
+          "why"
+        ],
+        "title": "ProposeArgs"
       }
     }
   ]

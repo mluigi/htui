@@ -116,6 +116,7 @@ pub mod reach;
 pub mod readiness;
 pub mod relay;
 pub mod requirement;
+pub mod requirement_draft;
 pub mod run;
 pub mod scope;
 pub mod skill;
@@ -287,6 +288,12 @@ pub use requirement::{
     NewRequirementArea, Priority, Requirement, RequirementArea, RequirementFilter,
     RequirementPatch, RequirementRevision, RequirementSpec, RequirementState, RequirementUpdate,
 };
+pub use requirement_draft::{
+    AcceptRequirementDraft, AcceptedRequirementDraft, NewRequirementDraft, NewRequirementDraftPart,
+    REQUIREMENT_DRAFT_PARTS_MAX, REQUIREMENT_DRAFT_TEXT_MAX, REQUIREMENT_DRAFT_WHY_MAX,
+    REQUIREMENT_DRAFTS_PER_RUN, RequirementDraftOp, RequirementDraftPart, RequirementDraftText,
+    StoredRequirementDraft,
+};
 pub use run::{
     CAPTURE_KEY, CAPTURE_POSITION, COLLECT_KEY, COLLECT_POSITION, COMMAND_LOG_CAP,
     COMMAND_LOG_STORE_MAX, ChatRunSpec, CommandLog, CommandRun, CommandRunStatus, GateOutcome,
@@ -327,7 +334,7 @@ pub use target::{
 pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};
 pub use waiting::{
-    CloseOutWaiting, RefusedLanding, WaitingCandidate, WaitingCollect, WaitingDraft,
+    CloseOutWaiting, DraftSubject, RefusedLanding, WaitingCandidate, WaitingCollect, WaitingDraft,
     WaitingPermission,
 };
 pub use worker_log::{
@@ -453,6 +460,15 @@ mod tests {
     #[test]
     fn draft_status_matches_check_list() {
         check_enum(DraftStatus::ALL, &["pending", "accepted", "rejected"]);
+    }
+
+    /// `0058_requirement_drafts.sql`'s `chk_requirement_draft_op` (MOD-118 M4 D3).
+    #[test]
+    fn requirement_draft_op_matches_check_list() {
+        check_enum(
+            RequirementDraftOp::ALL,
+            &["new", "amend", "withdraw", "split"],
+        );
     }
 
     /// `0034_item_artifact_link.sql`'s `chk_item_artifact_link_kind` (MOD-150 M3 D1), and each

@@ -34,8 +34,14 @@ pub use component_kind::{
     component_kind_in_use, component_kind_is_bundled, component_kind_slug_taken,
 };
 pub use draft::{
-    DraftStore, draft_body_refusal, draft_cap_reached, draft_decided, draft_needs_an_item_run,
+    DraftStore, accept_requirement_draft_text_refusal, accept_requirement_draft_texts_refusal,
+    draft_body_refusal, draft_cap_reached, draft_decided, draft_needs_an_item_run,
     draft_title_refusal, follow_up_has_no_kind, follow_up_of_another_item,
+    new_requirement_draft_shape_refusal, new_requirement_draft_text_refusal,
+    requirement_draft_area_refusal, requirement_draft_cap_reached,
+    requirement_draft_rationale_refusal, requirement_draft_shape, requirement_draft_stale,
+    requirement_draft_text_refusal, requirement_draft_texts, requirement_draft_title,
+    requirement_draft_why_refusal,
 };
 pub use error::{Result, StoreError};
 pub use graph_rules::{

@@ -15,10 +15,10 @@ agents), §7.2 MOD-118 row (validate inside the write tool, typed refusals as `p
 **Builds on M1** (`.claude/plans/mod-118-m1-requirements-subtab.plan.md`): the Workspaces requirements sub-tab,
 `RequirementsSnapshot` widened (D1), `RequirementsView`, `tree::Row`, D9 jumps, D10 cursor strings, D11 key stack,
 D13 reveal routing (`RevealKind::Requirement` → Workspaces). **Not on M2 or M3** (D14, OQ1).
-**Complexity**: Large (migration `0053`, two tables; seven `DraftStore` methods on three implementors; a new MCP
+**Complexity**: Large (migration `0058`, two tables; seven `DraftStore` methods on three implementors; a new MCP
 tool; a new waiting reason and reveal target with their exhaustive matches across htui-worker and htui; a review
 form in the sub-tab; about twelve `.sqlx` entries)
-**Status**: DRAFT — every claim in "Verified claims" is `unverified` until the fact-check stage.
+**Status**: FACT-CHECKED 2026-11-25 against `8cd8423d` (four slices: store and MemStore, Pg and migrations, MCP and reads, TUI and modal). Amended in place and per task ("Fact-check amendments"); verdicts in "Verified claims". Maintainer decisions OQ1-OQ3 (2026-11-19) are folded in ("Decisions").
 
 ## Summary
 
@@ -38,7 +38,7 @@ act) rejects.
 ## Shared decisions
 
 - **D1 — Storage: a sibling table, not a widened `item_draft` (PRD open question, settled).** Two new online-only
-  tables in `crates/htui-store/migrations/0053_requirement_drafts.sql`, behind `DraftStore`. Reasons: (1) every
+  tables in `crates/htui-store/migrations/0058_requirement_drafts.sql`, behind `DraftStore`. Reasons: (1) every
   item-draft read would need a kind filter, and a missed one is harmful, not cosmetic: MOD-135's close-out reads
   `run_drafts` and **mints an item** from each pending draft it accepts, `item_read`'s `drafts` and `draft_of_item`
   are item-shaped, and `pending_drafts` feeds the item form; (2) the shapes share only the decision columns:
@@ -47,7 +47,7 @@ act) rejects.
   anyway; (3) both CHECK sets stay exact instead of becoming `op`-conditional over twenty nullable columns. What the
   two kinds share is put where it is cheap to share: the `draft:<n>` number space (D2), `DraftId`/`DraftRef`/
   `DraftStatus`, the decision columns' meaning and CHECKs, the refusal style, and the trait. DDL (probed on PG 18 over
-  migrations `0001..0052`, D1 probe in "Verified claims"):
+  migrations `0001..0057`, D1 probe in "Verified claims"):
   ```sql
   CREATE TABLE requirement_draft (
       id              UUID PRIMARY KEY,
@@ -115,7 +115,7 @@ act) rejects.
   Header comment as `0050`'s (purpose, cascades, "Not mirrored", forward-only `R-STO-5`), `COMMENT ON TABLE` ending
   "Not mirrored." and one `COMMENT ON COLUMN … 'MOD-118 M4 D1: …'` per column. Not mirrored: `MIRRORED_TABLES` and the
   cache migrations are unchanged, so the `connection__confirm` snapshot does not move; `cache_meta.schema_version`
-  follows `PgStore::schema_version()` (53), so each box rebuilds its mirror once. Part counts per op are a cross-table
+  follows `PgStore::schema_version()` (58), so each box rebuilds its mirror once. Part counts per op are a cross-table
   rule, enforced by both stores at propose and pinned by a conformance case.
 - **D2 — One `draft:<n>` space; `DraftId`/`DraftRef` reused.** `requirement_draft.number` takes
   `nextval('item_draft_number_seq')`, the identity sequence of `item_draft.number` (probed: an item draft, a
@@ -135,24 +135,27 @@ act) rejects.
   pub struct RequirementDraftPart { pub position: i16, pub area_id: RequirementAreaId, pub project_id: ProjectId,
       pub area_code: String, pub body: String, pub rationale: String, pub priority: Priority,
       pub minted_id: Option<RequirementId> }
-  pub struct RequirementDraft { pub id: DraftId, pub number: i64, pub op: RequirementDraftOp,
+  pub struct StoredRequirementDraft { pub id: DraftId, pub number: i64, pub op: RequirementDraftOp,
       pub project_id: ProjectId, pub target_id: Option<RequirementId>, pub base_version: Option<i32>,
       pub body: Option<String>, pub rationale: Option<String>, pub priority: Option<Priority>, pub why: String,
       pub parts: Vec<RequirementDraftPart>, pub run_id: RunId, pub step_id: Option<StepId>,
       pub status: DraftStatus, pub applied_version: Option<i32>, pub decided_by: Option<UserId>,
       pub decided_at: Option<DateTime<Utc>>, pub reason: Option<String>, pub created_at: DateTime<Utc> }
-  impl RequirementDraft { pub const fn reference(&self) -> DraftRef; }
+  impl StoredRequirementDraft { pub const fn reference(&self) -> DraftRef; }
   pub struct NewRequirementDraftPart { pub area_id: RequirementAreaId, pub body: String, pub rationale: String,
       pub priority: Priority }
   pub struct NewRequirementDraft { pub id: DraftId, pub op: RequirementDraftOp, pub project_id: ProjectId,
       pub target_id: Option<RequirementId>, pub base_version: Option<i32>, pub body: Option<String>,
       pub rationale: Option<String>, pub priority: Option<Priority>, pub why: String,
       pub parts: Vec<NewRequirementDraftPart>, pub step: StepId }
-  /// The text a person accepts: one per part (new, split) in position order, one for an amend, none for a withdraw.
-  pub struct RequirementDraftText { pub body: String, pub rationale: String, pub priority: Priority }
+  /// The text a person accepts, one per kept part, `position` naming the draft part it edits: new → the one part
+  /// (position 0); split → the kept subset, in any order, distinct, each an existing part, minted in position order; amend → one text, position 0
+  /// (all three fields, prefilled from the head overlaid with the draft's); withdraw → none. A dropped split part
+  /// has no text, is never minted and keeps `minted_id` NULL (OQ2: keep or drop each part).
+  pub struct RequirementDraftText { pub position: i16, pub body: String, pub rationale: String, pub priority: Priority }
   pub struct AcceptRequirementDraft { pub draft: DraftId, pub decided_by: UserId, pub box_id: Option<BoxId>,
       pub texts: Vec<RequirementDraftText> }
-  pub struct AcceptedRequirementDraft { pub draft: RequirementDraft, pub minted: Vec<Requirement>,
+  pub struct AcceptedRequirementDraft { pub draft: StoredRequirementDraft, pub minted: Vec<Requirement>,
       pub revised: Option<Requirement> }
   ```
   `model/waiting.rs`: `WaitingDraft` gains `pub subject: DraftSubject` (appended), with
@@ -164,22 +167,22 @@ act) rejects.
 - **D4 — `DraftStore` grows seven methods** (`crates/htui-core/src/store/draft.rs`; implementors MemStore,
   PgStore, `Writer` — the only three):
   ```rust
-  fn propose_requirement_draft(&self, fence: StepFence, new: NewRequirementDraft) -> impl Future<Output = Result<RequirementDraft>> + Send;
-  fn run_requirement_drafts(&self, run: RunId) -> impl Future<Output = Result<Vec<RequirementDraft>>> + Send;
-  fn requirement_draft(&self, id: DraftId) -> impl Future<Output = Result<Option<RequirementDraft>>> + Send;
+  fn propose_requirement_draft(&self, fence: StepFence, new: NewRequirementDraft) -> impl Future<Output = Result<StoredRequirementDraft>> + Send;
+  fn run_requirement_drafts(&self, run: RunId) -> impl Future<Output = Result<Vec<StoredRequirementDraft>>> + Send;
+  fn requirement_draft(&self, id: DraftId) -> impl Future<Output = Result<Option<StoredRequirementDraft>>> + Send;
   /// Pending, with a step, proposing item's project in `scope` (as `pending_drafts`), subject `Requirement`.
   fn pending_requirement_drafts(&self, scope: &Scope) -> impl Future<Output = Result<Vec<WaitingDraft>>> + Send;
   /// Pending drafts whose `project_id`, or any part's project, is in `projects`, by number (the sub-tab, D13).
-  fn requirement_drafts_touching(&self, projects: &[ProjectId]) -> impl Future<Output = Result<Vec<RequirementDraft>>> + Send;
+  fn requirement_drafts_touching(&self, projects: &[ProjectId]) -> impl Future<Output = Result<Vec<StoredRequirementDraft>>> + Send;
   fn accept_requirement_draft(&self, accept: AcceptRequirementDraft) -> impl Future<Output = Result<AcceptedRequirementDraft>> + Send;
-  fn reject_requirement_draft(&self, id: DraftId, by: UserId, reason: Option<String>) -> impl Future<Output = Result<RequirementDraft>> + Send;
+  fn reject_requirement_draft(&self, id: DraftId, by: UserId, reason: Option<String>) -> impl Future<Output = Result<StoredRequirementDraft>> + Send;
   ```
   `pending_drafts` stays item-only (its doc says so); the two waiting callers concatenate (D11). Refusal texts
   (`pub fn`s beside the item ones, shared by both stores): `requirement_draft_cap_reached()` ("this run has proposed
   20 requirement drafts, the most a run may"); `requirement_draft_shape(op: RequirementDraftOp, what: &str)`
   ("a split draft needs 1 to 8 parts", …); `requirement_draft_stale(draft: DraftRef, key: &str, base: i32, head:
   i32)` ("W-PLT-1 is at version 3; draft:9 was proposed against version 2"); `requirement_draft_texts(draft: DraftRef,
-  wanted: usize, got: usize)`; `requirement_draft_why_refusal(&str) -> Option<String>` and
+  what: &str)`; `requirement_draft_why_refusal(&str) -> Option<String>` and
   `requirement_draft_text_refusal(field: &str, &str) -> Option<String>` (blank, NUL, over the cap). Decided:
   `draft_decided`. Missing: `NotFound { entity: "requirement_draft" }`.
 - **D5 — The store's propose checks (the backstop; the tool's typed refusals come first, D6).** In order: step and
@@ -213,44 +216,59 @@ act) rejects.
      project X is not in this workspace` (item_create's text); `key`/`refines` through
      `reads::requirement::resolve_requirement` (its two refusals unchanged: not a key; not a requirement of this
      workspace).
-  5. area: `invalid arguments: agy has no area XYZ; its areas: DRV` (`; it has no areas yet` when none). A `new` with
+  5. area: `invalid arguments: agy has no area XYZ; its areas: DRV` (`; it has no areas yet` when none), listed by the
+     new `WorkerStore::requirement_areas(project: ProjectId) -> Result<Vec<RequirementArea>>` (a mirror of the
+     `ReadStore` read; `WorkerStore` has no area read today: T1 trait and Mem, T2 Pg and `Writer`). A `new` with
      `refines` in the same owner and no `area` takes the parent's area.
-  6. withdrawn: target, `refines` or split parent withdrawn → `refused: requirement W-PLT-1 is withdrawn`
+  6. refines rules, in the order both `mint_requirement`s run them (outside reach, child area, then withdrawn): a
+     split parent that is not a workspace requirement → `invalid arguments: split refines a workspace requirement;
+     R-API-1 is a project's`; a split part in a scope row → `invalid arguments: a split part is a project
+     requirement; @platform is the workspace`; a split part in a project outside the parent's workspace, or a `new`
+     refining across owners outside reach → `refused:` + `requirement_refines_outside_reach(parent key)`; a nested
+     `new` in another area → `refused:` + `requirement_child_area(..)`. The parent's workspace is
+     `WorkerStore::project(parent.project_id).owner_workspace_id` (set on scope rows only; `ReadReach` carries no
+     workspace membership, and `home` is always in it). A part's project must be in the reach; when the reach holds
+     more than one workspace, whether it belongs to the parent's is left to the accept's mint (MOD-149's own
+     refusal, shown to the person), never re-derived here.
+  7. withdrawn: target, `refines` or split parent withdrawn → `refused: requirement W-PLT-1 is withdrawn`
      (`requirement_withdrawn`).
-  7. stale: amend/withdraw `version` ≠ head → `refused: W-PLT-1 is at version 3, not 2: read it again`.
-  8. refines rules (MOD-149, in its order): a split parent that is not a workspace requirement → `invalid
-     arguments: split refines a workspace requirement; R-API-1 is a project's`; a split part in a scope row, or in a
-     project outside the parent's workspace, or a `new` refining across owners outside reach → `refused:` +
-     `requirement_refines_outside_reach(parent key)`; a nested `new` in another area → `refused:` +
-     `requirement_child_area(..)`.
+  8. stale: amend/withdraw `version` ≠ head → `refused: W-PLT-1 is at version 3, not 2: read it again`.
   9. the store's own (D5): cap, fence (`fenced: lease lost`), through `store_error`.
   Answer: `{"draft": "draft:9", "draft_id", "kind", "status": "pending", "scope": "<slug>", "key"?: "W-PLT-1",
   "version"?: 2, "parts"?: [{"project", "area"}]}`.
-- **D7 — Accept: exactly the draft's operation, one transaction.** The operation, target, parent and base version
-  are fixed; the person may edit the text (`R-ID-6`: "a draft a person accepts or edits"), and an unedited accept
-  writes exactly the draft's text (amend: the head's fields overlaid with the draft's changed ones). The draft keeps
-  what the agent proposed. Per op: **new** → one mint (`refines_id = target_id`); **split** → one mint per part in
-  position order, each `refines_id = target_id`, k parts → k rows or none; **amend** → the CAS revise at
-  `base_version` with `amended_by` = the proposing run's item (its `amends` citation), reason `amended`;
-  **withdraw** → the CAS revise to `withdrawn`, `withdrawn_by` = the proposing item, reason `withdrawn`. Every new row
-  and revision is authored by `decided_by` from `box_id`. Then the draft is marked `accepted` (`decided_by`,
-  `decided_at`, `applied_version` for amend/withdraw, each part's `minted_id`). Refusals, before any write: unknown
-  (`NotFound requirement_draft`), decided (`draft_decided`), `texts` count (`requirement_draft_texts`), each text
-  (D4 refusers), then the operation's own refusals in MOD-149's/the amend's order; a `Diverged` CAS is
-  `Constraint(requirement_draft_stale(..))`, never an `Ok`. A refused accept writes nothing: no row, no counter, no
-  revision, no citation, no mark.
-  **Pg**: `BEGIN`; the draft `FOR UPDATE OF d` joined to its run (`lock_pending`'s shape, new SQL for the new table);
-  then the operation through helpers extracted with **byte-identical SQL** (their `.sqlx` entries reused):
-  `pg/write.rs` `mint_in(conn, area, new) -> Result<Requirement>` (the name M3's plan D2 gives the same extraction) from `mint_requirement`
-  (`:13484-13665`; the method becomes begin → helper → commit) and `revise_in(conn, id, expected, edit)`
-  from `revise_requirement` (`:2261-2406`); the mark; `COMMIT`. **Lock order:** the requirement rows (parent
-  `FOR SHARE` in the mint, target `FOR UPDATE` in the revise) are taken **before** the proposing item's lock, which
-  only the `amends`/`withdraws` citation insert takes (its FK); never `key_share_item` first as `accept_draft` does.
-  That is MOD-135 M2's order ("requirement locks taken before the item, against an amend by the same item"), so a
-  close-out of the proposing item cannot cycle with this accept. **Mem**: one `self.write` closure; every refusal
-  decided before the first write: `State::check_requirement_mint(&self, area, &new) -> Result<()>` is extracted
-  from `State::mint_requirement`'s refusal half (`mem.rs:10974-11023`; `mint_requirement` calls it first, behaviour
-  unchanged) and run for every part, the CAS read before the revise.
+- **D7 — Accept: exactly the draft's operation (kept parts only), one transaction.** The operation, target, parent
+  and base version are fixed; the person may edit the text (`R-ID-6`: "a draft a person accepts or edits") and, for a
+  split, drop parts (OQ2). An unedited accept writes exactly the draft's text (amend: the head's fields overlaid
+  with the draft's changed ones, all three sent as the text). The draft keeps what the agent proposed. Per op:
+  **new** → one mint (`refines_id = target_id`); **split** → one mint per kept part in position order, each
+  `refines_id = target_id`, k kept parts → k rows or none (a dropped part is skipped, its `minted_id` stays NULL);
+  **amend** → the CAS revise at `base_version` with `amended_by` = the proposing run's item (its `amends`
+  citation), reason `amended`; **withdraw** → the CAS revise to `withdrawn`, `withdrawn_by` = the proposing item,
+  reason `withdrawn`. Every new row and revision is authored by `decided_by` from `box_id`. Then the draft is marked
+  `accepted` (`decided_by`, `decided_at`, `applied_version` for amend/withdraw, `minted_id` on each kept part).
+  Refusals, before any write: unknown (`NotFound requirement_draft`), decided (`draft_decided`), the `texts` shape
+  (`requirement_draft_texts(draft, what)`: new needs position 0 only; split needs a non-empty set of distinct
+  existing positions; amend position 0 only; withdraw none), each text (D4 refusers), then the operation's own
+  refusals in MOD-149's/the amend's order; a `Diverged` CAS is `Constraint(requirement_draft_stale(..))`, never an
+  `Ok`. A refused accept writes nothing: no row, no counter, no revision, no citation, no mark. Dropping every part
+  is the TUI's reject, never a store accept.
+  **Landed by M3, reused, not re-extracted:** `WriteStore::mint_requirements(batch: Vec<(RequirementAreaId,
+  NewRequirement)>)` (`traits.rs:2789`; Pg `pg/write.rs:14045`; Mem `State::mint_requirements(batch, now)`
+  `mem.rs:11218`, snapshot-and-restore on the first refusal) and Pg `mint_in(conn: &mut PgConnection, area, new)`
+  (`pg/write.rs:2302-2480`, private today).
+  **Pg**: `BEGIN`; the draft `FOR UPDATE OF d` joined to its run (`lock_pending`'s shape, `pg/draft.rs:36`, new SQL
+  for the new table); then the operation: `mint_in` per kept part (made `pub(super)`; byte-identical SQL, `.sqlx`
+  reused) or `revise_in(conn, id, expected_version, edit)` extracted from `revise_requirement` (`pg/write.rs:2494-2639`,
+  a free fn over `&PgPool` today; the method keeps its behaviour as begin → `revise_in` → commit only on `Updated`;
+  `RequirementEdit` (`:2268`) and its fields become `pub(super)`); the mark; `COMMIT`. **Lock order:** the
+  requirement rows (parent `FOR SHARE` in `mint_in`, target `FOR UPDATE` in `revise_in`) are taken **before** the
+  proposing item's lock, which only the `amends`/`withdraws` citation insert takes (its FK); never `key_share_item`
+  first as `accept_draft` does (`pg/draft.rs:451-485`). That is MOD-135 M2's order (`docs/decisions/mod/mod-135.md:48`),
+  so a close-out of the proposing item cannot cycle with this accept. **Mem**: one `self.write` closure, every
+  refusal decided before the first write: new/split mints go through `State::mint_requirements` (all or none),
+  amend/withdraw through `State::revise_requirement` (`mem.rs:11251`: CAS, withdrawn, item checks) plus the
+  citation, and the whole accept restores its snapshot (draft marks included) on any refusal. There is no
+  `check_requirement_mint`.
 - **D8 — Reject.** `reject_requirement_draft(id, by, reason)`: pending → `rejected` (reason trimmed, `None` when
   blank, `draft_reason_refusal`), else `draft_decided`. The TUI sends no reason (as item drafts). A rejected draft
   stays in its run's `run_requirement_drafts`.
@@ -278,55 +296,99 @@ act) rejects.
   ` - <key>: accept or reject` to both.
 - **D12 — The reveal.** `RevealTarget::RequirementDraft { draft: DraftRef, key: String }` (`key` = `draft:9`);
   `kind()` → `RevealKind::Requirement` (so M1 D13 routes it to Workspaces). The waiting list's `enter` maps
-  `RequirementDraft(r)` to it. The Backlog's `reveal` (`backlog/mod.rs:846-866`) answers `false` for it, as for
+  `StoredRequirementDraft(r)` to it. The Backlog's `reveal` (`backlog/mod.rs:846-866`) answers `false` for it, as for
   `Requirement`.
-- **D13 — Draft rows in the sub-tab.** `RequirementsSnapshot` (M1 D1) gains `drafts: Vec<RequirementDraft>`:
+- **D13 — Draft rows in the sub-tab.** `RequirementsSnapshot` (M1 D1) gains `drafts: Vec<StoredRequirementDraft>`:
   `requirement_drafts_touching(held project ids)` read through `backend.writer()` in `requirements::snapshot`;
   offline (no writer) none, as the waiting list. M1's `tree::Row` gains `Draft(DraftId)`; each view (workspace or
   project, `tree::Owner`) draws, above its first area, a dim `proposed by agents` header and one row per draft
   touching that owner: `✎ draft:9 amend W-PLT-1 · agy:FIX-1 · <why's first line>`. M1's `requirements.open`
   (`Enter`) on it emits `RevealTarget::RequirementDraft` (one path for both entries). D10 cursor string:
   `draft:<id>:<number>`. Not folded, not filtered away (a filter keeps every draft row).
-- **D14 — The review surface: a field-form review now (OQ1).** `Enter` (waiting row or sub-tab row) → the sub-tab
-  (M1 D13 reveal path: right entry, `SubTab::Requirements`) → `StoreRequest::RequirementDraftReview` → a
-  `DraftReview` form in M1's form style (`workspaces/requirements/draft.rs`): a header (op, target key at its base
-  version and its current head, the proposing `slug:KEY · <step label>`, `why`), a stale line when the head moved
-  (`W-PLT-1 is at version 3 now; this draft is against 2: reject it, or ask for a new one`; `ctrl-s` then answers the
-  store's refusal), and one field group (body, rationale, priority) per text the accept takes, prefilled; withdraw
-  shows the target's body read-only. `ctrl-s` (`Act::FormSave`) accepts, the reject act (`Act::DraftReject`,
-  `backlog.item.reject_draft`, default `ctrl-r`, so one rebinding serves both draft kinds) rejects, `Esc` leaves it
-  pending. M3's modal review step replaces this form when it lands; the request/reply pair stays.
-- **D15 — Gate and requests.** Accept and reject pass the requirements maintainer gate (`requirements::gate`, the
-  spec owner of the draft's `project_id` and, for a split, of every part's project) and `write_access` (offline:
-  refused). In `crates/htui/src/requirements.rs` (served by its `serve`, names in its `REQUEST_NAMES`):
+- **D14 — The review surface: M3's modal and M1's forms (OQ1 → b, maintainer 2026-11-19).** No `DraftReview`
+  form. `Enter` (waiting row or sub-tab row) → the sub-tab (M1 D13 reveal path: right entry,
+  `SubTab::Requirements`) → `StoreRequest::RequirementDraftReview { scope, draft }` → its reply, and the sub-tab
+  opens, by op: **new, split** → `NewRequirementModal::open_draft(..)` (`workspaces/requirements/new.rs`), which
+  calls `open` then the private `begin_review(false)` (`new.rs:1101`) with `scope`, `refines` (the draft's target),
+  `rows` (one per draft part, `kept: true`) and `priority` set: no describe, no rewrite request; **amend** → the
+  `RequirementForm::amend` shape (`forms.rs:219`) with a new `FormTarget::AmendDraft { draft, id, key,
+  expected_version }`, prefilled from the head overlaid with the draft; **withdraw** → `WithdrawForm` with a draft
+  marker (the typed-key stage stays, the deciding-key stage is skipped: the proposing item decides). The
+  operation, target, parent, area and version are fixed: in draft mode `Rewrite`, `Talk`, `Refines` (`p`) and
+  `Area` (`a`) are inert, `Esc` closes and leaves the draft pending, the title reads `draft:9 · <op> <key> ·
+  <proposer>`, and a stale head (`W-PLT-1 is at version 3 now; this draft is against 2: reject it, or ask for a
+  new one`) shows as the notice, with `Enter`/`ctrl-s` answering the store's refusal. **Keep/drop (OQ2):**
+  `↑↓ Space` keeps or drops each part; text editable per part (`e`). A split draft has no head, so a draft modal
+  runs `headless`: every row is droppable, and the head-is-always-kept rule (`HEAD_IS_KEPT`, `toggle_keep`,
+  `batch()`, `review_lines`, `cycle_area`'s `cursor == 0` branch, `render_edit`, all assuming `rows[0]` is the
+  head) is bypassed. `ReviewRow` (`new.rs:239`) gains per-part `rationale` and `priority` (the typed path keeps its
+  derivation). `Enter` sends `AcceptRequirementDraft` with the kept parts' texts; **no kept part sends
+  `RejectRequirementDraft`** (the hint line says "no part kept: Enter rejects the draft"). The reject act
+  (`Act::DraftReject`, `backlog.item.reject_draft`, default `ctrl-r`) rejects in the modal's review step and in both
+  forms; it joins their stacks as `Layer::only(Context::BacklogItem, &[Act::DraftReject])` (the `ITEM_FORM`
+  precedent, `keys/views.rs:1372`) in `COMPOSE_REQUIREMENT_REVIEW`, `REQUIREMENTS_FORM`, `REQUIREMENTS_WITHDRAW`:
+  no new act or stack, so no key pin moves, and the modal or form declines the act when it holds no draft. Key
+  labels read `views::COMPOSE_REQUIREMENT_REVIEW` at `new.rs:1627`, `:900`, `:1275`; the review hint
+  (`REVIEW_HINT`), the title (`render`, `:1450`) and the crumb vary with draft mode. M3's typed path and its
+  snapshots must not change.
+- **D15 — Gate and requests.** Accept and reject pass the requirements maintainer gate (`requirements::gate` /
+  `gate_after_read`, `htui/src/requirements.rs:1211`: the spec owner of the draft's `project_id` and, for a split
+  accept, of every **kept** part's project, all specs read before any is claimed, as `mint_batch` does,
+  `:1013-1027`; reject: the draft's project and every part's, OQ3) and `write_access` (`:1090`; offline: refused).
+  Served by `requirements::serve` (`:758`, ten variants today; names in `REQUEST_NAMES`, `:280`):
   `StoreRequest::RequirementDraftReview { scope, draft: DraftId }` →
-  `StoreReply::RequirementDraftReview(Box<RequirementDraftReview>)` (`{ draft, proposer: String, target:
-  Option<Requirement>, owner_slug, places: Vec<(String, String)>, stale: bool, maintainer: bool }`);
+  `StoreReply::RequirementDraftReview(Box<RequirementDraftReview>)` (`{ draft: StoredRequirementDraft, proposer:
+  String, target: Option<Requirement>, owner_slug, places: Vec<(String, String)>, stale: bool }`);
   `StoreRequest::AcceptRequirementDraft { scope, draft, texts: Vec<RequirementDraftText> }` and
   `StoreRequest::RejectRequirementDraft { scope, draft }` → `StoreReply::RequirementDraftDecided { draft: DraftRef,
   accepted: Option<Vec<String>> /* minted or revised keys */, snapshot: Option<Box<RequirementsSnapshot>> }` (the
-  re-read, as `answer` re-reads after a write). After either, the app sends one `StoreRequest::Waiting` (MOD-112 D12's
-  sender). The status line reads `draft:9 accepted: R-DRV-2, R-HTUI-4` / `draft:9 rejected`.
-- **D16 — Pins that move.** Migrations (T2): `migrations.rs` `TABLES` 65 → 67 (`// 0053_requirement_drafts.sql`
-  + both names; the two count messages), applied list `..52` → `..53` and its sentence, `Pending(52)` /
-  `MigrationsPending(52)` → 53 (`migrations.rs:4784`, `:4885`, `:4894`, `:4917`; `connect.rs:140`, `:241` and their
-  "fifty-two" sentences, `migrations.rs:5070`); a new `migration_0053_creates_requirement_draft` beside
-  `migration_0050_creates_item_draft` (`:11722`). Unchanged: `MIRRORED_TABLES`, `connection__confirm`, every
-  conformance `CASES` list (M4's cases are a new list, `REQUIREMENT_DRAFT_CASES`). Tools (T3): `ALL: [&ToolDef; 20]`
-  → 21 (`tools/mod.rs:60`), `host.rs:743`, `tests/it/tools_permission.rs:124`, `tests/it/tools_read.rs:635`,
-  `htui/src/agent_worker.rs:10666` (`mcp__htui__requirement_propose`), the `tools_list_per_scope_shape` snapshot. Keys
-  (T5): `views.len()` +1, `stack.rs` `DECLARED` +1, `VIEW_STACKS`, `HOSTED`/`VIEWS` sources; `CATALOGUE.len()`
-  unchanged (no new act). `.sqlx`: one entry per new statement (about twelve), none for the extracted helpers.
-- **D17 — Exhaustive matches every new variant meets** (the compiler finds them; this list is the review aid):
-  `WaitingReason` — htui-worker `views.rs` `label` `:743`, the `working` filter `:1234` (`matches!`, add it), the test
-  `since` match `:2004`, the test `kind_of` `:3069-3077`; htui `state_cmd.rs` `From<WaitingReason> for ReasonDoc`
-  `:858-871`, `row_doc` `:1259-1262` (has `_ =>`: add the arm or the JSON loses `draft`), its every-reason test
-  list; `ui/overlay/waiting_list.rs` `enter` `:140-162`, `shown_text` `:258` (`if let`, widen).
-  `RevealTarget` — `app/action.rs` `kind` `:217`, `key` `:226`; `backlog/mod.rs` `reveal` `:846-866`; M1's
-  `WorkspacesTab::reveal`. `StoreRequest` — its `name()` and `requirements::serve`'s arms,
-  `request_names_match_the_name_arms`. `DraftSubject` — `views::draft_text`. M1's `tree::Row` — `Row::cursor`,
-  `Row::parse`, `tree::lines`, the `requirements.open` handler, `restore_row`. `RequirementDraftOp` — both accepts,
-  the tool's answer, `DraftReview`, `draft_text`.
+  re-read, as `answer` re-reads after a write, `:1251`). `REQUEST_NAMES` goes 10 → 13; its test
+  (`request_names_match_the_name_arms`, `:3042`) pins `is_tab_write` to `[3..7]` and `is_citation_write` to
+  `[7..10]` (the new three join neither, so those ranges and the "ten" comment at `store_worker.rs:3706` are
+  re-read); `StoreRequest::name()` (`store_worker.rs:2135`), `try_serve`'s OR-chain (`:3706`) and
+  `RequirementsView::absorbs` (`requirements/mod.rs:465`) gain them. After either decision the **Workspaces tab
+  sends one `StoreRequest::Waiting { scope }` itself** when the scope is non-empty (`backlog/writes.rs:160`
+  `reread_waiting` is the Backlog's private sender; `app/update.rs` sends `Waiting` only on the refresh tick, `:392`,
+  and a scope change, `:468`). The status line reads `draft:9 accepted: R-DRV-2, R-HTUI-4` / `draft:9 rejected`.
+- **D16 — Pins that move (current numbers at `8cd8423d`).** Migrations (T2): the file is
+  `0058_requirement_drafts.sql`; `migrations.rs` `TABLES` 72 → 74 (add `requirement_draft`, `requirement_draft_part`
+  after `bundle_switch`, before `];` at `:146`, under `// 0058_requirement_drafts.sql (MOD-118 M4)`; the two
+  prose messages `:216-239`, `:242-262` say 74 tables); applied list `:169` `…56, 57` → `…56, 57, 58` and its sentence
+  `:196-197`; `Pending(57)` → 58 at `migrations.rs:4831`, `:4932`; `MigrationsPending(57)` → 58 at `:4941`, `:4964`;
+  "fifty-seven" → "fifty-eight" and "0057_target_probed_by.sql" → "0058_requirement_drafts.sql" in the sentences at
+  `:4832`, `:4933`, `:4942`, `:4965`, `:5117`; `connect.rs:140`, `:241` (`Pending(57)` → 58) and their messages `:141`,
+  `:156-157`, `:242-243`; a new `migration_0058_creates_requirement_draft` beside `migration_0050_creates_item_draft`
+  (`migrations.rs:11790`; the 0057 test at `:12413` is the template; Postgres checks CHECKs in name order, so
+  `chk_requirement_draft_decided` fires before `_status`: a status test sets the decision columns). Unchanged:
+  `MIRRORED_TABLES`, `connection__confirm`, every conformance `CASES` list (`pg_conformance.rs:111` is 465; M4's
+  cases are a new list, `REQUIREMENT_DRAFT_CASES`); `PgStore::schema_version()` follows `MIGRATOR` (58). Tools
+  (T3): `ALL: [&ToolDef; 20]` → 21 (`tools/mod.rs:60`; dispatch arm `:130`; module line `:27-38`; the doc comment
+  `:1`, "twenty tools"; `the_table_is_the_pinned_order` `:296-323`, new name at `:320`), `host.rs:787-809`
+  (`item_create` at `:807`: append `requirement_propose`), `tests/it/tools_permission.rs:116-127` (window
+  `saturating_sub(8)` → 9, append the tool, reword `:127`), `tests/it/tools_read.rs:636` (`["transcript_read",
+  "item_create", "requirement_propose"]`), `tests/it/tools_draft.rs:527` (`names.last() == "item_create"`, doc
+  `:503`), `htui/src/agent_worker.rs:12060` (`mcp__htui__requirement_propose` after `item_create`; doc `:12003`), the
+  `tools_list_per_scope_shape` snapshot (`htui-mcp/src/tools/snapshots/htui_mcp__tools__box_profile__tests__tools_list_per_scope_shape.snap`:
+  a block after `item_create` at `:675`, `:1140`, `:1632`, the "promoted chat", "phase step" and "CLI phase step"
+  shapes, not "fresh chat"), `docs/htui-mcp.md` (row `:96`, advertised table `:205`, prose `:217`). Item-less lists do
+  not move (`host.rs:775`, `:1087`, `tools_command.rs:924`, `:948`, `tools_search.rs:997`, `agent_worker.rs:11844`).
+  Keys (T5): none move, since no new act or stack is added (`CATALOGUE.len()` 295, `Context::ALL` 59, `DECLARED`
+  135, `views.len()` 128, `VIEW_STACKS` 131, `HOSTED` 4 stay). `.sqlx`: one entry per new statement (about twelve),
+  none for the extracted helpers.
+- **D17 — Exhaustive matches every new variant meets** (the compiler finds them; this list is the review aid, at
+  `8cd8423d`): `WaitingReason` — htui-worker `views.rs` `label` `:742-755`, the `working` filter `:1229-1239`, the
+  test `since` match `:1992-2008`, the test `kind_of` `:3066-3077`; htui `state_cmd.rs` `From<WaitingReason> for
+  ReasonDoc` `:856-872`, `row_doc` `:1258-1279` (has `_ =>`: add the arm or the JSON loses `draft`), its
+  `EVERY_REASON: [WaitingReason; 10]` `:1355-1366` and tests `:1650`, `:1664`; `ui/overlay/waiting_list.rs` `enter`
+  `:134-165`, `shown_text` `:257-275` (`if let`, widen). `RevealTarget` — `app/action.rs` `kind` `:224-231`, `key`
+  `:235-243`; `backlog/mod.rs` `reveal` `:845-866`; `WorkspacesTab::reveal` `workspaces/mod.rs:2807-2848` (takes
+  `Requirement` only; learns the draft). `StoreRequest` — `name()` `:2135`, `requirements::serve`'s arms,
+  `try_serve` `:3706`, `request_names_match_the_name_arms`; `WorkspacesTab::on_reply`'s explicit reply list
+  `workspaces/mod.rs:2290-2301`; `compose_reply` `requirements/mod.rs:1534` (keyed to `MINT_NAME`/`Minted`).
+  `DraftSubject` — `views::draft_text`. M1's `tree::Row` — `Row::cursor` `:130`, `Row::parse` `:151`, `Row::anchor`
+  `:115`, `tree::lines` `:616`, `Walk::areas` `:424` (the insertion point above the first area), `graph.rs`
+  `GraphNode::of` `:76` and `link_of` `:224` (both exhaustive over `Row`), `RequirementsView::open`
+  `requirements/mod.rs:664`, `restore_row`. `RequirementDraftOp` — both accepts, the tool's answer, `draft_text`.
 - **D18 — Not in M4.** Drafts of citations (`requirement_cite`, MOD-155); coordinator proposals (MOD-136, which calls
   D6's `proposal` and `propose_requirement_draft`); talk-it-through and `draft_update` (MOD-119); the modal (M3);
   dropping split parts on accept (OQ2); re-parenting; notifications; showing `draft:<n>` resolved inside bodies.
@@ -360,13 +422,22 @@ T2 owns the rest of `pg/draft.rs`); T1∩T4 `model/waiting.rs` (T1 the field, T4
 `app/action.rs`, `store_worker.rs`.
 
 ### T1: Requirement draft model, the `DraftStore` methods, MemStore and conformance (foundation)
+**Fact-check amendments (2026-11-25, `8cd8423d`):**
+- The stored type is `StoredRequirementDraft` (M3 owns `htui::requirements::RequirementDraft`, `requirements.rs:343`). D3's `RequirementDraftText` carries `position`, and `AcceptRequirementDraft.texts` is the kept subset (D7).
+- Drop `State::check_requirement_mint` from the file list and checks: Mem accepts call `State::mint_requirements(batch, now)` (`mem.rs:11218`, snapshot-and-restore) and `State::revise_requirement` (`:11251`) plus the citation, the whole accept restoring its snapshot on a refusal (D7). The `mem_store::` check line stays for the new field and accept.
+- Add `WorkerStore::requirement_areas(project: ProjectId) -> impl Future<Output = Result<Vec<RequirementArea>>> + Send` to `store/worker.rs:188` and its MemStore impl (`worker.rs:1110`); the two `htui-store` impls (`htui-store/src/worker.rs:129` PgStore, `:938` Writer) are T2's.
+- Mem cascades: the one draft-level retain goes in `State::remove_project` (`mem.rs:7269`, called from `delete_project` `:7264` and `delete_workspace` `:7195`; it already builds `gone.runs`, `gone.requirements`, `gone.requirement_areas`): drop a draft whose `project_id` is gone, whose run is gone or whose target is gone; drop parts whose area is gone; null a part's `minted_id` for a gone requirement. `State.draft_numbers` is at `mem.rs:564` (init `:766`); the item-draft field is `drafts: Vec<Draft>` (`:562`).
+- Only four `WaitingDraft {` literals exist: `store/draft/conformance.rs:746`, `mem/draft.rs:336`, `htui-store/src/pg/draft.rs:418`, `htui-worker/src/views.rs:3322`. `DraftSubject` derives `Debug, Clone, PartialEq, Serialize, Deserialize` (as `WaitingDraft`).
+- The `check_enum` pin for `RequirementDraftOp` goes beside `model/mod.rs:451` (`DraftStatus::ALL`). Implementors: `git grep -nE 'DraftStore for'` (the `Writer` impl is path-qualified, `writer.rs:2583`).
+- `REQUIREMENT_DRAFT_CASES` mirrors `DRAFT_CASES` (`draft/conformance.rs:40`; `run_draft_case` `:62`; `run_all_drafts` `:131`, bound `S: WriteStore + WorkerStore + DraftStore`; binding and count pin in `draft_store.rs`). Call the reads qualified, as `a_pending_draft_reaches_no_item_read` (`conformance.rs:632`) does, because `WorkerStore` mirrors the `ReadStore` reads: `WorkerStore::{requirements, requirement, requirement_refinements, requirement_coverage, requirement_revisions, requirement_versions}` plus the free `requirement_coverage_state(store, id)` (`traits.rs:5464`). D9's "versions" is `requirement_revisions` and `requirement_versions`.
+- Case changes: `accept_split_mints_every_part_or_none` becomes `accept_split_mints_the_kept_parts_or_none` (a kept subset; a dropped part keeps `minted_id` NULL); add `accept_texts_must_name_existing_distinct_positions` and `accept_split_with_no_text_is_refused`.
 
 - **Files**: `crates/htui-core/src/model/requirement_draft.rs` (CREATE), `crates/htui-core/src/model/mod.rs`
   (`pub mod`, re-exports, a `check_enum` test for `RequirementDraftOp` as `:423`'s), `crates/htui-core/src/model/ids.rs`
   (`DraftId` doc), `crates/htui-core/src/model/waiting.rs` (`DraftSubject`, `WaitingDraft.subject`),
   `crates/htui-core/src/store/draft.rs` (seven methods, refusal fns, unit test), `crates/htui-core/src/store/mod.rs`
   (re-exports), `crates/htui-core/src/store/mem.rs` (`State` fields `requirement_drafts: BTreeMap<DraftId,
-  RequirementDraft>`; cascades beside the `item_draft` retain sites near `:535`/`:4438`: project, run, step, area,
+  StoredRequirementDraft>`; cascades beside the `item_draft` retain sites near `:535`/`:4438`: project, run, step, area,
   requirement deletes; `State::check_requirement_mint` extracted from `mint_requirement` `:10974`),
   `crates/htui-core/src/store/mem/draft.rs` (seven impls), `crates/htui-core/src/store/draft/requirement_conformance.rs`
   (CREATE), `crates/htui-core/src/store/draft/conformance.rs` (`:746` literal gains `subject`; `pub mod
@@ -403,9 +474,16 @@ T2 owns the rest of `pg/draft.rs`); T1∩T4 `model/waiting.rs` (T1 the field, T4
   ```
   (htui-store and htui-worker do not compile until T2: the trait has new methods there. Do not run their checks.)
 
-### T2: Migration `0053`, PgStore and `Writer` (after T1)
+### T2: Migration `0058`, PgStore and `Writer` (after T1)
+**Fact-check amendments:**
+- The file is `0058_requirement_drafts.sql`. D1's DDL was probed verbatim on PG 18.7 over `0001..0057` (47 cases: each CHECK by name, boundaries, numbering interleaves across both tables, a refused insert burns a number). Side effect: `DROP TABLE item_draft` now fails (shared sequence default); harmless under forward-only migrations.
+- `mint_in` exists (M3, `pg/write.rs:2302`): make it `pub(super)`; M3's `mint_requirements` (`:14045`) already calls it. `revise_in` is to extract, with `RequirementEdit` `pub(super)` (D7).
+- `requirement_areas` for PgStore (`htui-store/src/worker.rs:129`) and `Writer` (`:938`).
+- Writer's `DraftStore` impl is `writer.rs:2583`; templates: `pg_drafts.rs:123` (conformance), `:679` (close-out race), `:413` (cap), `:147`, `:449`; `pg/mod.rs:13-18` registration.
+- A part's area cascades, so deleting another member project can drop a split's part; the accept's `texts` shape check is the guard.
+- D16's pins are T2's.
 
-- **Files**: `crates/htui-store/migrations/0053_requirement_drafts.sql` (CREATE, D1 verbatim plus comments);
+- **Files**: `crates/htui-store/migrations/0058_requirement_drafts.sql` (CREATE, D1 verbatim plus comments);
   `crates/htui-store/src/pg/requirement_draft.rs` (CREATE: `impl` of the seven methods via a helper module called
   from `pg/draft.rs`'s `impl DraftStore for PgStore`, so the trait impl stays one block); `crates/htui-store/src/pg/draft.rs`
   (seven forwarding methods); `crates/htui-store/src/pg/mod.rs`; `crates/htui-store/src/pg/write.rs`
@@ -425,7 +503,7 @@ T2 owns the rest of `pg/draft.rs`); T1∩T4 `model/waiting.rs` (T1 the field, T4
   → exactly 20); `a_close_out_and_an_amend_accept_of_its_draft_do_not_deadlock` (the proposing item's close-out
   racing the accept of its amend draft, 20 rounds, no `40P01`; D7 lock order); `two_accepts_of_one_split_mint_once`;
   `a_split_accept_racing_a_parent_withdraw_mints_all_or_none`. `migrations.rs`:
-  `migration_0053_creates_requirement_draft` (each CHECK by name, the shared sequence, the cascades);
+  `migration_0058_creates_requirement_draft` (each CHECK by name, the shared sequence, the cascades);
   D16 pins.
 - **`.sqlx`**: `SQLX_OFFLINE=true`; scratch DB per `docs/hr-sandbox.md:225-236`: `psql -h localhost -p 5439 -U
   postgres -c "CREATE DATABASE htui_sqlx;"` (if absent), from `crates/htui-store` with
@@ -444,6 +522,12 @@ T2 owns the rest of `pg/draft.rs`); T1∩T4 `model/waiting.rs` (T1 the field, T4
   ```
 
 ### T3: `requirement_propose` and the run's own drafts in `item_read` (after T2)
+**Fact-check amendments:**
+- D6's order is the amended one (area, refines rules, withdrawn, stale). `resolve_requirement` has three refusals (`reads/requirement.rs:204-253`): add the bare `W-` key held by two scope rows (`invalid arguments: W-X is in several workspaces; name it as A or B`) with `an_ambiguous_workspace_key_is_invalid`.
+- Area lookup is `WorkerStore::requirement_areas`; the parent's workspace is `WorkerStore::project(..).owner_workspace_id`; D16's tool pins carry current lines.
+- `ItemView` fields append after `from_draft` (`reads.rs:179`); update the `ItemView` literals at `:844` and in the test at `:2455`; shed before `drafts` at `:615`; the module line is in `reads.rs:27-29` (there is no `reads/mod.rs`).
+- Register `mod tools_requirement_propose;` between `tools_read` and `tools_search` in `tests/it/main.rs`; fixtures from `tools_draft.rs` (`step_scope` `:32`, `platform_step` `:54`, `host` `:74`, `leased_step` `:144`).
+- Pins the plan did not list: `tools/mod.rs:1` and `:296-323`, `tools_draft.rs:527` (D16).
 
 - **Files**: `crates/htui-core/src/reads/requirement_propose.rs` (CREATE: `Proposal`, `ProposalPart`,
   `ProposeRefusal`, `proposal(..)`, unit tests over `MemStore::demo()` and M1's nested fixture: `W-PLT-1`, `R-DRV-1`,
@@ -480,6 +564,10 @@ T2 owns the rest of `pg/draft.rs`); T1∩T4 `model/waiting.rs` (T1 the field, T4
   ```
 
 ### T4: The `draft` waiting rows and the reveal target (after T3)
+**Fact-check amendments:**
+- `RowKey` ends in `reason`, so one step's two draft kinds do not interleave by number: item drafts first (by number), then requirement drafts (by number). `item_and_requirement_drafts_of_one_step_are_two_rows_by_number` asserts that order.
+- Current lines are D17's. `serve_waiting` is `store_worker.rs:3300-3322` and `drafts_or_none` `:3279`; `state_cmd.rs:215` is the other production caller of `pending_drafts`. The draft loop in `views::waiting` is `views.rs:1186-1218`, `draft_text` `:1250-1258`.
+- The demo fixture holds no drafts, so no existing snapshot should move; `cargo insta test` in this task's check is the proof.
 
 - **Files**: `crates/htui-worker/src/views.rs` (`WaitingReason::RequirementDraft`, `label`, the draft loop's reason
   by subject, `draft_text`, `working` filter, the two test matches, tests); `crates/htui/src/state_cmd.rs` (`From`,
@@ -508,56 +596,45 @@ T2 owns the rest of `pg/draft.rs`); T1∩T4 `model/waiting.rs` (T1 the field, T4
   cargo fmt -p htui-worker -p htui --check
   ```
 
-### T5: Draft rows in the sub-tab, the review form, accept and reject (after T4 and M1)
+### T5: Draft rows in the sub-tab; accept and reject through M3's modal and M1's forms (after T4, M1 and M3)
 
-- **Files**: `crates/htui/src/requirements.rs` (snapshot `drafts`, `RequirementDraftReview`, the three requests in
-  `serve`, `REQUEST_NAMES`, gate per D15, unit tests); `crates/htui/src/store_worker.rs` (three `StoreRequest`
-  variants, two `StoreReply` variants, `name()` arms); `crates/htui/src/ui/tabs/workspaces/requirements/tree.rs`
-  (`Row::Draft`, the `proposed by agents` group, cursor string, tests); `crates/htui/src/ui/tabs/workspaces/
-  requirements/draft.rs` (CREATE: `DraftReview`); `crates/htui/src/ui/tabs/workspaces/requirements/mod.rs`
-  (`Mode::Review`, `Enter` on a draft row, replies, `key_stack`, hints); `crates/htui/src/ui/tabs/workspaces/mod.rs`
-  (`reveal` takes `RevealTarget::RequirementDraft`: owner entry from the draft's `project_id` once the review reply
-  names it; `CLOSE_THE_FIELD_FIRST` while a form holds text); `crates/htui/src/app/update.rs` (one `Waiting` request
-  after `RequirementDraftDecided`); `crates/htui/src/keys/views.rs` (`REQUIREMENT_DRAFT_REVIEW`:
-  `Layer::view(Context::Requirements, &[RequirementsPriorityMust, RequirementsPriorityLater])`,
-  `Layer::only(Context::BacklogItem, &[Act::DraftReject])`, `FIELD`, `CHOICE`, `FORM_ALL`, `MODAL`; `VIEW_STACKS`,
-  `HOSTED`, `VIEWS` source, `views.len()`); `crates/htui/src/keys/stack.rs` (`DECLARED`, its len);
-  `docs/htui-keys.md` if `keys_file::reference_page` says so; `crates/htui/tests/it/workspaces_requirement_drafts.rs`
-  (CREATE), `crates/htui/tests/it/main.rs`; snapshots `it__workspaces_requirement_drafts__*` (CREATE).
-- **Types**:
-  ```rust
-  // workspaces/requirements/draft.rs
-  pub(crate) struct DraftReview { review: Box<RequirementDraftReview>, texts: Vec<TextFields>, focus: (usize, FormFocus),
-                                  busy: bool, notice: Option<Notice> }
-  pub(crate) enum ReviewOutcome { Stay, Cancel, Accept, Reject, Pass }
-  impl DraftReview {
-      pub(crate) fn open(review: Box<RequirementDraftReview>) -> Self;   // texts prefilled per D7
-      pub(crate) fn on_key(&mut self, key: KeyEvent, keys: &Keys) -> ReviewOutcome;
-      pub(crate) fn on_paste(&mut self, text: &str);
-      pub(crate) fn accept(&self, scope: &Scope) -> StoreRequest;        // AcceptRequirementDraft
-      pub(crate) fn reject(&self, scope: &Scope) -> StoreRequest;        // RejectRequirementDraft
-      pub(crate) fn title(&self) -> String;   // "draft:9 · amend W-PLT-1 v2 · agy:FIX-1"
-      pub(crate) fn render(&self, frame: &mut Frame<'_>, area: Rect, accent: Style, theme: &Theme);
-  }
-  ```
+- **Files**: `crates/htui/src/requirements.rs` (snapshot `drafts`, `RequirementDraftReview`, three requests in `serve`,
+  `REQUEST_NAMES` 10 → 13, gate per D15, unit tests); `crates/htui/src/store_worker.rs` (three `StoreRequest` and two
+  `StoreReply` variants, `name()` arms, `try_serve`); `crates/htui/src/ui/tabs/workspaces/requirements/tree.rs`
+  (`Row::Draft`, the `proposed by agents` group at `Walk::areas`, cursor, `anchor`, `parse`, `lines`, tests);
+  `.../requirements/graph.rs` (`GraphNode::of`, `link_of` arms); `.../requirements/new.rs` (`open_draft`,
+  `headless`, per-part `rationale`/`priority`, accept/reject send, draft-mode title, hints and inert acts);
+  `.../requirements/forms.rs` (`FormTarget::AmendDraft`, `WithdrawForm` draft marker); `.../requirements/mod.rs`
+  (`Enter` on a draft row, opening the review by op, `save()` for `AmendDraft`, `compose_reply`/`land` arms,
+  `absorbs`, the reject act); `.../workspaces/mod.rs` (`reveal` takes `RevealTarget::RequirementDraft`, `on_reply`
+  list, the `Waiting` re-request; `CLOSE_THE_FIELD_FIRST` while a form holds text); `crates/htui/src/keys/views.rs`
+  (the three `Layer::only(Context::BacklogItem, &[Act::DraftReject])` additions of D14); `docs/htui-keys.md` only if
+  `keys_file::reference_page` says so; `crates/htui/tests/it/workspaces_requirement_drafts.rs` (CREATE),
+  `crates/htui/tests/it/main.rs`; snapshots `it__workspaces_requirement_drafts__*` (CREATE).
+- **Types**: D3 (accept side), D14, D15. `NewRequirementModal::open_draft(review: &RequirementDraftReview, ..)`;
+  `FormTarget::AmendDraft`; `ReviewRow { .., rationale: String, priority: Priority }`.
 - **Tests first**: `requirements.rs` unit (over `Backend::memory(MemStore::demo())` plus a proposed draft):
   `the_snapshot_holds_the_drafts_touching_its_projects`; `offline_the_snapshot_holds_no_drafts`;
-  `the_review_names_the_target_s_head_and_marks_it_stale`; `accept_is_gated_on_every_touched_project`;
-  `accept_answers_the_keys_and_re_reads`; `a_stale_accept_lands_in_the_form_s_notice`; `reject_answers_decided`.
-  `tree.rs`: `draft_rows_lead_the_view_they_touch` (a split shows in the workspace view and in agy's);
-  `a_draft_row_cursor_parses_back`. `draft.rs`: `an_unedited_accept_sends_the_draft_s_text`,
-  `a_withdraw_review_has_no_field`, `ctrl_r_rejects_and_a_rebound_reject_key_works`. `views.rs`:
-  `resolve(REQUIREMENT_DRAFT_REVIEW, "ctrl-s") == [FormSave]`, `"ctrl-r"` → `[DraftReject]`;
-  `the_compiled_defaults_validate` green. Integration (`workspaces_requirement_drafts.rs`, harness over
-  `register_all`): `enter_on_a_waiting_draft_row_opens_the_review_on_the_sub_tab` (snapshot `review_amend_120`);
-  `accepting_a_split_mints_every_part_and_the_rows_appear` (snapshot `split_accepted_120`);
-  `rejecting_leaves_no_row_on_either_list`; `esc_leaves_the_draft_pending`; `a_draft_row_in_the_tree`
-  (snapshot `draft_row_100`).
+  `the_review_names_the_target_s_head_and_marks_it_stale`; `accept_is_gated_on_every_kept_project`;
+  `reject_is_gated_on_every_part_project`; `accept_answers_the_keys_and_re_reads`; `a_stale_accept_lands_in_the_notice`;
+  `reject_answers_decided`. `tree.rs`: `draft_rows_lead_the_view_they_touch` (a split shows in the workspace view and
+  in agy's); `a_draft_row_cursor_parses_back`. `new.rs`: `a_draft_review_opens_without_describe_or_rewrite`;
+  `a_split_draft_has_no_head_and_every_part_is_droppable`; `space_drops_and_keeps_a_part`;
+  `enter_sends_the_kept_parts_texts`; `enter_with_no_part_kept_rejects`; `an_unedited_accept_sends_the_draft_s_text`;
+  `rewrite_refines_and_area_are_inert_for_a_draft`; `ctrl_r_rejects_and_a_rebound_reject_key_works`; the typed path's
+  existing tests unchanged. `forms.rs`/`mod.rs`: `an_amend_draft_form_is_prefilled_from_the_head_overlaid_with_the_draft`;
+  `an_amend_draft_save_sends_accept_without_a_deciding_key`; `a_withdraw_draft_skips_the_deciding_key`. `views.rs`:
+  `resolve(COMPOSE_REQUIREMENT_REVIEW, "ctrl-r")`, `REQUIREMENTS_FORM`, `REQUIREMENTS_WITHDRAW` → `[DraftReject]`,
+  `ctrl-s` unchanged; `the_compiled_defaults_validate` green. Integration (`workspaces_requirement_drafts.rs`, harness
+  over `register_all`): `enter_on_a_waiting_draft_row_opens_the_review_on_the_sub_tab` (snapshot `review_amend_120`);
+  `accepting_a_split_with_one_part_dropped_mints_the_kept_ones` (snapshot `split_accepted_120`);
+  `dropping_every_part_rejects`; `rejecting_leaves_no_row_on_either_list`; `esc_leaves_the_draft_pending`;
+  `a_draft_row_in_the_tree` (snapshot `draft_row_100`).
 - **Check**:
   ```bash
   cargo test -p htui --all-features --lib -- requirements:: store_worker:: ui::tabs::workspaces:: keys:: app::
   env -u HTUI_TEST_QDRANT_URL cargo nextest run -p htui --all-features -E 'binary(it) and (test(/^workspaces_/) or test(/^reveal::/) or test(/^keys/) or test(/^no_hardcoded_keys::/) or test(/^waiting/))'
-  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # the new it__workspaces_requirement_drafts__* only
+  cargo insta test -p htui --all-features; cargo insta pending-snapshots   # the new it__workspaces_requirement_drafts__* only; no M3 snapshot moves
   cargo clippy -p htui --all-targets --all-features -- -D warnings
   cargo clippy -p htui -- -D warnings
   cargo fmt -p htui --check
@@ -577,10 +654,10 @@ by hand first and see the refusal.
 |---|---|---|---|
 | A draft read slips into a prompt, coverage or mirror | Low | `R-ID-6` breach | D9 conformance case + MCP byte-equality test; separate tables no `ReadStore` names |
 | Deadlock between an amend-draft accept and a close-out of the proposing item | Medium | `40P01` under load | D7 lock order (requirement rows before the item); T2 race test |
-| M3 lands its batch mint first and extracts the same Pg helper | High | Merge conflict in `pg/write.rs`, `mem.rs` | Same name as M3's plan D2 (`mint_in`); whichever lands second reuses it; with M3's `State::mint_requirements` (save/restore) in place, the Mem accept may call it instead of `check_requirement_mint` |
-| M3's plan D12 names its batch element `requirements::RequirementDraft`, the same name as this plan's stored draft (`htui_core::model::RequirementDraft`) | High | Two types of one name imported into `requirements.rs` | The stored draft keeps the name (it is what the PRD and tables call a requirement draft); the TUI's batch element is renamed `MintElement` by whichever of M3/M4 lands second |
-| M3's modal replaces the review form | High (planned) | Rework of `draft.rs` | The review request/reply pair and `DraftReview::accept` are the seam M3 keeps |
-| Migration number `0053` taken by another branch at collect | Medium | Renumber, pins move | Recorded under "Owed on the host" |
+| M3's batch mint and `mint_in` are already on the tree | Certain | Re-extraction would conflict | Reused, not re-extracted (D7): `mint_in` goes `pub(super)`, the Mem accept calls `State::mint_requirements`; only `revise_in` is new |
+| M3 named its batch element `htui::requirements::RequirementDraft` | Certain | Two types of one name in `requirements.rs` | Settled: M4's stored type is `StoredRequirementDraft` (maintainer rule: M4 renames, never M3's) |
+| The modal and the forms assume a head row and a deciding-key stage | High | Rework of `new.rs`, `forms.rs` | D14's `headless` mode and draft marker; T5 keeps the typed path's tests and M3's snapshots unchanged |
+| Migration number `0058` taken by another branch at collect | Medium | Renumber, pins move | Recorded under "Owed on the host" |
 | Shared sequence surprises an operator (gaps, a cross-table default) | Low | Confusion | Comment on the column; numbers are unique, never reused, not dense (D2) |
 | The extraction changes `mint_requirement`'s or `revise_requirement`'s SQL by a byte | Low | Missing `.sqlx`, offline build red | `prepare --check`; `git status` shows no modified `.sqlx` |
 
@@ -599,84 +676,64 @@ by hand first and see the refusal.
 
 ## Owed on the host
 
-- `scripts/hr collect MOD-118`; `0053_requirement_drafts.sql` renumbers behind whatever lands first (with its pins).
+- `scripts/hr collect MOD-118`; `0058_requirement_drafts.sql` renumbers behind whatever lands first (with its pins).
 - The merged-tree Postgres gate.
 - A real agent session using `requirement_propose` (one of each kind) and a person accepting from the TUI.
 
-## Open questions
+## Decisions
 
-**Maintainer decisions (2026-11-19) — these override the plan text below and must be folded into the
-tasks by the fact-check:**
-- **OQ1 → option (b): M4 runs after M3 and reviews through the existing forms.** New and split drafts open M3's
-  modal at its review step, prefilled from the draft (no rewrite call); amend and withdraw drafts open M1's
-  amend/withdraw forms prefilled. No separate `DraftReview` form (drop D14's form; T5 hosts the drafts on M3's
-  review step and M1's forms). The operation, target, parent and version stay fixed, as D-accept says.
-- **OQ2 → keep/drop each part.** Accepting a split shows its parts as M3's modal shows proposed project
-  requirements: `↑↓ Space` keeps or drops each, text editable; the accept carries the kept subset (a store
-  argument), mints those parts and no others in one transaction; dropping every part is a reject.
-- **OQ3 as recommended** (reject takes the same maintainer check as accept).
-- Rename clash: M3 lands first, so M4 names its stored type `RequirementDraft` and M3's batch element is already on
-  the tree under whatever M3 named it; if M3 named it `RequirementDraft`, M4 picks another name (e.g.
-  `StoredRequirementDraft`) rather than renaming M3's.
+The three open questions were decided by the maintainer on 2026-11-19 and are folded into D3, D7, D14 and D15:
+- **OQ1 → (b):** M4 runs after M3 and reviews through the existing surfaces: new and split drafts open M3's modal at its review step, prefilled from the draft (no rewrite call); amend and withdraw drafts open M1's forms, prefilled. No separate `DraftReview` form.
+- **OQ2 → keep or drop each part:** `↑↓ Space` keeps or drops a split's parts, text editable; the accept carries the kept subset (`AcceptRequirementDraft.texts` by `position`), mints those and no others in one transaction; dropping every part is a reject.
+- **OQ3 → reject takes the same maintainer check as accept** (every part's project for a split).
+- **Rename:** M3 landed `htui::requirements::RequirementDraft`; M4's stored type is `StoredRequirementDraft`.
 
-- **OQ1 — Review surface.** The modal's review step is M3's and is not planned yet. (a) M4 uses its own field-style
-  `DraftReview` (D14) and M3 later swaps the presentation; (b) order M4 after M3 and accept through the modal.
-  **Recommended: (a).** The draft fixes the operation, target and version, so describe and rewrite add nothing to an
-  accept; the store, tool and waiting work (T1-T4) do not depend on either; ordering after M3 would hold agent drafts
-  behind the light-model rewrite work.
-- **OQ2 — Dropping parts of a split on accept.** (a) A split is accepted whole, each part's text editable; a person
-  who wants fewer parts rejects it and asks again or mints by hand; (b) a keep/drop toggle per part. **Recommended:
-  (a)** for M4: "accept applies exactly the draft" stays literal and the row/none rule is simple; M3's modal brings
-  keep/drop for people's splits and can extend it to drafts when it replaces the form.
-- **OQ3 — Who may reject.** Item drafts may be rejected by any person. (a) Reject passes the same maintainer gate as
-  accept; (b) anyone may reject. **Recommended: (a)**: a requirement's spec owner decides its text, and a rejection
-  is a decision about it.
+Fact-check choices (plan decisions, not maintainer questions): the proposal's membership check stops at the reach and the accept's mint is the backstop (D6 step 6); the tool refuses a split part in a scope row; `WorkerStore::requirement_areas` is added; the Workspaces tab sends its own `Waiting` request.
 
 ## Verified claims
 
-Written at `45071426`. Read through Gortex (`read` windowed, `search` symbols/text, `relations`) and `git grep`; the
-D1 DDL probed on a scratch database `mod118_m4_probe` on the sandbox's Postgres 18.7 (migrations `0001..0052` applied
-with `psql -1` each, then the DDL, then CHECK and numbering probes with FK triggers off; dropped afterwards). Every
-verdict is `unverified` until the fact-check stage.
+Fact-checked 2026-11-25 on `hr/MOD-118` at `8cd8423d` in four read-only slices (Gortex and `git grep`), plus a PG 18.7 probe of D1's DDL over migrations `0001..0057` (scratch DB, dropped). Current line numbers are in D1-D17 and the task amendments.
 
 | Claim | Verdict | Evidence |
 |---|---|---|
-| Latest migration is `0052_subgraph_nodes.sql`; `0050_item_drafts.sql` holds `item_draft` with the CHECKs quoted in D1 | unverified | `ls crates/htui-store/migrations`; read `0050` |
-| `pg_get_serial_sequence('item_draft','number')` is `public.item_draft_number_seq` | unverified | probe |
-| D1's DDL applies on PG 18 over `0001..0052`; each CHECK refuses its bad row; numbers interleave 1, 2, 3 across both tables; refused inserts leave gaps | unverified | probe output |
-| `DraftStore` has eight methods, implemented by MemStore (`mem/draft.rs:24`), PgStore (`pg/draft.rs:247`) and `Writer` (`writer.rs:2534`) only | unverified | `store/draft.rs`; `git grep "impl DraftStore for"`; `relations implementations` |
-| `WorkerStore: RecorderStore + RelayStore + DraftStore` | unverified | `store/worker.rs:184` |
-| MemStore numbers drafts from `State.draft_numbers` | unverified | `mem.rs:540`, `mem/draft.rs:122-125` |
-| `DraftRef { number, id: DraftId }` displays `draft:<n>`; `DraftId` doc is "`item_draft.id`" | unverified | `model/draft.rs`; `ids.rs:146` |
-| `pending_drafts` is called by `serve_waiting` (`store_worker.rs:3033`) and `state_cmd.rs:215` in production | unverified | `git grep pending_drafts` |
-| `WaitingDraft` literals: draft conformance `:746`, `mem/draft.rs:336`, `pg/draft.rs:418`, `views.rs:3322` | unverified | `search text "WaitingDraft {"` |
-| `views::waiting` has ~17 callers; its draft loop is `views.rs:1184-1216`; `working` excludes `Draft(_)` at `:1234` | unverified | read `views.rs:900-935`, `:1180-1245`; `git grep` |
-| `WaitingReason` declares `Draft(DraftRef)` last; `label` at `:741-755` | unverified | read `views.rs:709-755` |
-| Exhaustive `WaitingReason` matches: `views.rs:2004` (test), `:3069-3077` (test), `state_cmd.rs:858-871`; `row_doc` `:1259-1262` has `_ =>` | unverified | windowed reads |
-| `waiting_list.rs` `enter` matches every reason at `:140-162`; `shown_text` `if let Draft` at `:258` | unverified | read `waiting_list.rs:125-175`, `:248-270` |
-| `RevealTarget` has `Item`, `Step`, `CloseOut`, `Requirement`, `Draft`; `kind` and `key` are exhaustive | unverified | read `action.rs:164-245` |
-| The Backlog's `reveal` matches every `RevealTarget` at `backlog/mod.rs:846-866` | unverified | read `:835-870` |
-| `item_create` is advertised `scope.item_id.is_some()`, refuses `out of scope: project X is not in this workspace`, scrubs then caps | unverified | read `tools/item_create.rs` |
-| `tools::ALL` is `[&ToolDef; 20]`; `store_error` maps `Constraint` to `refused: `, `Fenced` to `fenced: lease lost` | unverified | read `tools/mod.rs:60-280` |
-| `item_create` pins: `host.rs:743`, `tools_permission.rs:124`, `tools_read.rs:635`, `agent_worker.rs:10666`, the `tools_list_per_scope_shape` snapshot | unverified | `git grep item_create` |
-| `resolve_requirement` refuses a bad key `invalid arguments` and missing/out-of-reach alike `out of scope: K is not a requirement of this workspace` | unverified | read `reads/requirement.rs:174-253` |
-| `ItemView` carries `drafts`, `drafts_truncated`, `from_draft`, filled for the own run only | unverified | read `reads.rs:120-200` |
-| `mint_requirement` refuses in MOD-149's order and reads the parent `FOR SHARE` in one transaction (`pg/write.rs:13484-13665`) | unverified | read source |
-| `revise_requirement(pool, ..)` opens its own transaction, locks the row `FOR UPDATE`, answers `Diverged` on a version miss, refuses a withdrawn row, upserts the deciding item's citation | unverified | read `pg/write.rs:2261-2406` |
-| `amend_requirement` and `cite` do not check the deciding item's project | unverified | read trait docs, `MemStore::amend_requirement` |
-| `State::mint_requirement` decides every refusal before a counter moves (`mem.rs:10974-11087`) | unverified | read source |
-| `accept_draft` takes `key_share_item` on the proposing item before minting (MOD-135 M3) | unverified | read `pg/draft.rs:451-485` |
-| MOD-135 M2 takes requirement locks before the item | unverified | `docs/decisions/mod/mod-135.md` M2 |
-| The requirement writes are gated on `requirement_spec.owner_id` in the worker (`requirements::gate` `:832`) | unverified | `requirements.rs` summary; survey §3 |
-| `REQUEST_NAMES` in `requirements.rs:226` with `request_names_match_the_name_arms` | unverified | file summary |
-| `ITEM_FORM` holds `Layer::view(Context::BacklogItem, &[Act::DraftReject])`; `DraftReject` defaults `ctrl-r`, name `reject_draft` | unverified | read `views.rs:1315-1335`; MOD-112 M5 D12 |
-| `REQUIREMENTS_FORM` is `Requirements` priority acts, `FIELD`, `CHOICE`, `FORM_ALL`, `MODAL` | unverified | read `views.rs:1060-1095` |
-| `Layer::only` may name another context's acts in a stack | unverified | M1 D11 (`Layer::only(Context::Workspaces, …)`) |
-| `TABLES` is 65; `Pending(52)` pins at `migrations.rs:4784`, `:4885`, `:4894`, `:4917`, `connect.rs:140`, `:241` | unverified | `git grep`; read `migrations.rs:125-230` |
-| `migration_0050_creates_item_draft` exists at `migrations.rs:11722` | unverified | `git grep item_draft` |
-| `DRAFT_CASES` is its own 13-case list, bound in `draft_store.rs` and `pg_drafts.rs:122` | unverified | `git grep DRAFT_CASES` |
-| `requirement_revision` has no CHECK on `reason` | unverified | probe: `pg_constraint` empty |
-| The demo fixture has no drafts, so no existing snapshot moves for the waiting list | unverified | MOD-135 M3 record |
-| `ReadReach` exposes enough to tell a member project from a scope row (`@` slug) and the parent's workspace membership; else T3 reads `project(..).owner_workspace_id` and membership through `WorkerStore` | unverified | `resolve_requirement` uses `@` slugs; membership read to be confirmed |
-| `StoreReply` has no exhaustive match outside its dispatchers | unverified | not checked |
-| `app/update.rs` has a sender for one `StoreRequest::Waiting` after a draft decision (MOD-112 D12) | unverified | MOD-112 M5 plan D12 |
+| Latest migration is `0052`; `0050_item_drafts.sql` holds `item_draft` with the CHECKs D1 quotes | moved | latest is `0057_target_probed_by.sql`, M4's is `0058`; the `0050` CHECKs match |
+| `item_draft.number`'s sequence is `public.item_draft_number_seq` | verified | `pg_get_serial_sequence` probe |
+| D1's DDL applies on PG 18; each CHECK refuses its bad row; numbers interleave across both tables; refused inserts leave gaps | verified | 47-case probe over `0001..0057`; CHECKs fire in name order (`_decided` before `_status`) |
+| `DraftStore` has eight methods; implementors are MemStore, PgStore, `Writer` only | verified | `store/draft.rs:41`; `mem/draft.rs:24`, `pg/draft.rs:247`, `writer.rs:2583` (path-qualified: `git grep -nE 'DraftStore for'`) |
+| `WorkerStore: RecorderStore + RelayStore + DraftStore` | moved | `store/worker.rs:188`, now also `+ ComponentStore` |
+| MemStore numbers drafts from `State.draft_numbers` | moved | `mem.rs:564`, init `:766`, `mem/draft.rs:122-125` |
+| `DraftId` doc names `item_draft.id`; `DraftRef` displays `draft:<n>` | verified | `ids.rs:146`; `model/draft.rs:45` |
+| `pending_drafts` has two production callers | verified | `store_worker.rs:3322`, `state_cmd.rs:215` |
+| Five `WaitingDraft { .. }` literals | FALSIFIED | four: `conformance.rs:746`, `mem/draft.rs:336`, `pg/draft.rs:418`, `views.rs:3322` |
+| `WaitingReason` declares `Draft` last; `views::waiting`'s draft loop and `working` filter as described | moved | `views.rs:709-737`, `:1186-1218`, `:1229-1239` |
+| Exhaustive `WaitingReason` matches and `row_doc`'s `_ =>` | moved | D17 lists current lines |
+| `waiting_list.rs` `enter` is exhaustive, `shown_text` is an `if let` | moved | `:134-165`, `:257-275` |
+| `RevealTarget` has five variants; `kind`/`key` exhaustive; Backlog `reveal` matches all | moved | `action.rs:175-243`, `backlog/mod.rs:845-866` |
+| `item_create` is advertised on `scope.item_id.is_some()`, scrubs then caps, answers `out of scope: project X is not in this workspace` | verified | `tools/item_create.rs:51,65-112` |
+| `tools::ALL` is 20; `store_error` maps `Constraint` → `refused: `, `Fenced` → `fenced: lease lost` | verified | `tools/mod.rs:60`, `:266-278`; no tool added by MOD-128/131/118 |
+| `item_create`'s pins: `host.rs`, `tools_permission.rs`, `tools_read.rs`, `agent_worker.rs`, the snapshot | moved | D16 lists the current lines, plus three unlisted pins |
+| `resolve_requirement` has two refusals | FALSIFIED | three (a bare `W-` key held by two scope rows), `reads/requirement.rs:204-253` |
+| `ItemView` carries `drafts`, `drafts_truncated`, `from_draft`, filled for the own run only | verified | `reads.rs:171-179`, `:830` |
+| `ReadReach` tells a member project from a scope row | verified | by the `@` slug (`reach.rs:20`) |
+| `ReadReach` gives a parent's workspace membership | FALSIFIED | holds `home`, `workspaces`, `projects` only; use `WorkerStore::project(..).owner_workspace_id` (D6 step 6) |
+| `WorkerStore` can list a project's areas | FALSIFIED | no `requirement_areas` on `WorkerStore`; added in T1/T2 (D6 step 5) |
+| `mint_requirement` refuses in MOD-149's order, parent `FOR SHARE`, one transaction | verified | order: area, parent, outside reach, child area, withdrawn, duplicate, user, box (`pg/write.rs:2307-2386`; `mem.rs:11105-11150`) |
+| M3 may have extracted the mint helper | verified | `mint_in` at `pg/write.rs:2302` (private), `mint_requirements` at `:14045`, `State::mint_requirements` `mem.rs:11218` |
+| `revise_requirement(pool, ..)` opens its own transaction and can be reused as is | FALSIFIED | `pg/write.rs:2494-2639` over `&PgPool`; `RequirementEdit` (`:2268`) is private: T2 extracts `revise_in` and widens both |
+| `amend_requirement` and `cite` do not check the deciding item's project | verified | only `items.contains_key` (Mem) and the FK (Pg) |
+| `State::mint_requirement` decides every refusal before a counter moves; `check_requirement_mint` extraction | superseded | true (`mem.rs:11099-11211`); M3's snapshot-and-restore `mint_requirements` replaces the extraction |
+| `accept_draft` takes `key_share_item` first; MOD-135 M2 takes requirement locks before the item | verified | `pg/draft.rs:451-485`; `docs/decisions/mod/mod-135.md:48` |
+| Requirement writes are gated on the spec owner in the worker | verified | `requirements.rs:1211` (`gate`, `gate_after_read`), `:1090` (`write_access`) |
+| `REQUEST_NAMES` is ten with `request_names_match_the_name_arms` | moved | `requirements.rs:280`, `:3042` |
+| `ITEM_FORM` holds `Layer::view(BacklogItem, [DraftReject])` | verified | `keys/views.rs:1372`; `DraftReject` `ctrl-r`, name `reject_draft` (`catalogue.rs:2647`) |
+| `REQUIREMENTS_FORM`'s shape; `Layer::only` may name another context's acts | verified | `views.rs:1112-1124`, `:1105`, `:1779` |
+| `TABLES` is 65; `Pending(52)` pins | FALSIFIED | 72 and `Pending(57)`; D16 lists every line |
+| `migration_0050_creates_item_draft` at `migrations.rs:11722` | moved | `:11790` |
+| `DRAFT_CASES` is a 13-case list bound in `draft_store.rs` and `pg_drafts.rs` | verified | `conformance.rs:40`; `pg_drafts.rs:123` |
+| `requirement_revision` has no CHECK on `reason` | n/a | the accept reuses the extracted SQL; `reason` `amended`/`withdrawn` is what `amend_requirement`/`withdraw_requirement` write |
+| The demo fixture has no drafts, so no waiting snapshot moves | open | proved by T4's `cargo insta test` |
+| `StoreReply` has no exhaustive match outside its dispatchers | verified | `observe_reply` `_ => {}` (`app/update.rs:697`); one explicit list, `WorkspacesTab::on_reply` (`workspaces/mod.rs:2290`) |
+| `app/update.rs` sends one `Waiting` after a draft decision | FALSIFIED | only on the refresh tick and a scope change; the Backlog's `reread_waiting` (`backlog/writes.rs:160`) is private; the Workspaces tab sends its own |
+| A stored type may be named `RequirementDraft` | FALSIFIED | M3's batch element holds it (`htui/src/requirements.rs:343`); renamed `StoredRequirementDraft` |
+| M4 needs a new key stack and pin moves | FALSIFIED | the reject act joins three existing stacks; no pin moves (D14, D16) |
+| Task independence | verified | T1 ∩ T2 none (T1 edits the two foreign `WaitingDraft` literals only); T3 ∩ T4 none (T3's `agent_worker.rs`, T4's `state_cmd.rs`); T3 ∩ T5 none; T4 ∩ T5 `app/action.rs`, `store_worker.rs` (serial, T4 first); every task on one serial lane |

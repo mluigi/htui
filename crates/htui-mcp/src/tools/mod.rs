@@ -1,7 +1,8 @@
-//! The tool table (MOD-11 blueprint §2.10): twenty tools, fixed here once (MOD-127 M3 D11
+//! The tool table (MOD-11 blueprint §2.10): twenty-one tools, fixed here once (MOD-127 M3 D11
 //! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`;
 //! MOD-112 M2 appends `document_read`, `requirement_query`, `requirement_read` and
-//! `transcript_read`; MOD-112 M5 appends `item_create`).
+//! `transcript_read`; MOD-112 M5 appends `item_create`; MOD-118 M4 D6 appends
+//! `requirement_propose`).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
@@ -30,6 +31,7 @@ mod item_read;
 mod link;
 mod note;
 mod permission;
+mod requirement_propose;
 mod requirement_query;
 mod requirement_read;
 mod search;
@@ -57,7 +59,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 20] = [
+pub(crate) const ALL: [&ToolDef; 21] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -78,6 +80,7 @@ pub(crate) const ALL: [&ToolDef; 20] = [
     &requirement_read::DEF,
     &transcript_read::DEF,
     &item_create::DEF,
+    &requirement_propose::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -128,6 +131,8 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         "transcript_read" => Box::pin(transcript_read::call(ctx, args)).await,
         // MOD-112 M5 D9: boxed as the reads are (ANA-36 rule 15).
         "item_create" => Box::pin(item_create::call(ctx, args)).await,
+        // MOD-118 M4 D6: boxed as `item_create` is, the call awaits the proposal's reads.
+        "requirement_propose" => Box::pin(requirement_propose::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -318,6 +323,7 @@ mod tests {
                 "requirement_read",
                 "transcript_read",
                 "item_create",
+                "requirement_propose",
             ]
         );
     }

@@ -17,6 +17,17 @@
 //! MOD-135 M3, through [`DraftStore::run_drafts`]). No `ReadStore` read names the table,
 //! so the offline mirror, the index and the prompt never see one.
 //!
+//! Requirement drafts (MOD-118 M4, plan D2-D9) ride the same trait: an agent proposes a change to
+//! the requirements ([`DraftStore::propose_requirement_draft`]: new, amend, withdraw or split),
+//! and a person accepts it, which does exactly the draft's operation in one write
+//! ([`DraftStore::accept_requirement_draft`]), or rejects it
+//! ([`DraftStore::reject_requirement_draft`]). They live in their own table with their own cap, in
+//! the item drafts' `draft:<n>` number space. Who reads one is as closed as for an item draft
+//! (D9): the proposing run ([`DraftStore::run_requirement_drafts`]) and persons
+//! ([`DraftStore::requirement_draft`], [`DraftStore::pending_requirement_drafts`],
+//! [`DraftStore::requirement_drafts_touching`]); no requirement read, coverage, prompt, index or
+//! status move names the table.
+//!
 //! The refusal texts below are shared by both stores, so a refusal reads the same on each.
 //!
 //! [`WriteStore`]: crate::store::WriteStore
@@ -26,9 +37,12 @@ use std::future::Future;
 
 use crate::model::draft::DRAFT_REASON_MAX;
 use crate::model::{
-    AcceptDraft, AcceptedDraft, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFT_BODY_MAX,
-    DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus, ItemId, NewDocument,
-    NewDraft, RunId, RunStepCommit, Scope, UserId, WaitingDraft,
+    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CloseOutAccept,
+    CloseOutFollowUps, CloseOutWritten, DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft,
+    DraftId, DraftRef, DraftStatus, ItemId, NewDocument, NewDraft, NewRequirementDraft, ProjectId,
+    REQUIREMENT_DRAFT_PARTS_MAX, REQUIREMENT_DRAFT_TEXT_MAX, REQUIREMENT_DRAFT_WHY_MAX,
+    REQUIREMENT_DRAFTS_PER_RUN, RequirementDraftOp, RequirementDraftText, RunId, RunStepCommit,
+    Scope, StoredRequirementDraft, UserId, WaitingDraft,
 };
 use crate::store::StepFence;
 use crate::store::error::Result;
@@ -36,6 +50,8 @@ use crate::store::has_nul;
 
 #[cfg(feature = "test-support")]
 pub mod conformance;
+#[cfg(feature = "test-support")]
+pub mod requirement_conformance;
 
 /// `item_draft` rows (MOD-112 M5 plan D1-D8).
 pub trait DraftStore: Send + Sync {
@@ -153,6 +169,120 @@ pub trait DraftStore: Send + Sync {
         summary: NewDocument,
         commits: &[RunStepCommit],
     ) -> impl Future<Output = Result<CloseOutWritten>> + Send;
+
+    /// MOD-118 M4 D5: writes a pending requirement draft proposed by `new.step`, numbered in the
+    /// item drafts' space after every draft before it and stamped by the store's clock. Checked
+    /// in order: the step and `fence`, the run's item, the shape
+    /// ([`new_requirement_draft_shape_refusal`]), the texts
+    /// ([`new_requirement_draft_text_refusal`]), every part's area (it exists; for a `new` it is
+    /// in `new.project_id`; for a `split` it is in a project that is not a scope row), then the
+    /// run's cap ([`requirement_draft_cap_reached`]). The store does **not** re-derive reach,
+    /// staleness or the refinement rules: the accept re-runs the real mint or amend, which
+    /// refuse, and a person decides.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`run_step`) for an unknown
+    /// step, (`requirement_area`) for an unknown part area;
+    /// [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the run does not carry
+    /// `fence`'s lease; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`draft_needs_an_item_run`] or one of the refusals above; whatever the backend reports. A
+    /// refusal writes nothing.
+    fn propose_requirement_draft(
+        &self,
+        fence: StepFence,
+        new: NewRequirementDraft,
+    ) -> impl Future<Output = Result<StoredRequirementDraft>> + Send;
+
+    /// The requirement drafts of `run`, of every status, by number (D9). Only the run's own
+    /// sessions read it, through `item_read`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn run_requirement_drafts(
+        &self,
+        run: RunId,
+    ) -> impl Future<Output = Result<Vec<StoredRequirementDraft>>> + Send;
+
+    /// One requirement draft, for the review form; `None` for an unknown id.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn requirement_draft(
+        &self,
+        id: DraftId,
+    ) -> impl Future<Output = Result<Option<StoredRequirementDraft>>> + Send;
+
+    /// Every pending requirement draft with a step whose proposing item's project is in `scope`,
+    /// as [`DraftStore::pending_drafts`] lists item drafts, in [`WaitingDraft::sort_canonical`]'s
+    /// order, each with the subject [`DraftSubject::Requirement`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    ///
+    /// [`DraftSubject::Requirement`]: crate::model::DraftSubject::Requirement
+    fn pending_requirement_drafts(
+        &self,
+        scope: &Scope,
+    ) -> impl Future<Output = Result<Vec<WaitingDraft>>> + Send;
+
+    /// The pending requirement drafts whose `project_id`, or whose any part's project, is in
+    /// `projects`, by number: what the requirements sub-tab lists per project (D13).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn requirement_drafts_touching(
+        &self,
+        projects: &[ProjectId],
+    ) -> impl Future<Output = Result<Vec<StoredRequirementDraft>>> + Send;
+
+    /// MOD-118 M4 D7: accepts a pending requirement draft in one write: exactly its operation,
+    /// on the kept parts only, authored by `accept.decided_by` from `accept.box_id`. A `new`
+    /// mints its one part and a `split` mints each kept part (in position order, each refining
+    /// the draft's target), all or none; an `amend` revises the target at the draft's base
+    /// version with the proposing run's item as the deciding item (its `amends` citation, reason
+    /// `amended`); a `withdraw` withdraws it the same way (its `withdraws` citation, reason
+    /// `withdrawn`). The text is the person's (`accept.texts`, one per kept part), the draft keeps
+    /// what the agent proposed. Then the draft is marked `accepted`, with `applied_version` for an
+    /// `amend` or `withdraw` and `minted_id` on each kept part.
+    ///
+    /// Decided in this order, every refusal before any write: unknown, decided, the shape of
+    /// `accept.texts` ([`requirement_draft_texts`]), each text, then the operation's own refusals
+    /// in the mint's and the amend's order. A compare-and-set that finds the head moved is a
+    /// [`requirement_draft_stale`] refusal, never an `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`requirement_draft`) for an
+    /// unknown draft; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`draft_decided`], [`requirement_draft_texts`], a text refusal, [`requirement_draft_stale`]
+    /// or whatever the mint or the amend refuses; whatever the backend reports. A refusal writes
+    /// nothing: no row, no counter, no revision, no citation, no mark. Dropping every part of a
+    /// `split` is a rejection, never an accept.
+    fn accept_requirement_draft(
+        &self,
+        accept: AcceptRequirementDraft,
+    ) -> impl Future<Output = Result<AcceptedRequirementDraft>> + Send;
+
+    /// MOD-118 M4 D8: rejects a pending requirement draft: `rejected`, by `by`, now, with
+    /// `reason` trimmed (`None` when blank). The draft stays in its run's listing.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`requirement_draft`) for an
+    /// unknown draft; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`draft_decided`] for a decided one, or [`draft_reason_refusal`]; whatever the backend
+    /// reports.
+    fn reject_requirement_draft(
+        &self,
+        id: DraftId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<StoredRequirementDraft>> + Send;
 }
 
 /// Plan D5: the proposing step's run has no item (a free-standing chat).
@@ -220,6 +350,349 @@ pub fn draft_body_refusal(body: &str) -> Option<String> {
     })
 }
 
+/// MOD-118 M4 D5: the run already proposed [`REQUIREMENT_DRAFTS_PER_RUN`] requirement drafts, of
+/// any status. Item drafts count apart.
+#[must_use]
+pub fn requirement_draft_cap_reached() -> String {
+    format!(
+        "this run has proposed {REQUIREMENT_DRAFTS_PER_RUN} requirement drafts, the most a run may"
+    )
+}
+
+/// MOD-118 M4 D5: `what` is wrong with the shape of a `op` draft (its target, base version,
+/// fields or parts), e.g. `a split draft needs 1 to 8 parts`.
+#[must_use]
+pub fn requirement_draft_shape(op: RequirementDraftOp, what: &str) -> String {
+    let article = if op == RequirementDraftOp::Amend {
+        "an"
+    } else {
+        "a"
+    };
+    format!("{article} {op} draft {what}")
+}
+
+/// MOD-118 M4 D7: the requirement `key` moved on after `draft` was proposed against `base`, so the
+/// accept's compare-and-set found `head`.
+#[must_use]
+pub fn requirement_draft_stale(draft: DraftRef, key: &str, base: i32, head: i32) -> String {
+    format!("{key} is at version {head}; {draft} was proposed against version {base}")
+}
+
+/// MOD-118 M4 D7: the texts an accept names do not fit `draft`: `what` is wrong with them (their
+/// number, or the positions they name).
+#[must_use]
+pub fn requirement_draft_texts(draft: DraftRef, what: &str) -> String {
+    format!("the texts given for {draft} do not fit it: {what}")
+}
+
+/// MOD-118 M4 D4: why a requirement draft's `why` may not be stored: blank, a NUL, or over
+/// [`REQUIREMENT_DRAFT_WHY_MAX`] bytes. `None` when it may.
+#[must_use]
+pub fn requirement_draft_why_refusal(why: &str) -> Option<String> {
+    if why.contains('\0') {
+        return Some(has_nul("requirement_draft.why"));
+    }
+    if why.len() > REQUIREMENT_DRAFT_WHY_MAX {
+        return Some(format!(
+            "a requirement draft's why is at most {REQUIREMENT_DRAFT_WHY_MAX} bytes, this one is {}",
+            why.len()
+        ));
+    }
+    why.trim()
+        .is_empty()
+        .then(|| "a requirement draft needs a why".to_owned())
+}
+
+/// MOD-118 M4 D4: why a requirement draft's text `field` (`body`, or `part 1 body`) may not be
+/// stored: blank, a NUL, or over [`REQUIREMENT_DRAFT_TEXT_MAX`] bytes. `None` when it may.
+#[must_use]
+pub fn requirement_draft_text_refusal(field: &str, text: &str) -> Option<String> {
+    text_refusal(field, text, true)
+}
+
+/// MOD-118 M4 D4: [`requirement_draft_text_refusal`] for a rationale, which may be empty: a NUL
+/// or more than [`REQUIREMENT_DRAFT_TEXT_MAX`] bytes only.
+#[must_use]
+pub fn requirement_draft_rationale_refusal(field: &str, text: &str) -> Option<String> {
+    text_refusal(field, text, false)
+}
+
+fn text_refusal(field: &str, text: &str, required: bool) -> Option<String> {
+    if text.contains('\0') {
+        return Some(has_nul(&format!("requirement_draft.{field}")));
+    }
+    if text.len() > REQUIREMENT_DRAFT_TEXT_MAX {
+        return Some(format!(
+            "a requirement draft's {field} is at most {REQUIREMENT_DRAFT_TEXT_MAX} bytes, this \
+             one is {}",
+            text.len()
+        ));
+    }
+    (required && text.trim().is_empty())
+        .then(|| format!("a requirement draft's {field} must not be blank"))
+}
+
+/// MOD-118 M4 D5: why `new` has the wrong shape for its operation, as
+/// [`requirement_draft_shape`] words it: `new` takes one part and, when it refines, the target;
+/// `amend` takes the target, the base version and at least one of body, rationale and priority;
+/// `withdraw` takes the target and the base version; `split` takes the target and one to
+/// [`REQUIREMENT_DRAFT_PARTS_MAX`] parts. `None` when it fits. Shared by both stores.
+#[must_use]
+pub fn new_requirement_draft_shape_refusal(new: &NewRequirementDraft) -> Option<String> {
+    let op = new.op;
+    let refuse = |what: &str| Some(requirement_draft_shape(op, what));
+    let parts = new.parts.len();
+    let has_fields = new.body.is_some() || new.rationale.is_some() || new.priority.is_some();
+    if new.base_version.is_some_and(|version| version < 1) {
+        return refuse("takes a base version of 1 or more");
+    }
+    match op {
+        RequirementDraftOp::New => {
+            if parts != 1 {
+                return refuse("needs exactly 1 part");
+            }
+            if new.base_version.is_some() {
+                return refuse("takes no base version");
+            }
+            if has_fields {
+                return refuse("keeps its text in its part, not beside it");
+            }
+        }
+        RequirementDraftOp::Split => {
+            if parts == 0 || parts > REQUIREMENT_DRAFT_PARTS_MAX {
+                return refuse(&format!("needs 1 to {REQUIREMENT_DRAFT_PARTS_MAX} parts"));
+            }
+            if new.target_id.is_none() {
+                return refuse("needs the requirement it splits");
+            }
+            if new.base_version.is_some() {
+                return refuse("takes no base version");
+            }
+            if has_fields {
+                return refuse("keeps its text in its parts, not beside them");
+            }
+        }
+        RequirementDraftOp::Amend | RequirementDraftOp::Withdraw => {
+            if parts != 0 {
+                return refuse("takes no parts");
+            }
+            if new.target_id.is_none() {
+                return refuse(if op == RequirementDraftOp::Amend {
+                    "needs the requirement it amends"
+                } else {
+                    "needs the requirement it withdraws"
+                });
+            }
+            if new.base_version.is_none() {
+                return refuse("needs the version it was written against");
+            }
+            if op == RequirementDraftOp::Amend && !has_fields {
+                return refuse("needs a body, a rationale or a priority to change");
+            }
+            if op == RequirementDraftOp::Withdraw && has_fields {
+                return refuse("takes no body, rationale or priority");
+            }
+        }
+    }
+    None
+}
+
+/// MOD-118 M4 D5: why a text of `new` may not be stored, in the order the fields are written: the
+/// `why`, an `amend`'s body and rationale, then each part's body and rationale. `None` when every
+/// one may. Shared by both stores.
+#[must_use]
+pub fn new_requirement_draft_text_refusal(new: &NewRequirementDraft) -> Option<String> {
+    if let Some(refusal) = requirement_draft_why_refusal(&new.why) {
+        return Some(refusal);
+    }
+    if let Some(refusal) = new
+        .body
+        .as_deref()
+        .and_then(|body| requirement_draft_text_refusal("body", body))
+    {
+        return Some(refusal);
+    }
+    if let Some(refusal) = new
+        .rationale
+        .as_deref()
+        .and_then(|text| requirement_draft_rationale_refusal("rationale", text))
+    {
+        return Some(refusal);
+    }
+    new.parts.iter().enumerate().find_map(|(at, part)| {
+        requirement_draft_text_refusal(&format!("part {at} body"), &part.body).or_else(|| {
+            requirement_draft_rationale_refusal(&format!("part {at} rationale"), &part.rationale)
+        })
+    })
+}
+
+/// MOD-118 M4 D5: why a part of a `new` or `split` draft sits in the wrong area: a `new` writes
+/// its part in an area of `draft_project`, the project it is written under; a `split` writes its
+/// parts in projects, never in a workspace's scope row (`area_project_is_scope_row`), since a
+/// scope row's requirements are what a split refines. `area_code` and `area_project` are the
+/// part's area's. `None` when it sits right; `amend` and `withdraw` have no parts. Shared by both
+/// stores.
+#[must_use]
+pub fn requirement_draft_area_refusal(
+    op: RequirementDraftOp,
+    area_code: &str,
+    area_project: ProjectId,
+    draft_project: ProjectId,
+    area_project_is_scope_row: bool,
+) -> Option<String> {
+    match op {
+        RequirementDraftOp::New => (area_project != draft_project).then(|| {
+            requirement_draft_shape(
+                op,
+                &format!(
+                    "needs its part in an area of the project it is written under; {area_code} \
+                     is another project's"
+                ),
+            )
+        }),
+        RequirementDraftOp::Split => area_project_is_scope_row.then(|| {
+            requirement_draft_shape(
+                op,
+                &format!(
+                    "needs its parts in projects, not in a workspace's scope row; {area_code} is \
+                     the scope row's"
+                ),
+            )
+        }),
+        RequirementDraftOp::Amend | RequirementDraftOp::Withdraw => None,
+    }
+}
+
+/// MOD-118 M4 D7: why the `texts` of an accept do not fit `draft`, as [`requirement_draft_texts`]
+/// words it: a `new` and an `amend` take one text, for position 0; a `withdraw` none; a `split` a
+/// non-empty set of distinct existing positions (the parts the person keeps), in any order.
+/// `None` when they fit. Shared by both stores.
+#[must_use]
+pub fn accept_requirement_draft_texts_refusal(
+    draft: &StoredRequirementDraft,
+    texts: &[RequirementDraftText],
+) -> Option<String> {
+    let refuse = |what: &str| Some(requirement_draft_texts(draft.reference(), what));
+    match draft.op {
+        RequirementDraftOp::New | RequirementDraftOp::Amend => {
+            if matches!(texts, [text] if text.position == 0) {
+                None
+            } else if draft.op == RequirementDraftOp::New {
+                refuse("a new draft takes one text, for position 0")
+            } else {
+                refuse("an amend draft takes one text, for position 0")
+            }
+        }
+        RequirementDraftOp::Withdraw => {
+            if texts.is_empty() {
+                None
+            } else {
+                refuse("a withdraw draft takes no text")
+            }
+        }
+        RequirementDraftOp::Split => {
+            if texts.is_empty() {
+                return refuse("a split draft takes a text for each part it keeps, at least one");
+            }
+            let mut seen: Vec<i16> = Vec::with_capacity(texts.len());
+            for text in texts {
+                if !draft
+                    .parts
+                    .iter()
+                    .any(|part| part.position == text.position)
+                {
+                    return refuse(&format!(
+                        "position {} is not a part of this draft",
+                        text.position
+                    ));
+                }
+                if seen.contains(&text.position) {
+                    return refuse(&format!("position {} is given twice", text.position));
+                }
+                seen.push(text.position);
+            }
+            None
+        }
+    }
+}
+
+/// What an accepted `amend` or `withdraw` writes on its target (MOD-118 M4 D7), as
+/// [`requirement_draft_revision`] reads it off the draft's operation and the texts accepted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RequirementDraftRevision<'a> {
+    /// An `amend`: the body, rationale and priority of its one text, reason `amended`, citing the
+    /// proposing item with `amends`.
+    Amend(&'a RequirementDraftText),
+    /// A `withdraw`: no text, reason `withdrawn`, citing the proposing item with `withdraws`.
+    Withdraw,
+}
+
+/// MOD-118 M4 D7: the revision an accepted `amend` (one text, for position 0) or `withdraw` (no
+/// text) writes. Every other pairing of an operation and its texts is the
+/// [`requirement_draft_texts`] refusal, which is also what
+/// [`accept_requirement_draft_texts_refusal`] answers upstream: the arms are named so that no
+/// malformed amend, nor a `new` or a `split` that should never get here, can be written as a
+/// withdraw if that guard is ever loosened. Shared by both stores.
+///
+/// # Errors
+///
+/// The refusal sentence, for the store to wrap in its constraint error.
+pub fn requirement_draft_revision<'a>(
+    draft: &StoredRequirementDraft,
+    texts: &'a [RequirementDraftText],
+) -> std::result::Result<RequirementDraftRevision<'a>, String> {
+    let refuse = |what: &str| Err(requirement_draft_texts(draft.reference(), what));
+    match (draft.op, texts) {
+        (RequirementDraftOp::Amend, [text]) if text.position == 0 => {
+            Ok(RequirementDraftRevision::Amend(text))
+        }
+        (RequirementDraftOp::Withdraw, []) => Ok(RequirementDraftRevision::Withdraw),
+        (RequirementDraftOp::Amend, _) => refuse("an amend draft takes one text, for position 0"),
+        (RequirementDraftOp::Withdraw, _) => refuse("a withdraw draft takes no text"),
+        (op @ (RequirementDraftOp::New | RequirementDraftOp::Split), _) => {
+            refuse(&format!("a {op} draft revises no requirement"))
+        }
+    }
+}
+
+/// MOD-118 M4 D7: why a person's text in an accept may not be written: its body (blank, a NUL or
+/// over [`REQUIREMENT_DRAFT_TEXT_MAX`] bytes) or its rationale (a NUL or over the cap), the first
+/// in `texts`' order. The field names the part (`part 2 body`), except an `amend`'s (`body`), as
+/// [`new_requirement_draft_text_refusal`] does. `None` when every text may be. Shared by both
+/// stores.
+#[must_use]
+pub fn accept_requirement_draft_text_refusal(
+    op: RequirementDraftOp,
+    texts: &[RequirementDraftText],
+) -> Option<String> {
+    texts.iter().find_map(|text| {
+        let field = |name: &str| {
+            if op == RequirementDraftOp::Amend {
+                name.to_owned()
+            } else {
+                format!("part {} {name}", text.position)
+            }
+        };
+        requirement_draft_text_refusal(&field("body"), &text.body)
+            .or_else(|| requirement_draft_rationale_refusal(&field("rationale"), &text.rationale))
+    })
+}
+
+/// MOD-118 M4 D3: the title of a requirement draft's waiting row: the first line of its `why`
+/// (trimmed), cut at [`DRAFT_TITLE_MAX`] bytes on a char boundary. Shared by both stores.
+#[must_use]
+pub fn requirement_draft_title(why: &str) -> String {
+    let line = why.trim().lines().next().unwrap_or_default().trim_end();
+    if line.len() <= DRAFT_TITLE_MAX {
+        return line.to_owned();
+    }
+    let mut end = DRAFT_TITLE_MAX;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_owned()
+}
+
 /// Plan D7, review R1 L6: why a rejection's reason may not be stored, judged on the trimmed
 /// text: a NUL, or over [`DRAFT_REASON_MAX`] bytes. `None` when it may; a blank reason may (it
 /// is stored as none).
@@ -240,6 +713,9 @@ pub fn draft_reason_refusal(reason: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{
+        NewRequirementDraftPart, Priority, RequirementAreaId, RequirementId, StepId,
+    };
 
     #[test]
     fn draft_refusals_read_as_the_plan_words_them() {
@@ -282,5 +758,246 @@ mod tests {
             Some("a rejection's reason is at most 1024 bytes, this one is 1025")
         );
         assert!(draft_reason_refusal("a\0b").is_some());
+    }
+
+    fn new_draft(op: RequirementDraftOp, parts: usize) -> NewRequirementDraft {
+        NewRequirementDraft {
+            id: DraftId::new(),
+            op,
+            project_id: ProjectId::new(),
+            target_id: None,
+            base_version: None,
+            body: None,
+            rationale: None,
+            priority: None,
+            why: "because".to_owned(),
+            parts: (0..parts)
+                .map(|_| NewRequirementDraftPart {
+                    area_id: RequirementAreaId::new(),
+                    body: "a body".to_owned(),
+                    rationale: String::new(),
+                    priority: Priority::Must,
+                })
+                .collect(),
+            step: StepId::new(),
+        }
+    }
+
+    #[test]
+    fn requirement_draft_refusals_read_as_the_plan_words_them() {
+        assert_eq!(
+            requirement_draft_cap_reached(),
+            "this run has proposed 20 requirement drafts, the most a run may"
+        );
+        assert_eq!(
+            requirement_draft_shape(RequirementDraftOp::Split, "needs 1 to 8 parts"),
+            "a split draft needs 1 to 8 parts"
+        );
+        assert_eq!(
+            requirement_draft_shape(RequirementDraftOp::Amend, "takes no parts"),
+            "an amend draft takes no parts"
+        );
+        let draft = DraftRef {
+            number: 9,
+            id: DraftId::new(),
+        };
+        assert_eq!(
+            requirement_draft_stale(draft, "W-PLT-1", 2, 3),
+            "W-PLT-1 is at version 3; draft:9 was proposed against version 2"
+        );
+        assert_eq!(
+            requirement_draft_texts(draft, "a split draft takes a text for each part it keeps"),
+            "the texts given for draft:9 do not fit it: a split draft takes a text for each part \
+             it keeps"
+        );
+
+        assert_eq!(requirement_draft_why_refusal("a reason"), None);
+        assert!(requirement_draft_why_refusal(" \t ").is_some());
+        assert!(requirement_draft_why_refusal("a\0b").is_some());
+        assert_eq!(
+            requirement_draft_why_refusal(&"x".repeat(REQUIREMENT_DRAFT_WHY_MAX)),
+            None
+        );
+        assert_eq!(
+            requirement_draft_why_refusal(&"x".repeat(REQUIREMENT_DRAFT_WHY_MAX + 1)).as_deref(),
+            Some("a requirement draft's why is at most 2048 bytes, this one is 2049")
+        );
+        assert_eq!(requirement_draft_text_refusal("body", "a body"), None);
+        assert_eq!(
+            requirement_draft_text_refusal("body", "  ").as_deref(),
+            Some("a requirement draft's body must not be blank")
+        );
+        assert!(requirement_draft_text_refusal("body", "a\0b").is_some());
+        assert_eq!(
+            requirement_draft_text_refusal(
+                "part 1 body",
+                &"x".repeat(REQUIREMENT_DRAFT_TEXT_MAX + 1)
+            )
+            .as_deref(),
+            Some("a requirement draft's part 1 body is at most 16384 bytes, this one is 16385")
+        );
+        assert_eq!(requirement_draft_rationale_refusal("rationale", ""), None);
+        assert!(requirement_draft_rationale_refusal("rationale", "a\0b").is_some());
+        assert!(
+            requirement_draft_rationale_refusal(
+                "rationale",
+                &"x".repeat(REQUIREMENT_DRAFT_TEXT_MAX + 1)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_requirement_draft_shape_fits_its_operation() {
+        let target = RequirementId::new();
+        let mut new = new_draft(RequirementDraftOp::New, 1);
+        assert_eq!(new_requirement_draft_shape_refusal(&new), None);
+        new.target_id = Some(target);
+        assert_eq!(
+            new_requirement_draft_shape_refusal(&new),
+            None,
+            "a new may refine"
+        );
+        assert_eq!(
+            new_requirement_draft_shape_refusal(&new_draft(RequirementDraftOp::New, 2)).as_deref(),
+            Some("a new draft needs exactly 1 part")
+        );
+
+        let mut split = new_draft(RequirementDraftOp::Split, 3);
+        assert_eq!(
+            new_requirement_draft_shape_refusal(&split).as_deref(),
+            Some("a split draft needs the requirement it splits")
+        );
+        split.target_id = Some(target);
+        assert_eq!(new_requirement_draft_shape_refusal(&split), None);
+        for parts in [0, REQUIREMENT_DRAFT_PARTS_MAX + 1] {
+            let mut bad = new_draft(RequirementDraftOp::Split, parts);
+            bad.target_id = Some(target);
+            assert_eq!(
+                new_requirement_draft_shape_refusal(&bad).as_deref(),
+                Some("a split draft needs 1 to 8 parts")
+            );
+        }
+
+        let mut amend = new_draft(RequirementDraftOp::Amend, 0);
+        amend.target_id = Some(target);
+        amend.base_version = Some(2);
+        assert_eq!(
+            new_requirement_draft_shape_refusal(&amend).as_deref(),
+            Some("an amend draft needs a body, a rationale or a priority to change")
+        );
+        amend.priority = Some(Priority::Later);
+        assert_eq!(new_requirement_draft_shape_refusal(&amend), None);
+        amend.base_version = Some(0);
+        assert!(new_requirement_draft_shape_refusal(&amend).is_some());
+
+        let mut withdraw = new_draft(RequirementDraftOp::Withdraw, 0);
+        withdraw.target_id = Some(target);
+        assert_eq!(
+            new_requirement_draft_shape_refusal(&withdraw).as_deref(),
+            Some("a withdraw draft needs the version it was written against")
+        );
+        withdraw.base_version = Some(1);
+        assert_eq!(new_requirement_draft_shape_refusal(&withdraw), None);
+        withdraw.body = Some("x".to_owned());
+        assert_eq!(
+            new_requirement_draft_shape_refusal(&withdraw).as_deref(),
+            Some("a withdraw draft takes no body, rationale or priority")
+        );
+    }
+
+    fn stored_draft(op: RequirementDraftOp) -> StoredRequirementDraft {
+        StoredRequirementDraft {
+            id: DraftId::new(),
+            number: 9,
+            op,
+            project_id: ProjectId::new(),
+            target_id: Some(RequirementId::new()),
+            base_version: Some(1),
+            body: None,
+            rationale: None,
+            priority: None,
+            why: "because".to_owned(),
+            parts: Vec::new(),
+            run_id: RunId::new(),
+            step_id: None,
+            status: DraftStatus::Pending,
+            applied_version: None,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            created_at: chrono::DateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn text_at(position: i16) -> RequirementDraftText {
+        RequirementDraftText {
+            position,
+            body: "a body".to_owned(),
+            rationale: String::new(),
+            priority: Priority::Must,
+        }
+    }
+
+    /// Review R1 M1: an accepted revise names its two shapes, and every other pairing of an
+    /// operation and its texts is the shape refusal, so a loosened guard upstream can never turn
+    /// a malformed amend into a withdraw.
+    #[test]
+    fn an_accepted_revision_is_an_amend_with_its_text_or_a_bare_withdraw() {
+        let amend = stored_draft(RequirementDraftOp::Amend);
+        let withdraw = stored_draft(RequirementDraftOp::Withdraw);
+        let one = [text_at(0)];
+        assert_eq!(
+            requirement_draft_revision(&amend, &one),
+            Ok(RequirementDraftRevision::Amend(&one[0]))
+        );
+        assert_eq!(
+            requirement_draft_revision(&withdraw, &[]),
+            Ok(RequirementDraftRevision::Withdraw)
+        );
+
+        let refused =
+            |draft: &StoredRequirementDraft, texts: &[RequirementDraftText], what: &str| {
+                assert_eq!(
+                    requirement_draft_revision(draft, texts),
+                    Err(requirement_draft_texts(draft.reference(), what)),
+                    "{} with {} texts",
+                    draft.op,
+                    texts.len()
+                );
+            };
+        let amend_words = "an amend draft takes one text, for position 0";
+        refused(&amend, &[], amend_words);
+        refused(&amend, &[text_at(1)], amend_words);
+        refused(&amend, &[text_at(0), text_at(1)], amend_words);
+        refused(&withdraw, &one, "a withdraw draft takes no text");
+        for op in [RequirementDraftOp::New, RequirementDraftOp::Split] {
+            let draft = stored_draft(op);
+            let what = format!("a {op} draft revises no requirement");
+            refused(&draft, &[], &what);
+            refused(&draft, &one, &what);
+        }
+    }
+
+    #[test]
+    fn a_requirement_draft_title_is_its_first_line_cut_on_a_char() {
+        assert_eq!(requirement_draft_title("  one line  "), "one line");
+        assert_eq!(requirement_draft_title("\n first\nsecond"), "first");
+        assert_eq!(requirement_draft_title(""), "");
+        let long = "é".repeat(DRAFT_TITLE_MAX);
+        let title = requirement_draft_title(&long);
+        assert_eq!(
+            title.len(),
+            DRAFT_TITLE_MAX,
+            "128 two-byte chars fit exactly"
+        );
+        let odd = format!("a{}", "é".repeat(DRAFT_TITLE_MAX));
+        let cut = requirement_draft_title(&odd);
+        assert!(cut.len() <= DRAFT_TITLE_MAX && cut.is_char_boundary(cut.len()));
+        assert_eq!(
+            cut.len(),
+            DRAFT_TITLE_MAX - 1,
+            "the cut falls back to a boundary"
+        );
     }
 }
