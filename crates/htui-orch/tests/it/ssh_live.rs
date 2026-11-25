@@ -1006,7 +1006,8 @@ impl AgentDriver for Placing {
 /// works two agent steps or more there (each session over its own connection, under the fake
 /// helper, in its step's tree under `<home>/htui-runs/<run>/steps/`, its preamble carrying its
 /// relay link and staged config; a `command_run` through the same decorator), is collected and
-/// released; afterwards no process names the run and no socket is left under its `.htui`.
+/// released; afterwards no process names the run and no socket is left in the home's
+/// `htui-runs` or `.cache/htui`.
 #[tokio::test]
 #[ignore = "needs ssh and sshd; run with HTUI_TEST_SSHD or sshd on PATH"]
 async fn a_run_with_sessions_works_two_agent_steps_over_real_ssh() {
@@ -1078,7 +1079,15 @@ async fn a_run_with_sessions_works_two_agent_steps_over_real_ssh() {
     assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
     assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip));
     assert!(!fix.run_dir(run).exists(), "the run's directory is gone");
-    assert_eq!(sockets_under(&fix.run_dir(run)), Vec::<PathBuf>::new());
+    // The home is this user's own, so only the directories htui writes there are searched.
+    for dir in [fix.home.join(RUNS_DIR), fix.home.join(".cache/htui")] {
+        assert_eq!(
+            sockets_under(&dir),
+            Vec::<PathBuf>::new(),
+            "{}",
+            dir.display()
+        );
+    }
     assert_eq!(fix.host.held(), Vec::<RunId>::new());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
