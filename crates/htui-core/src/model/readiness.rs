@@ -182,6 +182,12 @@ impl EntryStatus {
 /// A version counts as admitted only when it is a dotted numeric release inside the range: the
 /// catalogue lists the releases it was verified on, and nothing else is one of them.
 ///
+/// A binary with no version in `found` reads [`Readiness::Ready`] at step 2 only because the
+/// caller says it is presence-only. The runner (`htui_agent::bundle_ready`) does not hand
+/// `classify` a tool that declares a version but whose version could not be read: it answers
+/// [`Readiness::Unknown`] itself, before this runs and before any daemon command, because the
+/// daemon probe is verified inside the version range only and an unknown release is not in it.
+///
 /// Pure: the caller ran the command.
 #[must_use]
 pub fn classify(
