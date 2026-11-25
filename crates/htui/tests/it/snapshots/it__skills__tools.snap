@@ -1,0 +1,33 @@
+---
+source: crates/htui/tests/it/skills.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              4 waiting ·  ?  keys
+╭─────────‹ Env presets  Tools ╮╭─ for htui (software) ────────────────────────────────────────────╮
+│▌  Gortex · on · default for …││Gortex · on · default for coding                                  ┃
+│     mcp · on · default · mcp…││Code-intelligence graph: the reader an agent navigates indexed    ┃
+│     daemon · on · follows it…││source through                                                    ┃
+│     binary · on · follows it…││                                                                  ┃
+│   Graphify · off · default ·…││roles           reader, excerpt · mandatory reader                ┃
+│     mcp · off · follows its …││install         gortex                                            ┃
+│     binary · off · follows i…││languages       c, cpp, csharp, go, java, javascript, markdown,   ┃
+│   Headroom · off · default ·…││                python, rust, shell, sql, toml, typescript, yaml  ┃
+│     mcp · off · follows its …││version         0.64.11 to below 0.65.0                           ┃
+│     binary · off · follows i…││preset          readonly,-ask                                     ┃
+│   Serena · off · default · r…││excerpt         gortex context -f json                            ┃
+│     mcp · off · follows its …││hygiene         none                                              ┃
+│     binary · off · follows i…││expected tools  12                                                ┃
+│                              ││edit tools      10                                                ┃
+│                              ││                                                                  ┃
+│                              ││install and readiness: next milestone                             ┃
+│                              ││                                                                  │
+│                              ││expected tools                                                    │
+│                              ││  batch_symbols                                                   │
+│                              ││  explore                                                         │
+│                              ││  find_files                                                      │
+│                              ││  find_usages                                                     │
+│                              ││  get_callers                                                     │
+│                              ││  get_dependencies                                                │
+│                              ││  get_dependents                                                  │
+│                              ││  get_file_summary                                                │
+╰─Space switch · p project─────╯╰──────────────────────────────────────────────────────────────────╯

@@ -80,6 +80,7 @@ macro_rules! str_enum {
 pub mod activity;
 pub mod agent;
 pub mod box_;
+pub mod bundle;
 pub mod closeout;
 pub mod collect;
 pub mod command;
@@ -137,6 +138,12 @@ pub use box_::{
     BoxRecord, BoxRow, BoxSettings, BoxTool, DECLARED_TAG_MAX, DEFAULT_MAX_CONCURRENT_ITEMS,
     Executor, OsFamily, ProbedTool, canonical_declared_tags, declared_tags_from_text,
     is_declared_tag,
+};
+pub use bundle::{
+    BUNDLE_FORMAT, BlockedPart, BundleCatalogue, BundleDefault, BundleEntry, BundlePart,
+    BundlePartKind, BundleRole, BundleSeedReport, BundleSwitch, Effective, EffectiveEntry,
+    EffectivePart, ExcerptCommand, Hygiene, PartServer, SeedPlan, StateSource, StoredBundle,
+    StoredPart, VersionRange,
 };
 pub use closeout::{
     AcceptedReconfirm, CloseOutAccept, CloseOutChecklist, CloseOutFacts, CloseOutFollowUps,

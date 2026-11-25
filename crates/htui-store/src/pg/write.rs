@@ -142,6 +142,9 @@ use htui_core::store::{
     workspace_graph_is_held_by_graph,
 };
 use htui_core::store::{
+    bundle_part_never_attaches, bundle_part_never_deletes, bundle_part_never_edits,
+};
+use htui_core::store::{
     plan_admission_refusal, plan_not_proposed, plan_not_this_planners, planner_already_admitted,
     planner_not_running, step_slot_is_taken,
 };
@@ -855,6 +858,32 @@ pub(super) async fn key_share_item(conn: &mut PgConnection, id: ItemId) -> Resul
     .await
     .map_err(map_sqlx)?;
     Ok(())
+}
+
+/// MOD-128 M1 plan D7: the entry whose `bundle_part` owns `server`, and the server's name, if
+/// one does. A link is only ever made with its row and the row goes only with its link, so a
+/// read outside the caller's transaction cannot miss an owner.
+async fn bundle_owner(
+    pool: &sqlx::PgPool,
+    server: McpServerId,
+) -> Result<Option<(String, String)>> {
+    let owner = sqlx::query!(
+        "SELECT p.entry, s.name FROM bundle_part p \
+           JOIN mcp_server s ON s.id = p.mcp_server_id \
+          WHERE p.mcp_server_id = $1",
+        server.as_uuid(),
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(owner.map(|row| (row.entry, row.name)))
+}
+
+/// Whether `err` is `fk_bundle_part_server`'s `ON DELETE RESTRICT` (Postgres 18 answers `23001`).
+fn is_owned_restrict(err: &sqlx::Error) -> bool {
+    err.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some("23001") && db.constraint() == Some("fk_bundle_part_server")
+    })
 }
 
 /// MOD-150 D3: the transaction-scoped advisory lock on `key`. This is `claim_command`'s statement
@@ -3620,7 +3649,7 @@ async fn lock_shared_id(conn: &mut PgConnection, id: Uuid) -> Result<()> {
 }
 
 /// `MemStore`'s refusal of a `created_by` that names no `app_user`, the nil UUID worded apart.
-fn unknown_author(column: &str, id: UserId) -> String {
+pub(super) fn unknown_author(column: &str, id: UserId) -> String {
     if id.as_uuid().is_nil() {
         format!("{column} must reference an app_user; the nil UUID does not")
     } else {
@@ -8283,6 +8312,13 @@ impl WriteStore for PgStore {
             }
             BindingChange::Attach(attachment) => attachment,
         };
+        // MOD-128 M1 plan D7: an owned row reaches a run through its switch, never a generic
+        // attachment; refused before the facts are built.
+        if let BindingRef::McpServer(server) = key.target
+            && let Some((_, name)) = bundle_owner(&self.pool, server).await?
+        {
+            return Err(StoreError::Constraint(bundle_part_never_attaches(&name)));
+        }
         let versions: Vec<i32> = match key.target {
             BindingRef::Skill(skill_id) => self
                 .skill_version_rows(skill_id)
@@ -8587,8 +8623,9 @@ impl WriteStore for PgStore {
         Ok(server)
     }
 
-    /// `update_skill`'s order, which `MemStore` keeps: the row is read first (`NotFound`, then
-    /// `Stale` for a spent token, then the patch's refusal over the row with the patch applied),
+    /// `update_skill`'s order, which `MemStore` keeps: the row is read first (`NotFound`, then an
+    /// owned row's refusal, then `Stale` for a spent token, then the patch's refusal over the row
+    /// with the patch applied),
     /// then one `UPDATE ... WHERE id AND updated_at` writes the whole result. A write that loses
     /// to a concurrent edit matches no row and is re-read as `Stale`; a rename into a taken name
     /// is `mcp_server_name_key`'s `23505`. `trg_mcp_server_updated_at` stamps `updated_at`, an
@@ -8605,6 +8642,13 @@ impl WriteStore for PgStore {
                 id: id.to_string(),
             });
         };
+        // MOD-128 M1 plan D7: an owned row's definition is the catalogue's, never editable, so
+        // judged before the stamp.
+        if bundle_owner(&self.pool, id).await?.is_some() {
+            return Err(StoreError::Constraint(bundle_part_never_edits(
+                &current.name,
+            )));
+        }
         if current.updated_at != expected {
             return Ok(CasOutcome::Stale(current));
         }
@@ -8668,16 +8712,45 @@ impl WriteStore for PgStore {
     }
 
     /// One transaction: the server row, then every `toolbox_binding` row that names it
-    /// (`ref_id` has no foreign key, M1 D3). The count is the second statement's.
+    /// (`ref_id` has no foreign key, M1 D3). The count is the second statement's. A row a tools
+    /// entry owns is refused first (MOD-128 M1 plan D7), its link read `FOR SHARE`;
+    /// `fk_bundle_part_server`'s `23001` is the backstop, worded the same.
     async fn delete_mcp_server(&self, id: McpServerId) -> Result<u64> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let removed = sqlx::query_scalar!(
-            "DELETE FROM mcp_server WHERE id = $1 RETURNING id",
+        let owner = sqlx::query!(
+            "SELECT p.entry, s.name FROM bundle_part p \
+               JOIN mcp_server s ON s.id = p.mcp_server_id \
+              WHERE p.mcp_server_id = $1 FOR SHARE",
             id.as_uuid(),
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        if let Some(owner) = owner {
+            return Err(StoreError::Constraint(bundle_part_never_deletes(
+                &owner.entry,
+                &owner.name,
+            )));
+        }
+        let removed = sqlx::query_scalar!(
+            "DELETE FROM mcp_server WHERE id = $1 RETURNING id",
+            id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await;
+        let removed = match removed {
+            Ok(removed) => removed,
+            Err(err) if is_owned_restrict(&err) => {
+                drop(tx);
+                let (entry, name) = bundle_owner(&self.pool, id)
+                    .await?
+                    .ok_or_else(|| map_sqlx(err))?;
+                return Err(StoreError::Constraint(bundle_part_never_deletes(
+                    &entry, &name,
+                )));
+            }
+            Err(err) => return Err(map_sqlx(err)),
+        };
         if removed.is_none() {
             return Err(StoreError::NotFound {
                 entity: "mcp_server",

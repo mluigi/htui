@@ -19,12 +19,14 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    Binding, BindingKey, BindingRef, Command, CommandId, EnvPreset, EnvPresetId, EnvValue,
-    ItemKind, McpServer, McpServerId, McpTransport, NewCommand, NewEnvPreset, NewMcpServer,
-    NewSkill, NewSkillVersion, ProjectId, RepoBoxPath, Scope, Skill, SkillId, SkillVersion,
-    StepGraph, StepGraphPhase, WorkspaceId,
+    Binding, BindingKey, BindingRef, BundleSwitch, Command, CommandId, EnvPreset, EnvPresetId,
+    EnvValue, ItemKind, McpServer, McpServerId, McpTransport, NewCommand, NewEnvPreset,
+    NewMcpServer, NewSkill, NewSkillVersion, ProjectId, ProjectType, RepoBoxPath, Scope, Skill,
+    SkillId, SkillVersion, StepGraph, StepGraphPhase, StoredBundle, WorkspaceId,
 };
-use htui_core::store::{BindingHome, CasOutcome, Result, StoreError, WriteStore as _};
+use htui_core::store::{
+    BindingHome, BundleStore as _, CasOutcome, ReadStore as _, Result, StoreError, WriteStore as _,
+};
 use htui_store::{Backend, DATABASE_UNREACHABLE, PROMPT_ON_SERVER_ONLY, Writer};
 
 use crate::skill_import::{self, SkillImports};
@@ -56,6 +58,36 @@ pub struct SkillsSnapshot {
     pub workspaces: Vec<WorkspaceSkills>,
     /// One entry per id of `scope.project_ids`, in that order.
     pub projects: Vec<ProjectSkills>,
+    /// The tools entries, the scope projects' switches and what the switches' defaults read
+    /// (MOD-128 M1 plan D11): the Tools view's data, riding this read.
+    pub bundles: BundleSnapshot,
+}
+
+/// The Tools view's side of [`SkillsSnapshot`] (MOD-128 M1 plan D11): the store's desired
+/// state only. Definitions stay compiled (`htui_core::model::bundle::bundled`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleSnapshot {
+    /// The stored entries in key byte order, each with its `mcp_server` links.
+    pub entries: Vec<StoredBundle>,
+    /// The scope projects' switches, by project id, entry, then part with the entry's own first
+    /// (`BundleStore::bundle_switches`' order).
+    pub switches: Vec<BundleSwitch>,
+    /// One per id of `scope.project_ids`, in that order.
+    pub projects: Vec<BundleProject>,
+}
+
+/// One scope project as the Tools view's defaults read it (plan D8): an entry whose default is
+/// `coding` is on in a project whose type is a coding one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleProject {
+    /// Which project.
+    pub project: ProjectId,
+    /// `project.slug`; the id's first eight chars when the row is gone.
+    pub slug: String,
+    /// `project.type`, a `project_type` slug; empty when the row is gone.
+    pub project_type: String,
+    /// That type's `project_type.coding`; `false` for a slug no row holds.
+    pub coding: bool,
 }
 
 /// One workspace's side of the attachment pane (MOD-127 M1 D6).
@@ -226,6 +258,19 @@ impl SkillsSnapshot {
         };
         rows.iter().find(|row| BindingKey::of(row) == key)
     }
+
+    /// The tools entry and part owning `server` (plan D7), as `(entry, part)`; `None` for a row a
+    /// person made, and for one this snapshot does not hold.
+    #[must_use]
+    pub fn bundle_owner(&self, server: McpServerId) -> Option<(&str, &str)> {
+        self.bundles.entries.iter().find_map(|entry| {
+            entry
+                .parts
+                .iter()
+                .find(|link| link.server == server)
+                .map(|link| (entry.key.as_str(), link.part.as_str()))
+        })
+    }
 }
 
 /// Which write a [`StoreReply::SkillsStale`] answers (D81), so the view knows which draft keeps
@@ -255,7 +300,9 @@ pub enum StaleWhat {
 /// `scope.project_ids`, in that order, `skill_bindings(BindingHome::Project(p))`, `item_kinds(p)`,
 /// `step_graphs(p)` without the override graphs, `phases(g)` per graph and `repos(p)`'s names;
 /// then `skills()` and
-/// `skill_versions(s)` per skill; then `mcp_servers()`, `commands()` and `env_presets()`.
+/// `skill_versions(s)` per skill; then the tools (MOD-128 M1 plan D11): `bundle_entries()`,
+/// `bundle_switches(&scope.project_ids)`, `project(p)` per scope project and `project_types()`;
+/// then `mcp_servers()`, `commands()` and `env_presets()`.
 ///
 /// `box_paths` is this box's `repo_box_path` rows, read by the caller once per request through
 /// the `Backend` (never once per repo), empty when the box is unregistered: each project's
@@ -263,8 +310,11 @@ pub enum StaleWhat {
 ///
 /// Attachments are read **before** versions (the milestone 2 review's rule): a write landing
 /// between the two can then only add a version no attachment names yet, never leave a pin naming
-/// a version the read missed. N+1 reads on purpose, per event and never per keystroke (R-27,
-/// R-35).
+/// a version the read missed. The tools entries are read **before** the servers for the same
+/// reason (MOD-128 M1 plan D11): a seed writes a server and its link together, and an owned row
+/// refuses delete, so every link the read holds names a server the later list holds; only a seed
+/// dropping that part in between can take one away. N+1 reads on purpose, per event and never
+/// per keystroke (R-27, R-35).
 ///
 /// # Errors
 /// Whatever the store reports.
@@ -323,8 +373,10 @@ pub async fn snapshot(
         let versions = writer.skill_versions(skill.id).await?;
         skills.push(SkillEntry { skill, versions });
     }
+    let bundles = bundle_snapshot(writer, scope).await?;
     // After the attachments, as the skills are: a server created in between is attached by no
-    // row read above, never the other way round.
+    // row read above, never the other way round. After the tools links too, so every server a
+    // link names is in the list.
     let mcp_servers = writer.mcp_servers().await?;
     let commands = writer.commands().await?;
     let env_presets = writer.env_presets().await?;
@@ -336,7 +388,46 @@ pub async fn snapshot(
         global,
         workspaces,
         projects,
+        bundles,
     })
+}
+
+/// [`snapshot`]'s tools reads (MOD-128 M1 plan D11), in its order.
+async fn bundle_snapshot(writer: &Writer, scope: &Scope) -> Result<BundleSnapshot> {
+    let entries = writer.bundle_entries().await?;
+    let switches = writer.bundle_switches(&scope.project_ids).await?;
+    let mut rows = Vec::with_capacity(scope.project_ids.len());
+    for project in &scope.project_ids {
+        rows.push((*project, writer.project(*project).await?));
+    }
+    let types = writer.project_types().await?;
+    let projects = rows
+        .into_iter()
+        .map(|(project, row)| match row {
+            Some(row) => BundleProject {
+                project,
+                coding: coding_of(&types, &row.project_type),
+                slug: row.slug,
+                project_type: row.project_type,
+            },
+            None => BundleProject {
+                project,
+                slug: project.to_string().chars().take(8).collect(),
+                project_type: String::new(),
+                coding: false,
+            },
+        })
+        .collect();
+    Ok(BundleSnapshot {
+        entries,
+        switches,
+        projects,
+    })
+}
+
+/// Plan D8: whether the type `slug` is a coding one; `false` for a slug no row holds.
+fn coding_of(types: &[ProjectType], slug: &str) -> bool {
+    types.iter().any(|row| row.slug == slug && row.coding)
 }
 
 /// The six request names, in [`StoreRequest`] order.
@@ -371,6 +462,10 @@ pub const COMMAND_REQUEST_NAMES: [&str; 3] = ["create_command", "edit_command", 
 /// [`StoreRequest::name`] as [`MCP_REQUEST_NAMES`] is.
 pub const ENV_PRESET_REQUEST_NAMES: [&str; 3] =
     ["create_env_preset", "edit_env_preset", "delete_env_preset"];
+
+/// The tools write's name (MOD-128 M1 plan D11), pinned to [`StoreRequest::name`] as
+/// [`MCP_REQUEST_NAMES`] is.
+pub const BUNDLE_REQUEST_NAMES: [&str; 1] = ["set_bundle_switch"];
 
 /// What a new MCP server is made of: [`NewMcpServer`] without the two fields the worker fills,
 /// the id it mints and `created_by` (`R-NF-3`). The store's own refusals word the bad shapes.
@@ -613,6 +708,11 @@ impl SkillWrite {
 /// The import answers [`StoreReply::SkillImports`]: the report of every file and a fresh snapshot.
 /// A file that lost its token is a row of the report while the rest of the batch lands, so an
 /// import never answers `SkillsStale`.
+///
+/// [`StoreRequest::SetBundleSwitch`] (MOD-128 M1 plan D11) answers [`StoreReply::BundleSwitched`]
+/// with the project's switches re-read (or the re-read's failure: the switch landed either way),
+/// not a snapshot; a store `Constraint` is `Ok(Failed)`
+/// carrying its sentence bare (B-11), and offline it is refused with `DATABASE_UNREACHABLE`.
 pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreReply> {
     match request {
         StoreRequest::Skills(scope) => {
@@ -904,6 +1004,30 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
             };
             answer_kind(backend, &writer, scope, landed, env_preset_written).await
         }
+        StoreRequest::SetBundleSwitch {
+            project,
+            entry,
+            part,
+            enabled,
+        } => {
+            let writer = write_access(backend)?;
+            match writer
+                .set_bundle_switch(*project, entry, part.as_deref(), *enabled)
+                .await
+            {
+                Ok(()) => {}
+                // B-11: the store's sentence bare, never `constraint violated: …`.
+                Err(StoreError::Constraint(sentence)) => {
+                    return Ok(StoreReply::Failed {
+                        request: request.name(),
+                        message: sentence,
+                    });
+                }
+                Err(other) => return Err(other),
+            }
+            let reread = writer.bundle_switches(&[*project]).await;
+            Ok(bundle_switched(*project, reread))
+        }
         StoreRequest::ImportSkills { scope, paths } => {
             // The filesystem is read here and not in the view (`R-NF-3`): the walk is unbounded
             // work and the UI task must not carry it. The reply re-reads the whole snapshot, so the
@@ -1037,23 +1161,37 @@ fn written(reread: Result<SkillsSnapshot>, outcome: SkillWrite) -> StoreReply {
     }
 }
 
+/// [`written`] for a switch (MOD-128 M1 R1c): the switch landed, whatever `project`'s re-read
+/// came to; a failed re-read travels as its `StoreError` rendered through `Display`.
+fn bundle_switched(project: ProjectId, reread: Result<Vec<BundleSwitch>>) -> StoreReply {
+    StoreReply::BundleSwitched {
+        project,
+        switches: reread.map_err(|err| err.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMAND_REQUEST_NAMES, CommandDraft, CommandWrite, ENV_PRESET_REQUEST_NAMES,
-        EnvPresetDraft, EnvPresetWrite, MCP_REQUEST_NAMES, McpServerDraft, McpServerWrite,
-        READ_NAME, REQUEST_NAMES, SkillWrite, SkillsSnapshot, StaleWhat, serve, written,
+        BUNDLE_REQUEST_NAMES, COMMAND_REQUEST_NAMES, CommandDraft, CommandWrite,
+        ENV_PRESET_REQUEST_NAMES, EnvPresetDraft, EnvPresetWrite, MCP_REQUEST_NAMES,
+        McpServerDraft, McpServerWrite, READ_NAME, REQUEST_NAMES, SkillWrite, SkillsSnapshot,
+        StaleWhat, bundle_switched, coding_of, serve, written,
     };
     use crate::store_worker::{self, StoreReply, StoreRequest};
     use crate::templates::TemplateBody;
     use chrono::{DateTime, Duration, Utc};
     use htui_core::fixtures::{self, ids};
+    use htui_core::model::bundle::bundled;
     use htui_core::model::{
         Activation, Attachment, BindingChange, BindingKey, BindingKind, CommandId, CommandPatch,
         EnvPresetId, EnvPresetPatch, EnvValue, McpServerId, McpServerPatch, McpTransport, NewRepo,
         PhaseId, RepoBoxPath, RepoId, Scope, SkillId, SkillPatch, StepGraph, StepGraphId,
     };
-    use htui_core::store::{MemStore, StoreError, WriteStore as _};
+    use htui_core::model::{BundleSwitch, ProjectId, ProjectType};
+    use htui_core::store::{
+        BundleStore as _, MemStore, StoreError, WriteStore as _, bundle_part_not_switchable,
+    };
     use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE, PROMPT_ON_SERVER_ONLY};
 
     fn demo() -> Backend {
@@ -1976,7 +2114,23 @@ mod tests {
                 bindings: 0
             }
         );
-        assert!(snapshot.mcp_servers.is_empty());
+        assert_eq!(
+            server_names(&snapshot),
+            SEEDED_SERVERS,
+            "only the seeded tools servers are left"
+        );
+    }
+
+    /// MOD-128 M1 T5: the demo is seeded with the tools catalogue, so it holds one owned
+    /// `mcp_server` per entry, in name byte order.
+    const SEEDED_SERVERS: [&str; 4] = ["gortex", "graphify", "headroom", "serena"];
+
+    fn server_names(snapshot: &SkillsSnapshot) -> Vec<&str> {
+        snapshot
+            .mcp_servers
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect()
     }
 
     /// A refusal that is no lost token (a bad name, a taken name) stays an error: `Failed`.
@@ -2025,10 +2179,19 @@ mod tests {
     async fn the_snapshot_lists_servers_and_their_bindings() {
         let backend = demo();
         let scope = platform_scope(&backend).await;
-        assert!(
-            read(&backend, &scope).await.mcp_servers.is_empty(),
-            "the demo holds no server"
+        let seeded = read(&backend, &scope).await;
+        assert_eq!(
+            server_names(&seeded),
+            SEEDED_SERVERS,
+            "the demo holds only the seeded tools servers"
         );
+        for row in &seeded.mcp_servers {
+            assert_eq!(
+                seeded.bundle_owner(row.id),
+                Some((row.name.as_str(), "mcp")),
+                "each is its entry's `mcp` part"
+            );
+        }
         let (_, outcome) = applied_mcp(&backend, &create_mcp(&scope, "docs")).await;
         let McpServerWrite::Created { server, .. } = outcome else {
             panic!("{outcome:?}")
@@ -2042,12 +2205,11 @@ mod tests {
         )
         .await;
 
-        let names: Vec<&str> = snapshot
-            .mcp_servers
-            .iter()
-            .map(|row| row.name.as_str())
-            .collect();
-        assert_eq!(names, ["build", "docs"], "name byte order");
+        assert_eq!(
+            server_names(&snapshot),
+            ["build", "docs", "gortex", "graphify", "headroom", "serena"],
+            "name byte order"
+        );
         let row = snapshot.binding(key).expect("the global binding is listed");
         assert_eq!(row.activation, Activation::Always);
         assert!(
@@ -2577,6 +2739,287 @@ mod tests {
         for (outcome, request) in outcomes.iter().zip(&samples) {
             assert_eq!(outcome.request_name(), request.name(), "{outcome:?}");
         }
+    }
+
+    /// MOD-128 M1 T4: the demo with the tools catalogue seeded, as a connect seeds Postgres.
+    async fn seeded() -> Backend {
+        let store = MemStore::demo();
+        let actor = store.this_user().expect("the demo holds its user");
+        store
+            .seed_bundles(bundled(), actor)
+            .await
+            .expect("the catalogue seeds the demo");
+        Backend::memory(store)
+    }
+
+    fn set_switch(
+        project: ProjectId,
+        entry: &str,
+        part: Option<&str>,
+        enabled: Option<bool>,
+    ) -> StoreRequest {
+        StoreRequest::SetBundleSwitch {
+            project,
+            entry: entry.to_owned(),
+            part: part.map(str::to_owned),
+            enabled,
+        }
+    }
+
+    fn switch(project: ProjectId, entry: &str, part: Option<&str>, enabled: bool) -> BundleSwitch {
+        BundleSwitch {
+            project,
+            entry: entry.to_owned(),
+            part: part.map(str::to_owned),
+            enabled,
+        }
+    }
+
+    /// The project and switches of a `BundleSwitched` reply, or a panic naming what came back.
+    async fn switched(backend: &Backend, request: &StoreRequest) -> (ProjectId, Vec<BundleSwitch>) {
+        match serve(backend, request).await {
+            Ok(StoreReply::BundleSwitched {
+                project,
+                switches: Ok(switches),
+            }) => (project, switches),
+            other => panic!("{} answered {other:?}", request.name()),
+        }
+    }
+
+    /// MOD-59 D5 for a switch (MOD-128 M1 R1c): a re-read that fails after the switch landed
+    /// still answers `BundleSwitched`, the failure rendered as `Failed` would render it. `MemStore`
+    /// cannot fail a read inside one `serve`, so the mapping is pinned here.
+    #[test]
+    fn a_switch_reread_that_fails_still_answers_switched() {
+        let reply = bundle_switched(
+            ids::PROJECT_HTUI,
+            Err(StoreError::Unreachable("gone".to_owned())),
+        );
+        match reply {
+            StoreReply::BundleSwitched {
+                project,
+                switches: Err(message),
+            } => {
+                assert_eq!(project, ids::PROJECT_HTUI);
+                assert_eq!(message, "store unreachable: gone");
+            }
+            other => panic!("a landed switch answers `BundleSwitched`, not {other:?}"),
+        }
+        let rows = vec![switch(ids::PROJECT_HTUI, "gortex", None, false)];
+        match bundle_switched(ids::PROJECT_HTUI, Ok(rows.clone())) {
+            StoreReply::BundleSwitched {
+                project,
+                switches: Ok(switches),
+            } => assert_eq!((project, switches), (ids::PROJECT_HTUI, rows)),
+            other => panic!("a re-read switch answers its rows, not {other:?}"),
+        }
+    }
+
+    /// MOD-128 M1 T4 (plan D11): the Skills read carries the stored entries with their links, the
+    /// scope projects' switches, and each scope project's slug, type and `coding`; every linked
+    /// server is in the server list beside them.
+    #[tokio::test]
+    async fn the_snapshot_carries_the_entries_switches_and_project_types() {
+        let backend = seeded().await;
+        let writer = backend.writer().expect("the demo has a writer");
+        writer
+            .set_bundle_switch(ids::PROJECT_AGY, "serena", None, Some(true))
+            .await
+            .expect("agy switches serena on");
+        let scope = platform_scope(&backend).await;
+
+        let snapshot = read(&backend, &scope).await;
+
+        let bundles = &snapshot.bundles;
+        let keys: Vec<&str> = bundles.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["gortex", "graphify", "headroom", "serena"]);
+        for entry in &bundles.entries {
+            assert_eq!(entry.revision, bundled().revision, "{entry:?}");
+            let parts: Vec<&str> = entry.parts.iter().map(|p| p.part.as_str()).collect();
+            assert_eq!(parts, ["mcp"], "{entry:?}");
+            for link in &entry.parts {
+                assert!(
+                    snapshot.mcp_server(link.server).is_some(),
+                    "{entry:?}: a linked server is in the list"
+                );
+            }
+        }
+        assert_eq!(
+            bundles.switches,
+            vec![switch(ids::PROJECT_AGY, "serena", None, true)]
+        );
+        let projects: Vec<(ProjectId, &str, &str, bool)> = bundles
+            .projects
+            .iter()
+            .map(|p| {
+                (
+                    p.project,
+                    p.slug.as_str(),
+                    p.project_type.as_str(),
+                    p.coding,
+                )
+            })
+            .collect();
+        assert_eq!(
+            projects,
+            [
+                (ids::PROJECT_HTUI, "htui", "software", true),
+                (ids::PROJECT_AGY, "agy", "software", true),
+            ]
+        );
+    }
+
+    /// Plan D8: a type slug no `project_type` row holds reads non-coding.
+    #[test]
+    fn an_unknown_project_type_reads_non_coding() {
+        let at = DateTime::UNIX_EPOCH;
+        let row = |slug: &str, coding: bool| ProjectType {
+            slug: slug.to_owned(),
+            name: slug.to_owned(),
+            description: String::new(),
+            coding,
+            builtin: true,
+            selectable: true,
+            seed: None,
+            seed_version: 1,
+            created_by: None,
+            created_at: at,
+            updated_at: at,
+        };
+        let types = [row("software", true), row("research", false)];
+        assert!(coding_of(&types, "software"));
+        assert!(!coding_of(&types, "research"));
+        assert!(!coding_of(&types, "gone"));
+    }
+
+    /// Plan D11: the write answers the project's switches re-read, and only that project's.
+    #[tokio::test]
+    async fn set_bundle_switch_answers_the_projects_switches() {
+        let backend = seeded().await;
+        backend
+            .writer()
+            .expect("the demo has a writer")
+            .set_bundle_switch(ids::PROJECT_AGY, "headroom", None, Some(true))
+            .await
+            .expect("agy switches headroom on");
+
+        let (project, switches) = switched(
+            &backend,
+            &set_switch(ids::PROJECT_HTUI, "gortex", Some("mcp"), Some(false)),
+        )
+        .await;
+        assert_eq!(project, ids::PROJECT_HTUI);
+        assert_eq!(
+            switches,
+            vec![switch(ids::PROJECT_HTUI, "gortex", Some("mcp"), false)]
+        );
+
+        let (_, switches) = switched(
+            &backend,
+            &set_switch(ids::PROJECT_HTUI, "gortex", None, Some(false)),
+        )
+        .await;
+        assert_eq!(
+            switches,
+            vec![
+                switch(ids::PROJECT_HTUI, "gortex", None, false),
+                switch(ids::PROJECT_HTUI, "gortex", Some("mcp"), false),
+            ],
+            "the entry's own switch first"
+        );
+    }
+
+    /// Plan D8: `None` clears a switch, and the reply no longer lists it.
+    #[tokio::test]
+    async fn clearing_a_switch_answers_without_it() {
+        let backend = seeded().await;
+        let on = set_switch(ids::PROJECT_HTUI, "graphify", None, Some(true));
+        let (_, switches) = switched(&backend, &on).await;
+        assert_eq!(
+            switches,
+            vec![switch(ids::PROJECT_HTUI, "graphify", None, true)]
+        );
+
+        let clear = set_switch(ids::PROJECT_HTUI, "graphify", None, None);
+        let (project, switches) = switched(&backend, &clear).await;
+        assert_eq!(project, ids::PROJECT_HTUI);
+        assert!(switches.is_empty(), "{switches:?}");
+        let scope = htui_scope();
+        assert!(read(&backend, &scope).await.bundles.switches.is_empty());
+    }
+
+    /// B-11: a store refusal is `Failed` under the request's name, carrying the sentence bare
+    /// (never `constraint violated: …`).
+    #[tokio::test]
+    async fn a_switch_on_an_unlinked_part_answers_the_store_sentence() {
+        let backend = seeded().await;
+        let request = set_switch(ids::PROJECT_HTUI, "gortex", Some("daemon"), Some(false));
+        let sentence = bundle_part_not_switchable("gortex", "daemon");
+
+        match serve(&backend, &request).await {
+            Ok(StoreReply::Failed { request, message }) => {
+                assert_eq!(request, BUNDLE_REQUEST_NAMES[0]);
+                assert_eq!(message, sentence);
+            }
+            other => panic!("a switch on an observed part is refused, not {other:?}"),
+        }
+        match store_worker::serve(&backend, &request).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, BUNDLE_REQUEST_NAMES[0]);
+                assert_eq!(message, sentence);
+            }
+            other => panic!("a switch on an observed part is refused, not {other:?}"),
+        }
+        assert!(
+            read(&backend, &htui_scope())
+                .await
+                .bundles
+                .switches
+                .is_empty()
+        );
+    }
+
+    /// Plan D7, D11: an owned server names its entry and part; a person's row names none.
+    #[tokio::test]
+    async fn bundle_owner_names_the_entry_of_an_owned_server() {
+        let backend = seeded().await;
+        let scope = platform_scope(&backend).await;
+        let (snapshot, _) = applied_mcp(&backend, &create_mcp(&scope, "docs")).await;
+
+        let owned = snapshot
+            .mcp_by_name("gortex")
+            .expect("the seed created the gortex server");
+        assert_eq!(snapshot.bundle_owner(owned.id), Some(("gortex", "mcp")));
+        let own = snapshot.mcp_by_name("docs").expect("the person's server");
+        assert_eq!(snapshot.bundle_owner(own.id), None);
+        assert_eq!(snapshot.bundle_owner(McpServerId::new()), None);
+    }
+
+    /// Plan D10: the tables are not mirrored, so offline the write is refused before anything is
+    /// sent, with the unreachable-database sentence, under its own name.
+    #[tokio::test]
+    async fn offline_the_switch_is_unreachable() {
+        let (_root, backend) = offline().await;
+        let request = set_switch(ids::PROJECT_HTUI, "gortex", None, Some(false));
+
+        assert_eq!(
+            serve(&backend, &request).await.err(),
+            Some(StoreError::Unreachable(DATABASE_UNREACHABLE.to_owned()))
+        );
+        match store_worker::serve(&backend, &request).await {
+            StoreReply::Failed { request, message } => {
+                assert_eq!(request, BUNDLE_REQUEST_NAMES[0]);
+                assert!(message.contains(DATABASE_UNREACHABLE), "{message}");
+            }
+            other => panic!("an offline switch is refused, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bundle_request_names_match_the_name_arms() {
+        let samples = [set_switch(ids::PROJECT_HTUI, "gortex", None, None)];
+        let names: Vec<&str> = samples.iter().map(StoreRequest::name).collect();
+        assert_eq!(names, BUNDLE_REQUEST_NAMES);
     }
 
     /// A request that is not one of the six is refused by name rather than served.

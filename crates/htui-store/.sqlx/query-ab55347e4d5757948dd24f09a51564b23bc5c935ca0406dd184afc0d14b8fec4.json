@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM bundle_part WHERE entry = $1 AND part = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ab55347e4d5757948dd24f09a51564b23bc5c935ca0406dd184afc0d14b8fec4"
+}

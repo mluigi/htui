@@ -3,7 +3,7 @@ source: crates/htui/tests/it/skills.rs
 expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              4 waiting ·  ?  keys
-╭─ attachments · rust-style ──────────────── Skills  Templates  MCP servers  Commands  Env presets ╮
+╭─ attachments · rust-style ───────── Skills  Templates  MCP servers  Commands  Env presets  Tools ╮
 │▌  global                       —                                                                 ┃
 │ * workspace Platform           always · latest · pos 3                                           ┃
 │ * htui                         always · latest · pos 1                                           ┃

@@ -345,8 +345,9 @@ pub(crate) fn pairs_refusal(
     None
 }
 
-/// The refusal of a tool-name list (`allow` or `deny`).
-fn tools_refusal(column: &str, tools: &[String]) -> Option<String> {
+/// The refusal of a tool-name list (`allow` or `deny`, and a tools catalogue entry's
+/// `expected_tools` and `edit_tools`).
+pub(crate) fn tools_refusal(column: &str, tools: &[String]) -> Option<String> {
     tools
         .iter()
         .find(|tool| tool.is_empty() || tool.chars().any(|c| c.is_whitespace() || c.is_control()))

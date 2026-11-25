@@ -312,7 +312,8 @@ pub async fn fresh_db() -> Option<TestDb> {
     Some(db)
 }
 
-/// [`fresh_db`] plus `store.load_demo(&fixtures::demo_data())`, with the seeded user removed.
+/// [`fresh_db`] plus `store.load_demo(&fixtures::demo_data())`, with the seeded user removed
+/// (the rows the connect's tools seed authored pass to the fixture's user first).
 ///
 /// `apply_migrations` seeds an `app_user` named after this OS user and registers this box under
 /// it; the fixture then brings its own, whose `created_at` is the epoch. Two rows is exactly what
@@ -329,6 +330,14 @@ pub async fn demo_db() -> Option<TestDb> {
         .await
         .expect("load the demo fixture");
 
+    // MOD-128 M1: the connect's tools seed authored the owned `mcp_server` rows; the fixture's
+    // user takes them over, as `MemStore`'s demo seeds them as that user.
+    sqlx::query("UPDATE mcp_server SET created_by = $2 WHERE created_by = $1")
+        .bind(seeded.as_uuid())
+        .bind(htui_core::fixtures::ids::USER.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("hand the seeded user's rows to the fixture user");
     sqlx::query("DELETE FROM box WHERE user_id = $1")
         .bind(seeded.as_uuid())
         .execute(&db.pool)

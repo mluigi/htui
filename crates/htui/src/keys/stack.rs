@@ -458,6 +458,8 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the new-requirement modal, reviewing",
         views::COMPOSE_REQUIREMENT_REVIEW,
     ),
+    // MOD-128 M1 D11: Skills › Tools, appended likewise.
+    ("in Skills > Tools", views::TOOLS_BROWSE),
 ];
 
 impl Keys {
@@ -568,7 +570,8 @@ mod tests {
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 129.
         // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 133.
         // MOD-118 M3 T5: the new-requirement modal's review, 134.
-        assert_eq!(DECLARED.len(), 134);
+        // MOD-128 M1 D11: Skills › Tools' browse, 135.
+        assert_eq!(DECLARED.len(), 135);
         assert_eq!(
             DECLARED[54],
             (
@@ -646,6 +649,8 @@ mod tests {
             DECLARED[114],
             ("in the Boxes code tools list", views::BOXES_TOOLS)
         );
+        // MOD-128 M1 D11: Skills › Tools, appended last.
+        assert_eq!(DECLARED[134], ("in Skills > Tools", views::TOOLS_BROWSE));
         assert_eq!(
             DECLARED
                 .iter()

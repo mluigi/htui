@@ -1,0 +1,27 @@
+---
+source: crates/htui/tests/it/skills.rs
+expression: frame
+---
+Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings        0 waiting ·  ?  keys
+╭─────────‹ Env presets  Tools ╮╭─ for vulkan-tutorials (software) ────────────╮
+│▌  Gortex · on · default for …││Gortex · on · default for coding              ┃
+│     mcp · on · default · mcp…││Code-intelligence graph: the reader an agent  ┃
+│     daemon · on · follows it…││navigates indexed source through              ┃
+│     binary · on · follows it…││                                              ┃
+│   Graphify · off · default ·…││roles           reader, excerpt · mandatory   ┃
+│     mcp · off · follows its …││                reader                        ┃
+│     binary · off · follows i…││install         gortex                        ┃
+│   Headroom · off · default ·…││languages       c, cpp, csharp, go, java,     ┃
+│     mcp · off · follows its …││                javascript, markdown, python, │
+│     binary · off · follows i…││                rust, shell, sql, toml,       │
+│   Serena · off · default · r…││                typescript, yaml              │
+│     mcp · off · follows its …││version         0.64.11 to below 0.65.0       │
+│     binary · off · follows i…││preset          readonly,-ask                 │
+│                              ││excerpt         gortex context -f json        │
+│                              ││hygiene         none                          │
+│                              ││expected tools  12                            │
+│                              ││edit tools      10                            │
+│                              ││                                              │
+│                              ││install and readiness: next milestone         │
+│                              ││                                              │
+╰─Space switch · p project─────╯╰──────────────────────────────────────────────╯

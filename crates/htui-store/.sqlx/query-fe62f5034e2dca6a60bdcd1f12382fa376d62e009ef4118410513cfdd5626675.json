@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM bundle_switch WHERE project_id = $1 AND entry = $2 AND part IS NOT DISTINCT FROM $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe62f5034e2dca6a60bdcd1f12382fa376d62e009ef4118410513cfdd5626675"
+}

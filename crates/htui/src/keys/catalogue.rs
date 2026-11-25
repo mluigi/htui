@@ -698,8 +698,8 @@ pub enum Act {
     RequirementsNew,
     /// `waiting.open`: open the selected waiting step.
     WaitingOpen,
-    /// `skills.switch_view`: the next of the Skills tab's views (Skills, Templates, MCP servers,
-    /// Commands, Env presets), wrapping.
+    /// `skills.switch_view`: the next of the Skills tab's six views (Skills, Templates, MCP
+    /// servers, Commands, Env presets, Tools), wrapping.
     SkillsSwitchView,
     /// `skills.prev_view`: the previous of the Skills tab's views, wrapping.
     SkillsPrevView,
@@ -715,6 +715,11 @@ pub enum Act {
     SkillsEditExternally,
     /// `skills.ask_agent`: open the agent help over an editor (MOD-55).
     SkillsAskAgent,
+    /// `skills.tools_toggle`: switch the Tools view's cursor row, an entry or a part, for the
+    /// chosen project (MOD-128 M1 D11).
+    SkillsToolsToggle,
+    /// `skills.tools_project`: the Tools view's next scope project (MOD-128 M1 D11).
+    SkillsToolsProject,
     /// `skills.library.import`: import skills from a path.
     LibraryImport,
     /// `skills.library.info`: rename and describe the selected skill.
@@ -2116,6 +2121,23 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["ctrl-g"],
         "ask agent",
     ),
+    // skills/tools.rs (MOD-128 M1 D11): the Tools view's switch on the cursor row and its
+    // project cycle. `p` is also `layout.next_preset`'s: the view's own letter wins there
+    // (`SHADOWING`, MOD-115 M2 D4a).
+    row(
+        Act::SkillsToolsToggle,
+        Skills,
+        "tools_toggle",
+        &["space"],
+        "switch on or off",
+    ),
+    row(
+        Act::SkillsToolsProject,
+        Skills,
+        "tools_project",
+        &["p"],
+        "next project",
+    ),
     // [skills.library]
     // library.rs:753.
     row(
@@ -3050,6 +3072,8 @@ pub static SHADOWING: &[(Act, Act)] = &[
     (Act::RunsPromote, Act::LayoutNextPreset),
     (Act::PromptPrevTemplate, Act::LayoutNextPreset),
     (Act::BacklogPauseQueue, Act::LayoutPrevPreset),
+    // MOD-128 M1 D11: `p` picks the Tools view's next project.
+    (Act::SkillsToolsProject, Act::LayoutNextPreset),
     // concepts_search.rs:334-335: the query field passes `Esc` (cancel) and `overlay.close`
     // closes the box: both end the search.
     (Act::FieldCancel, Act::OverlayClose),
@@ -3538,6 +3562,8 @@ mod tests {
         Act::ComposeCreate,
         Act::ComposeCancel,
         Act::RequirementsNew,
+        Act::SkillsToolsToggle,
+        Act::SkillsToolsProject,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3837,6 +3863,8 @@ mod tests {
             Act::ComposeCreate => 290,
             Act::ComposeCancel => 291,
             Act::RequirementsNew => 292,
+            Act::SkillsToolsToggle => 293,
+            Act::SkillsToolsProject => 294,
         }
     }
 
@@ -3927,6 +3955,24 @@ mod tests {
         assert_eq!(start_stop.help, "start or stop the component");
     }
 
+    /// MOD-128 M1 D11: the Tools view's switch is `space` and its project cycle `p`, in
+    /// `[skills]`.
+    #[test]
+    fn skills_tools_keys_are_space_and_p() {
+        let toggle = Act::SkillsToolsToggle
+            .spec()
+            .expect("tools_toggle has a row");
+        assert_eq!(toggle.context, Context::Skills);
+        assert_eq!(toggle.name, "tools_toggle");
+        assert_eq!(toggle.defaults, ["space"]);
+        let project = Act::SkillsToolsProject
+            .spec()
+            .expect("tools_project has a row");
+        assert_eq!(project.context, Context::Skills);
+        assert_eq!(project.name, "tools_project");
+        assert_eq!(project.defaults, ["p"]);
+    }
+
     #[test]
     fn global_help_is_question_mark_and_f1() {
         let help = Act::Help.spec().expect("help has a row");
@@ -3966,7 +4012,8 @@ mod tests {
         // MOD-118 M2 D8: `requirements.toggle_view`, 276.
         // MOD-117 M3 D14: `workspaces.start_stop`, 277.
         // MOD-118 M3 D16: the compose modal's fifteen, 292; `requirements.new`, 293.
-        assert_eq!(CATALOGUE.len(), 293);
+        // MOD-128 M1 D11: `skills.tools_toggle` and `skills.tools_project`, 295.
+        assert_eq!(CATALOGUE.len(), 295);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

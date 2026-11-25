@@ -2362,6 +2362,7 @@ mod tests {
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),
+            bundles: skills::BundleSnapshot::default(),
         })
     }
 
@@ -4141,6 +4142,7 @@ mod tests {
                 global: Vec::new(),
                 workspaces: Vec::new(),
                 projects: Vec::new(),
+                bundles: skills::BundleSnapshot::default(),
             }),
             ..LibraryView::default()
         };
@@ -4324,6 +4326,7 @@ mod tests {
                 global: Vec::new(),
                 workspaces: Vec::new(),
                 projects: Vec::new(),
+                bundles: skills::BundleSnapshot::default(),
             }),
             ..LibraryView::default()
         };

@@ -1364,6 +1364,22 @@ pub enum StoreRequest {
         /// Which preset.
         id: EnvPresetId,
     },
+    /// `set_bundle_switch`: store or clear one project's switch of a tools entry or of one of
+    /// its parts (MOD-128 M1 plan D8, D11). Served by [`skills::serve`] through the writer: the
+    /// tables are not mirrored, so offline it is refused with `DATABASE_UNREACHABLE`. Answered
+    /// with [`StoreReply::BundleSwitched`]; a refusal (a part with no link) is
+    /// [`StoreReply::Failed`] carrying the store's sentence bare (B-11).
+    SetBundleSwitch {
+        /// Which project.
+        project: ProjectId,
+        /// The entry key.
+        entry: String,
+        /// The part key; `None` switches the entry.
+        part: Option<String>,
+        /// The switch to store; `None` clears it. The view stores a deviation only
+        /// (`htui_core::model::bundle::stored_switch`).
+        enabled: Option<bool>,
+    },
     /// Imports `SKILL.md` and rules files from the paths named, each a file or a directory (MOD-9
     /// milestone 4, import plan D97). The **worker** reads the filesystem: `R-NF-3` keeps the walk
     /// off the UI task, and the view types a path and nothing else. Writes `skill` and
@@ -2056,6 +2072,8 @@ impl StoreRequest {
             Self::CreateEnvPreset { .. } => "create_env_preset",
             Self::EditEnvPreset { .. } => "edit_env_preset",
             Self::DeleteEnvPreset { .. } => "delete_env_preset",
+            // The one of `skills::BUNDLE_REQUEST_NAMES` (MOD-128 M1 T4).
+            Self::SetBundleSwitch { .. } => "set_bundle_switch",
             // The four of `connection::REQUEST_NAMES`, in that order (MOD-15 M6 D4).
             Self::ConnectionInfo => "connection_info",
             Self::SetDsn(_) => "set_dsn",
@@ -2457,6 +2475,15 @@ pub enum StoreReply {
         snapshot: Result<Box<SkillsSnapshot>, String>,
         /// What the write did.
         outcome: EnvPresetWrite,
+    },
+    /// [`StoreRequest::SetBundleSwitch`] applied (MOD-128 M1 plan D11): the project's switches
+    /// re-read after it, by entry, then part with the entry's own first.
+    BundleSwitched {
+        /// Which project.
+        project: ProjectId,
+        /// Its switches as they are now; or, when only the re-read failed, its `StoreError`
+        /// rendered through `Display` (MOD-128 M1 R1c). The switch landed either way.
+        switches: Result<Vec<htui_core::model::BundleSwitch>, String>,
     },
     /// The library after an import, and what happened to every file it touched
     /// ([`StoreRequest::ImportSkills`], MOD-9 import plan D97). One variant and not two: a file
@@ -3539,7 +3566,8 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::DeleteCommand { .. }
         | StoreRequest::CreateEnvPreset { .. }
         | StoreRequest::EditEnvPreset { .. }
-        | StoreRequest::DeleteEnvPreset { .. } => skills::serve(backend, request).await?,
+        | StoreRequest::DeleteEnvPreset { .. }
+        | StoreRequest::SetBundleSwitch { .. } => skills::serve(backend, request).await?,
         // The four connection requests, or-ed for the same reason the twenty-eight above are: a
         // guard does not count towards exhaustivity in a wildcard-free `match`, so `_ if …` would
         // be an E0004 here (MOD-15 M3 plan F-12, M6 plan D9). Only the read is answered: the three

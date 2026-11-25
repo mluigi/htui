@@ -4,6 +4,7 @@
 //! and `CacheStore`, and this crate must stay free of `sqlx` (MOD-6 plan D1).
 
 mod activity;
+pub mod bundle;
 pub mod component;
 pub mod component_kind;
 pub mod draft;
@@ -20,6 +21,10 @@ mod worker_log;
 pub mod conformance;
 
 pub use activity::{ActivityStore, PER_USER_CAP};
+pub use bundle::{
+    BundleStore, bundle_part_never_attaches, bundle_part_never_deletes, bundle_part_never_edits,
+    bundle_part_not_switchable,
+};
 pub use component::{
     ComponentStore, component_is_project_only, component_name_taken, component_port_taken,
     component_service_clash, project_not_in_workspace,

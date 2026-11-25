@@ -991,6 +991,29 @@ pub const ENV_PRESETS_FORM: Stack<'static> = Stack::new(&[
 pub const ENV_PRESETS_CONFIRM: Stack<'static> =
     Stack::new(&[Layer::view(Context::SkillsLibrary, &[]), CONFIRM, MODAL]);
 
+/// Skills > Tools, browsing (MOD-128 M1 D11): no form and no question. The view's two `[skills]`
+/// acts sit beside the switch in one `skills` layer, as the view layer only inherits a shared
+/// act a wider layer offers; then `reload` and the list and pane keys. `tools_project`'s `p`
+/// wins over `layout.next_preset`'s below it (`SHADOWING`, MOD-115 M2 D4a).
+pub const TOOLS_BROWSE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SkillsLibrary, &[]),
+    Layer::only(
+        Context::Skills,
+        &[
+            Act::SkillsSwitchView,
+            Act::SkillsPrevView,
+            Act::SkillsToolsToggle,
+            Act::SkillsToolsProject,
+        ],
+    ),
+    Layer::only(Context::Common, &[Act::Reload]),
+    LIST,
+    PANE_SCROLL,
+    LAYOUT,
+    HISTORY,
+    GLOBAL,
+]);
+
 /// Skills > Library > Attachments, browsing the pane (`a` closes it: the Library's toggle).
 pub const ATTACH_BROWSE: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1860,6 +1883,7 @@ mod tests {
         source!("ui/tabs/skills/mcp.rs"),
         source!("ui/tabs/skills/commands.rs"),
         source!("ui/tabs/skills/env_presets.rs"),
+        source!("ui/tabs/skills/tools.rs"),
         source!("ui/tabs/skills/templates.rs"),
         source!("ui/tabs/skills/attach.rs"),
         source!("ui/tabs/skills/agent_help.rs"),
@@ -2033,6 +2057,7 @@ mod tests {
         ENV_PRESETS_BROWSE,
         ENV_PRESETS_FORM,
         ENV_PRESETS_CONFIRM,
+        TOOLS_BROWSE,
         ATTACH_BROWSE,
         ATTACH_FORM,
         ATTACH_PICKER,
@@ -2116,6 +2141,7 @@ mod tests {
         ("MCP_BROWSE", &[SKILLS_TAB_RS]),
         ("COMMANDS_BROWSE", &[SKILLS_TAB_RS]),
         ("ENV_PRESETS_BROWSE", &[SKILLS_TAB_RS]),
+        ("TOOLS_BROWSE", &[SKILLS_TAB_RS]),
         ("ATTACH_BROWSE", &[SKILLS_TAB_RS]),
         ("BACKLOG_BODY", &[BACKLOG_TAB_RS, SCROLL_RS]),
         ("BACKLOG_GRAPH", &[BACKLOG_TAB_RS]),
@@ -2553,6 +2579,25 @@ mod tests {
         assert_eq!(resolve(ENV_PRESETS_FORM, "ctrl-s"), [Act::FormSave]);
         assert_eq!(resolve(ENV_PRESETS_FORM, "h"), []);
         assert_eq!(resolve(ENV_PRESETS_CONFIRM, "y"), [Act::ConfirmYes]);
+        // MOD-128 M1 D11: the Tools view's switch and project cycle; `p` is the view's, not the
+        // layout's, and `P` still cycles the layouts back.
+        assert_eq!(resolve(TOOLS_BROWSE, "space"), [Act::SkillsToolsToggle]);
+        assert_eq!(
+            resolve(TOOLS_BROWSE, "p"),
+            [Act::SkillsToolsProject, Act::LayoutNextPreset]
+        );
+        assert_eq!(resolve(TOOLS_BROWSE, "P"), [Act::LayoutPrevPreset]);
+        assert_eq!(resolve(TOOLS_BROWSE, "l"), [Act::SkillsSwitchView]);
+        assert_eq!(resolve(TOOLS_BROWSE, "h"), [Act::SkillsPrevView]);
+        assert_eq!(resolve(TOOLS_BROWSE, "r"), [Act::Reload]);
+        for spec in ["n", "e", "d", "a"] {
+            assert_eq!(resolve(TOOLS_BROWSE, spec), [], "{spec}");
+        }
+        assert_eq!(resolve(LIBRARY_BROWSE, "space"), []);
+        assert_eq!(
+            resolve(LIBRARY_BROWSE, "p").first(),
+            Some(&Act::LayoutNextPreset)
+        );
         for spec in ["ctrl-l", "ctrl-h", "alt-l"] {
             assert_eq!(resolve(LIBRARY_BROWSE, spec), [], "{spec}");
             assert_eq!(resolve(TEMPLATES_BROWSE, spec), [], "{spec}");
@@ -3236,7 +3281,8 @@ mod tests {
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 122.
         // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 126.
         // MOD-118 M3 T5: the new-requirement modal's review, 127.
-        assert_eq!(views.len(), 127);
+        // MOD-128 M1 D11: Skills › Tools' browse, 128.
+        assert_eq!(views.len(), 128);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

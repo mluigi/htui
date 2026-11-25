@@ -299,11 +299,21 @@ async fn a_server_round_trips_in_order_on_both_stores() {
             "both stores read one row"
         );
     }
+    // MOD-128 M1 (claim C15): the connect seeded the tools catalogue's own rows; this case reads
+    // the rest.
+    let owned: Vec<&str> = htui_core::model::bundle::bundled()
+        .entries
+        .values()
+        .flat_map(|entry| entry.parts.iter())
+        .filter_map(|part| part.server())
+        .map(|server| server.name.as_str())
+        .collect();
     let listed = db.store.mcp_servers().await.expect("Pg list");
     assert_eq!(
         listed
             .iter()
             .map(|row| row.name.as_str())
+            .filter(|name| !owned.contains(name))
             .collect::<Vec<_>>(),
         ["local", "remote"],
         "name byte order"

@@ -18878,6 +18878,22 @@ async fn mcp_rows_at<S: WriteStore>(
         .collect()
 }
 
+/// MOD-128 M1 (claim C15): `list` without the rows the tools catalogue's parts own. A
+/// bootstrapped `PgStore` (and, from T5, the demo `MemStore`) holds one `mcp_server` row per
+/// bundled `mcp_server` part; a case about a person's servers reads the rest.
+fn user_servers(list: Vec<McpServer>) -> Vec<McpServer> {
+    let owned: Vec<&str> = crate::model::bundle::bundled()
+        .entries
+        .values()
+        .flat_map(|entry| entry.parts.iter())
+        .filter_map(|part| part.server())
+        .map(|server| server.name.as_str())
+        .collect();
+    list.into_iter()
+        .filter(|row| !owned.contains(&row.name.as_str()))
+        .collect()
+}
+
 /// A server created through the store, or a panic naming the case.
 async fn made_mcp<S: WriteStore>(case: &str, store: &S, name: &str) -> McpServer {
     store
@@ -18891,7 +18907,7 @@ async fn made_mcp<S: WriteStore>(case: &str, store: &S, name: &str) -> McpServer
 async fn mcp_server_create_edit_delete_with_cas<S: WriteStore>(store: &S) {
     const CASE: &str = "mcp_server_create_edit_delete_with_cas";
     assert!(
-        store.mcp_servers().await.expect(CASE).is_empty(),
+        user_servers(store.mcp_servers().await.expect(CASE)).is_empty(),
         "{CASE}: the demo fixture has no server"
     );
 
@@ -18954,10 +18970,7 @@ async fn mcp_server_create_edit_delete_with_cas<S: WriteStore>(store: &S) {
     let dash = made_mcp(CASE, store, "a-b").await;
     let underscore = made_mcp(CASE, store, "a_b").await;
     assert_eq!(
-        store
-            .mcp_servers()
-            .await
-            .expect(CASE)
+        user_servers(store.mcp_servers().await.expect(CASE))
             .into_iter()
             .map(|row| row.name)
             .collect::<Vec<_>>(),
@@ -19012,7 +19025,7 @@ async fn mcp_server_create_edit_delete_with_cas<S: WriteStore>(store: &S) {
         "an unknown creator beside a taken id and a taken name",
     );
     assert_eq!(
-        store.mcp_servers().await.expect(CASE).len(),
+        user_servers(store.mcp_servers().await.expect(CASE)).len(),
         4,
         "{CASE}: the refusals wrote nothing"
     );
@@ -19207,10 +19220,7 @@ async fn mcp_server_create_edit_delete_with_cas<S: WriteStore>(store: &S) {
         "an unknown id",
     );
     assert_eq!(
-        store
-            .mcp_servers()
-            .await
-            .expect(CASE)
+        user_servers(store.mcp_servers().await.expect(CASE))
             .into_iter()
             .map(|row| row.id)
             .collect::<Vec<_>>(),
@@ -19366,7 +19376,7 @@ async fn mcp_server_refuses_by_rule<S: WriteStore>(store: &S) {
         constraint_exactly(CASE, store.create_mcp_server(new).await, &sentence, what);
     }
     assert!(
-        store.mcp_servers().await.expect(CASE).is_empty(),
+        user_servers(store.mcp_servers().await.expect(CASE)).is_empty(),
         "{CASE}: no refusal wrote a row"
     );
 
@@ -19409,7 +19419,7 @@ async fn mcp_server_refuses_by_rule<S: WriteStore>(store: &S) {
         );
     }
     assert_eq!(
-        store.mcp_servers().await.expect(CASE),
+        user_servers(store.mcp_servers().await.expect(CASE)),
         [kept],
         "{CASE}: no refused edit wrote anything"
     );
@@ -20739,10 +20749,7 @@ async fn deleting_a_command_takes_its_bindings<S: WriteStore>(store: &S) {
         "{CASE}: a project's skill rows stand"
     );
     assert_eq!(
-        store
-            .mcp_servers()
-            .await
-            .expect(CASE)
+        user_servers(store.mcp_servers().await.expect(CASE))
             .into_iter()
             .map(|row| row.id)
             .collect::<Vec<_>>(),

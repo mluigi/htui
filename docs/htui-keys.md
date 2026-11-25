@@ -260,6 +260,8 @@ base            = ["b"]                      # diff base
 diff            = ["d"]                      # diff
 edit_externally = ["E"]                      # edit in $EDITOR
 ask_agent       = ["ctrl-g"]                 # ask agent
+tools_toggle    = ["space"]                  # switch on or off
+tools_project   = ["p"]                      # next project
 
 [skills.library]
 import     = ["I"]              # import

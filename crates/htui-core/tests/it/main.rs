@@ -1,3 +1,4 @@
+mod bundle_store;
 mod capture;
 mod component_kind_store;
 mod component_store;

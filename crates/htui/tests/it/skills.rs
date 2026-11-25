@@ -37,7 +37,7 @@ use htui_core::model::{
 };
 use htui_core::model::{Agent, AgentBox, AgentId, Billing, EventKind, Scope, Transport};
 use htui_core::store::{
-    BLANK_SKILL_BODY, BindingHome, CasOutcome, MemStore, ReadStore as _, WriteStore,
+    BLANK_SKILL_BODY, BindingHome, BundleStore, CasOutcome, MemStore, ReadStore as _, WriteStore,
 };
 use serde_json::json;
 
@@ -2282,9 +2282,23 @@ async fn add_server(store: &MemStore, name: &str) -> McpServerId {
     id
 }
 
-/// The servers the store holds, by name.
+/// The servers a person made, by name: the rows the seeded tools catalogue owns (MOD-128 M1 T5,
+/// the demo is seeded as a database is) are left out.
 async fn servers(store: &MemStore) -> Vec<htui_core::model::McpServer> {
-    store.mcp_servers().await.expect("the servers read")
+    let owned: Vec<McpServerId> = BundleStore::bundle_entries(store)
+        .await
+        .expect("the tools entries read")
+        .into_iter()
+        .flat_map(|entry| entry.parts)
+        .map(|part| part.server)
+        .collect();
+    store
+        .mcp_servers()
+        .await
+        .expect("the servers read")
+        .into_iter()
+        .filter(|row| !owned.contains(&row.id))
+        .collect()
 }
 
 /// MOD-127 M2 T8: `n` opens the form, its fields take the record's columns (env entries as
@@ -2296,8 +2310,8 @@ async fn create_a_stdio_server_through_the_form() {
     to_servers(&mut harness);
     let frame = harness.render();
     assert!(
-        frame.contains("no MCP servers"),
-        "the empty state says so: {frame}"
+        line_with(&frame, "  gortex ").contains("part of gortex"),
+        "the demo holds only the seeded tools servers: {frame}"
     );
     harness.key("n");
     let frame = harness.render();
@@ -2591,10 +2605,63 @@ async fn mcp_servers() {
     insta::assert_snapshot!("mcp_servers", frame);
     harness.key("j");
     let frame = harness.render();
+    assert!(
+        titled(&frame, "gortex \u{b7} stdio"),
+        "the seeded servers sort between them: {frame}"
+    );
+    for _ in 0..4 {
+        harness.key("j");
+    }
+    let frame = harness.render();
     assert!(titled(&frame, "wiki \u{b7} http"), "{frame}");
     assert!(
         frame.contains("Authorization=@WIKI_TOKEN"),
         "the header's secret by name: {frame}"
+    );
+}
+
+/// MOD-128 M1 T5 (plan D7, D11): the demo is seeded with the tools catalogue, so its servers are
+/// the entries' `mcp` parts, each list line ending `part of <entry>` and its record naming the
+/// entry; edit, delete and attach on one send nothing and say the store's sentence.
+#[tokio::test]
+async fn mcp_part_marker() {
+    let store = MemStore::demo();
+    let mut harness = open_over(store.clone()).await;
+    to_servers(&mut harness);
+    let frame = harness.render();
+    for name in ["gortex", "graphify", "headroom", "serena"] {
+        assert!(
+            line_with(&frame, &format!("  {name} ")).contains(&format!("part of {name}")),
+            "{name} is marked: {frame}"
+        );
+    }
+    assert!(titled(&frame, "gortex \u{b7} stdio"), "{frame}");
+    assert!(
+        frame.contains("switched in Tools"),
+        "the record names where it is switched: {frame}"
+    );
+    insta::assert_snapshot!("mcp_part_marker", frame);
+    let before = store.mcp_servers().await.expect("the servers read");
+    for (key, sentence) in [
+        ("e", "comes from the tools catalogue and is not edited"),
+        ("d", "is deleted only with it"),
+        ("a", "is switched in the Tools view, not attached"),
+    ] {
+        harness.key(key);
+        harness.settle().await;
+        let frame = harness.render();
+        assert!(notice(&frame).contains(sentence), "{key}: {frame}");
+        assert!(
+            !frame.contains("\u{b7} edit"),
+            "{key}: no form opens: {frame}"
+        );
+    }
+    harness.key("y");
+    harness.settle().await;
+    assert_eq!(
+        store.mcp_servers().await.expect("the servers read"),
+        before,
+        "nothing was written"
     );
 }
 
@@ -3442,4 +3509,150 @@ async fn a_preset_value_holding_a_name_word_opens_and_saves() {
         "the save landed: {rows:?}"
     );
     assert_eq!(rows[0].entries, entries, "the value reads back the same");
+}
+
+// --- the Tools view (MOD-128 M1 T6) ---------------------------------------------------------------
+
+/// Switches the open Skills tab to the Tools view: `skills.prev_view` once, wrapping back from
+/// the Library to the last view.
+fn to_tools(harness: &mut Harness) {
+    harness.key("h");
+}
+
+/// One project's stored tools switches, as `(entry, part, enabled)`.
+async fn tool_switches(
+    store: &MemStore,
+    project: htui_core::model::ProjectId,
+) -> Vec<(String, Option<String>, bool)> {
+    store
+        .bundle_switches(&[project])
+        .await
+        .expect("the switches read")
+        .into_iter()
+        .map(|row| (row.entry, row.part, row.enabled))
+        .collect()
+}
+
+/// MOD-128 M1 T6 (plan D8, D11): in the Platform workspace (`htui`, `agy`, both coding) Gortex is
+/// on by default; `space` on its row switches it off for the chosen project only, `p` moves to
+/// the next project where it is still on, and a reopened view reads the switch back.
+#[tokio::test]
+async fn switching_gortex_off_for_one_project_leaves_the_other_on() {
+    let store = MemStore::demo();
+    let mut harness = open_platform_over(store.clone()).await;
+    to_tools(&mut harness);
+    let frame = harness.render();
+    assert!(titled(&frame, "for htui (software)"), "{frame}");
+    assert!(
+        line_with(&frame, "  Gortex ").contains("on \u{b7} default for coding"),
+        "{frame}"
+    );
+
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [("gortex".to_owned(), None, false)]
+    );
+    assert!(tool_switches(&store, ids::PROJECT_AGY).await.is_empty());
+    let frame = harness.render();
+    assert!(
+        line_with(&frame, "  Gortex ").contains("off \u{b7} switched"),
+        "{frame}"
+    );
+
+    harness.key("p");
+    let frame = harness.render();
+    assert!(titled(&frame, "for agy (software)"), "{frame}");
+    assert!(
+        line_with(&frame, "  Gortex ").contains("on \u{b7} default for coding"),
+        "{frame}"
+    );
+
+    let mut reopened = open_platform_over(store.clone()).await;
+    to_tools(&mut reopened);
+    let frame = reopened.render();
+    assert!(titled(&frame, "for htui (software)"), "{frame}");
+    assert!(
+        line_with(&frame, "  Gortex ").contains("off \u{b7} switched"),
+        "the reopened view reads the switch: {frame}"
+    );
+}
+
+/// MOD-128 M1 T6 (plan D8): a part's own off is a row of its own, so switching its entry off and
+/// on again (which clears the entry's row, back at its default) leaves the part off.
+#[tokio::test]
+async fn a_part_switched_off_survives_an_entry_off_and_on() {
+    let store = MemStore::demo();
+    let mut harness = open_platform_over(store.clone()).await;
+    to_tools(&mut harness);
+    harness.key("j");
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [("gortex".to_owned(), Some("mcp".to_owned()), false)]
+    );
+    let frame = harness.render();
+    assert!(
+        line_with(&frame, "    mcp ").contains("mcp \u{b7} off \u{b7} switched"),
+        "{frame}"
+    );
+    insta::assert_snapshot!("tools_part_off", frame);
+
+    harness.key("k");
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [
+            ("gortex".to_owned(), None, false),
+            ("gortex".to_owned(), Some("mcp".to_owned()), false),
+        ]
+    );
+    harness.key("space");
+    harness.settle().await;
+    assert_eq!(
+        tool_switches(&store, ids::PROJECT_HTUI).await,
+        [("gortex".to_owned(), Some("mcp".to_owned()), false)],
+        "the entry is back at its default, the part still off"
+    );
+    harness.key("j");
+    let frame = harness.render();
+    assert!(
+        line_with(&frame, "    mcp ").contains("mcp \u{b7} off \u{b7} switched"),
+        "{frame}"
+    );
+}
+
+/// MOD-128 M1 T6: the entries in key order, each with its parts indented beneath, the chosen
+/// project in the record pane's title.
+#[tokio::test]
+async fn tools_view() {
+    let mut harness = open_platform_over(MemStore::demo()).await;
+    to_tools(&mut harness);
+    let frame = harness.render();
+    for name in ["Gortex", "Graphify", "Headroom", "Serena"] {
+        assert!(frame.contains(&format!("  {name} ")), "{name}: {frame}");
+    }
+    assert!(frame.contains("mandatory reader"), "{frame}");
+    assert!(
+        frame.contains("install and readiness: next milestone"),
+        "{frame}"
+    );
+    insta::assert_snapshot!("tools", frame);
+}
+
+/// MOD-128 M1 T6: the view at 80 columns, in the Graphics workspace.
+#[tokio::test]
+async fn tools_view_at_80_columns() {
+    let mut harness = Harness::over(MemStore::demo()).size(80, 24);
+    register_all(harness.app());
+    harness.settle().await;
+    harness.key("3");
+    harness.settle().await;
+    to_tools(&mut harness);
+    let frame = harness.render();
+    assert!(titled(&frame, "for vulkan-tutorials"), "{frame}");
+    insta::assert_snapshot!("tools_80", frame);
 }

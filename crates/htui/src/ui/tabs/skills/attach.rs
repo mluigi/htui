@@ -1781,6 +1781,7 @@ mod tests {
             global: Vec::new(),
             workspaces: Vec::new(),
             projects: Vec::new(),
+            bundles: crate::skills::BundleSnapshot::default(),
         }
     }
 

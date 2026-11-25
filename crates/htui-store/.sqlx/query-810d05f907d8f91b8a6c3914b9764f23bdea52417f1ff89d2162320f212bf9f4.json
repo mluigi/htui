@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.entry, s.name FROM bundle_part p JOIN mcp_server s ON s.id = p.mcp_server_id WHERE p.mcp_server_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "entry",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "bundle_part",
+            "name": "entry"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "mcp_server",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "810d05f907d8f91b8a6c3914b9764f23bdea52417f1ff89d2162320f212bf9f4"
+}

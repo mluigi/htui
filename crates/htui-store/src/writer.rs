@@ -2742,6 +2742,55 @@ impl htui_core::store::ComponentKindStore for Writer {
     }
 }
 
+/// MOD-128 M1 plan D10: the tools store, each method forwarded to its arm by path, as the
+/// component catalogue's are.
+impl htui_core::store::BundleStore for Writer {
+    async fn bundle_entries(&self) -> Result<Vec<htui_core::model::StoredBundle>> {
+        use htui_core::store::BundleStore as S;
+        match self {
+            Self::Memory(store) => S::bundle_entries(store).await,
+            Self::Online(pg) => S::bundle_entries(pg).await,
+        }
+    }
+
+    async fn seed_bundles(
+        &self,
+        catalogue: &htui_core::model::BundleCatalogue,
+        actor: UserId,
+    ) -> Result<htui_core::model::BundleSeedReport> {
+        use htui_core::store::BundleStore as S;
+        match self {
+            Self::Memory(store) => S::seed_bundles(store, catalogue, actor).await,
+            Self::Online(pg) => S::seed_bundles(pg, catalogue, actor).await,
+        }
+    }
+
+    async fn bundle_switches(
+        &self,
+        projects: &[ProjectId],
+    ) -> Result<Vec<htui_core::model::BundleSwitch>> {
+        use htui_core::store::BundleStore as S;
+        match self {
+            Self::Memory(store) => S::bundle_switches(store, projects).await,
+            Self::Online(pg) => S::bundle_switches(pg, projects).await,
+        }
+    }
+
+    async fn set_bundle_switch(
+        &self,
+        project: ProjectId,
+        entry: &str,
+        part: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<()> {
+        use htui_core::store::BundleStore as S;
+        match self {
+            Self::Memory(store) => S::set_bundle_switch(store, project, entry, part, enabled).await,
+            Self::Online(pg) => S::set_bundle_switch(pg, project, entry, part, enabled).await,
+        }
+    }
+}
+
 /// MOD-117 M2 plan D5: the workspace components store, each method forwarded to its arm by path,
 /// as the component catalogue's are.
 impl htui_core::store::ComponentStore for Writer {

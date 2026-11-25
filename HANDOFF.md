@@ -950,6 +950,21 @@ items it follows are done.
   `crates/htui-agent/src/install/tool/tools.json` (`gortex`, `serena`, `graphify`, `headroom`); the four probe
   seed entries exist (presence only for `serena` and `headroom`); a tool htui installed from an archive is on the
   box probe's `PATH` only, so a binding uses `box_tool.path`.
+  **Phase 1 landed (`a59e063d`..`30204e77`, 2026-11-25, `hr/MOD-128`):** M1 - bundle entries and switches. PRD
+  `.claude/prds/mod-128-toolbox-bundles.prd.md` (D-A: desired state only, no run change), plan
+  `.claude/plans/mod-128-m1-bundle-entries.plan.md`. Compiled catalogue `htui-core/src/model/bundles.json` (four
+  entries: roles, reader flag, defaults, parts, install key, languages, versions, preset, expected/edit tools,
+  excerpt, hygiene); migration `0056_bundle.sql` (`bundle_entry`, `bundle_part`, `bundle_switch`); `BundleStore` on
+  Mem, Pg and `Writer` (11 `BUNDLE_CASES`), seeded at connect and in the demo; seeded MCP parts are real
+  `mcp_server` rows that refuse delete, edit and attach; a user's same-named server is never adopted (part reads
+  blocked); switches are per project only, stored as deviations from `entry_default` (`project_type.coding`); a
+  part toggle under an off entry is refused so a part's own off survives an entry cycle; Skills tab `Tools` view
+  (`space` switch, `p` project, `p` shadows `layout.next_preset` there). Review (3 areas): 1 high, 1 medium, 13
+  lows, all fixed in R1a-R1c. Gate: every step green but `test`, whose one failure is the known
+  `cache::the_spawned_refresher_passes_and_follows_the_scope` load flake (passes alone). Open for M2 (readiness
+  probe): Serena's MCP part publishes only its REPL tools without `--agent-interface tools` (lists left empty);
+  Graphify min 0.9.119 and Headroom 0.44.0 unconfirmed by the maintainer. Owed on the host: merged-tree Postgres gate
+  (`0056` renumbers if a sibling migration lands first).
 - [ ] **MOD-129 - Hooks, sub-agents and mods as run resources; plugin import into parts** (from ANA-40, §8 P5, P6).
   `R-SKL-4`, `R-TUI-7`, `R-ID-5`, `R-ID-4`. Capability flags on the agent registry row, per-run materialisation
   in an htui-owned location or by launch arguments (never into a managed repository), skip-and-record on mismatch;
