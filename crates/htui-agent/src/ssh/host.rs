@@ -52,6 +52,10 @@ pub const RUNS_DIR: &str = "htui-runs";
 /// target that made it (plan P10), as JSON.
 pub const RUN_MARKER: &str = ".htui-run";
 
+/// This process's own executable on Linux: a link that reads the image this process runs, even
+/// after the file on disk was replaced or removed ([`HelperBinary::this_binary`]).
+const THIS_EXE: &str = "/proc/self/exe";
+
 /// Where the uploaded helpers live, relative to the login directory: one directory per version
 /// and hash (plan P7).
 pub const HELPER_DIR: &str = ".cache/htui/helper";
@@ -141,7 +145,8 @@ impl fmt::Debug for SshSessions {
 /// its version, which name its place on the remote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelperBinary {
-    /// The executable on this box, canonical.
+    /// The executable on this box, canonical; for this process's own on Linux,
+    /// `/proc/self/exe`, which the upload reads too ([`this_binary`](Self::this_binary)).
     pub path: PathBuf,
     /// Its sha256, lowercase hex.
     pub sha256: String,
@@ -150,12 +155,28 @@ pub struct HelperBinary {
 }
 
 impl HelperBinary {
-    /// This process's own executable, resolved and canonicalized now (a daemon whose binary is
-    /// replaced reads `/proc/<pid>/exe` as a `(deleted)` path later), and hashed.
+    /// This process's own executable, hashed off the async task once per process: every later
+    /// call answers the first one's answer, a failure included (MOD-131 review O-M1).
+    ///
+    /// On Linux, the only OS ssh targets run from (D3), its path is `/proc/self/exe`, hashed here and
+    /// read again by each upload: that link reads the image this process runs even after an
+    /// upgrade replaced or removed the file on disk, where the executable's own path then names
+    /// a `(deleted)` file or the new build, so the upload is always the bytes hashed. Elsewhere it
+    /// is [`std::env::current_exe`], canonicalized.
     ///
     /// # Errors
     /// [`no_helper`] when the executable cannot be resolved or read.
     pub async fn this_binary() -> Result<Self, String> {
+        static THIS: tokio::sync::OnceCell<Result<HelperBinary, String>> =
+            tokio::sync::OnceCell::const_new();
+        THIS.get_or_init(Self::resolve_this).await.clone()
+    }
+
+    /// [`this_binary`](Self::this_binary)'s first answer.
+    async fn resolve_this() -> Result<Self, String> {
+        if cfg!(target_os = "linux") {
+            return Self::hashed(PathBuf::from(THIS_EXE)).await;
+        }
         let exe = crate::contained::spawn_blocking(std::env::current_exe)
             .await
             .map_err(|err| no_helper(&err.to_string()))?
@@ -170,8 +191,16 @@ impl HelperBinary {
     /// [`no_helper`] when `path` cannot be resolved or read.
     pub async fn at(path: impl Into<PathBuf>) -> Result<Self, String> {
         let path = path.into();
+        let path = crate::contained::spawn_blocking(move || std::fs::canonicalize(path))
+            .await
+            .map_err(|err| no_helper(&err.to_string()))?
+            .map_err(|err| no_helper(&err.to_string()))?;
+        Self::hashed(path).await
+    }
+
+    /// The executable at `path` as it is, hashed off the async task.
+    async fn hashed(path: PathBuf) -> Result<Self, String> {
         let (path, sha256) = crate::contained::spawn_blocking(move || {
-            let path = std::fs::canonicalize(&path)?;
             let sha256 = sha256_of(&path)?;
             Ok::<_, std::io::Error>((path, sha256))
         })
@@ -973,5 +1002,25 @@ struct ScratchFile(PathBuf);
 impl Drop for ScratchFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MOD-131 review O-M1: this process's own helper is `/proc/self/exe` on Linux, hashed as
+    /// the running executable is, and a second call answers as the first did.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn this_binary_is_proc_self_exe_and_answers_alike_each_call() {
+        let first = HelperBinary::this_binary()
+            .await
+            .expect("this executable reads");
+        assert_eq!(first.path, PathBuf::from(THIS_EXE));
+        let exe = std::env::current_exe().expect("this executable");
+        assert_eq!(first.sha256, sha256_of(&exe).expect("it hashes"));
+        let again = HelperBinary::this_binary().await.expect("answered once");
+        assert_eq!(again, first);
     }
 }
