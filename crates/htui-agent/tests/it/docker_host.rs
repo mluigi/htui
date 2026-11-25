@@ -1,5 +1,6 @@
-//! MOD-44 M1 T3, M2 T3: the run container (`htui_agent::docker::container::DockerHost`) and its
-//! session mounts, driven over the fake docker CLI.
+//! MOD-44 M1 T3, M2 T3, MOD-131 M3 T2: the run container
+//! (`htui_agent::docker::container::DockerHost`), its session mounts and its remote mode, driven
+//! over the fake docker CLI.
 //!
 //! Every case pins the docker calls `DockerHost` makes, read back from the fake's call log, and
 //! the state the fake keeps (containers, volumes and their labels).
@@ -11,12 +12,12 @@ use std::sync::Arc;
 use chrono::Utc;
 use htui_agent::docker::cli::DockerCli;
 use htui_agent::docker::container::{
-    Bind, ContainerSpec, DockerHost, DockerLocator, DockerProgram, HostUser, RELAY_SOCKET, RUN_DIR,
-    RelaySource, SessionMounts, login_command,
+    Bind, ContainerSpec, DockerHost, DockerLocator, DockerProgram, HostUser, RELAY_SOCKET,
+    REMOTE_SESSION_DIR, RUN_DIR, RelaySource, RemoteRuns, SessionMounts, login_command,
 };
 use htui_agent::docker::testkit::FakeDocker;
 use htui_agent::docker::{
-    HELPER_PATH, RUN_ROOT, docker_unreachable, home_volume, image_gone, never_probed,
+    HELPER_PATH, LABEL_HELPER, RUN_ROOT, docker_unreachable, home_volume, image_gone, never_probed,
     no_docker_cli, no_image, run_dir_not_private, run_name,
 };
 use htui_agent::placement::{MountedDir, RelayView};
@@ -1139,4 +1140,325 @@ async fn a_host_without_a_relay_mounts_the_run_directory_only() {
     let before = rig.fake.calls().len();
     host.ensure_run(&probed(), run).await.expect("again");
     assert_eq!(rig.fake.calls()[before..].to_vec(), vec![inspect(&name)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MOD-131 M3 T2 (plan P39, A1, A5): remote mode
+// ---------------------------------------------------------------------------------------------
+
+impl Rig {
+    /// The remote login's `$HOME` on this rig: a directory under the scratch directory, never made.
+    fn remote_home(&self) -> String {
+        self._scratch
+            .path()
+            .join("remote-home")
+            .to_str()
+            .expect("utf-8")
+            .to_owned()
+    }
+
+    /// `run`'s session directory on the remote: `<home>/htui-runs/<run>/.htui`.
+    fn remote_session(&self, run: RunId) -> PathBuf {
+        PathBuf::from(format!("{}/htui-runs/{run}/.htui", self.remote_home()))
+    }
+
+    fn remote_host_on(&self, box_id: BoxId, server_id: &str, helper: &Path) -> DockerHost {
+        DockerHost::new(
+            DockerCli::at(self.fake.program()),
+            box_id,
+            server_id,
+            USER,
+            helper.to_path_buf(),
+        )
+        .with_remote_runs(RemoteRuns {
+            home: self.remote_home(),
+        })
+    }
+
+    fn remote_host(&self) -> DockerHost {
+        self.remote_host_on(box_a(), SERVER_A, &self.helper)
+    }
+}
+
+fn helper_inspect(name: &str) -> Vec<String> {
+    strings(&[
+        "container",
+        "inspect",
+        "-f",
+        "{{index .Config.Labels \"htui.helper\"}}",
+        name,
+    ])
+}
+
+#[test]
+fn the_remote_session_directory_is_a_session_directory() {
+    assert_eq!(REMOTE_SESSION_DIR, "/opt/htui/.htui");
+    assert_eq!(
+        Path::new(REMOTE_SESSION_DIR).file_name(),
+        Some(std::ffi::OsStr::new(htui_agent::ssh::host::SESSION_DIR))
+    );
+    assert_eq!(LABEL_HELPER, "htui.helper");
+}
+
+#[tokio::test]
+async fn remote_runs_bind_the_helper_and_the_session_directory_and_label_the_helper() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let host = rig.remote_host();
+
+    let spec = host.run_spec(&probed(), run).expect("spec");
+    let mut labels = run_labels(box_a(), run);
+    labels.push((
+        "htui.helper".to_owned(),
+        rig.helper.to_str().expect("utf-8").to_owned(),
+    ));
+    assert_eq!(spec.labels, labels, "no relay label");
+    assert_eq!(
+        spec.binds,
+        vec![
+            Bind {
+                source: rig.helper.clone(),
+                target: HELPER_PATH.to_owned(),
+                read_only: true,
+            },
+            Bind {
+                source: rig.remote_session(run),
+                target: REMOTE_SESSION_DIR.to_owned(),
+                read_only: false,
+            },
+        ]
+    );
+
+    host.ensure_run(&probed(), run).await.expect("ensure");
+
+    let calls = rig.fake.calls();
+    let create = calls
+        .iter()
+        .find(|call| call.first().map(String::as_str) == Some("run"))
+        .expect("a run -d");
+    let added = [
+        [
+            "--label".to_owned(),
+            format!("htui.helper={}", rig.helper.display()),
+        ],
+        [
+            "--mount".to_owned(),
+            format!(
+                "type=bind,src={},dst=/opt/htui/.htui",
+                rig.remote_session(run).display()
+            ),
+        ],
+    ];
+    assert_eq!(
+        without_pairs(create, &added),
+        pinned_create(run, &rig.helper),
+        "nothing but the session bind and the helper label is added"
+    );
+    // A fresh container is inspected once: there is no label to compare yet.
+    assert_eq!(calls[0], inspect(&run_name(run)));
+    assert!(
+        !calls.contains(&helper_inspect(&run_name(run))),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn remote_ensure_run_makes_no_local_directory_and_inspects_the_helper_label_only() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    let host = rig.remote_host();
+    host.ensure_run(&probed(), run).await.expect("ensure");
+    assert!(
+        !Path::new(&rig.remote_home()).exists(),
+        "the remote session directory is the ssh host's to make"
+    );
+    assert!(!rig.run_dirs().exists());
+    let before = rig.fake.calls().len();
+
+    host.ensure_run(&probed(), run).await.expect("again");
+
+    let calls = rig.fake.calls()[before..].to_vec();
+    assert_eq!(calls, vec![inspect(&name), helper_inspect(&name)]);
+    assert!(!calls.contains(&relay_inspect(&name)), "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_helper_label_mismatch_recreates_the_container_only() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    rig.remote_host()
+        .ensure_run(&probed(), run)
+        .await
+        .expect("ensure");
+    let clone = rig.fake.container_dir(&name).join("htui/htui-runs/repo");
+    std::fs::create_dir_all(&clone).expect("a clone");
+    std::fs::write(clone.join("HEAD"), "ref: refs/heads/main\n").expect("its HEAD");
+    let before = rig.fake.calls().len();
+
+    let helper = rig._scratch.path().join("bin").join("htui-2");
+    rig.remote_host_on(box_a(), SERVER_A, &helper)
+        .ensure_run(&probed(), run)
+        .await
+        .expect("recreate");
+
+    let calls = rig.fake.calls()[before..].to_vec();
+    assert_eq!(
+        calls[..3],
+        [
+            inspect(&name),
+            helper_inspect(&name),
+            strings(&["rm", "-f", &name])
+        ]
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.first().map(String::as_str) == Some("volume")
+                && call.get(1).map(String::as_str) == Some("rm")),
+        "the volume is kept: {calls:?}"
+    );
+    assert_eq!(rig.fake.status(&name).as_deref(), Some("running"));
+    assert!(rig.fake.labels(&name).contains(&(
+        "htui.helper".to_owned(),
+        helper.to_str().expect("utf-8").to_owned()
+    )));
+    assert_eq!(
+        std::fs::read_to_string(clone.join("HEAD")).expect("the clone survives"),
+        "ref: refs/heads/main\n"
+    );
+}
+
+#[tokio::test]
+async fn a_container_made_outside_remote_mode_is_recreated_in_it() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    rig.host().ensure_run(&probed(), run).await.expect("ensure");
+    let before = rig.fake.calls().len();
+
+    rig.remote_host()
+        .ensure_run(&probed(), run)
+        .await
+        .expect("recreate");
+
+    assert_eq!(
+        rig.fake.calls()[before..before + 3].to_vec(),
+        vec![
+            inspect(&name),
+            helper_inspect(&name),
+            strings(&["rm", "-f", &name])
+        ]
+    );
+}
+
+#[tokio::test]
+async fn remote_remove_run_touches_no_local_path() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    let name = run_name(run);
+    let host = rig.remote_host();
+    host.ensure_run(&probed(), run).await.expect("ensure");
+    // A directory on this box at the remote's path: remote mode never removes it.
+    let session = rig.remote_session(run);
+    std::fs::create_dir_all(&session).expect("made");
+    let before = rig.fake.calls().len();
+
+    host.remove_run(run).await.expect("remove");
+
+    assert_eq!(
+        rig.fake.calls()[before..].to_vec(),
+        vec![
+            strings(&["rm", "-f", &name]),
+            strings(&["volume", "rm", &name])
+        ]
+    );
+    assert!(session.is_dir(), "the local path is left alone");
+    host.remove_run(run).await.expect("again");
+}
+
+#[tokio::test]
+async fn remote_held_runs_lists_every_box_of_this_server_and_no_other_server() {
+    let rig = Rig::new();
+    rig.remote_host()
+        .ensure_run(&probed(), run_id(1))
+        .await
+        .expect("box a");
+    rig.remote_host_on(box_b(), SERVER_A, &rig.helper)
+        .ensure_run(&probed(), run_id(2))
+        .await
+        .expect("box b");
+    rig.remote_host_on(box_a(), SERVER_B, &rig.helper)
+        .ensure_run(&probed(), run_id(3))
+        .await
+        .expect("server b");
+    // Run 4 keeps only its volume, made by box B.
+    rig.remote_host_on(box_b(), SERVER_A, &rig.helper)
+        .ensure_run(&probed(), run_id(4))
+        .await
+        .expect("box b again");
+    rig.docker(&["rm", "-f", &run_name(run_id(4))]);
+    let before = rig.fake.calls().len();
+
+    let held = rig.remote_host().held_runs().await.expect("held");
+
+    assert_eq!(held, vec![run_id(1), run_id(2), run_id(4)]);
+    let filters = [
+        "--filter",
+        &format!("label=htui.server={SERVER_A}"),
+        "--filter",
+        "label=htui.role=run",
+        "--format",
+        "{{.Label \"htui.run\"}}",
+    ];
+    let mut ps = strings(&["ps", "-a"]);
+    ps.extend(strings(&filters));
+    let mut ls = strings(&["volume", "ls"]);
+    ls.extend(strings(&filters));
+    assert_eq!(rig.fake.calls()[before..].to_vec(), vec![ps, ls]);
+
+    // Outside remote mode it is today's: this box's runs only.
+    assert_eq!(
+        rig.host().held_runs().await.expect("local"),
+        vec![run_id(1)]
+    );
+}
+
+#[test]
+fn remote_mode_has_no_session_and_replaces_the_session_mounts() {
+    let rig = Rig::new();
+    let run = run_id(1);
+    assert!(rig.remote_host().session(run).is_none());
+
+    let host = rig
+        .host()
+        .with_sessions(mounts(&rig, Some(&rig.socket("relay.sock"))))
+        .with_remote_runs(RemoteRuns {
+            home: rig.remote_home(),
+        });
+    assert!(host.session(run).is_none());
+    let spec = host.run_spec(&probed(), run).expect("spec");
+    assert_eq!(
+        spec.binds
+            .iter()
+            .map(|bind| bind.target.as_str())
+            .collect::<Vec<_>>(),
+        vec![HELPER_PATH, REMOTE_SESSION_DIR]
+    );
+    assert!(spec.labels.iter().all(|(key, _)| key != "htui.relay"));
+
+    // And the other way round: the session mounts replace remote mode.
+    let host = rig
+        .remote_host()
+        .with_sessions(mounts(&rig, Some(&rig.socket("relay.sock"))));
+    assert!(host.session(run).is_some());
+    let spec = host.run_spec(&probed(), run).expect("spec");
+    assert_eq!(
+        spec.binds
+            .iter()
+            .map(|bind| bind.target.as_str())
+            .collect::<Vec<_>>(),
+        vec![HELPER_PATH, RELAY_SOCKET, RUN_DIR]
+    );
 }
