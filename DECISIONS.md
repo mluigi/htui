@@ -2,6 +2,7 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[MOD-118](docs/decisions/mod/mod-118.md)** - Requirements in Workspaces: nesting, splits, graph (done, 2026-11-25)
 - **[MOD-44](docs/decisions/mod/mod-44.md)** - Container execution environment (done, 2026-11-24)
 - **[MOD-117](docs/decisions/mod/mod-117.md)** - Workspace components: catalogue, compose, start and stop (done, 2026-11-24)
 - **[MOD-135](docs/decisions/mod/mod-135.md)** - Close-out checklist (done, 2026-11-18)
