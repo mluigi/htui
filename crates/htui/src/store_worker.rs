@@ -39,7 +39,7 @@ use htui_core::model::{
     CatalogueUpdateReport, ComponentCatalogueState, ComponentId, ComponentKind, ComponentKindId,
     ComponentKindSpec, ComponentPort, NewComponent, NewComponentKind, UseChoice,
 };
-use htui_core::model::{Draft, DraftId, DraftRef};
+use htui_core::model::{Draft, DraftId, DraftRef, RequirementDraftText};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
     QueueMove, QueueOverview, QueueSetting, WorkerLogLine,
@@ -83,8 +83,8 @@ use crate::prompt_settings::{self, SettingsSnapshot};
 use crate::queue_overview;
 use crate::queue_settings::{self, QueueSettingsSnapshot};
 use crate::requirements::{
-    self, ItemCitations, RequirementDetail, RequirementDraft, RequirementText, RequirementWrite,
-    RequirementsSnapshot,
+    self, ItemCitations, RequirementDetail, RequirementDraft, RequirementDraftReview,
+    RequirementText, RequirementWrite, RequirementsSnapshot,
 };
 use crate::run_worker::{LiveChats, RunRuntime, RunServed, TuiRuns as _};
 use crate::secrets_settings::{self, IdentityEntry, Redacted, SecretCheck, SecretsSnapshot};
@@ -1646,6 +1646,35 @@ pub enum StoreRequest {
         /// The citation kind.
         kind: CitationKind,
     },
+    /// MOD-118 M4 D15: one pending requirement draft with what its review shows (its proposer,
+    /// the target's head, the owner's slug, whether the head moved on). Answered with
+    /// [`StoreReply::RequirementDraftReview`]; offline, refused with `DATABASE_UNREACHABLE`.
+    RequirementDraftReview {
+        /// The workspace the sub-tab shows; the worker reads nothing by it.
+        scope: Scope,
+        /// The draft.
+        draft: DraftId,
+    },
+    /// MOD-118 M4 D7, D15: accepts a pending requirement draft with the person's texts (one per
+    /// kept part), gated on the draft's project and every kept part's. Answered with
+    /// [`StoreReply::RequirementDraftDecided`]; a refusal (a stale head, a decided draft) is an
+    /// error and writes nothing.
+    AcceptRequirementDraft {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// The draft.
+        draft: DraftId,
+        /// The texts, as [`RequirementDraftText`] shapes them per operation.
+        texts: Vec<RequirementDraftText>,
+    },
+    /// MOD-118 M4 D15: rejects a pending requirement draft, gated on the draft's project and every
+    /// part's (OQ3). Answered with [`StoreReply::RequirementDraftDecided`].
+    RejectRequirementDraft {
+        /// The scope the reply re-reads.
+        scope: Scope,
+        /// The draft.
+        draft: DraftId,
+    },
     /// MOD-163 D21: one project's memory entries, live (`active | suspect`) unless `all`, for the
     /// Hierarchy memory pane. Answered with [`StoreReply::Memory`]; `entries: None` offline (the
     /// table is not mirrored).
@@ -2131,7 +2160,8 @@ impl StoreRequest {
             Self::FollowUp { .. } => "follow_up",
             // MOD-72 plan D4.
             Self::ToolCalls { .. } => "tool_calls",
-            // The ten of `requirements::REQUEST_NAMES`, in that order (MOD-39 plan P2).
+            // The thirteen of `requirements::REQUEST_NAMES`, in that order (MOD-39 plan P2,
+            // MOD-118 M4 D15).
             Self::Requirements(..) => "requirements",
             Self::RequirementDetail(..) => "requirement_detail",
             Self::ItemRequirements(..) => "item_requirements",
@@ -2142,6 +2172,9 @@ impl StoreRequest {
             Self::CiteRequirement { .. } => "cite_requirement",
             Self::UnciteRequirement { .. } => "uncite_requirement",
             Self::ReconfirmCitation { .. } => "reconfirm_citation",
+            Self::RequirementDraftReview { .. } => "requirement_draft_review",
+            Self::AcceptRequirementDraft { .. } => "accept_requirement_draft",
+            Self::RejectRequirementDraft { .. } => "reject_requirement_draft",
             // The nine of `memory::REQUEST_NAMES`, in that order (MOD-163 D21, MOD-166 M3 D6).
             Self::MemoryEntries { .. } => "memory_entries",
             Self::CreateMemoryEntry { .. } => "create_memory_entry",
@@ -2781,6 +2814,21 @@ pub enum StoreReply {
         snapshot: Result<Box<RequirementsSnapshot>, String>,
         /// What the write did.
         outcome: RequirementWrite,
+    },
+    /// Answer to [`StoreRequest::RequirementDraftReview`] (MOD-118 M4 D15): the draft with what
+    /// its review shows.
+    RequirementDraftReview(Box<RequirementDraftReview>),
+    /// Answer to [`StoreRequest::AcceptRequirementDraft`] and [`StoreRequest::RejectRequirementDraft`]
+    /// (MOD-118 M4 D15): the decision landed. Self-naming, as [`StoreReply::RequirementWritten`]
+    /// is: the sub-tab lands it on this variant alone.
+    RequirementDraftDecided {
+        /// The draft decided.
+        draft: DraftRef,
+        /// The keys the accept minted or revised, in order; `None` for a rejection.
+        accepted: Option<Vec<String>>,
+        /// The scope re-read after the decision; `None` when only the re-read failed (the
+        /// decision landed either way).
+        snapshot: Option<Box<RequirementsSnapshot>>,
     },
     /// Answer to [`StoreRequest::RequirementDetail`].
     RequirementDetail(Box<RequirementDetail>),
@@ -3706,7 +3754,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             })
             .await?
         }
-        // The ten requirement requests, or-ed for the reason the arms above are: a guard does not
+        // The thirteen requirement requests, or-ed for the reason the arms above are: a guard does not
         // count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-39 plan
         // P1).
         StoreRequest::Requirements(..)
@@ -3718,7 +3766,12 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::WithdrawRequirement { .. }
         | StoreRequest::CiteRequirement { .. }
         | StoreRequest::UnciteRequirement { .. }
-        | StoreRequest::ReconfirmCitation { .. } => requirements::serve(backend, request).await?,
+        | StoreRequest::ReconfirmCitation { .. }
+        | StoreRequest::RequirementDraftReview { .. }
+        | StoreRequest::AcceptRequirementDraft { .. }
+        | StoreRequest::RejectRequirementDraft { .. } => {
+            requirements::serve(backend, request).await?
+        }
         // The nine memory requests, or-ed for the reason the arms above are (MOD-15 M3 plan F-12,
         // MOD-163 D21, MOD-166 M3 D6).
         StoreRequest::MemoryEntries { .. }
