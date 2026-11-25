@@ -924,8 +924,9 @@ fn daemon_refusal(daemon: &DaemonProbe, range: &VersionRange) -> Option<String> 
     })
 }
 
-/// The rules of one [`LlmProbe`]: env names are names, a file path is under `{home}/` and holds
-/// no other placeholder, a line pattern compiles.
+/// The rules of one [`LlmProbe`]: env names are names, a file path is under `{home}/` (holds no
+/// other placeholder, no `..` component, and no `\` or `:` that a reader's join would take for
+/// another root), a line pattern compiles.
 fn llm_refusal(llm: &LlmProbe) -> Option<String> {
     if let Some(name) = llm.env.iter().find(|name| !is_env_name(name)) {
         return Some(format!(
@@ -934,15 +935,22 @@ fn llm_refusal(llm: &LlmProbe) -> Option<String> {
         ));
     }
     for file in &llm.files {
-        let under_home = file
+        let rest = file
             .path
             .strip_prefix(HOME_PLACEHOLDER)
             .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| !rest.contains(['{', '}']));
-        if !under_home {
+            .filter(|rest| !rest.contains(['{', '}']));
+        let Some(rest) = rest else {
             return Some(format!(
                 "`ready.llm.files` path `{}` must start with `{HOME_PLACEHOLDER}/` and hold no \
                  other placeholder",
+                file.path.escape_debug()
+            ));
+        };
+        if rest.split('/').any(|part| part == "..") || rest.contains(['\\', ':']) {
+            return Some(format!(
+                "`ready.llm.files` path `{}` must stay under `{HOME_PLACEHOLDER}/`: no `..` \
+                 component, no `\\` and no `:`",
                 file.path.escape_debug()
             ));
         }
@@ -2351,6 +2359,43 @@ mod tests {
         assert!(ready_parses("gortex", |ready| {
             ready["llm"] = json!({"env": [], "files": []});
         }));
+    }
+
+    #[test]
+    fn an_llm_file_path_stays_under_home() {
+        // A component that climbs out of the home directory, and a drive or separator the
+        // reader's `join` would treat as another root, are refused where the catalogue loads.
+        for path in [
+            "{home}/..",
+            "{home}/../../etc/x",
+            "{home}/.gortex/../../x.yaml",
+            "{home}/a/..",
+            "{home}/C:/x",
+            "{home}/C:x",
+            "{home}/a\\b",
+            "{home}/..\\x",
+        ] {
+            let error = ready_refused("gortex", |ready| {
+                ready["llm"]["files"][0]["path"] = json!(path);
+            });
+            assert!(
+                error.contains("ready.llm.files") && error.contains("stay under"),
+                "{path:?}: {error}"
+            );
+        }
+        // A dot inside a name is not a climb.
+        for path in [
+            "{home}/.gortex/config.yaml",
+            "{home}/a..b/c.yaml",
+            "{home}/...x",
+        ] {
+            assert!(
+                ready_parses("gortex", |ready| {
+                    ready["llm"]["files"][0]["path"] = json!(path);
+                }),
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
