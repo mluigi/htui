@@ -70,6 +70,7 @@ mod ssh_live;
 mod ssh_probe;
 mod state_cli_pg;
 mod stop_cli_pg;
+mod target_session_cmd;
 mod target_settings;
 mod templates;
 mod templates_pg;
