@@ -3235,6 +3235,7 @@ mod tests {
         // tab's browse stack went with the tab, 119.
         // MOD-44 M3 P43: Settings › Targets' browse, add form and retire question, 122.
         // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 126.
+        // MOD-118 M3 T5: the new-requirement modal's review, 127.
         assert_eq!(views.len(), 127);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
