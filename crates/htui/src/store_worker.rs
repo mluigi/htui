@@ -2957,8 +2957,9 @@ pub enum StoreReply {
     /// Answer to [`StoreRequest::StatusRequestForm`] (MOD-154 D8): the pending status request, its
     /// item's key and current status, and the proposing step's label.
     StatusRequestForm {
-        /// The pending status request (`Debug` prints lengths, never `reason`).
-        request: StatusRequest,
+        /// The pending status request (`Debug` prints lengths, never `reason`). Boxed so
+        /// `StoreReply` stays below clippy's enum-size threshold.
+        request: Box<StatusRequest>,
         /// The item's key, e.g. `FEAT-1`.
         item_key: String,
         /// The item's current status when read.

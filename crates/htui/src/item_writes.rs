@@ -428,7 +428,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 None => None,
             };
             Ok(StoreReply::StatusRequestForm {
-                request,
+                request: Box::new(request),
                 item_key: item.key,
                 item_status: item.status,
                 step_label,
@@ -612,9 +612,9 @@ mod tests {
     };
     use crate::catalogue::{WorkspaceName, WorkspaceNames};
     use crate::store_worker::{self, StoreReply, StoreRequest};
+    use chrono::Utc;
     use htui_core::fixtures::ids;
     use htui_core::model::item_spec::NOTHING_TO_SAVE;
-    use chrono::Utc;
     use htui_core::model::{
         AcceptedReconfirm, CloseOutAccept, DocumentId, Draft, DraftId, DraftStatus, EditReason,
         GraphScope, Item, ItemId, ItemPatch, ItemRevision, ItemSpec, LinkEdge, LinkKind,
@@ -1950,30 +1950,21 @@ mod tests {
 
         let (store, backend) = demo();
         let sr = proposed_status_request(&store, Status::Blocked, None, "waiting on review").await;
-        let reply = store_worker::serve(
-            &backend,
-            &StoreRequest::StatusRequestForm { id: sr.id },
-        )
-        .await;
+        let reply =
+            store_worker::serve(&backend, &StoreRequest::StatusRequestForm { id: sr.id }).await;
         assert!(
             matches!(reply, StoreReply::StatusRequestForm { .. }),
             "worker routes StatusRequestForm to item_writes: {reply:?}"
         );
-        let reply = store_worker::serve(
-            &backend,
-            &StoreRequest::AcceptStatusRequest { id: sr.id },
-        )
-        .await;
+        let reply =
+            store_worker::serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr.id }).await;
         assert!(
             matches!(reply, StoreReply::StatusRequestAccepted { .. }),
             "worker routes AcceptStatusRequest to item_writes: {reply:?}"
         );
         let sr2 = proposed_status_request(&store, Status::Open, None, "reopen").await;
-        let reply = store_worker::serve(
-            &backend,
-            &StoreRequest::RejectStatusRequest { id: sr2.id },
-        )
-        .await;
+        let reply =
+            store_worker::serve(&backend, &StoreRequest::RejectStatusRequest { id: sr2.id }).await;
         assert!(
             matches!(reply, StoreReply::StatusRequestRejected { .. }),
             "worker routes RejectStatusRequest to item_writes: {reply:?}"
@@ -2000,12 +1991,14 @@ mod tests {
         else {
             panic!("expected StatusRequestForm, got {answer:?}");
         };
-        assert_eq!(request, sr);
+        assert_eq!(*request, sr);
         assert_eq!(item_key, item.key);
         assert_eq!(item_status, item.status);
         assert!(step_label.is_some(), "expected step_label for STEP_PLAN");
         assert!(
-            step_label.as_deref().is_some_and(|l| l.starts_with("plan ")),
+            step_label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("plan ")),
             "{step_label:?}"
         );
     }
@@ -2060,9 +2053,12 @@ mod tests {
     async fn accept_status_request_moves_item_and_reports_moved() {
         let (store, backend) = demo();
         let sr_block = proposed_status_request(&store, Status::Blocked, None, "block it").await;
-        let reply = serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_block.id })
-            .await
-            .expect("accept block");
+        let reply = serve(
+            &backend,
+            &StoreRequest::AcceptStatusRequest { id: sr_block.id },
+        )
+        .await
+        .expect("accept block");
         assert_eq!(
             match reply {
                 StoreReply::StatusRequestAccepted {
@@ -2086,9 +2082,12 @@ mod tests {
 
         // Already blocked -> moved: false.
         let sr_same = proposed_status_request(&store, Status::Blocked, None, "still blocked").await;
-        let reply = serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_same.id })
-            .await
-            .expect("accept already blocked");
+        let reply = serve(
+            &backend,
+            &StoreRequest::AcceptStatusRequest { id: sr_same.id },
+        )
+        .await
+        .expect("accept already blocked");
         assert!(
             matches!(
                 reply,
@@ -2102,25 +2101,23 @@ mod tests {
         );
 
         // Closed request is refused.
-        let sr_close = proposed_status_request(
-            &store,
-            Status::Closed,
-            Some(Resolution::Done),
-            "close it",
-        )
-        .await;
+        let sr_close =
+            proposed_status_request(&store, Status::Closed, Some(Resolution::Done), "close it")
+                .await;
         assert_eq!(
-            serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_close.id })
-                .await
-                .err(),
+            serve(
+                &backend,
+                &StoreRequest::AcceptStatusRequest { id: sr_close.id }
+            )
+            .await
+            .err(),
             Some(StoreError::Constraint(status_request_accept_closed()))
         );
 
         // Closed item refuses accept on open/blocked request.
-        let checklist =
-            htui_core::store::WorkerStore::close_out_checklist(&store, ids::HTUI_ANA_1)
-                .await
-                .expect("checklist");
+        let checklist = htui_core::store::WorkerStore::close_out_checklist(&store, ids::HTUI_ANA_1)
+            .await
+            .expect("checklist");
         let reconfirm = checklist
             .suspect
             .iter()
@@ -2166,9 +2163,12 @@ mod tests {
             .await
             .expect("propose on closed item");
         assert_eq!(
-            serve(&backend, &StoreRequest::AcceptStatusRequest { id: sr_open.id })
-                .await
-                .err(),
+            serve(
+                &backend,
+                &StoreRequest::AcceptStatusRequest { id: sr_open.id }
+            )
+            .await
+            .err(),
             Some(StoreError::Constraint(status_request_item_closed("ANA-1")))
         );
     }
