@@ -47,8 +47,11 @@ impl RunHost for SshHost {
 /// root is the target's login directory ([`SshHost::home_of`]), and `host` is the [`RunHost`]
 /// the lifecycle goes to. `cli`, `checkouts` and `scratch` are [`ChannelTargets::new`]'s.
 ///
-/// A target not yet opened has the empty path as its root: the engine reads a clone's path only
-/// after [`TargetOps::open`](super::ops::TargetOps::open), and a debug assertion says so.
+/// A target this host has not opened has the empty path as its root, so its places answer
+/// relative paths, which resolve in the login directory where every exec of the channel starts.
+/// The engine reads such a root: [`TargetOps::place_held`](super::ops::TargetOps::place_held)
+/// makes a place for a release **without** an open (a run this process never opened, as after a
+/// restart), and it must neither panic nor reach the remote to answer.
 #[must_use]
 pub fn ssh_targets(
     host: Arc<SshHost>,
@@ -68,12 +71,9 @@ pub fn ssh_targets(
         checkouts,
         scratch,
         move |binding| {
-            let home = roots.home_of(binding.target.id);
-            debug_assert!(
-                home.is_some(),
-                "an ssh target's run root is read only after the target was opened"
-            );
-            home.map_or_else(PathBuf::new, PathBuf::from)
+            roots
+                .home_of(binding.target.id)
+                .map_or_else(PathBuf::new, PathBuf::from)
         },
     )
     .with_host(host)

@@ -25,8 +25,8 @@ use htui_core::model::{
     BoxEdit, BoxId, COLLECT_KEY, COLLECT_POSITION, CollectState, Gate, IntegrateMode, Isolation,
     ItemId, NewRemoteBox, NewRepo, NewStepGraph, NewTarget, OsFamily, PREPARE_KEY,
     PREPARE_POSITION, PhaseId, RepoBoxPath, RepoId, RunCollect, RunId, RunMode, RunStatus,
-    SnapshotCandidate, Split, StepGraphId, StepGraphPhase, StepRole, StepStatus, TargetId,
-    TargetKind,
+    SnapshotCandidate, Split, StepGraphId, StepGraphPhase, StepRole, StepStatus, TargetBinding,
+    TargetId, TargetKind,
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{CasOutcome, MemStore, ReadStore as _, WriteStore as _};
@@ -673,4 +673,40 @@ async fn target_ssh_an_unreachable_remote_fails_the_run_at_prepare() {
     assert_eq!(fix.host.held(), Vec::<RunId>::new());
     assert!(!fix.run_dir(run).exists());
     assert_eq!(fix.local(LOCAL_BRANCH).await, None);
+}
+
+/// R1 (F3): the engine reads a run's place for a release without an open (`place_held`, a
+/// process that never opened the run, as after a restart). Before any open the run root is the
+/// login directory, where every exec starts, so the place answers relative paths there and
+/// nothing panics; nothing is reached on the remote to answer it.
+#[tokio::test]
+async fn target_ssh_a_place_held_before_any_open_is_under_the_login_directory() {
+    let Some(git) = skip_without_git!() else {
+        return;
+    };
+    let fix = Fixture::new(&git).await;
+    let binding = TargetBinding {
+        target: fix
+            .orch
+            .store
+            .target(fix.target)
+            .await
+            .expect("the ssh target"),
+        bound: None,
+        host: None,
+    };
+    assert_eq!(fix.host.home_of(fix.target), None, "never opened");
+
+    let place = fix
+        .targets
+        .place_held(&binding, RunId::new(), &[])
+        .await
+        .expect("a place, not a refusal");
+    assert!(place.is_some());
+    assert!(place.and_then(|place| place.session).is_none(), "no relay");
+    assert_eq!(
+        fix.targets.clone_path(&binding, "htui-runs/r/core"),
+        PathBuf::from("htui-runs/r/core")
+    );
+    assert!(fix.fake.calls().is_empty(), "{:?}", fix.fake.calls());
 }

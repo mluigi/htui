@@ -570,13 +570,18 @@ async fn git_out(git: &Cli, repo: &Path, args: &[&str]) -> String {
     exited.stdout.trim().to_owned()
 }
 
-/// The daemon's login directory, as `pwd -P` answers it over the real channel.
+/// The daemon's login directory, as `printf %s "$HOME"` answers it over the real channel: the
+/// read `SshHost::open` makes, so the two cannot differ on a home reached through a symlink.
 async fn remote_home(sshd: &Sshd) -> PathBuf {
     let channel = SshChannel::new(sshd.cli(), sshd.dest(), ".".to_owned());
     let out = channel
         .exec(&ExecSpec {
             verb: "home",
-            argv: vec!["sh".to_owned(), "-c".to_owned(), "pwd -P".to_owned()],
+            argv: vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "printf %s \"$HOME\"".to_owned(),
+            ],
             stdin: StdinFrom::Null,
             stdout: StdoutTo::Tail,
             timeout: std::time::Duration::from_secs(60),
@@ -584,7 +589,7 @@ async fn remote_home(sshd: &Sshd) -> PathBuf {
         .await
         .unwrap_or_else(|err| panic!("the login directory: {err}\n{}", sshd.log()));
     assert!(out.ok(), "{out:?}");
-    PathBuf::from(out.stdout.trim_end())
+    PathBuf::from(out.stdout)
 }
 
 /// Prepare opens `htui-runs/<run>` under the real login directory with its marker and seeds
