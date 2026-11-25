@@ -143,7 +143,8 @@ verify, a check) gets the login's environment only. ssh agent forwarding stays o
 **A CLI agent's configuration.** It names htui's tools and holds the relay's token. On the
 remote it is never a file: the helper keeps it in an anonymous in-memory file (`memfd`) and links
 its path under `cfg/` to that, for the life of the turn. Only on a remote that refuses `memfd` is it
-a file of mode `0600`, removed when the turn ends.
+a file of mode `0600`, removed when the turn ends, or with the run's directory when the turn is
+killed.
 
 **One connection per session.** htui's commands on a remote (git, the clones, a verify, a stop)
 share one ssh connection, kept open 60 seconds after the last. An agent session does not: each
