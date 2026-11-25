@@ -495,16 +495,13 @@ CLAUDE_MASK_FILES=(history.jsonl bash-commands.log cost-tracker.log security/log
 CLAUDE_RO_DIRS=(plugins skills)
 CLAUDE_RW_UNDER_RO=(plugins/data plugins/store)
 
-# What of ~/.gemini/antigravity-cli (agy, TOOL-19) is per run (compose.hr.yaml binds each from
-# RUN_DIR/agy/home): the run's conversations and everything agy keeps across them. The rest of
-# antigravity-cli (the login, plugin_data) stays shared read-write, AGY_RO_DIRS are read-only, and
-# nothing else of ~/.gemini is in a run.
-AGY_MASK_DIRS=(brain conversations knowledge implicit annotations cache presence log crashes mcp updater)
-# cli.log is not masked: on the host it is a symlink agy re-points into log/ at every start, and a
-# bind would land on the link's target; log/ is per run, so a run's link points into its own log/.
-AGY_MASK_FILES=(history.jsonl conversation_summaries.db conversation_summaries.db-wal
-    conversation_summaries.db-shm jetbox_summaries_proto.pb jetski_state.pbtxt last_check.timestamp)
+# ~/.gemini in a run (agy, TOOL-19): antigravity-cli is the run's own directory, RUN_DIR/agy/home
+# (agy saves by temp file + rename, so no single file is bound); host directories bound into it:
+# AGY_SHARED_DIRS read-write, AGY_RO_DIRS read-only. AGY_SEED_FILES are copied in once, the login
+# (antigravity-oauth-token) at every container start. Nothing else of ~/.gemini is in a run.
+AGY_SHARED_DIRS=(plugin_data)
 AGY_RO_DIRS=(plugins bin builtin)
+AGY_SEED_FILES=(settings.json keybindings.json installation_id import_manifest.json)
 
 # claude_project NAME_VAR — Claude Code's ~/.claude/projects/<name> for HOST (every character
 # outside [A-Za-z0-9] becomes '-'; longer names than 200 get a hash suffix, not reproduced here).
@@ -535,33 +532,58 @@ prepare_claude_mounts() {
     done
 }
 
-# prepare_agy_mounts RUN_DIR — every mount point compose puts inside ~/.gemini exists on the host,
-# owned by the user (Docker would make a missing one root-owned, and cannot make one inside a
-# read-only bind); existing entries are left as they are. A host without agy gets empty directories
-# and files. The two files bound into place get valid JSON, so a host agy reads them as before.
-# Then the run's own sources: RUN_DIR/agy/home/<name>, kept across restarts (a run's conversations).
+# prepare_agy_mounts RUN_DIR — every mount point compose puts inside ~/.gemini exists, owned by the
+# user: on the host (Docker would make a missing one root-owned, and cannot make one inside a
+# read-only bind) and in the run's home (a run may have replaced one: it is made a directory again).
+# Existing host entries are left as they are; a host without agy gets empty directories.
 prepare_agy_mounts() {
-    local g="$HOME/.gemini" a="$HOME/.gemini/antigravity-cli" h="$1/agy/home" d f
-    mkdir -p "$g/config" "$g/claude-sync" "$a/plugin_data" || return 1
-    for d in "${AGY_RO_DIRS[@]}" "${AGY_MASK_DIRS[@]}"; do
+    local g="$HOME/.gemini" a="$HOME/.gemini/antigravity-cli" h="$1/agy/home" d
+    mkdir -p "$g/config" "$g/claude-sync" || return 1
+    for d in "${AGY_SHARED_DIRS[@]}" "${AGY_RO_DIRS[@]}"; do
         mkdir -p "$a/$d" || return 1
     done
-    for f in "${AGY_MASK_FILES[@]}"; do
-        [[ -e "$a/$f" || -L "$a/$f" ]] || (umask 077 && : >"$a/$f") || return 1
-    done
-    [[ -e "$a/settings.json" || -L "$a/settings.json" ]] \
-        || (umask 077 && printf '{}\n' >"$a/settings.json") || return 1
     [[ -e "$g/config/mcp_config.json" || -L "$g/config/mcp_config.json" ]] \
         || (umask 077 && printf '{"mcpServers": {}}\n' >"$g/config/mcp_config.json") || return 1
+    if [[ -L "$1/agy/home" || ( -e "$1/agy/home" && ! -d "$1/agy/home" ) ]]; then
+        rm -f -- "$1/agy/home" || return 1
+    fi
     (umask 077 && mkdir -p "$h") || return 1
-    for d in "${AGY_MASK_DIRS[@]}"; do
+    for d in "${AGY_SHARED_DIRS[@]}" "${AGY_RO_DIRS[@]}"; do
         [[ -d "$h/$d" && ! -L "$h/$d" ]] && continue
         rm -rf -- "${h:?}/$d" && (umask 077 && mkdir "$h/$d") || return 1
     done
-    for f in "${AGY_MASK_FILES[@]}"; do
-        [[ -f "$h/$f" && ! -L "$h/$f" ]] && continue
-        rm -rf -- "${h:?}/$f" && (umask 077 && : >"$h/$f") || return 1
+}
+
+# agy_seed_one SRC DST — copy SRC to DST (mode 600) through a fresh temp file in DST's directory, then
+# rename: a symlink or file a run planted at DST is replaced, never written through.
+agy_seed_one() {
+    local tmp
+    tmp="$(mktemp "$(dirname -- "$2")/.hr-seed.XXXXXX")" || return 1
+    if cat -- "$1" >"$tmp" && chmod 600 "$tmp" && mv -f -- "$tmp" "$2"; then return 0; fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+# agy_seed_home RUN_DIR — the run's agy home (after prepare_agy_mounts): the host's login, copied at
+# every container start (the host stays the authority; a run's refresh stays in the run); each
+# AGY_SEED_FILES entry copied once, when the run has none (settings.json is {} without a host copy),
+# so a run's own edits are never overwritten and no host file is written. A run made before the
+# home held settings.json (RUN_DIR/agy/settings.json) keeps its copy.
+agy_seed_home() {
+    local h="$1/agy/home" a="$HOME/.gemini/antigravity-cli" f
+    if [[ -f "$1/agy/settings.json" && ! -L "$1/agy/settings.json" && ! -e "$h/settings.json" && ! -L "$h/settings.json" ]]; then
+        mv -- "$1/agy/settings.json" "$h/settings.json" || return 1
+    fi
+    for f in "${AGY_SEED_FILES[@]}"; do
+        [[ -e "$h/$f" || -L "$h/$f" ]] && continue
+        if [[ -f "$a/$f" ]]; then
+            agy_seed_one "$a/$f" "$h/$f" || return 1
+        elif [[ "$f" == settings.json ]]; then
+            agy_seed_one /dev/stdin "$h/$f" <<<'{}' || return 1
+        fi
     done
+    [[ -f "$a/antigravity-oauth-token" ]] || return 0
+    agy_seed_one "$a/antigravity-oauth-token" "$h/antigravity-oauth-token"
 }
 
 # The run's agy MCP set (TOOL-19 S3), on stdout: argv = the run's Claude seed, agy's MCP config,
@@ -600,21 +622,6 @@ agy_mcp_config() {
         rm -f -- "$out.tmp"
         return 1
     fi
-    chmod 600 "$out.tmp" && mv -f -- "$out.tmp" "$out"
-}
-
-# agy_seed_settings RUN_DIR — RUN_DIR/agy/settings.json, the run's agy settings (bound read-write),
-# seeded from the host's ~/.gemini/antigravity-cli/settings.json ({} without one) only when the
-# run has none: a run's own edits are never overwritten, and the host file is never written.
-agy_seed_settings() {
-    local out="$1/agy/settings.json" src="$HOME/.gemini/antigravity-cli/settings.json"
-    [[ -f "$out" && ! -L "$out" ]] && return 0
-    mkdir -p "$1/agy" && rm -rf -- "$out" || return 1
-    if [[ -f "$src" ]]; then
-        (umask 077 && cat -- "$src" >"$out.tmp")
-    else
-        (umask 077 && printf '{}\n' >"$out.tmp")
-    fi || { rm -f -- "$out.tmp"; return 1; }
     chmod 600 "$out.tmp" && mv -f -- "$out.tmp" "$out"
 }
 
@@ -959,7 +966,7 @@ cmd_up() {
     prepare_claude_mounts "$run_dir" || up_abort 3 "cannot create the ~/.claude mount points or $run_dir/claude-mask"
     prepare_agy_mounts "$run_dir" || up_abort 3 "cannot create the ~/.gemini mount points or $run_dir/agy/home"
     agy_mcp_config "$run_dir" || up_abort 3 "cannot create $run_dir/agy/mcp_config.json"
-    agy_seed_settings "$run_dir" || up_abort 3 "cannot create $run_dir/agy/settings.json"
+    agy_seed_home "$run_dir" || up_abort 3 "cannot seed $run_dir/agy/home"
     make_bulk_dirs "$run_dir" || up_abort 3 "cannot create $run_dir/tmp"
 
     # 8. registry before compose, so `down --purge --force` can clean a failed up
@@ -1125,7 +1132,7 @@ cmd_attach() {
         prepare_agy_mounts "${RUN[run_dir]}" \
             || die 3 "cannot create the ~/.gemini mount points or $HR_AGY_DIR/home"
         agy_mcp_config "${RUN[run_dir]}" || die 3 "cannot create $HR_AGY_DIR/mcp_config.json"
-        agy_seed_settings "${RUN[run_dir]}" || die 3 "cannot create $HR_AGY_DIR/settings.json"
+        agy_seed_home "${RUN[run_dir]}" || die 3 "cannot seed $HR_AGY_DIR/home"
         make_bulk_dirs "${RUN[run_dir]}" || die 3 "cannot create ${RUN[run_dir]}/tmp"
         "$DOCKER" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
         cargo_volume_ok

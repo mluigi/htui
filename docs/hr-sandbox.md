@@ -215,7 +215,7 @@ task lane through `run_workflow` with `task_lane.py`, and the review gate as one
   `--shell`). A Claude attach sets nothing: absent means Claude.
 - **The menu.** `scripts/hr` on its own, then `attach` and a run, asks one more question: `claude`,
   `agy` or `shell`. A direct `attach` never asks.
-- **No API key, no headroom.** agy logs in with the shared `~/.gemini/antigravity-cli` login, so
+- **No API key, no headroom.** agy logs in with a copy of your host login (`antigravity-oauth-token`), so
   `--agy --api-key` is a usage error (`2`). Headroom proxies Anthropic only: it never wraps an agy
   session, even in a run made with `--headroom`.
 - **Sync agy's config first, once.** `~/.gemini/config` (agy's plugins, hooks, skills and rules,
@@ -567,10 +567,10 @@ runs rather than letting them pile up.
 | `~/.claude/history.jsonl`, `bash-commands.log`, `cost-tracker.log`, `security/log.txt` | an empty file each, from `claude-mask/` in the run directory | per run |
 | `~/.claude.json` | a private copy | changes inside do not flow back |
 | `~/.gemini` (agy, and gemini-cli's credentials, history and extensions) | an empty 16 MB `tmpfs` | nothing of the host's `~/.gemini` but the next rows: default deny |
-| `~/.gemini/antigravity-cli` (agy's login `antigravity-oauth-token`, `plugin_data/`) | same path | read-write, shared by all runs, except what the next rows mask: agy needs the login (it rewrites the token in place at start, so a refresh reaches the host), and `plugin_data/` is plugin state, as `~/.claude/plugins/data` |
-| `brain`, `conversations`, `knowledge`, `implicit`, `annotations`, `cache`, `presence`, `log`, `crashes`, `mcp`, `updater` in `~/.gemini/antigravity-cli` | `<run directory>/agy/home/<name>`, a directory each | read-write, per run: the run's conversations and what agy keeps across them, kept across container restarts and readable from the host; the host's own (several span every project) stay out |
-| `history.jsonl`, `conversation_summaries.db` with its `-wal` and `-shm`, `jetbox_summaries_proto.pb`, `jetski_state.pbtxt`, `last_check.timestamp` in `~/.gemini/antigravity-cli` | `<run directory>/agy/home/<name>`, empty at first | read-write, per run: your prompt history and every project's conversation summaries stay out; the three summaries-db files go together, so the run's SQLite never meets the host's WAL |
-| `~/.gemini/antigravity-cli/settings.json` | `<run directory>/agy/settings.json` | read-write, per run: copied from the host's when the run has none (at `up`, or at the first container start of an older run; `{}` when the host has none), never re-copied over the run's own; the host file is never writable from a run |
+| `~/.gemini/antigravity-cli` | `<run directory>/agy/home`, one directory | read-write, per run: agy's whole home (conversations, `brain/`, settings, caches, logs, prompt history, summaries) is the run's own, kept across container restarts and readable from the host. One directory and never a single-file bind: agy saves its files by writing a temp file and renaming it over the old one, which a file bind refuses (`Failed to save settings: atomic rename …`) |
+| `antigravity-oauth-token` (agy's login) in it | a copy of the host's | copied in at every container start, so the host stays the authority; a refresh inside a run stays in the run |
+| `settings.json`, `keybindings.json`, `installation_id`, `import_manifest.json` in it | copies of the host's | copied once, when the run has none (`settings.json` is `{}` without a host copy); never re-copied over the run's own, and the host files are never writable from a run |
+| `~/.gemini/antigravity-cli/plugin_data` | same path | read-write, shared: plugin state, as `~/.claude/plugins/data` |
 | `~/.gemini/antigravity-cli/plugins`, `bin`, `builtin` | same paths | **read-only**: agy's code; a plugin or binary a run wrote would run in your next host agy session |
 | `~/.gemini/config` (plugins, hooks, `skills.json`, rules), `~/.gemini/claude-sync` | same paths | **read-only**, for the same reason; sync on the host ([agy in a run](#agy-in-a-run)) |
 | `~/.gemini/config/mcp_config.json` | `<run directory>/agy/mcp_config.json` | read-only, per run: the run's MCP set (below) |
@@ -680,7 +680,7 @@ read-write:
 |---|---|
 | `~/.claude` — by design, so runs have your login, settings, agents and commands (`plugins` and `skills` are read-only, `dev-mods` is masked) | add hooks or settings that execute in your next host Claude session, including `enabledPlugins` and a directory marketplace in `settings.json` that points at another shared path; read or use the login (`.credentials.json`) |
 | `~/.claude/projects/-home-mluigi-projects-htui` | read this project's host session transcripts; change its auto-memory, which your next host session loads |
-| `~/.gemini/antigravity-cli` — by design, so runs have your agy login and plugin state (its code is read-only and the run's conversation state is per run) | read or use the agy login (`antigravity-oauth-token`); change `plugin_data/`; write any file there that agy reads and the mounts do not mask (`keybindings.json`, and new files a later agy creates) — see the residuals below |
+| `~/.gemini/antigravity-cli/plugin_data`, and a copy of the agy login — by design, so runs have your agy login and plugin state (agy's home is per run, its code read-only) | read or use the agy login (its run copy); change `plugin_data/` — see the residuals below |
 | `~/.cache/uv` | plant packages that `uvx` runs on the host |
 | `~/.headroom`, `~/.serena` | change the state and configuration your host headroom and serena read. A `--headroom` run's own proxy does not write to `~/.headroom` (its state is in the container), but the host's hooks and CLI still read it |
 | this repo's `.remember/` | replace a file such as `now.md` with a symlink to a file in your checkout; the host remember plugin then writes into the checkout |
@@ -710,12 +710,12 @@ What stays protected:
   uv or gh credentials, or editor undo histories reach a run;
 - agy's code and configuration: `antigravity-cli/plugins`, `bin` and `builtin`, `~/.gemini/config`
   (plugins, hooks, `skills.json`, rules, `mcp_config.json`) and `~/.gemini/claude-sync` are
-  read-only, and `antigravity-cli/settings.json` is a per-run copy. A plugin, hook, rule, MCP server
+  read-only, and `antigravity-cli` itself is the run's own directory. A plugin, hook, rule, MCP server
   or setting a run wrote would run in your next host agy session, so a run cannot write one;
 - the rest of `~/.gemini`: gemini-cli's credentials (`oauth_creds.json`, `google_accounts.json`),
   its history, `tmp`, `extensions` and `antigravity-ide` are not mounted at all (`~/.gemini` is an
-  empty `tmpfs` with only the binds above), and agy's conversations, their summaries, its
-  cross-project state and your agy prompt history are masked by the run's own copies in
+  empty `tmpfs` with only the binds above), and your agy conversations, their summaries, its
+  cross-project state and your agy prompt history stay out: the run's `antigravity-cli` is
   `<run directory>/agy/home`.
 
 What to do about it:
@@ -725,9 +725,7 @@ What to do about it:
 - After a run you distrust, inspect `~/.claude/settings.json` and the hooks it and your plugins
   register (`/hooks` in a host session), this project's auto-memory
   (`~/.claude/projects/-home-mluigi-projects-htui/memory/`), and look for symlinks in `.remember/`
-  (`find .remember -type l`). For agy: what changed in `~/.gemini/antigravity-cli` outside the
-  masked names (`ls -lt ~/.gemini/antigravity-cli`, newest first), `keybindings.json` and
-  `plugin_data/` in particular.
+  (`find .remember -type l`). For agy: `~/.gemini/antigravity-cli/plugin_data/`.
 
 Known residuals:
 
@@ -736,14 +734,10 @@ Known residuals:
   `plugins` and `skills` close the direct routes for a mod only (TOOL-10).
 - `plugins/data` stays read-write. It is empty for the plugins installed today; a plugin that puts code
   there (a venv) would make it a route too.
-- agy's `antigravity-cli` directory stays read-write apart from the masked names, so a run can still
-  change what your host agy reads from it: the login, `plugin_data/` (plugin state; a plugin that
-  keeps code there would make it a route, as `~/.claude/plugins/data`), `keybindings.json`,
-  `installation_id`, `import_manifest.json`, and any file a later agy version starts writing there:
-  the masks list the names agy 1.5.17 writes, and a new one is shared until `scripts/hr` masks it.
-  Directories and files a run creates there are left on the host, too. `cli.log` is one of them: agy
-  re-points that symlink into `log/` at every start, so after a run it points into the run's own
-  (per-run, so dangling on the host) `log/` until your next host agy session re-points it.
+- agy's `plugin_data/` stays read-write and shared (plugin state; a plugin that keeps code there
+  would make it a route, as `~/.claude/plugins/data`). The rest of `antigravity-cli` is the run's
+  own, so nothing else a run writes there reaches your host agy. A run uses a copy of your agy login
+  and can read it, as it can read the Claude one.
 - With read-only `plugins/` Claude cannot write its `.orphaned_at` markers into the plugin cache; it logs
   that at debug level and starts as usual (probed on a scratch config). A plugin install or update fails in
   a run: do it on the host.

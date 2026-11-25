@@ -1716,24 +1716,20 @@ EOF
     done
 }
 
-@test "50. compose: ~/.gemini is a sized tmpfs; agy's login is shared, its state per run, its code and config read-only" {
+@test "50. compose: ~/.gemini is a sized tmpfs; agy's home is the run's own, plugin_data shared, its code and config read-only" {
     local cfg vols g=/HR_HOME/.gemini a=/HR_HOME/.gemini/antigravity-cli n d
     cfg="$(compose_config)"
     vols="$(jq -c '[.services.dev.volumes[] | {type, source, target, ro: (.read_only // false)}]' <<<"$cfg")"
-    # Default deny: nothing of the host's ~/.gemini but what is bound below (gemini-cli credentials,
-    # history, extensions, antigravity-ide stay out).
+    # Default deny: nothing of the host's ~/.gemini but what is bound below.
     jq -e --arg t "$g" 'any(.[]; . == {type: "tmpfs", source: null, target: $t, ro: false})' <<<"$vols" >/dev/null
     [[ "$(jq -r --arg t "$g" '.services.dev.volumes[] | select(.target == $t) | "\(.tmpfs.size) \(.tmpfs.mode)"' <<<"$cfg")" \
         == '16777216 1023' ]]
-    # The login (antigravity-oauth-token) and plugin_data: shared read-write.
-    jq -e --arg t "$a" 'any(.[]; . == {type: "bind", source: $t, target: $t, ro: false})' <<<"$vols" >/dev/null
-    for n in "${HR_AGY_MASK_DIRS[@]}" "${HR_AGY_MASK_FILES[@]}"; do
-        jq -e --arg s "/HR_AGY_DIR/home/$n" --arg t "$a/$n" \
-            'any(.[]; . == {type: "bind", source: $s, target: $t, ro: false})' <<<"$vols" >/dev/null \
-            || { echo "$n is not per run" >&2; return 1; }
+    # agy's home is the run's own directory: agy saves by temp file + rename, which a file bind refuses.
+    jq -e --arg t "$a" 'any(.[]; . == {type: "bind", source: "/HR_AGY_DIR/home", target: $t, ro: false})' <<<"$vols" >/dev/null
+    for d in "${HR_AGY_SHARED_DIRS[@]}"; do
+        jq -e --arg t "$a/$d" 'any(.[]; . == {type: "bind", source: $t, target: $t, ro: false})' <<<"$vols" >/dev/null \
+            || { echo "$d is not shared" >&2; return 1; }
     done
-    jq -e --arg t "$a/settings.json" \
-        'any(.[]; . == {type: "bind", source: "/HR_AGY_DIR/settings.json", target: $t, ro: false})' <<<"$vols" >/dev/null
     # A plugin, hook or rule a run wrote would run in the host's next agy session: read-only.
     for d in "$a/plugins" "$a/bin" "$a/builtin" "$g/config" "$g/claude-sync"; do
         jq -e --arg t "$d" 'any(.[]; . == {type: "bind", source: $t, target: $t, ro: true})' <<<"$vols" >/dev/null \
@@ -1741,6 +1737,9 @@ EOF
     done
     jq -e --arg t "$g/config/mcp_config.json" \
         'any(.[]; . == {type: "bind", source: "/HR_AGY_DIR/mcp_config.json", target: $t, ro: true})' <<<"$vols" >/dev/null
+    # No single file bound under antigravity-cli (only directories), so nothing there refuses a rename.
+    [[ "$(jq --arg a "$a/" '[.[] | select(.target | startswith($a)) | .target | split("/") | last]
+        | map(select(IN("plugin_data", "plugins", "bin", "builtin") | not)) | length' <<<"$vols")" -eq 0 ]]
     # Parents before children.
     local ig ia
     ig="$(jq --arg t "$g" 'map(.target) | index($t)' <<<"$vols")"
@@ -1748,65 +1747,60 @@ EOF
     [[ "$ig" -lt "$ia" ]]
     [[ "$(jq --arg a "$a/" --argjson i "$ia" '[to_entries[] | select(.value.target | startswith($a)) | .key > $i] | all' <<<"$vols")" == true ]]
     [[ "$(jq --arg g "$g" '[$g, $g + "/config", $g + "/config/mcp_config.json"] as $o | map(.target) as $m | [$o[] | . as $t | $m | index($t)] | . == sort' <<<"$vols")" == true ]]
-    [[ "$(jq --arg g "$g" '[map(.target) | index($g), index($g + "/claude-sync")] | .[0] < .[1]' <<<"$vols")" == true ]]
     # Nothing else under ~/.gemini, and no other host source.
     [[ "$(jq --arg g "$g" '[.[] | select(.target == $g or (.target | startswith($g + "/")))] | length' <<<"$vols")" \
-        -eq $((1 + 1 + ${#HR_AGY_MASK_DIRS[@]} + ${#HR_AGY_MASK_FILES[@]} + 1 + ${#HR_AGY_RO_DIRS[@]} + 3)) ]]
+        -eq $((1 + 1 + ${#HR_AGY_SHARED_DIRS[@]} + ${#HR_AGY_RO_DIRS[@]} + 3)) ]]
     [[ "$(jq -c --arg g "$g" '[.[] | select(.target == $g or (.target | startswith($g + "/"))) | .source
         | select(. != null and (startswith("/HR_AGY_DIR/") | not))] | unique' <<<"$vols")" \
-        == "[\"$a\",\"$a/bin\",\"$a/builtin\",\"$a/plugins\",\"$g/claude-sync\",\"$g/config\"]" ]]
-    ! jq -e --arg g "$g/" 'any(.[]; (.source // "") | startswith($g) and (startswith($g + "antigravity-cli") or startswith($g + "config") or startswith($g + "claude-sync") | not))' <<<"$vols" >/dev/null || false
+        == "[\"$a/bin\",\"$a/builtin\",\"$a/plugin_data\",\"$a/plugins\",\"$g/claude-sync\",\"$g/config\"]" ]]
 }
 
-@test "51. up/attach: every ~/.gemini mount point exists user-owned, host data untouched; the run's agy state is per run" {
-    local g="$HOME/.gemini" a="$HOME/.gemini/antigravity-cli" r="$HR_ROOT/MOD-5/agy" n d f
-    printf 'x' >"$a/conversation_summaries.db"
+@test "51. up/attach: every ~/.gemini mount point exists user-owned, host data untouched; the run's agy home is its own" {
+    local g="$HOME/.gemini" a="$HOME/.gemini/antigravity-cli" h="$HR_ROOT/MOD-5/agy/home" d n
     printf 'token\n' >"$a/antigravity-oauth-token"
-    # The host's cli.log is a symlink agy re-points into log/: never masked, never replaced.
-    mkdir -p "$a/log" && ln -s log/cli-1.log "$a/cli.log"
+    printf 'kb' >"$a/keybindings.json"
     run --separate-stderr "$HR" up MOD-5
     [[ $status -eq 0 ]]
-    grep -qxF "HR_AGY_DIR=$r" "$HR_TEST_DOCKER_LOG.env"
+    grep -qxF "HR_AGY_DIR=$HR_ROOT/MOD-5/agy" "$HR_TEST_DOCKER_LOG.env"
     for d in "$a/plugins" "$a/bin" "$a/builtin" "$a/plugin_data" "$g/config" "$g/claude-sync"; do
         [[ -d "$d" && -O "$d" ]] || { echo "no $d" >&2; return 1; }
     done
-    for n in "${HR_AGY_MASK_DIRS[@]}"; do
-        [[ -d "$a/$n" && -O "$a/$n" ]] || { echo "no host dir $n" >&2; return 1; }
-        [[ -d "$r/home/$n" && -O "$r/home/$n" ]] || { echo "no per-run dir $n" >&2; return 1; }
-    done
-    for n in "${HR_AGY_MASK_FILES[@]}"; do
-        [[ -f "$a/$n" && -O "$a/$n" ]] || { echo "no host file $n" >&2; return 1; }
-        [[ -f "$r/home/$n" && -O "$r/home/$n" && ! -s "$r/home/$n" ]] || { echo "no empty per-run file $n" >&2; return 1; }
-        [[ "$(stat -c %a "$r/home/$n")" == 600 ]]
-    done
-    [[ -f "$a/settings.json" && -f "$g/config/mcp_config.json" && -f "$r/settings.json" && -f "$r/mcp_config.json" ]]
-    # Existing host data is never touched: only missing mount points are created.
-    [[ "$(cat "$a/conversation_summaries.db")" == x ]]
-    [[ "$(cat "$a/antigravity-oauth-token")" == token ]]
-    [[ -L "$a/cli.log" && "$(readlink "$a/cli.log")" == log/cli-1.log && ! -e "$r/home/cli.log" ]]
-    [[ "$(cat "$a/settings.json")" == '{"fake": "agy settings"}' ]]
+    # The home holds a real directory at every mount point, and the seeded files, mode 600.
+    [[ -d "$h" && -O "$h" && "$(stat -c %a "$h")" == 700 ]]
+    for n in "${HR_AGY_SHARED_DIRS[@]}" "${HR_AGY_RO_DIRS[@]}"; do [[ -d "$h/$n" && ! -L "$h/$n" ]]; done
+    [[ "$(cat "$h/antigravity-oauth-token")" == token && "$(stat -c %a "$h/antigravity-oauth-token")" == 600 ]]
+    [[ "$(cat "$h/keybindings.json")" == kb && "$(cat "$h/settings.json")" == '{"fake": "agy settings"}' ]]
+    [[ ! -e "$h/installation_id" ]]   # no host copy, none made up
+    # Host files are never written; no host file is created beyond the mount points.
+    [[ "$(cat "$a/antigravity-oauth-token")" == token && "$(cat "$a/settings.json")" == '{"fake": "agy settings"}' ]]
+    [[ ! -e "$a/history.jsonl" && ! -e "$a/conversation_summaries.db" ]]
     grep -q '"other": "kept"' "$g/config/mcp_config.json"
 
-    # A run's own agy state survives a restart; a missing source is made again. A host without agy
-    # (no ~/.gemini at all) gets the empty mount points.
-    printf 'run db' >"$r/home/conversation_summaries.db"
-    mkdir -p "$r/home/brain/c1" && printf 'step\n' >"$r/home/brain/c1/s"
-    rm -rf "$r/home/presence" "$r/home/jetski_state.pbtxt" "$g"
+    # A run's own state survives a restart; the login is copied again from the host; a mount point a
+    # run replaced (a symlink) is a directory again; a symlink planted at a seeded name is replaced,
+    # never written through.
+    mkdir -p "$h/brain/c1" && printf 'step\n' >"$h/brain/c1/s"
+    printf 'run refreshed\n' >"$h/antigravity-oauth-token"
+    printf 'host refreshed\n' >"$a/antigravity-oauth-token"
+    rm -rf "$h/plugins" && ln -s /tmp "$h/plugins"
+    rm -f "$h/antigravity-oauth-token" && ln -s "$a/keybindings.json" "$h/antigravity-oauth-token"
     run --separate-stderr "$HR" attach MOD-5 </dev/null
     [[ $status -eq 0 ]]
-    [[ "$(cat "$r/home/conversation_summaries.db")" == 'run db' && "$(cat "$r/home/brain/c1/s")" == step ]]
-    [[ -d "$r/home/presence" && -f "$r/home/jetski_state.pbtxt" && ! -s "$r/home/jetski_state.pbtxt" ]]
-    for n in "${HR_AGY_MASK_DIRS[@]}" "${HR_AGY_RO_DIRS[@]}" plugin_data; do [[ -d "$a/$n" && -O "$a/$n" ]]; done
-    for n in "${HR_AGY_MASK_FILES[@]}"; do [[ -f "$a/$n" && -O "$a/$n" && ! -s "$a/$n" ]]; done
-    [[ -d "$g/config" && -d "$g/claude-sync" ]]
-    # The two files bound into place exist (Docker would make them root-owned) and stay valid JSON.
-    jq -e 'type == "object"' "$a/settings.json" >/dev/null
+    [[ "$(cat "$h/brain/c1/s")" == step ]]
+    [[ ! -L "$h/antigravity-oauth-token" && "$(cat "$h/antigravity-oauth-token")" == 'host refreshed' ]]
+    [[ "$(cat "$a/keybindings.json")" == kb ]]
+    [[ -d "$h/plugins" && ! -L "$h/plugins" ]]
+    # A host without agy (no ~/.gemini at all) gets the empty mount points and no login.
+    rm -rf "$g" "$h/antigravity-oauth-token"
+    run --separate-stderr "$HR" attach MOD-5 </dev/null
+    [[ $status -eq 0 ]]
+    for n in "${HR_AGY_RO_DIRS[@]}" "${HR_AGY_SHARED_DIRS[@]}"; do [[ -d "$a/$n" && -O "$a/$n" ]]; done
+    [[ -d "$g/config" && -d "$g/claude-sync" && ! -e "$h/antigravity-oauth-token" ]]
     jq -e '.mcpServers == {}' "$g/config/mcp_config.json" >/dev/null
-    [[ "$(stat -c %a "$a/settings.json")" == 600 && "$(stat -c %a "$g/config/mcp_config.json")" == 600 ]]
+    [[ ! -e "$a/settings.json" ]]
     # down still parses (HR_AGY_DIR is set).
     run --separate-stderr "$HR" down MOD-5
     [[ $status -eq 0 ]]
-    grep -qxF "HR_AGY_DIR=$r" "$HR_TEST_DOCKER_LOG.env"
 }
 
 @test "52. the run's agy MCP set is Claude's effective set for the repo; enabled servers only; mode 600" {
@@ -1848,11 +1842,12 @@ EOF
     [[ "$(jq -c . "$out")" == '{"mcpServers":{}}' ]]
     [[ "$(stat -c %a "$out")" == 600 ]]
     # Written by rename, never in place: nothing left beside it.
-    [[ "$(find "$HR_ROOT/MOD-5/agy" -maxdepth 1 -type f | sort)" == "$out"$'\n'"$HR_ROOT/MOD-5/agy/settings.json" ]]
+    [[ "$(find "$HR_ROOT/MOD-5/agy" -maxdepth 1 -type f)" == "$out" ]]
+    [[ -z "$(find "$HR_ROOT/MOD-5/agy/home" -maxdepth 1 -name '.hr-seed.*')" ]]
 }
 
 @test "53. the run's agy settings.json is seeded from the host once; a run's own copy is never re-seeded" {
-    local a="$HOME/.gemini/antigravity-cli" out="$HR_ROOT/MOD-5/agy/settings.json"
+    local a="$HOME/.gemini/antigravity-cli" r="$HR_ROOT/MOD-5/agy" out="$HR_ROOT/MOD-5/agy/home/settings.json"
     run --separate-stderr "$HR" up MOD-5
     [[ $status -eq 0 ]]
     [[ "$(cat "$out")" == '{"fake": "agy settings"}' && "$(stat -c %a "$out")" == 600 ]]
@@ -1860,13 +1855,17 @@ EOF
     printf '{"host": "changed"}\n' >"$a/settings.json"
     run --separate-stderr "$HR" attach MOD-5 </dev/null
     [[ $status -eq 0 ]]
-    [[ "$(cat "$out")" == '{"run": "edited"}' ]]
-    [[ "$(cat "$a/settings.json")" == '{"host": "changed"}' ]]
+    [[ "$(cat "$out")" == '{"run": "edited"}' && "$(cat "$a/settings.json")" == '{"host": "changed"}' ]]
     # No host settings: the run starts from {}.
     rm -f "$out" "$a/settings.json"
     run --separate-stderr "$HR" attach MOD-5 </dev/null
     [[ $status -eq 0 ]]
     [[ "$(jq -c . "$out")" == '{}' && "$(stat -c %a "$out")" == 600 ]]
+    # A run made before the home held settings.json keeps its copy (RUN_DIR/agy/settings.json moves in).
+    rm -f "$out" && printf '{"old": "layout"}\n' >"$r/settings.json"
+    run --separate-stderr "$HR" attach MOD-5 </dev/null
+    [[ $status -eq 0 ]]
+    [[ "$(cat "$out")" == '{"old": "layout"}' && ! -e "$r/settings.json" ]]
 }
 
 # ---------------------------------------------------------------------------------------------

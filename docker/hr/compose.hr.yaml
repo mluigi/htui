@@ -6,7 +6,7 @@
 # collides with htui-postgres/htui-qdrant or another run. Deliberately NOT mounted (D7):
 # ~/.gitconfig, ~/.git-credentials, ~/.ssh.
 # Design: .claude/plans/tool-7-hr-sandbox.plan.md; env contract: .claude/plans/tool-7-hr-sandbox.blueprint.md §T1,
-# plus HR_AGY_DIR=<run_dir>/agy (TOOL-19: the run's own agy state, MCP config and settings).
+# plus HR_AGY_DIR=<run_dir>/agy (TOOL-19: the run's own agy home and MCP config).
 services:
   init:            # one-shot: named-volume roots, and mount points Docker makes, are created root-owned
     image: ${HR_IMAGE:-htui-hr-dev}
@@ -177,39 +177,20 @@ services:
       # antigravity-ide) is in a run; the binds below go over it, parents first. scripts/hr creates
       # every host mount point first, owned by the user (prepare_agy_mounts).
       - {type: tmpfs, target: "${HR_HOME:?}/.gemini", tmpfs: {mode: 0o1777, size: 16m}}                  # only mount points: 16m is a bound
-      # Shared read-write: the login (antigravity-oauth-token, rewritten in place at start) and
-      # plugin_data/ (as ~/.claude/plugins/data).
-      - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli", target: "${HR_HOME:?}/.gemini/antigravity-cli", bind: {create_host_path: false}}
+      # agy's home is the run's own ($HR_AGY_DIR/home, in the run dir): conversations, their
+      # trajectories (brain), settings, caches, logs, history and summaries, kept across container
+      # restarts and readable from the host. One directory, never single-file binds: agy saves its
+      # files (settings.json included) by writing a temp file and renaming it over the old one, which
+      # fails on a file bind (EBUSY). scripts/hr agy_seed_home copies the host's login
+      # (antigravity-oauth-token) in at every container start, and settings.json, keybindings.json,
+      # installation_id and import_manifest.json once; a run never writes a host copy of any of them.
+      - {type: bind, source: "${HR_AGY_DIR:?}/home", target: "${HR_HOME:?}/.gemini/antigravity-cli", bind: {create_host_path: false}}
+      # Shared read-write: plugin state (as ~/.claude/plugins/data).
+      - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/plugin_data", target: "${HR_HOME:?}/.gemini/antigravity-cli/plugin_data", bind: {create_host_path: false}}
       # agy's code: a plugin or binary a run wrote would run in the host's next agy session.
       - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/plugins", target: "${HR_HOME:?}/.gemini/antigravity-cli/plugins", read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/bin", target: "${HR_HOME:?}/.gemini/antigravity-cli/bin", read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/builtin", target: "${HR_HOME:?}/.gemini/antigravity-cli/builtin", read_only: true, bind: {create_host_path: false}}
-      # The run's own agy state, per run in the run dir ($HR_AGY_DIR/home): conversations, their
-      # trajectories (brain), knowledge, caches, logs, the per-conversation presence locks, the MCP
-      # tool-schema cache, and the cross-conversation history and summaries. A run dir, not a tmpfs:
-      # a run's conversations survive a container restart and stay readable from the host. The three
-      # summaries-db files go together, so the run's SQLite never meets the host's WAL.
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/brain",                         target: "${HR_HOME:?}/.gemini/antigravity-cli/brain",                         bind: {create_host_path: false}}   # conversation trajectories and artifacts
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/conversations",                 target: "${HR_HOME:?}/.gemini/antigravity-cli/conversations",                 bind: {create_host_path: false}}   # one SQLite db per conversation
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/knowledge",                     target: "${HR_HOME:?}/.gemini/antigravity-cli/knowledge",                     bind: {create_host_path: false}}   # knowledge agy keeps across conversations
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/implicit",                      target: "${HR_HOME:?}/.gemini/antigravity-cli/implicit",                      bind: {create_host_path: false}}   # agy state across conversations, every project on the host
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/annotations",                   target: "${HR_HOME:?}/.gemini/antigravity-cli/annotations",                   bind: {create_host_path: false}}   # notes on conversations, every project on the host
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/cache",                         target: "${HR_HOME:?}/.gemini/antigravity-cli/cache",                         bind: {create_host_path: false}}   # model and quota caches
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/presence",                      target: "${HR_HOME:?}/.gemini/antigravity-cli/presence",                      bind: {create_host_path: false}}   # per-conversation locks
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/log",                           target: "${HR_HOME:?}/.gemini/antigravity-cli/log",                           bind: {create_host_path: false}}   # per-session logs
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/crashes",                       target: "${HR_HOME:?}/.gemini/antigravity-cli/crashes",                       bind: {create_host_path: false}}   # crash reports
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/mcp",                           target: "${HR_HOME:?}/.gemini/antigravity-cli/mcp",                           bind: {create_host_path: false}}   # MCP tool-schema cache
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/updater",                       target: "${HR_HOME:?}/.gemini/antigravity-cli/updater",                       bind: {create_host_path: false}}   # the updater's downloads and state
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/history.jsonl",                 target: "${HR_HOME:?}/.gemini/antigravity-cli/history.jsonl",                 bind: {create_host_path: false}}   # prompt history, every project
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/conversation_summaries.db",     target: "${HR_HOME:?}/.gemini/antigravity-cli/conversation_summaries.db",     bind: {create_host_path: false}}   # summaries of every conversation
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/conversation_summaries.db-wal", target: "${HR_HOME:?}/.gemini/antigravity-cli/conversation_summaries.db-wal", bind: {create_host_path: false}}   # its WAL
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/conversation_summaries.db-shm", target: "${HR_HOME:?}/.gemini/antigravity-cli/conversation_summaries.db-shm", bind: {create_host_path: false}}   # its shared memory
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/jetbox_summaries_proto.pb",     target: "${HR_HOME:?}/.gemini/antigravity-cli/jetbox_summaries_proto.pb",     bind: {create_host_path: false}}   # conversation summaries (protobuf), every project
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/jetski_state.pbtxt",            target: "${HR_HOME:?}/.gemini/antigravity-cli/jetski_state.pbtxt",            bind: {create_host_path: false}}   # agy session state, every project
-      - {type: bind, source: "${HR_AGY_DIR:?}/home/last_check.timestamp",          target: "${HR_HOME:?}/.gemini/antigravity-cli/last_check.timestamp",          bind: {create_host_path: false}}   # when agy last checked for an update (written at every start)
-      # The run's settings: a per-run copy, seeded from the host's once (scripts/hr agy_seed_settings);
-      # the host file is never writable from a run.
-      - {type: bind, source: "${HR_AGY_DIR:?}/settings.json", target: "${HR_HOME:?}/.gemini/antigravity-cli/settings.json", bind: {create_host_path: false}}
       # agy's config (plugins, hooks, skills.json, rules) and the Claude-to-agy sync script: read-only,
       # as ~/.claude/plugins and skills. The MCP set is the run's own (scripts/hr agy_mcp_config: the
       # servers Claude has for this repo), bound over the host's mcp_config.json.

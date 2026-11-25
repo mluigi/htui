@@ -233,12 +233,11 @@ declare -gA HR_CLAUDE_TMPFS_SIZE=([projects]=268435456 [file-history]=134217728 
 for _d in "${HR_CLAUDE_MASK_DIRS[@]}"; do : "${HR_CLAUDE_TMPFS_SIZE[$_d]:=16777216}"; done
 unset _d
 
-# What of ~/.gemini a run sees besides the shared ~/.gemini/antigravity-cli (TOOL-19 S2): per-run
-# dirs and files from $HR_AGY_DIR/home, and agy's own code and config read-only.
-HR_AGY_MASK_DIRS=(brain conversations knowledge implicit annotations cache presence log crashes mcp updater)
-HR_AGY_MASK_FILES=(history.jsonl conversation_summaries.db conversation_summaries.db-wal
-    conversation_summaries.db-shm jetbox_summaries_proto.pb jetski_state.pbtxt last_check.timestamp)
+# ~/.gemini in a run (TOOL-19): antigravity-cli is the run's own $HR_AGY_DIR/home; host dirs bound
+# into it shared read-write or read-only; files seeded once (the login at every container start).
+HR_AGY_SHARED_DIRS=(plugin_data)
 HR_AGY_RO_DIRS=(plugins bin builtin)
+HR_AGY_SEED_FILES=(settings.json keybindings.json installation_id import_manifest.json)
 
 # src_of ITEM [ROOT] — the run's clone.
 src_of() { printf '%s/%s/src' "${2:-$HR_ROOT}" "$1"; }
