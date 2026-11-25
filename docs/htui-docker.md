@@ -321,8 +321,8 @@ an option), or holds a space.
 **`a target probe is running on this box; try again once it has finished`.** Wait for the first
 probe; its row reads `probing…` until it answers.
 
-**`target <name>: only a docker target is probed here; a machine's own target is probed in Settings
-› Boxes`.** Probe this box in Settings › Boxes instead.
+**`target <name>: only a docker or ssh target is probed here; a machine's own target is probed in
+Settings › Boxes`.** Probe this box in Settings › Boxes instead.
 
 **`target <name> belongs to box <host>; manage it there`.** The target's container runs on another
 machine: probe or retire it from htui on that machine.

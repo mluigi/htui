@@ -188,10 +188,20 @@ pub fn local_elsewhere_not_retired(name: &str, host: &str) -> String {
     format!("target {name} is {host}'s own target; it is not retired")
 }
 
-/// The retire question of a target with no volume (MOD-131 P12), before its answers.
+/// The retire question of a target with no volume, bound to a box (MOD-131 P12), before its
+/// answers.
 #[must_use]
 pub fn retire_remote_question(name: &str) -> String {
     format!("retire target {name}? Its remote box stays listed in Settings \u{203a} Boxes.")
+}
+
+/// The retire question of a target with no volume and no box yet (an ssh target no probe has
+/// bound, MOD-131 R1), before its answers.
+#[must_use]
+pub fn retire_unbound_question(name: &str) -> String {
+    format!(
+        "retire target {name}? It has no box yet; nothing stays listed in Settings \u{203a} Boxes."
+    )
 }
 
 /// The retire question (P41), before its answers.
@@ -211,6 +221,20 @@ pub fn retired(name: &str, id: TargetId) -> String {
         "retired target {name} \u{b7} docker volume rm {} removes its logins",
         home_volume(id)
     )
+}
+
+/// A retire of a target with no volume that applied (MOD-131 P12): nothing is the person's to
+/// remove here.
+#[must_use]
+pub fn retired_remote(name: &str) -> String {
+    format!("retired target {name}")
+}
+
+/// `n` on a build that offers no kind (off Linux, MOD-131 R1): docker's refusal and ssh's, so
+/// neither kind reads as offered.
+#[must_use]
+pub fn no_add_kind() -> String {
+    format!("{}; {}", not_linux(), ssh_not_linux())
 }
 
 /// A retire whose token was spent under the question (P41, M1 P12): nothing was written, the
@@ -534,7 +558,7 @@ impl TargetsSection {
         }
         let kinds = add_kinds();
         if kinds.is_empty() {
-            self.notice = Some(Notice::Error(not_linux()));
+            self.notice = Some(Notice::Error(no_add_kind()));
             return;
         }
         if let Some(busy) = self.busy {
@@ -606,8 +630,10 @@ impl TargetsSection {
         let volume = row.target.kind == TargetKind::Docker;
         let words = if volume {
             retire_question(&row.target.name, row.target.id)
-        } else {
+        } else if row.bound.is_some() {
             retire_remote_question(&row.target.name)
+        } else {
+            retire_unbound_question(&row.target.name)
         };
         let question = asked(&words, &answers(keys, views::TARGETS_CONFIRM));
         self.mode = Mode::Retire(Question {
@@ -781,7 +807,7 @@ impl TargetsSection {
                 let notice = if question.volume {
                     retired(&question.name, question.id)
                 } else {
-                    format!("retired target {}", question.name)
+                    retired_remote(&question.name)
                 };
                 self.busy = None;
                 self.mode = Mode::Browse;

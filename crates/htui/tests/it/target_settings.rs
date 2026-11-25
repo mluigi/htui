@@ -1305,8 +1305,9 @@ mod section {
     use htui::testkit::{Harness, SectionBench};
     use htui::ui::tabs::settings::targets::{
         ALL_LOGGED_IN, DOCKER_FORM_HEADER, LOCAL_NOTE, NO_CONTAINER, PROBING, SSH_FORM_HEADER,
-        field_labels, local_elsewhere, local_elsewhere_not_retired, local_not_retired,
-        retire_question, retire_remote_question,
+        UNKNOWN_PROBER, field_labels, local_elsewhere, local_elsewhere_not_retired,
+        local_not_retired, no_add_kind, retire_question, retire_remote_question,
+        retire_unbound_question, retired_remote,
     };
     use htui::ui::tabs::settings::{SettingsSection, SettingsTab, TargetsSection};
     use htui_agent::docker::container::{HostUser, login_command};
@@ -1741,6 +1742,104 @@ mod section {
             "{frame}"
         );
         assert!(!frame.contains("volume"), "{frame}");
+    }
+
+    /// MOD-131 R1 (F3): `d` on an ssh target no probe has bound asks without promising a
+    /// remote box, and once it applied the notice is [`retired_remote`].
+    #[tokio::test]
+    async fn an_unbound_ssh_retire_names_no_remote_box() {
+        let (_, backend, snapshot) = with_devbox().await;
+        assert!(row(&snapshot, "devbox").bound.is_none());
+        let (bench, mut section) = bench_on(&snapshot, "devbox").await;
+        bench.key(&mut section, "d");
+        let frame = self::frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&retire_unbound_question("devbox"))),
+            "{frame}"
+        );
+        assert!(!frame.contains("remote box"), "{frame}");
+        snap("ssh_retire_unbound", &frame);
+
+        bench.key(&mut section, "y");
+        let request = requests(&bench).pop().expect("the retire");
+        let reply = serve(&backend, &request).await;
+        bench.reply(&mut section, &reply);
+        let frame = self::frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&retired_remote("devbox"))),
+            "{frame}"
+        );
+        assert!(!frame.contains("volume"), "{frame}");
+    }
+
+    /// MOD-131 R1 (F3): the retire sentences of an ssh target, pinned.
+    #[test]
+    fn the_ssh_retire_sentences() {
+        assert_eq!(
+            retire_unbound_question("devbox"),
+            "retire target devbox? It has no box yet; nothing stays listed in Settings \u{203a} \
+             Boxes."
+        );
+        assert_eq!(retired_remote("devbox"), "retired target devbox");
+    }
+
+    /// MOD-131 R1 (F3): off Linux `n` offers no kind, and says why for both: docker's refusal
+    /// and ssh's, which `docs/htui-ssh.md` quotes.
+    #[test]
+    fn no_kind_here_names_both_refusals() {
+        let sentence = no_add_kind();
+        assert!(
+            sentence.contains(&htui_agent::docker::not_linux()),
+            "{sentence}"
+        );
+        assert!(
+            sentence.contains(&htui_agent::ssh::ssh_not_linux()),
+            "{sentence}"
+        );
+    }
+
+    /// MOD-131 P12, R1 (F3): a bound ssh target whose last probe failed shows the error's first
+    /// line as its `probe error`; a prober no longer listed reads as [`UNKNOWN_PROBER`].
+    #[tokio::test]
+    async fn ssh_probe_error_and_an_unknown_prober() {
+        let (store, backend, snapshot) = with_devbox().await;
+        let agent = demo_data().agents[0].clone();
+        probe_devbox(&store, &snapshot, &agent).await;
+        store
+            .record_target_probe(&TargetProbe {
+                target: row(&snapshot, "devbox").target.id,
+                at: Utc::now() - Duration::hours(1),
+                by: ids::BOX,
+                outcome: TargetProbeOutcome::Failed {
+                    error: "\ndevbox cannot be reached over ssh: no route\nmore detail".to_owned(),
+                },
+            })
+            .await
+            .expect("a failed probe");
+        let mut snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let (bench, section) = bench_on(&snapshot, "devbox").await;
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        assert!(
+            flat.contains("probe error devbox cannot be reached over ssh: no route"),
+            "{frame}"
+        );
+        assert!(!flat.contains("more detail"), "{frame}");
+        snap("ssh_probe_error", &frame);
+
+        // The prober's box is not listed (removed, or another user's).
+        snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.target.name == "devbox")
+            .expect("devbox")
+            .probed_from = None;
+        let (bench, section) = bench_on(&snapshot, "devbox").await;
+        let frame = self::frame(&bench, &section);
+        assert!(
+            self::flat(&frame).contains(&format!("probed from {UNKNOWN_PROBER}")),
+            "{frame}"
+        );
     }
 
     /// MOD-131 P12: the add form opens on its name with the kind row above; `Up` reaches the

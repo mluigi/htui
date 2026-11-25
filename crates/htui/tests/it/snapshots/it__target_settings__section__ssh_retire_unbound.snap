@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+expression: frame
+---
+▌devbox  ssh  planned         kind            ssh
+ this box  local  ready       host            dev.example
+                              user            ci
+                              port            2222
+                              status          planned
+                              why             planned · runs once MOD-131 lands
+                              box             none yet
+                              last probe      never
+                              agents          —
+                              logins          —
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+retire target devbox? It has no box yet; nothing stays listed in Settings › Boxes. y / n

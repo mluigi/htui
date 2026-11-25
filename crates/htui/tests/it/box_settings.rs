@@ -181,6 +181,52 @@ async fn boxes_lists_the_demo_box_as_this_box() {
     assert_eq!(snapshot.spec.digest, spec::digest(spec::seed()));
 }
 
+/// MOD-131 P12, R1 (F3): a remote box is named by its ssh target, and by `<name> (retired)`
+/// once the target is retired: the box stays listed, its target no longer offered.
+#[tokio::test]
+async fn a_remote_box_is_named_by_its_ssh_target_retired_or_not() {
+    use htui_core::model::{NewRemoteBox, NewTarget, OsFamily, TargetId, TargetKind};
+    use htui_core::store::{ReadStore as _, WriteStore as _};
+
+    let store = MemStore::demo();
+    let backend = Backend::memory(store.clone());
+    let target = store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: "devbox".to_owned(),
+            kind: TargetKind::Ssh,
+            locator: json!({ "host": "devbox" }),
+        })
+        .await
+        .expect("an ssh target");
+    let remote = store
+        .bind_remote_box(NewRemoteBox {
+            id: BoxId::new(),
+            owner: ids::BOX,
+            hostname: "dev-remote".to_owned(),
+            os_family: OsFamily::Linux,
+            target: target.id,
+        })
+        .await
+        .expect("bound")
+        .child
+        .id;
+    let snapshot = boxes(serve(&backend, &StoreRequest::Boxes).await);
+    assert_eq!(snapshot.remote, [(remote, "devbox".to_owned())]);
+
+    let bound = store.target(target.id).await.expect("the target");
+    store
+        .retire_target(target.id, bound.updated_at)
+        .await
+        .expect("retired");
+    let snapshot = boxes(serve(&backend, &StoreRequest::Boxes).await);
+    assert_eq!(snapshot.remote, [(remote, "devbox (retired)".to_owned())]);
+    assert!(
+        snapshot.boxes.iter().any(|record| record.row.id == remote),
+        "the remote box stays listed"
+    );
+}
+
 /// D45: every box of this user, in id order, and `this_box` still names the fixture's.
 #[tokio::test]
 async fn boxes_lists_every_box_of_this_user_by_id() {

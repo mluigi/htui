@@ -234,8 +234,8 @@ fn agent_statuses(rows: &[AgentBox], agents: &[Agent]) -> Vec<(String, ProbeStat
 }
 
 /// One read (P37): `box_info` for this box and `targets()` from the backend, then, online,
-/// `boxes()`, `agents()` and `agent_boxes` of each bound docker target's container box through
-/// the writer. Offline (no writer) the targets come from the mirror with no boxes, and every
+/// `boxes()`, `agents()` and `agent_boxes` of each bound docker target's container box and each
+/// bound ssh target's remote box (MOD-131 P12) through the writer. Offline (no writer) the targets come from the mirror with no boxes, and every
 /// non-local row's why is [`OFFLINE_WHY`].
 ///
 /// # Errors
