@@ -454,3 +454,32 @@ async fn a_draft_row_in_the_tree() {
     let frame = harness.render();
     assert!(frame.contains("Parts \u{b7} 2 of 2 kept"), "{frame}");
 }
+
+#[tokio::test]
+async fn a_reveal_over_an_open_form_keeps_its_text() {
+    let (store, split, _) = world().await;
+    let mut harness = platform(&store, 120, 34).await;
+    // The sub-tab, its tree focused: `e` opens the amend form on `W-PLT-1`, which gets a word.
+    harness.key("l");
+    harness.key("l");
+    harness.drive_to_end().await;
+    let _ = harness.render();
+    harness.key("tab");
+    harness.drive_to_end().await;
+    harness.key("e");
+    harness.key("x");
+    let frame = harness.render();
+    assert!(frame.contains("Amend W-PLT-1"), "{frame}");
+
+    let reference = format!("draft:{}", split.number);
+    waiting_on(&mut harness, &format!("{reference} \u{b7}")).await;
+    harness.key("enter");
+    harness.drive_to_end().await;
+
+    // The form is still there with its text, and nothing was asked of the store.
+    let frame = harness.render();
+    assert!(frame.contains("Amend W-PLT-1"), "{frame}");
+    assert!(!frame.contains("Parts \u{b7}"), "no modal opened: {frame}");
+    assert!(frame.contains("close the open field"), "{frame}");
+    assert_eq!(stored(&store, &split).await.status, DraftStatus::Pending);
+}

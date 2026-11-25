@@ -5605,10 +5605,9 @@ pub(crate) mod tests {
                 view.offers(crate::keys::Act::DraftReject),
                 "the modal's too"
             );
-            let hint = view
-                .keys_line(&bench.keys, &bench.theme)
-                .map(|line| line.to_string());
-            drop(hint);
+            // Closed, and the key is no one's again.
+            bench.key(&mut view, KeyCode::Esc);
+            assert!(!view.offers(crate::keys::Act::DraftReject));
         }
 
         /// The form's hint row names the accept and the reject keys.
