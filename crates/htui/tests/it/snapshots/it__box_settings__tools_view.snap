@@ -3,9 +3,9 @@ source: crates/htui/tests/it/box_settings.rs
 expression: frame
 ---
 ▌DESKTOP-HTUI (this box)      code tools on DESKTOP-HTUI (this box)
-                             ▌faketool   1.0.0  1.2.0  update available
-                              othertool  2.0.0  2.0.0  current
-                              plaintool  —      3.0.0  installed
-                              newtool    —      0.9.0  not installed
-                              lonetool   1.0.0  —      latest unknown: rate limited
-                              gonetool   —      —      not installed · latest unknown: offline
+                             ▌faketool   1.0.0  1.2.0  -  update available
+                              othertool  2.0.0  2.0.0  -  current
+                              plaintool  —      3.0.0  -  installed
+                              newtool    —      0.9.0  -  not installed
+                              lonetool   1.0.0  —      -  latest unknown: rate limited
+                              gonetool   —      —      -  not installed · latest unknown: offline

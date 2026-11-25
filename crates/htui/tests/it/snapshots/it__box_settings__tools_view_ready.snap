@@ -1,0 +1,11 @@
+---
+source: crates/htui/tests/it/box_settings.rs
+expression: frame
+---
+▌DESKTOP-HTUI (this box)      code tools on DESKTOP-HTUI (this box)
+                             ▌gortex    0.64.11  0.65.0  not running    update available
+                              graphify  0.9.63   0.9.63  ready          current
+                              headroom  0.44.0   0.44.0  wrong surface  current
+                              serena    —        1.0.0   not installed  not installed
+                              faketool  —        1.2.0   -              not installed
+                              not running: daemon not reachable: no socket
