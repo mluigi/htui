@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO box (id, user_id, hostname, os_family, os_version, arch, htui_version,\n                             kind, parent_box_id)\n            VALUES ($1, $2, $3, NULL, '', '', '', 'container', $4)\n            ON CONFLICT (id) DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fa40b2fa69ac0a2df470d785b3dc68be7217df1c3cfa86fd2e244c5e85deda0e"
+}

@@ -13948,6 +13948,10 @@ impl State {
                 return Err(StoreError::Constraint(box_not_a_remote(id)));
             }
         }
+        if new.machine == new.container {
+            // `PgStore`'s second insert meets the first's row.
+            return Err(StoreError::Constraint(box_not_a_remote(new.container)));
+        }
         let row = |id, hostname, os_family, kind, parent_box_id| BoxRow {
             id,
             user_id,

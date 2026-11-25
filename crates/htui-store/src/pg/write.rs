@@ -58,10 +58,11 @@ use htui_core::model::{
 use htui_core::model::{ArtifactLinkId, DocumentId};
 use htui_core::model::{
     AttachedBox, BoxChoice, BoxChoices, BoxKind, DEFAULT_TARGET_KEY, DefaultTarget, LivenessRead,
-    LivenessWindows, NewChildBox, NewRemoteBox, NewTarget, RunEvidence, StepEvidence, Target,
-    TargetEdit, TargetId, TargetKind, TargetProbe, TargetProbeOutcome, TargetSource, WaitBox,
-    box_target_names, locator_refusal, probe_digest_refusal, probe_error_is_blank,
-    probe_of_another_box, target_name_refusal, target_not_bound, target_takes_no_probe,
+    LivenessWindows, NewChildBox, NewRemoteBox, NewRemoteContainer, NewTarget, RunEvidence,
+    StepEvidence, Target, TargetEdit, TargetId, TargetKind, TargetProbe, TargetProbeOutcome,
+    TargetSource, WaitBox, box_target_names, locator_refusal, probe_digest_refusal,
+    probe_error_is_blank, probe_of_another_box, target_name_refusal, target_not_bound,
+    target_takes_no_probe,
 };
 use htui_core::model::{
     COLLECT_KEY, CollectConsent, CollectSettle, CollectState, NewRunCollect, PREPARE_KEY,
@@ -109,8 +110,8 @@ use htui_core::store::traits::{
     box_hostname_is_blank, box_not_a_child_of, box_not_a_remote, box_target_is_remote,
     box_target_refused, child_box_needs_a_machine, has_nul, target_bound_elsewhere,
     target_built_in, target_has_remote_box, target_has_runs, target_in_use, target_name_taken,
-    target_retired, target_takes_no_container, target_takes_no_machine, target_user_graph,
-    target_user_item, target_user_project,
+    target_retired, target_takes_no_container, target_takes_no_machine,
+    target_takes_no_remote_container, target_user_graph, target_user_item, target_user_project,
 };
 use htui_core::store::traits::{
     child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
@@ -2776,13 +2777,17 @@ async fn lock_target(conn: &mut PgConnection, id: TargetId) -> Result<Target> {
     })
 }
 
-/// MOD-131 M1 (P9): the name of the `ssh` target `box_id` is bound to, when it is a remote box.
+/// MOD-131 M1 (P9): the name of the target that makes `box_id` a remote box, when one does: an
+/// `ssh` target bound to it, or an `ssh_docker` target bound to one of its containers (M3, P37);
+/// of several, the first by name bytes.
 async fn remote_target_of(conn: &mut PgConnection, box_id: BoxId) -> Result<Option<String>> {
     sqlx::query_scalar!(
         r#"
-        SELECT name FROM target
-         WHERE kind = 'ssh' AND box_id = $1
-         ORDER BY name COLLATE "C"
+        SELECT t.name FROM target t
+          LEFT JOIN box c ON c.id = t.box_id
+         WHERE (t.kind = 'ssh' AND t.box_id = $1)
+            OR (t.kind = 'ssh_docker' AND c.parent_box_id = $1)
+         ORDER BY t.name COLLATE "C"
          LIMIT 1
         "#,
         box_id.as_uuid(),
@@ -5423,8 +5428,9 @@ impl WriteStore for PgStore {
     }
 
     /// MOD-130 M1 T4 (D14, P8, blueprint B7): `retire_target`'s lock and refusals, then run
-    /// history ([`target_has_runs`]), then a bound `ssh` target's remote box (MOD-131 M1:
-    /// [`target_has_remote_box`], read from the locked row), then the delete, all in one
+    /// history ([`target_has_runs`]), then a bound `ssh` target's remote box or a bound
+    /// `ssh_docker` target's container (MOD-131 M1, M3 P37: [`target_has_remote_box`], read from
+    /// the locked row), then the delete, all in one
     /// transaction; no `23503` or `23001` ever reaches the caller.
     async fn delete_target(&self, id: TargetId) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
@@ -5442,7 +5448,9 @@ impl WriteStore for PgStore {
                 u64::try_from(runs).unwrap_or_default(),
             )));
         }
-        if current.kind == TargetKind::Ssh && current.box_id.is_some() {
+        if matches!(current.kind, TargetKind::Ssh | TargetKind::SshDocker)
+            && current.box_id.is_some()
+        {
             return Err(StoreError::Constraint(target_has_remote_box(&current.name)));
         }
         sqlx::query!("DELETE FROM target WHERE id = $1", id.as_uuid())
@@ -5555,6 +5563,8 @@ impl WriteStore for PgStore {
               FROM box b CROSS JOIN item i
              WHERE i.id = $1 AND b.user_id = $2 AND b.kind = 'machine'
                AND NOT EXISTS (SELECT 1 FROM target t WHERE t.box_id = b.id AND t.kind = 'ssh')
+               AND NOT EXISTS (SELECT 1 FROM target t JOIN box c ON c.id = t.box_id
+                                WHERE c.parent_box_id = b.id AND t.kind = 'ssh_docker')
              ORDER BY b.hostname COLLATE "C", b.id
             "#,
             item.as_uuid(),
@@ -5963,6 +5973,137 @@ impl WriteStore for PgStore {
             "#,
             target.id.as_uuid(),
             new.id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(AttachedBox { child, target })
+    }
+
+    /// MOD-131 M3 T3 (P37): `bind_remote_box`'s twin, one transaction. The target row is locked
+    /// `FOR UPDATE` and the owner `FOR KEY SHARE` before their refusals; stored ids are refused
+    /// before the inserts, and both inserts are `ON CONFLICT DO NOTHING`, so an id a racing
+    /// writer inserted meanwhile is refused the same way. A refusal drops the transaction.
+    async fn bind_remote_container(&self, new: NewRemoteContainer) -> Result<AttachedBox> {
+        for hostname in [&new.hostname, &new.container_hostname] {
+            if hostname.trim().is_empty() {
+                return Err(StoreError::Constraint(box_hostname_is_blank()));
+            }
+            if hostname.contains('\0') {
+                return Err(StoreError::Constraint(has_nul("box.hostname")));
+            }
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let target = lock_target(&mut tx, new.target).await?;
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(target_retired(&target.name)));
+        }
+        if target.kind != TargetKind::SshDocker {
+            return Err(StoreError::Constraint(target_takes_no_remote_container(
+                &target.name,
+                target.kind,
+            )));
+        }
+        let user_id = sqlx::query_scalar!(
+            r#"SELECT user_id AS "user_id: UserId" FROM box WHERE id = $1 FOR KEY SHARE"#,
+            new.owner.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(user_id) = user_id else {
+            return Err(StoreError::Constraint(references_no_row(
+                "owner", new.owner, "box",
+            )));
+        };
+        match target.box_id {
+            Some(bound) if bound == new.container => {
+                let child =
+                    lock_box_row(&mut tx, bound)
+                        .await?
+                        .ok_or_else(|| StoreError::NotFound {
+                            entity: "box",
+                            id: bound.to_string(),
+                        })?;
+                tx.commit().await.map_err(map_sqlx)?;
+                return Ok(AttachedBox { child, target });
+            }
+            Some(other) => {
+                return Err(StoreError::Constraint(target_bound_elsewhere(
+                    &target.name,
+                    other,
+                )));
+            }
+            None => {}
+        }
+        for id in [new.machine, new.container] {
+            if lock_box_row(&mut tx, id).await?.is_some() {
+                return Err(StoreError::Constraint(box_not_a_remote(id)));
+            }
+        }
+        let inserted = sqlx::query!(
+            r#"
+            INSERT INTO box (id, user_id, hostname, os_family, os_version, arch, htui_version,
+                             kind, parent_box_id)
+            VALUES ($1, $2, $3, $4, '', '', '', 'machine', NULL)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+            new.machine.as_uuid(),
+            user_id.as_uuid(),
+            new.hostname,
+            new.os_family.as_str(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if inserted.rows_affected() == 0 {
+            return Err(StoreError::Constraint(box_not_a_remote(new.machine)));
+        }
+        let inserted = sqlx::query!(
+            r#"
+            INSERT INTO box (id, user_id, hostname, os_family, os_version, arch, htui_version,
+                             kind, parent_box_id)
+            VALUES ($1, $2, $3, NULL, '', '', '', 'container', $4)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+            new.container.as_uuid(),
+            user_id.as_uuid(),
+            new.container_hostname,
+            new.machine.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if inserted.rows_affected() == 0 {
+            return Err(StoreError::Constraint(box_not_a_remote(new.container)));
+        }
+        let child =
+            lock_box_row(&mut tx, new.container)
+                .await?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "box",
+                    id: new.container.to_string(),
+                })?;
+        let target = sqlx::query_as!(
+            Target,
+            r#"
+            UPDATE target SET box_id = $2 WHERE id = $1
+            RETURNING id          AS "id: TargetId",
+                      name,
+                      kind        AS "kind: TargetKind",
+                      locator,
+                      box_id      AS "box_id: BoxId",
+                      probed_at,
+                      probed_by_box_id AS "probed_by: BoxId",
+                      probe_error,
+                      image_digest,
+                      retired_at,
+                      created_at,
+                      updated_at
+            "#,
+            target.id.as_uuid(),
+            new.container.as_uuid(),
         )
         .fetch_one(&mut *tx)
         .await
