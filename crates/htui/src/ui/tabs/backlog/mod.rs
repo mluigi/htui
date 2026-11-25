@@ -49,6 +49,7 @@ use std::cell::Cell;
 use htui_core::model::{
     DraftId, ItemId, ItemKindId, ItemSummary, ProjectId, ProjectRef, RunId, Scope, StepId,
 };
+use htui_orch::CommandOutcome;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -58,6 +59,7 @@ use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::editor::ExternalEditOutcome;
 use crate::item_writes;
 use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, views};
+use crate::run_worker::OrchReply;
 use crate::store_worker::{QUEUE_REQUEST_NAMES, StoreReply, StoreRequest};
 use crate::ui::cells::cell_width;
 use crate::ui::kit::pane::{Focus, Pane, capture_area};
@@ -663,6 +665,18 @@ impl Tab for BacklogTab {
         {
             return;
         }
+        // MOD-154 D6: a settled close-out may resolve pending `closed` status requests, so
+        // re-read `Waiting` immediately alongside handing the reply to the detail panes.
+        if matches!(
+            reply,
+            StoreReply::Orch(OrchReply::Done(outcome))
+                if matches!(**outcome, CommandOutcome::ClosedOut { .. })
+        ) && !ctx.scope.is_empty()
+        {
+            ctx.request(StoreRequest::Waiting {
+                scope: ctx.scope.clone(),
+            });
+        }
         self.detail.on_reply(reply, ctx);
     }
 
@@ -1061,5 +1075,82 @@ mod runs_poll {
                 "refresh {refresh} with no active run sends nothing"
             );
         }
+    }
+}
+
+/// MOD-154 D6: `CommandOutcome::ClosedOut` triggers a `Waiting` re-read on `BacklogTab` so
+/// settled status-request rows disappear from the waiting list immediately.
+#[cfg(test)]
+mod close_out_runs {
+    use htui_core::model::{DocumentId, ItemFilter};
+    use htui_core::store::{MemStore, ReadStore as _};
+    use htui_orch::CommandOutcome;
+
+    use super::*;
+    use crate::app::{Emit, TopBarState};
+    use crate::run_worker::OrchReply;
+    use crate::store_worker::Origin;
+    use crate::ui::Theme;
+
+    #[tokio::test]
+    async fn closed_out_triggers_a_waiting_reread() {
+        let store = MemStore::demo();
+        let workspace = store
+            .workspaces()
+            .await
+            .expect("the memory store never fails")
+            .into_iter()
+            .find(|workspace| workspace.slug == "platform")
+            .expect("the demo holds `platform`");
+        let scope = Scope::from_workspace(&workspace);
+        let projects = store.projects(&scope).await.expect("the projects");
+        let items = store
+            .items(&scope, &ItemFilter::default())
+            .await
+            .expect("the items");
+        let first = list::rows(&items, &projects, &[])
+            .into_iter()
+            .find(|row| matches!(row, Selection::Item(_)))
+            .expect("the scope has an item");
+        let mut tab = BacklogTab {
+            items,
+            selected: Some(first),
+            ..BacklogTab::new()
+        };
+        let item = tab.selected_item().expect("an item is selected");
+        let (top_bar, keys, theme, emit) = (
+            TopBarState::default(),
+            Keys::compiled().clone(),
+            Theme::default(),
+            Emit::default(),
+        );
+        let mut ctx = Ctx::new(
+            &scope,
+            &projects,
+            &top_bar,
+            &keys,
+            &theme,
+            Origin::Tab(BacklogTab::ID),
+            &emit,
+        );
+        tab.on_reply(
+            &StoreReply::Orch(OrchReply::Done(Box::new(CommandOutcome::ClosedOut {
+                item,
+                summary: DocumentId::new(),
+                version: 2,
+            }))),
+            &mut ctx,
+        );
+        let actions = emit.take();
+        let waiting = actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    Action::Store(StoreRequest::Waiting { scope: got }) if *got == scope
+                )
+            })
+            .count();
+        assert_eq!(waiting, 1, "one waiting re-read on ClosedOut: {actions:?}");
     }
 }
