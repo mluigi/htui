@@ -23,7 +23,7 @@
 //!   ([`RUN_SWEEP_SCRIPT`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use htui_core::model::RunId;
@@ -39,7 +39,7 @@ use crate::driver::DriverFuture;
 use crate::error::{DriverError, Result};
 use crate::launch::{RemoteStop, ResolvedLaunch, StopSignal};
 use crate::placement::{
-    LaunchDecorator, MountedDir, RelayLink, STAGED_MAX, StagedFile, StdinPreamble, Wrapped,
+    LaunchDecorator, MountedDir, RelayLink, StagedFile, StdinPreamble, Wrapped,
 };
 use crate::shell::quote;
 use crate::target_channel::{ExecSpec, KILL_SCRIPT, KILL_TIMEOUT, StdinFrom, StdoutTo};
@@ -262,6 +262,11 @@ impl SshLauncher {
 
     /// The files under the CLI config directory that `args` name (`<there>/…`, or `…=<there>/…`),
     /// each once, to be read into the preamble.
+    ///
+    /// The paths are checked as text alone, nothing read on this box (`wrap` runs on an async
+    /// task): the part past `<there>/` must be one or more plain names (no root, no `.` or `..`),
+    /// so `here` stays under the config directory. Whether each is a file, and their size
+    /// together, is [`StdinPreamble::encode`]'s to check, on the blocking pool, before the spawn.
     fn staged(&self, args: &[String]) -> Result<Vec<StagedFile>> {
         let Some(mcp) = &self.mcp_dir else {
             return Ok(Vec::new());
@@ -272,7 +277,6 @@ impl SshLauncher {
         let prefix = format!("{}/", there.trim_end_matches('/'));
         let marker = format!("={prefix}");
         let mut files: Vec<StagedFile> = Vec::new();
-        let mut total: u64 = 0;
         for arg in args {
             let path = if arg.starts_with(&prefix) {
                 arg.as_str()
@@ -294,16 +298,16 @@ impl SshLauncher {
                     "its path climbs out of the session's config directory with `..`",
                 ));
             }
-            let meta = std::fs::metadata(&here)
-                .map_err(|error| refuse(&format!("it cannot be read on this box: {error}")))?;
-            if !meta.is_file() {
-                return Err(refuse("it is not a file on this box"));
-            }
-            total = total.saturating_add(meta.len());
-            if total > STAGED_MAX {
-                return Err(refuse(&format!(
-                    "the staged files hold more than {STAGED_MAX} bytes together"
-                )));
+            let plain = !rest.is_empty()
+                && Path::new(rest)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                && here.starts_with(&mcp.here);
+            if !plain {
+                return Err(refuse(
+                    "its path is not one or more plain names under the session's config \
+                     directory",
+                ));
             }
             files.push(StagedFile {
                 here,

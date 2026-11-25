@@ -178,12 +178,19 @@ impl StdinPreamble {
     /// JSON.
     ///
     /// Reads each staged file's `here` into its `text` first (a file whose `here` is empty sends
-    /// its `text`). Blocking: callers run it on the blocking pool.
+    /// its `text`), checking here what the decorator could not on its async task: that it is a
+    /// file, and that the staged files hold at most [`STAGED_MAX`] bytes together. Blocking:
+    /// callers run it on the blocking pool.
+    ///
+    /// Every buffer holding a value or a text is sized once, up front, and zeroed on drop: a
+    /// buffer that grew would leave copies in the memory it freed (A-L6). The JSON is measured
+    /// with a first, counting pass, then written once into the answer, after its header.
     ///
     /// # Errors
-    /// The read's error for a staged file; [`InvalidData`](std::io::ErrorKind::InvalidData) for
-    /// staged files past [`STAGED_MAX`] together (a file that grew after the decorator checked
-    /// it), a text that is not UTF-8, or JSON past [`PREAMBLE_MAX`].
+    /// For a staged file the read's error, its kind kept, or
+    /// [`InvalidData`](std::io::ErrorKind::InvalidData) when it is not a file; each names the
+    /// file. [`InvalidData`](std::io::ErrorKind::InvalidData) for staged files past
+    /// [`STAGED_MAX`] together, a text that is not UTF-8, or JSON past [`PREAMBLE_MAX`].
     pub fn encode(&self) -> std::io::Result<Zeroizing<Vec<u8>>> {
         let invalid = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
         let mut texts: Vec<Zeroizing<String>> = Vec::with_capacity(self.files.len());
@@ -193,10 +200,7 @@ impl StdinPreamble {
                 Zeroizing::new(file.text.clone())
             } else {
                 let left = STAGED_MAX.saturating_sub(total);
-                let mut bytes = Zeroizing::new(Vec::new());
-                std::fs::File::open(&file.here)?
-                    .take(left.saturating_add(1))
-                    .read_to_end(&mut bytes)?;
+                let bytes = read_staged(&file.here, left)?;
                 let text = std::str::from_utf8(&bytes).map_err(|_| {
                     invalid(format!(
                         "the staged file {} is not UTF-8",
@@ -208,7 +212,8 @@ impl StdinPreamble {
             total = total.saturating_add(text.len() as u64);
             if total > STAGED_MAX {
                 return Err(invalid(format!(
-                    "the staged files hold more than {STAGED_MAX} bytes together"
+                    "the staged file {} takes the staged files past {STAGED_MAX} bytes together",
+                    escape_controls(&file.here.to_string_lossy())
                 )));
             }
             texts.push(text);
@@ -227,17 +232,19 @@ impl StdinPreamble {
                 .collect(),
             link: self.link.as_ref(),
         };
-        let json = Zeroizing::new(serde_json::to_vec(&wire).map_err(std::io::Error::other)?);
-        if json.len() > PREAMBLE_MAX {
+        let mut counted = Counted(0);
+        serde_json::to_writer(&mut counted, &wire).map_err(std::io::Error::other)?;
+        let len = counted.0;
+        if len > PREAMBLE_MAX {
             return Err(invalid(format!(
-                "the preamble holds {} bytes of JSON, past the {PREAMBLE_MAX} allowed",
-                json.len()
+                "the preamble holds {len} bytes of JSON, past the {PREAMBLE_MAX} allowed"
             )));
         }
-        let header = format!("{HEADER_MAGIC} {PREAMBLE_VERSION} {}\n", json.len());
-        let mut bytes = Zeroizing::new(Vec::with_capacity(header.len() + json.len()));
+        let header = format!("{HEADER_MAGIC} {PREAMBLE_VERSION} {len}\n");
+        let mut bytes = Zeroizing::new(Vec::with_capacity(header.len() + len));
         bytes.extend_from_slice(header.as_bytes());
-        bytes.extend_from_slice(&json);
+        serde_json::to_writer(&mut *bytes, &wire).map_err(std::io::Error::other)?;
+        debug_assert_eq!(bytes.len(), header.len() + len, "both passes wrote alike");
         Ok(bytes)
     }
 
@@ -277,6 +284,57 @@ impl StdinPreamble {
             ))
         })
     }
+}
+
+/// A [`std::io::Write`] that keeps nothing and counts the bytes written to it.
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The staged file `here` whole, at most `left + 1` bytes of it, into a buffer sized from its
+/// length (one byte more, for `read_to_end` to see its end without growing it). Refuses a path
+/// that is not a regular file before opening it (a FIFO would block the open), and checks the
+/// opened file once more.
+fn read_staged(here: &Path, left: u64) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let name = || escape_controls(&here.to_string_lossy());
+    let unreadable = |error: std::io::Error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "the staged file {} cannot be read on this box: {error}",
+                name()
+            ),
+        )
+    };
+    let not_a_file = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the staged file {} is not a file on this box", name()),
+        )
+    };
+    if !std::fs::metadata(here).map_err(unreadable)?.is_file() {
+        return Err(not_a_file());
+    }
+    let file = std::fs::File::open(here).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    let room = usize::try_from(meta.len().min(left.saturating_add(1))).unwrap_or(usize::MAX);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(room.saturating_add(1)));
+    file.take(left.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    Ok(bytes)
 }
 
 /// The header line, its newline dropped, read one byte at a time.
@@ -766,6 +824,34 @@ mod tests {
             launch: None,
             mcp_dir: None,
         }
+    }
+
+    /// A staged file is read into a buffer sized from its length (A-L6): one that grew would
+    /// leave copies of the text in the memory it freed, which nothing zeroes.
+    #[test]
+    fn a_staged_file_is_read_into_a_buffer_sized_up_front() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let here = tmp.path().join("mcp.json");
+        std::fs::write(&here, "y".repeat(10_000)).expect("write");
+        let bytes = read_staged(&here, STAGED_MAX).expect("reads");
+        assert_eq!(bytes.len(), 10_000);
+        assert_eq!(bytes.capacity(), 10_001, "sized once, never grown");
+    }
+
+    /// The preamble's bytes are serialized into one buffer sized to the JSON's exact length
+    /// (A-L6): no intermediate buffer grows, and none is left to drop unzeroed.
+    #[test]
+    fn the_encoded_preamble_is_sized_up_front() {
+        let mut preamble = StdinPreamble::default();
+        for n in 0..200 {
+            preamble
+                .env
+                .insert(format!("VAR_{n}"), format!("value \"{n}\"\n").repeat(50));
+        }
+        let bytes = preamble.encode().expect("encodes");
+        assert_eq!(bytes.capacity(), bytes.len());
+        let read = StdinPreamble::read_from(&mut &bytes[..]).expect("reads back");
+        assert_eq!(read, preamble);
     }
 
     #[test]

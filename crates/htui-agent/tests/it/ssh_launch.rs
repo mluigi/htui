@@ -1113,26 +1113,10 @@ fn a_config_argument_becomes_a_staged_file() {
 }
 
 #[test]
-fn a_staged_file_past_the_cap_or_with_dot_dot_is_refused() {
+fn a_staged_file_with_dot_dot_is_refused() {
     let (rig, mcp) = staging_rig();
     let there = mcp.there.display().to_string();
-    let big = mcp.here.join("htui-cli-1/big.json");
-    std::fs::write(
-        &big,
-        vec![b'x'; usize::try_from(STAGED_MAX).expect("fits") + 1],
-    )
-    .expect("big");
     let launcher = rig.launcher().with_mcp_dir(Some(mcp.clone()));
-    let arg = format!("--mcp-config={there}/htui-cli-1/big.json");
-    match launcher.wrap(&launch("agent", &[&arg], &[], &[]), Path::new("."), true) {
-        Err(DriverError::Spawn(sentence)) => {
-            assert!(
-                sentence.starts_with(&ssh_staged_file_refused(&big.display().to_string(), "")),
-                "{sentence}"
-            );
-        }
-        other => panic!("{other:?}"),
-    }
     let arg = format!("{there}/../escape.json");
     match launcher.wrap(&launch("agent", &[&arg], &[], &[]), Path::new("."), true) {
         Err(DriverError::Spawn(sentence)) => {
@@ -1142,6 +1126,76 @@ fn a_staged_file_past_the_cap_or_with_dot_dot_is_refused() {
     }
     assert!(rig.tokens.live(rig.run).is_empty());
     assert!(rig.fake.calls().is_empty());
+}
+
+/// A config path that leaves the config directory another way than `..` (A-L3): an absolute
+/// path after the prefix (`<there>//…`, which `join` would take for the whole path), the prefix
+/// alone, a `.` component. Each is refused by `wrap`, naming nothing of this box beyond it.
+#[test]
+fn a_staged_path_that_is_not_plain_under_the_config_directory_is_refused() {
+    let (rig, mcp) = staging_rig();
+    let there = mcp.there.display().to_string();
+    // A file the absolute form would reach on this box: never read, never staged.
+    let secret = rig.scratch.path().join("id_secret");
+    std::fs::write(&secret, "PRIVATE KEY").expect("secret");
+    let launcher = rig.launcher().with_mcp_dir(Some(mcp.clone()));
+    for arg in [
+        format!("--x={there}/{}", secret.display()),
+        format!("{there}/{}", secret.display()),
+        format!("--x={there}/"),
+        format!("{there}/./htui-cli-1/mcp.json"),
+    ] {
+        match launcher.wrap(&launch("agent", &[&arg], &[], &[]), Path::new("."), true) {
+            Err(DriverError::Spawn(sentence)) => {
+                assert!(
+                    sentence.contains("cannot be staged on the ssh target"),
+                    "{arg}: {sentence}"
+                );
+                assert!(!sentence.contains("PRIVATE"), "{sentence}");
+            }
+            Ok(wrapped) => panic!("{arg} staged {:?}", wrapped.preamble),
+            Err(other) => panic!("{arg}: {other:?}"),
+        }
+    }
+    assert!(rig.tokens.live(rig.run).is_empty());
+    assert!(rig.fake.calls().is_empty());
+}
+
+/// `wrap` reads nothing on this box (A-L5): a staged file past the cap, missing or not a file is
+/// refused by the preamble's encoding on the blocking pool, still before the client is spawned.
+#[tokio::test]
+async fn a_staged_file_past_the_cap_missing_or_not_a_file_is_refused_before_the_spawn() {
+    let (rig, mcp) = staging_rig();
+    let there = mcp.there.display().to_string();
+    let big = mcp.here.join("htui-cli-1/big.json");
+    std::fs::write(
+        &big,
+        vec![b'x'; usize::try_from(STAGED_MAX).expect("fits") + 1],
+    )
+    .expect("big");
+    std::fs::create_dir_all(mcp.here.join("htui-cli-1/dir.json")).expect("a directory");
+    let launcher = rig.launcher().with_mcp_dir(Some(mcp.clone()));
+    for (name, why) in [
+        ("big.json", "bytes together"),
+        ("gone.json", "cannot be read on this box"),
+        ("dir.json", "is not a file on this box"),
+    ] {
+        let arg = format!("--mcp-config={there}/htui-cli-1/{name}");
+        let wrapped = launcher
+            .wrap(&launch("agent", &[&arg], &[], &[]), Path::new("."), true)
+            .expect("wrap reads nothing here");
+        match spawn_wrapped(wrapped).await {
+            Err(DriverError::Spawn(sentence)) => {
+                assert!(sentence.contains("preamble"), "{name}: {sentence}");
+                assert!(sentence.contains(why), "{name}: {sentence}");
+                assert!(sentence.contains(name), "{name}: {sentence}");
+            }
+            Err(other) => panic!("{name}: {other:?}"),
+            Ok(_) => panic!("{name} spawned"),
+        }
+    }
+    assert!(rig.tokens.live(rig.run).is_empty(), "every remote dropped");
+    assert!(rig.fake.calls().is_empty(), "nothing spawned");
 }
 
 // ---------------------------------------------------------------------------------------------
