@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use htui_core::model::{
-    BoxId, DraftId, ItemId, KeyQualifier, ProjectId, ProjectRef, RunId, Scope, StepId, WorkspaceId,
-    WorkspaceSummary,
+    BoxId, DraftId, ItemId, KeyQualifier, ProjectId, ProjectRef, RunId, Scope, StatusRequestId,
+    StepId, WorkspaceId, WorkspaceSummary,
 };
 use htui_core::store::{DraftStore, ReadStore as _, StoreError, WriteStore as _};
 use htui_store::pg::CONNECT_TIMEOUT;
@@ -222,12 +222,16 @@ async fn answer_online(
         )
         .map_err(read)?,
     );
+    let status_requests =
+        crate::store_worker::drafts_or_none(DraftStore::pending_status_requests(pg, &scope).await)
+            .map_err(read)?;
     let view = htui_worker::waiting(
         &scope,
         active,
         &candidates,
         permissions.as_deref(),
         &drafts,
+        &status_requests,
         &keys,
     );
     Ok(match verb {
@@ -860,6 +864,9 @@ pub enum ReasonDoc {
     /// A pending draft an agent proposed (MOD-112 M5 D11), of an item or (MOD-118 M4 D11) of a
     /// requirement; the row names it in `draft`, and `draft_of` says which.
     Draft,
+    /// A pending status request a run proposed (MOD-154 D7); the row names it in
+    /// `status_request_id`.
+    StatusRequest,
 }
 
 impl From<WaitingReason> for ReasonDoc {
@@ -876,6 +883,7 @@ impl From<WaitingReason> for ReasonDoc {
             WaitingReason::Interrupted => Self::Interrupted,
             WaitingReason::Permission => Self::Permission,
             WaitingReason::Draft(_) | WaitingReason::RequirementDraft(_) => Self::Draft,
+            WaitingReason::StatusRequest(_) => Self::StatusRequest,
         }
     }
 }
@@ -894,6 +902,7 @@ impl ReasonDoc {
             Self::Interrupted => WaitingReason::Interrupted.label(),
             Self::Permission => WaitingReason::Permission.label(),
             Self::Draft => "draft",
+            Self::StatusRequest => "status request",
         }
     }
 }
@@ -932,6 +941,9 @@ pub struct WaitingRowDoc {
     /// draft's and on every other row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_of: Option<&'static str>,
+    /// A `status_request` row's status request id (MOD-154 D7); absent on every other row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_request_id: Option<StatusRequestId>,
     /// The reason's text.
     pub text: String,
     /// When the row began waiting, RFC 3339 UTC, whole seconds (A-11).
@@ -1274,6 +1286,10 @@ fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Waiting
         WaitingReason::RequirementDraft(draft) => (Some(draft), Some("requirement")),
         _ => (None, None),
     };
+    let status_request_id = match row.reason {
+        WaitingReason::StatusRequest(id) => Some(id),
+        _ => None,
+    };
     WaitingRowDoc {
         reason: row.reason.into(),
         item_key: row.item_key.clone(),
@@ -1287,6 +1303,7 @@ fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Waiting
         draft: draft.map(|draft| draft.to_string()),
         draft_id: draft.map(|draft| draft.id),
         draft_of,
+        status_request_id,
         text: row.text.clone(),
         since: rfc3339(row.since),
         age_seconds: age_seconds(now, row.since),
@@ -1367,7 +1384,9 @@ mod tests {
         id: DraftId::from_uuid(Uuid::nil()),
     };
 
-    const EVERY_REASON: [WaitingReason; 11] = [
+    const STATUS_REQUEST_1: StatusRequestId = StatusRequestId::from_uuid(Uuid::nil());
+
+    const EVERY_REASON: [WaitingReason; 12] = [
         WaitingReason::Gate,
         WaitingReason::JudgeFailed,
         WaitingReason::Selection,
@@ -1379,6 +1398,7 @@ mod tests {
         WaitingReason::Permission,
         WaitingReason::Draft(DRAFT_1),
         WaitingReason::RequirementDraft(DRAFT_1),
+        WaitingReason::StatusRequest(STATUS_REQUEST_1),
     ];
 
     fn now() -> DateTime<Utc> {
@@ -1742,6 +1762,32 @@ mod tests {
         for other in &rows[..rows.len() - 1] {
             let doc = serde_json::to_value(row_doc(other, now(), &keys())).expect("serialises");
             assert!(doc.get("draft_of").is_none(), "{doc}");
+        }
+    }
+
+    /// MOD-154 D7: a `status_request` row serialises `reason = "status_request"` and
+    /// `status_request_id`; every other row omits `status_request_id`.
+    #[test]
+    fn waiting_json_names_the_status_request() {
+        let rows = nine_rows();
+        let sr = row(
+            10,
+            "MOD-13",
+            WaitingReason::StatusRequest(STATUS_REQUEST_1),
+            true,
+            "plan 0.1",
+            "request closed (done): all checks pass",
+            demo_at(2, 9),
+        );
+        let doc = serde_json::to_value(row_doc(&sr, now(), &keys())).expect("serialises");
+        assert_eq!(doc["reason"], "status_request");
+        assert_eq!(doc["status_request_id"], Uuid::nil().to_string());
+        assert_eq!(doc["step"], "plan 0.1");
+        assert_eq!(doc["text"], "request closed (done): all checks pass");
+
+        for other in &rows {
+            let doc = serde_json::to_value(row_doc(other, now(), &keys())).expect("serialises");
+            assert!(doc.get("status_request_id").is_none(), "{doc}");
         }
     }
 

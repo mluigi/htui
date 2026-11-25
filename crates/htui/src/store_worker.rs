@@ -3345,9 +3345,7 @@ pub(crate) fn permissions_or_unknown(
 /// MOD-112 M5 D11: the pending drafts, or none when their read fails for any reason but
 /// [`StoreError::Unreachable`], which propagates: [`permissions_or_unknown`]'s rule, so a broken
 /// draft read costs the list its draft rows, not the whole reply. Also `htui waiting --json`'s.
-pub(crate) fn drafts_or_none(
-    read: StoreResult<Vec<htui_core::model::WaitingDraft>>,
-) -> StoreResult<Vec<htui_core::model::WaitingDraft>> {
+pub(crate) fn drafts_or_none<T>(read: StoreResult<Vec<T>>) -> StoreResult<Vec<T>> {
     match read {
         Ok(drafts) => Ok(drafts),
         Err(err @ StoreError::Unreachable(_)) => Err(err),
@@ -3387,16 +3385,19 @@ pub(crate) async fn serve_waiting(
     };
     // MOD-112 M5 D11 and MOD-118 M4 D11: `item_draft` and `requirement_draft` are not mirrored,
     // so offline lists no drafts; online the item drafts come first, then the requirement drafts.
-    let drafts = match &writer {
+    let (drafts, status_requests) = match &writer {
         Some(writer) => {
             let mut drafts =
                 drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?;
             drafts.extend(drafts_or_none(
                 htui_core::store::DraftStore::pending_requirement_drafts(writer, &read).await,
             )?);
-            drafts
+            let status_requests = drafts_or_none(
+                htui_core::store::DraftStore::pending_status_requests(writer, &read).await,
+            )?;
+            (drafts, status_requests)
         }
-        None => Vec::new(),
+        None => (Vec::new(), Vec::new()),
     };
     Ok(StoreReply::Waiting {
         // MOD-147 D10: the asked scope, not the widened one: the top bar keeps a reply only for
@@ -3412,6 +3413,7 @@ pub(crate) async fn serve_waiting(
                 &candidates,
                 permissions.as_deref(),
                 &drafts,
+                &status_requests,
                 &keys,
             )
         },
@@ -10227,6 +10229,71 @@ mod tests {
                     .as_str()
                 ),
             ]
+        );
+        assert_eq!(view.working, 2, "the proposing run is still working");
+    }
+
+    /// MOD-154 D7: `serve_waiting` reads `DraftStore::pending_status_requests` online and leaves
+    /// `working` unaffected.
+    #[tokio::test]
+    async fn serve_waiting_lists_a_pending_status_request() {
+        let store = MemStore::demo();
+        let step = store
+            .create_step(htui_core::model::NewRunStep {
+                id: StepId::new(),
+                run_id: ids::RUN_4,
+                position: 0,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "prd".to_owned(),
+                agent_id: Some(ids::AGENT_CLAUDE),
+                model: Some("opus".to_owned()),
+                role: htui_core::model::StepRole::Step,
+                parent_step_id: None,
+                node_key: None,
+            })
+            .await
+            .expect("create_step")
+            .id;
+        let req = htui_core::store::DraftStore::propose_status_request(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewStatusRequest {
+                id: htui_core::model::StatusRequestId::new(),
+                requested_status: Status::Closed,
+                resolution: Some(htui_core::model::Resolution::Done),
+                reason: "ready\nto close".to_owned(),
+                step,
+            },
+        )
+        .await
+        .expect("propose_status_request");
+        let backend = Backend::memory(store);
+        let scope = platform_scope(&backend).await;
+        let StoreReply::Waiting { view, .. } =
+            serve(&backend, &StoreRequest::Waiting { scope }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let requested: Vec<&WaitingRow> = view
+            .rows
+            .iter()
+            .filter(|row| matches!(row.reason, WaitingReason::StatusRequest(_)))
+            .collect();
+        assert_eq!(
+            requested,
+            [&WaitingRow {
+                item: ids::HTUI_FEAT_1,
+                item_key: "FEAT-1".into(),
+                project: ids::PROJECT_HTUI,
+                display_key: "htui:FEAT-1".into(),
+                run: Some(ids::RUN_4),
+                step: Some(step),
+                step_label: "prd 0.1".into(),
+                reason: WaitingReason::StatusRequest(req.id),
+                text: "request closed (done): ready to close".into(),
+                since: req.created_at,
+            }]
         );
         assert_eq!(view.working, 2, "the proposing run is still working");
     }

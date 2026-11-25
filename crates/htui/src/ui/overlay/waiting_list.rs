@@ -160,7 +160,8 @@ impl WaitingList {
             | WaitingReason::Landing
             | WaitingReason::Collect
             | WaitingReason::Interrupted
-            | WaitingReason::Permission => RevealTarget::Step {
+            | WaitingReason::Permission
+            | WaitingReason::StatusRequest(_) => RevealTarget::Step {
                 item: row.item,
                 key: row.item_key.clone(),
                 run: row.run,

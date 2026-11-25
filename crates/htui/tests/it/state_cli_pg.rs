@@ -30,8 +30,8 @@ use htui::state_cmd::{self, Answer, Context, Outcome, StateExit, Verb};
 use htui_core::fixtures::ids;
 use htui_core::model::{
     BoxId, DraftId, GraphSnapshot, IndexedCollection, ItemFilter, ItemId, KeyQualifier, NewDraft,
-    NewItem, NewRepo, NewRequirementDraft, NewRun, NewRunStep, RepoBoxPath, RepoId,
-    RequirementDraftOp, RunId, RunMode, Scope, StepId,
+    NewItem, NewRepo, NewRequirementDraft, NewRun, NewRunStep, NewStatusRequest, RepoBoxPath,
+    RepoId, RequirementDraftOp, Resolution, RunId, RunMode, Scope, Status, StatusRequestId, StepId,
 };
 use htui_core::qdrant::QdrantUrl;
 use htui_core::store::{DraftStore, ReadStore as _, StepFence, WriteStore as _};
@@ -268,6 +268,9 @@ async fn waiting_matches_the_tuis_classifier() {
             .await
             .expect("requirement drafts"),
     );
+    let status_requests = DraftStore::pending_status_requests(&db.store, &scope)
+        .await
+        .expect("status requests");
     // Its parity compares no key text, so the qualifier is the empty one.
     let view = htui_worker::waiting(
         &scope,
@@ -275,6 +278,7 @@ async fn waiting_matches_the_tuis_classifier() {
         &candidates,
         Some(&permissions),
         &drafts,
+        &status_requests,
         &KeyQualifier::default(),
     );
     let Outcome::Waiting(body) = &run.answer.outcome else {
@@ -449,6 +453,73 @@ async fn waiting_json_lists_a_requirement_draft() {
             .all(|row| row.step_id == Some(ids::STEP_R2_PRD) || row.draft.is_none()),
         "each draft row is on its proposing step"
     );
+    db.drop_db().await;
+}
+
+/// MOD-154 D7: `htui waiting --json` lists a pending status request as a `status_request` row
+/// with `status_request_id` on its proposing step, and other rows carry no `status_request_id`.
+#[tokio::test]
+async fn waiting_json_lists_a_pending_status_request() {
+    let Some(db) = testkit::demo_db().await else {
+        return;
+    };
+    seed_gate(&db).await;
+    let req = DraftStore::propose_status_request(
+        &db.store,
+        StepFence::Unleased,
+        NewStatusRequest {
+            id: StatusRequestId::from_uuid(uuid::Uuid::from_u128(0xe1)),
+            requested_status: Status::Closed,
+            resolution: Some(Resolution::Done),
+            reason: "all checks\n  passed".to_owned(),
+            step: ids::STEP_R2_PRD,
+        },
+    )
+    .await
+    .expect("the status request lands");
+    let identity = fixture_identity();
+    let run = ran(
+        Verb::Waiting,
+        project("htui"),
+        &db.url,
+        Some(&identity),
+        WAIT,
+    )
+    .await;
+    assert_eq!(run.code(), 0, "{}", run.pretty());
+
+    let rows = run.document["rows"].as_array().expect("rows");
+    let sr: Vec<(&str, &str, &str, &str)> = rows
+        .iter()
+        .filter(|row| row["reason"] == "status_request")
+        .map(|row| {
+            (
+                row["status_request_id"]
+                    .as_str()
+                    .expect("a status_request row names its id"),
+                row["step"].as_str().expect("step"),
+                row["text"].as_str().expect("text"),
+                row["since"].as_str().expect("since"),
+            )
+        })
+        .collect();
+    let expected_id = req.id.to_string();
+    let expected_since = rfc3339(req.created_at);
+    assert_eq!(
+        sr,
+        [(
+            expected_id.as_str(),
+            "prd 0.1",
+            "request closed (done): all checks passed",
+            expected_since.as_str(),
+        )]
+    );
+    for other in rows.iter().filter(|row| row["reason"] != "status_request") {
+        assert!(
+            other.get("status_request_id").is_none(),
+            "non-status-request row carries status_request_id: {other}"
+        );
+    }
     db.drop_db().await;
 }
 
