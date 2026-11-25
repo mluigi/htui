@@ -23,11 +23,15 @@
 //!
 //! MOD-131 M1 adds [`ssh`]: [`ops::ChannelTargets`] over an ssh host, a directory per run under
 //! the remote's login directory.
+//!
+//! MOD-131 M2 adds [`kinds`]: [`kinds::KindTargets`], a worker's docker and ssh targets behind one
+//! [`ops::TargetOps`] (P29).
 
 pub mod bundle;
 pub mod collect;
 pub mod docker;
 pub mod isolate;
+pub mod kinds;
 pub mod ops;
 pub mod resolve;
 pub mod seed;

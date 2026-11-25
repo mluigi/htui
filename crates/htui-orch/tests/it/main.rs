@@ -15,6 +15,7 @@ mod target_bundle;
 mod target_collect;
 mod target_docker;
 mod target_isolate;
+mod target_kinds;
 mod target_ops;
 mod target_resolve;
 mod target_run;
