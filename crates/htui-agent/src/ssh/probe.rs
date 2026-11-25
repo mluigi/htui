@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use htui_core::model::{Agent, AgentBox, TargetBinding, target_not_bound};
+use htui_core::model::{Agent, AgentBox, BoxId, TargetBinding, target_not_bound};
 
 use super::channel::SshChannel;
 use super::host::{SSH_TIMEOUT, SshHost};
@@ -109,20 +109,48 @@ fn arch_name(machine: &str) -> &str {
 ///    report to another;
 /// 7. the report's protocol, OS, box and `git`, refused as a docker probe's are.
 ///
-/// The answer carries no image digest.
+/// It is [`probe_machine`] of the target's own box. The answer carries no image digest.
 ///
 /// # Errors
-/// [`target_not_bound`] before any ssh call; then the sentence of the step that failed:
-/// [`remote_platform_mismatch`], [`login_shell_not_posix`], the upload's,
-/// [`ssh_helper_cannot_run`], [`ssh_forwarding_refused`](super::ssh_forwarding_refused),
-/// [`ssh_probe_output_unreadable`], [`ssh_not_linux`] for a report of another OS,
-/// [`lacks_git`](crate::box_probe::child::lacks_git), and the channel's own.
+/// [`target_not_bound`] before any ssh call; then [`probe_machine`]'s.
 pub async fn probe_target(host: &SshHost, req: &ProbeRequest<'_>) -> Result<ChildProbe, String> {
     let binding = req.binding;
     let child = binding
         .target
         .box_id
         .ok_or_else(|| target_not_bound(&binding.target.name))?;
+    probe_machine(host, req, child).await
+}
+
+/// The steps of [`probe_target`] for the remote machine of `req.binding`'s target, whose box is
+/// `machine` (MOD-131 M3 P43): an ssh target's own box, or the machine under an ssh_docker
+/// target's container. The child probes `machine`, and its report must name it. The answer
+/// carries no image digest.
+///
+/// # Errors
+/// The sentence of the step that failed: [`remote_platform_mismatch`],
+/// [`login_shell_not_posix`], the upload's, [`ssh_helper_cannot_run`],
+/// [`ssh_forwarding_refused`](super::ssh_forwarding_refused), [`ssh_probe_output_unreadable`],
+/// [`ssh_not_linux`] for a report of another OS,
+/// [`lacks_git`](crate::box_probe::child::lacks_git), and the channel's own.
+pub async fn probe_machine(
+    host: &SshHost,
+    req: &ProbeRequest<'_>,
+    machine: BoxId,
+) -> Result<ChildProbe, String> {
+    machine_steps(host, req, machine)
+        .await
+        .map(|(probe, _helper)| probe)
+}
+
+/// [`probe_machine`], also answering the helper's path on the remote, relative to the login
+/// directory, as [`SshHost::ensure_helper`] answers it.
+pub(crate) async fn machine_steps(
+    host: &SshHost,
+    req: &ProbeRequest<'_>,
+    child: BoxId,
+) -> Result<(ChildProbe, String), String> {
+    let binding = req.binding;
     platform(host, binding).await?;
     let channel = host.channel_for(binding).map_err(|err| err.to_string())?;
     let dest = channel.dest().clone();
@@ -142,10 +170,13 @@ pub async fn probe_target(host: &SshHost, req: &ProbeRequest<'_>) -> Result<Chil
         &ssh_not_linux(),
         &unreadable,
     )?;
-    Ok(ChildProbe {
-        image_digest: None,
-        report,
-    })
+    Ok((
+        ChildProbe {
+            image_digest: None,
+            report,
+        },
+        helper,
+    ))
 }
 
 /// Step 2: `printf %s <CANARY>` through the login shell, which must answer it unchanged.
