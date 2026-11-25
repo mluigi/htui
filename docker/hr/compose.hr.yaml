@@ -187,10 +187,9 @@ services:
       - {type: bind, source: "${HR_AGY_DIR:?}/home", target: "${HR_HOME:?}/.gemini/antigravity-cli", bind: {create_host_path: false}}
       # Shared read-write: plugin state (as ~/.claude/plugins/data).
       - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/plugin_data", target: "${HR_HOME:?}/.gemini/antigravity-cli/plugin_data", bind: {create_host_path: false}}
-      # agy's code: a plugin or binary a run wrote would run in the host's next agy session.
+      # agy's plugins: a plugin a run wrote would run in the host's next agy session. bin/ and builtin/
+      # stay in the run's home: agy writes bin/agentapi before every command and extracts builtin/ itself.
       - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/plugins", target: "${HR_HOME:?}/.gemini/antigravity-cli/plugins", read_only: true, bind: {create_host_path: false}}
-      - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/bin", target: "${HR_HOME:?}/.gemini/antigravity-cli/bin", read_only: true, bind: {create_host_path: false}}
-      - {type: bind, source: "${HR_HOME:?}/.gemini/antigravity-cli/builtin", target: "${HR_HOME:?}/.gemini/antigravity-cli/builtin", read_only: true, bind: {create_host_path: false}}
       # agy's config (plugins, hooks, skills.json, rules) and the Claude-to-agy sync script: read-only,
       # as ~/.claude/plugins and skills. The MCP set is the run's own (scripts/hr agy_mcp_config: the
       # servers Claude has for this repo), bound over the host's mcp_config.json.

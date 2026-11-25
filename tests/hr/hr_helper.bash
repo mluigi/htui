@@ -236,7 +236,7 @@ unset _d
 # ~/.gemini in a run (TOOL-19): antigravity-cli is the run's own $HR_AGY_DIR/home; host dirs bound
 # into it shared read-write or read-only; files seeded once (the login at every container start).
 HR_AGY_SHARED_DIRS=(plugin_data)
-HR_AGY_RO_DIRS=(plugins bin builtin)
+HR_AGY_RO_DIRS=(plugins)
 HR_AGY_SEED_FILES=(settings.json keybindings.json installation_id import_manifest.json)
 
 # src_of ITEM [ROOT] — the run's clone.

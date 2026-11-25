@@ -571,7 +571,7 @@ runs rather than letting them pile up.
 | `antigravity-oauth-token` (agy's login) in it | a copy of the host's | copied in at every container start, so the host stays the authority; a refresh inside a run stays in the run |
 | `settings.json`, `keybindings.json`, `installation_id`, `import_manifest.json` in it | copies of the host's | copied once, when the run has none (`settings.json` is `{}` without a host copy); never re-copied over the run's own, and the host files are never writable from a run |
 | `~/.gemini/antigravity-cli/plugin_data` | same path | read-write, shared: plugin state, as `~/.claude/plugins/data` |
-| `~/.gemini/antigravity-cli/plugins`, `bin`, `builtin` | same paths | **read-only**: agy's code; a plugin or binary a run wrote would run in your next host agy session |
+| `~/.gemini/antigravity-cli/plugins` | same path | **read-only**: a plugin a run wrote would run in your next host agy session. `bin/` and `builtin/` are the run's own (in its home): agy writes `bin/agentapi` before every command and extracts `builtin/` itself, so read-only copies of the host's broke every `run_command` |
 | `~/.gemini/config` (plugins, hooks, `skills.json`, rules), `~/.gemini/claude-sync` | same paths | **read-only**, for the same reason; sync on the host ([agy in a run](#agy-in-a-run)) |
 | `~/.gemini/config/mcp_config.json` | `<run directory>/agy/mcp_config.json` | read-only, per run: the run's MCP set (below) |
 | `~/.gortex` config, instructions, models | same path | read-only |
@@ -708,7 +708,7 @@ What stays protected:
   `security/log.txt` (every project's) are masked in every run;
 - the rest of `~/.local`: only the four tool directories are mounted, read-only, so no keyrings,
   uv or gh credentials, or editor undo histories reach a run;
-- agy's code and configuration: `antigravity-cli/plugins`, `bin` and `builtin`, `~/.gemini/config`
+- agy's plugins and configuration: `antigravity-cli/plugins`, `~/.gemini/config`
   (plugins, hooks, `skills.json`, rules, `mcp_config.json`) and `~/.gemini/claude-sync` are
   read-only, and `antigravity-cli` itself is the run's own directory. A plugin, hook, rule, MCP server
   or setting a run wrote would run in your next host agy session, so a run cannot write one;

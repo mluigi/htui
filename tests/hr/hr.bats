@@ -1731,7 +1731,7 @@ EOF
             || { echo "$d is not shared" >&2; return 1; }
     done
     # A plugin, hook or rule a run wrote would run in the host's next agy session: read-only.
-    for d in "$a/plugins" "$a/bin" "$a/builtin" "$g/config" "$g/claude-sync"; do
+    for d in "$a/plugins" "$g/config" "$g/claude-sync"; do
         jq -e --arg t "$d" 'any(.[]; . == {type: "bind", source: $t, target: $t, ro: true})' <<<"$vols" >/dev/null \
             || { echo "$d is not a read-only bind" >&2; return 1; }
     done
@@ -1739,7 +1739,9 @@ EOF
         'any(.[]; . == {type: "bind", source: "/HR_AGY_DIR/mcp_config.json", target: $t, ro: true})' <<<"$vols" >/dev/null
     # No single file bound under antigravity-cli (only directories), so nothing there refuses a rename.
     [[ "$(jq --arg a "$a/" '[.[] | select(.target | startswith($a)) | .target | split("/") | last]
-        | map(select(IN("plugin_data", "plugins", "bin", "builtin") | not)) | length' <<<"$vols")" -eq 0 ]]
+        | map(select(IN("plugin_data", "plugins") | not)) | length' <<<"$vols")" -eq 0 ]]
+    # agy writes bin/agentapi before every command and extracts builtin/: never bound, always the run's.
+    ! jq -e --arg a "$a" 'any(.[]; .target == $a + "/bin" or .target == $a + "/builtin")' <<<"$vols" >/dev/null || false
     # Parents before children.
     local ig ia
     ig="$(jq --arg t "$g" 'map(.target) | index($t)' <<<"$vols")"
@@ -1752,7 +1754,7 @@ EOF
         -eq $((1 + 1 + ${#HR_AGY_SHARED_DIRS[@]} + ${#HR_AGY_RO_DIRS[@]} + 3)) ]]
     [[ "$(jq -c --arg g "$g" '[.[] | select(.target == $g or (.target | startswith($g + "/"))) | .source
         | select(. != null and (startswith("/HR_AGY_DIR/") | not))] | unique' <<<"$vols")" \
-        == "[\"$a/bin\",\"$a/builtin\",\"$a/plugin_data\",\"$a/plugins\",\"$g/claude-sync\",\"$g/config\"]" ]]
+        == "[\"$a/plugin_data\",\"$a/plugins\",\"$g/claude-sync\",\"$g/config\"]" ]]
 }
 
 @test "51. up/attach: every ~/.gemini mount point exists user-owned, host data untouched; the run's agy home is its own" {
@@ -1762,7 +1764,7 @@ EOF
     run --separate-stderr "$HR" up MOD-5
     [[ $status -eq 0 ]]
     grep -qxF "HR_AGY_DIR=$HR_ROOT/MOD-5/agy" "$HR_TEST_DOCKER_LOG.env"
-    for d in "$a/plugins" "$a/bin" "$a/builtin" "$a/plugin_data" "$g/config" "$g/claude-sync"; do
+    for d in "$a/plugins" "$a/plugin_data" "$g/config" "$g/claude-sync"; do
         [[ -d "$d" && -O "$d" ]] || { echo "no $d" >&2; return 1; }
     done
     # The home holds a real directory at every mount point, and the seeded files, mode 600.

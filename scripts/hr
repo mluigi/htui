@@ -500,7 +500,9 @@ CLAUDE_RW_UNDER_RO=(plugins/data plugins/store)
 # AGY_SHARED_DIRS read-write, AGY_RO_DIRS read-only. AGY_SEED_FILES are copied in once, the login
 # (antigravity-oauth-token) at every container start. Nothing else of ~/.gemini is in a run.
 AGY_SHARED_DIRS=(plugin_data)
-AGY_RO_DIRS=(plugins bin builtin)
+# bin/ and builtin/ are per run: agy rewrites bin/agentapi before every run_command and re-extracts
+# builtin/ itself, so read-only binds of the host's broke every command in a run.
+AGY_RO_DIRS=(plugins)
 AGY_SEED_FILES=(settings.json keybindings.json installation_id import_manifest.json)
 
 # claude_project NAME_VAR — Claude Code's ~/.claude/projects/<name> for HOST (every character
