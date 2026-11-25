@@ -1,0 +1,33 @@
+---
+source: crates/htui/tests/it/skills.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              4 waiting ·  ?  keys
+╭─────────‹ Env presets  Tools ╮╭─ for htui (software) ────────────────────────────────────────────╮
+│   Gortex · ready: unknown · …││Gortex › daemon · on · follows its entry                          │
+│     mcp · on · default · mcp…││daemon (observed)                                                 │
+│▌    daemon · on · follows it…││                                                                  │
+│     binary · on · follows it…││status          unknown (no agent runtime in this build)          │
+│   Graphify · ready: unknown …││                                                                  │
+│     mcp · off · follows its …││an observed part follows its entry                                │
+│     binary · off · follows i…││                                                                  │
+│   Headroom · ready: unknown …││                                                                  │
+│     mcp · off · follows its …││                                                                  │
+│     binary · off · follows i…││                                                                  │
+│   Serena · ready: unknown · …││                                                                  │
+│     mcp · off · follows its …││                                                                  │
+│     binary · off · follows i…││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+│                              ││                                                                  │
+╰─Space switch · p project─────╯╰──────────────────────────────────────────────────────────────────╯

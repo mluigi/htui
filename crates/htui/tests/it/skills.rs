@@ -3631,19 +3631,100 @@ async fn a_part_switched_off_survives_an_entry_off_and_on() {
 async fn tools_view() {
     let mut harness = open_platform_over(MemStore::demo()).await;
     to_tools(&mut harness);
+    harness.settle().await;
     let frame = harness.render();
     for name in ["Gortex", "Graphify", "Headroom", "Serena"] {
         assert!(frame.contains(&format!("  {name} ")), "{name}: {frame}");
     }
     assert!(frame.contains("mandatory reader"), "{frame}");
+    // MOD-128 M2 T4: the harness has no agent runtime, so both reads are refused: the row says
+    // `unknown`, the record says why, and the latest release is unknown too.
     assert!(
-        frame.contains("install and readiness: next milestone"),
+        line_with(&frame, "  Gortex ").contains("ready: unknown"),
         "{frame}"
+    );
+    assert!(
+        frame.contains("unknown (no agent runtime in this build)"),
+        "{frame}"
+    );
+    assert!(
+        frame.contains("latest unknown: no agent runtime in this build"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains("next milestone"),
+        "readiness is no longer the next milestone's: {frame}"
     );
     insta::assert_snapshot!("tools", frame);
 }
 
-/// MOD-128 M1 T6: the view at 80 columns, in the Graphics workspace.
+/// MOD-128 M2 T4 (D10): the Tools view asks for the readiness and the latest versions when first
+/// shown, once and never by itself; `skills.tools_probe` (`t`) asks again, and neither request is
+/// a daemon's start: the harness refuses both for want of a runtime and the view says so in its
+/// own rows, not on the shell's status line.
+#[tokio::test]
+async fn the_tools_view_reads_the_box_once_and_t_reads_it_again() {
+    let mut harness = open_platform_over(MemStore::demo()).await;
+    assert_eq!(
+        harness.queued(),
+        0,
+        "the Skills view asks nothing of the box"
+    );
+    to_tools(&mut harness);
+    assert_eq!(harness.queued(), 2, "readiness and latest versions");
+    harness.settle().await;
+    harness.key("l");
+    harness.key("h");
+    assert_eq!(harness.queued(), 0, "shown again: nothing new");
+    harness.key("t");
+    assert_eq!(harness.queued(), 2, "`t` reads both again");
+    harness.key("t");
+    assert_eq!(
+        harness.queued(),
+        2,
+        "and not twice while the answers are out"
+    );
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        frame.contains("unknown (no agent runtime in this build)"),
+        "{frame}"
+    );
+    let lowered = frame.to_lowercase();
+    for banned in ["start", "launch", "not configured"] {
+        assert!(
+            !lowered.contains(banned),
+            "the pane says `{banned}`: {frame}"
+        );
+    }
+    insta::assert_snapshot!("tools_probed", frame);
+}
+
+/// MOD-128 M2 T4 (D6, D7): the daemon and binary parts have their own word, and the entry that
+/// has an LLM probe says its provider was not read, never `not configured`.
+#[tokio::test]
+async fn the_parts_and_the_llm_fact_say_what_was_read() {
+    let mut harness = open_platform_over(MemStore::demo()).await;
+    to_tools(&mut harness);
+    harness.settle().await;
+    let frame = harness.render();
+    assert!(
+        line_with(&frame, "llm provider").contains("not read"),
+        "{frame}"
+    );
+    harness.key("j");
+    harness.key("j");
+    let frame = harness.render();
+    assert!(frame.contains("Gortex \u{203a} daemon"), "{frame}");
+    assert!(
+        line_with(&frame, "status").contains("unknown (no agent runtime in this build)"),
+        "{frame}"
+    );
+    insta::assert_snapshot!("tools_daemon_part", frame);
+}
+
+/// MOD-128 M1 T6: the view at 80 columns, in the Graphics workspace. MOD-128 M2 T4: drawn before
+/// the two reads are answered, so every readiness and the latest versions say `reading…`.
 #[tokio::test]
 async fn tools_view_at_80_columns() {
     let mut harness = Harness::over(MemStore::demo()).size(80, 24);

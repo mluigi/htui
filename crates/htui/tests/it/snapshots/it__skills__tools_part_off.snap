@@ -4,17 +4,17 @@ expression: frame
 ---
 Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              4 waiting ·  ?  keys
 ╭─────────‹ Env presets  Tools ╮╭─ for htui (software) ────────────────────────────────────────────╮
-│   Gortex · on · default for …││Gortex › mcp · off · switched for this project                    │
+│   Gortex · ready: unknown · …││Gortex › mcp · off · switched for this project                    │
 │▌    mcp · off · switched for…││mcp server gortex                                                 │
 │     daemon · on · follows it…││                                                                  │
 │     binary · on · follows it…││description     Gortex code graph, read-only tools                │
-│   Graphify · off · default ·…││command         gortex mcp --tools readonly,-ask                  │
+│   Graphify · ready: unknown …││command         gortex mcp --tools readonly,-ask                  │
 │     mcp · off · follows its …││part of         gortex                                            │
-│     binary · off · follows i…││                                                                  │
-│   Headroom · off · default ·…││install and readiness: next milestone                             │
+│     binary · off · follows i…││status          unknown (no agent runtime in this build)          │
+│   Headroom · ready: unknown …││                                                                  │
 │     mcp · off · follows its …││                                                                  │
 │     binary · off · follows i…││                                                                  │
-│   Serena · off · default · r…││                                                                  │
+│   Serena · ready: unknown · …││                                                                  │
 │     mcp · off · follows its …││                                                                  │
 │     binary · off · follows i…││                                                                  │
 │                              ││                                                                  │

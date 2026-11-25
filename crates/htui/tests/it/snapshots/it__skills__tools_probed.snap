@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/skills.rs
+expression: frame
+---
+Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              4 waiting ·  ?  keys
+╭─────────‹ Env presets  Tools ╮╭─ for htui (software) ────────────────────────────────────────────╮
+│▌  Gortex · ready: unknown · …││Gortex · on · default for coding                                  ┃
+│     mcp · on · default · mcp…││Code-intelligence graph: the reader an agent navigates indexed    ┃
+│     daemon · on · follows it…││source through                                                    ┃
+│     binary · on · follows it…││                                                                  ┃
+│   Graphify · ready: unknown …││ready           unknown (no agent runtime in this build)          ┃
+│     mcp · off · follows its …││installed       unknown                                           ┃
+│     binary · off · follows i…││latest          latest unknown: no agent runtime in this build    ┃
+│   Headroom · ready: unknown …││llm provider    not read                                          ┃
+│     mcp · off · follows its …││                                                                  ┃
+│     binary · off · follows i…││roles           reader, excerpt · mandatory reader                ┃
+│   Serena · ready: unknown · …││install         gortex                                            ┃
+│     mcp · off · follows its …││languages       c, cpp, csharp, go, java, javascript, markdown,   ┃
+│     binary · off · follows i…││                python, rust, shell, sql, toml, typescript, yaml  ┃
+│                              ││version         0.64.11 to below 0.65.0                           ┃
+│                              ││preset          readonly,-ask                                     ┃
+│                              ││excerpt         gortex context -f json                            │
+│                              ││hygiene         none                                              │
+│                              ││expected tools  12                                                │
+│                              ││edit tools      10                                                │
+│                              ││                                                                  │
+│                              ││expected tools                                                    │
+│                              ││  batch_symbols                                                   │
+│                              ││  explore                                                         │
+│                              ││  find_files                                                      │
+│                              ││  find_usages                                                     │
+│                              ││  get_callers                                                     │
+╰─Space switch · p project─────╯╰──────────────────────────────────────────────────────────────────╯
+ the readiness read is still in flight
