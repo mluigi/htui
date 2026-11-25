@@ -1,14 +1,13 @@
 ---
 source: crates/htui/tests/it/target_settings.rs
-assertion_line: 1431
 expression: frame
 ---
-▌devbox  ssh  planned         kind            ssh
+▌devbox  ssh  ready           kind            ssh
  this box  local  ready       host            dev.example
                               user            ci
                               port            2222
-                              status          planned
-                              why             planned · runs once MOD-131 lands
+                              status          ready
+                              why             ready · probed 3h
                               box             dev-remote
                               last probe      <time>
                               probed from     DESKTOP-HTUI (this box)

@@ -49,7 +49,7 @@ const PROBE_LIMIT: Duration = Duration::from_secs(600);
 
 /// A full probe of `localhost` over real ssh: the platform, the quoting canary, the helper's
 /// upload and `--version`, the forwarding check and the real `htui child-probe` there bind a new
-/// machine box with `git`, probed from this box, and the target is `planned`.
+/// machine box with `git`, probed from this box, and the target is `ready` (MOD-131 M2 P30).
 #[tokio::test]
 #[ignore = "needs ssh and sshd; run with HTUI_TEST_SSHD or sshd on PATH"]
 async fn a_full_probe_of_localhost_binds_a_box_with_git() {
@@ -98,7 +98,7 @@ async fn a_full_probe_of_localhost_binds_a_box_with_git() {
         matches!(
             outcome,
             ProbedTarget {
-                status: TargetStatus::Planned,
+                status: TargetStatus::Ready,
                 ..
             }
         ),

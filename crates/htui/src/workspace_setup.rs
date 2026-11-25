@@ -2483,16 +2483,17 @@ mod tests {
     async fn target_choices_list_live_targets_and_mark_planned_kinds() {
         let backend = demo();
         let writer = backend.writer().expect("a memory backend writes");
-        // An ssh target: a planned kind in every build (`docker` runs on Linux, MOD-44 P34).
+        // An enrolled target: a planned kind in every build (`docker` and `ssh` run on Linux,
+        // MOD-44 P34 and MOD-131 M2 P30).
         let builder = writer
             .create_target(NewTarget {
                 id: TargetId::new(),
                 name: "builder".to_owned(),
-                kind: TargetKind::Ssh,
-                locator: serde_json::json!({"host": "build"}),
+                kind: TargetKind::Enrolled,
+                locator: serde_json::json!({}),
             })
             .await
-            .expect("an ssh target");
+            .expect("an enrolled target");
         let old = writer
             .create_target(NewTarget {
                 id: TargetId::new(),
@@ -2532,10 +2533,10 @@ mod tests {
             [
                 (
                     "builder",
-                    TargetKind::Ssh,
-                    Some("MOD-131"),
+                    TargetKind::Enrolled,
+                    Some("MOD-47"),
                     TargetStatus::Planned,
-                    Some("planned \u{b7} runs once MOD-131 lands")
+                    Some("planned \u{b7} runs once MOD-47 lands")
                 ),
                 (
                     seed::LOCAL_TARGET_NAME,

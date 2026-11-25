@@ -1266,7 +1266,9 @@ fn detail_rows(
 
 /// An ssh target's own detail rows (MOD-131 P12): where it reaches (`host`, `user`, `port`, a
 /// dash for what is left to ssh's configuration), its status and why, the remote box it is bound
-/// to, and the last probe's error, which `why` does not show while the kind reads `planned`.
+/// to, and, off Linux, the last probe's error, which `why` does not show while the kind reads
+/// `planned`. On Linux `ssh` runs (MOD-131 M2 P30): a probe error reads `unreachable`, and its
+/// first line is the why.
 fn ssh_rows(row: &TargetRow, status: String, why: String) -> Vec<(&'static str, String)> {
     let dash = || "\u{2014}".to_owned();
     let locator = SshLocator::of(&row.target);

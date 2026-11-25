@@ -2,14 +2,13 @@
 source: crates/htui/tests/it/target_settings.rs
 expression: frame
 ---
-▌devbox  ssh  planned         kind            ssh
+▌devbox  ssh  unreachable     kind            ssh
  this box  local  ready       host            dev.example
                               user            ci
                               port            2222
-                              status          planned
-                              why             planned · runs once MOD-131 lands
+                              status          unreachable
+                              why             devbox cannot be reached over ssh: no route
                               box             dev-remote
-                              probe error     devbox cannot be reached over ssh: no route
                               last probe      <time>
                               probed from     DESKTOP-HTUI (this box)
                               agents          claude unauthenticated

@@ -150,7 +150,8 @@ pub fn target_elsewhere(name: &str, host: &str) -> String {
 /// The status's why (P42), first match first, over [`Target::status`]:
 ///
 /// - `Planned`: `planned · runs once <owner> lands`;
-/// - `Unprepared` with no bound box: `no container box yet · <p> probes it`;
+/// - `Unprepared` with no bound box: `no box yet · <p> probes it` for an `ssh` target, whose
+///   probe binds the remote machine (MOD-131 M2 P30), else `no container box yet · <p> probes it`;
 /// - `Unprepared`, never probed: `never probed · <p> probes it`;
 /// - `Unreachable` with a probe error: the error's first non-blank line;
 /// - `Unreachable` otherwise: [`NO_DOCKER_TAG`];
@@ -175,7 +176,10 @@ pub fn why(
             Some(owner) => format!("planned \u{b7} runs once {owner} lands"),
             None => "planned".to_owned(),
         },
-        TargetStatus::Unprepared if bound.is_none() => probes("no container box yet"),
+        TargetStatus::Unprepared if bound.is_none() => match target.kind {
+            TargetKind::Ssh => probes("no box yet"),
+            _ => probes("no container box yet"),
+        },
         TargetStatus::Unprepared => probes("never probed"),
         TargetStatus::Unreachable => match &target.probe_error {
             Some(error) => error
@@ -488,8 +492,9 @@ pub async fn add_docker_target<S: TargetWrites + ?Sized>(
 /// The locator of an ssh add of `name` on `host`, as `user`, on `port`, or why it is refused
 /// (MOD-131 P12): this build drives no ssh target ([`ssh_not_linux`]), then
 /// [`SshLocator::new`]'s refusals over the trimmed host and user (a blank user is none), then
-/// [`target_name_refusal`]. It does not ask whether the kind runs: an ssh target is added and
-/// probed before MOD-131's runs land, and reads `planned` until then.
+/// [`target_name_refusal`]. It does not ask whether the kind runs: `ssh` runs on Linux
+/// (MOD-131 M2 P30), the only build that adds one; the added target reads `unprepared` until its
+/// first probe binds it.
 ///
 /// # Errors
 /// The refusals above, as [`StoreError::Constraint`].

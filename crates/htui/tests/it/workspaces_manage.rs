@@ -624,8 +624,8 @@ async fn t_lists_the_targets_and_sets_the_workspace_default() {
     assert_eq!(harness.app().status, None);
 }
 
-/// D9: a kind this build does not run (`ssh`; `docker` runs on Linux since MOD-44 P34) is listed
-/// dim, and choosing it is told, not written.
+/// D9: a kind this build does not run (`enrolled`; `docker` and `ssh` run on Linux since MOD-44
+/// P34 and MOD-131 M2 P30) is listed dim, and choosing it is told, not written.
 #[tokio::test]
 async fn a_planned_target_cannot_be_chosen() {
     let (_dir, home) = temp_home();
@@ -634,24 +634,24 @@ async fn a_planned_target_cannot_be_chosen() {
         .create_target(NewTarget {
             id: TargetId::new(),
             name: "builder".to_owned(),
-            kind: TargetKind::Ssh,
-            locator: serde_json::json!({"host": "build"}),
+            kind: TargetKind::Enrolled,
+            locator: serde_json::json!({}),
         })
         .await
-        .expect("an ssh target");
+        .expect("an enrolled target");
     let mut harness = open_over(store.clone(), &home).await;
     harness.key("T");
     harness.settle().await;
     let frame = harness.render();
     assert!(
-        row_with(&frame, "builder  ssh").contains("planned \u{b7} MOD-131"),
+        row_with(&frame, "builder  enrolled").contains("planned \u{b7} MOD-47"),
         "{frame}"
     );
     harness.key("j");
     harness.key("enter");
     harness.settle().await;
     let frame = harness.render();
-    assert!(frame.contains("builder runs once MOD-131 lands"), "{frame}");
+    assert!(frame.contains("builder runs once MOD-47 lands"), "{frame}");
     assert_eq!(scope_target(&store, ids::WORKSPACE_GRAPHICS).await.0, None);
     // The told box closes onto the picker, which still offers the rest.
     harness.key("esc");

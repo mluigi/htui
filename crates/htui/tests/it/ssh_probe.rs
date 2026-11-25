@@ -353,7 +353,7 @@ async fn a_probe_of_an_unbound_ssh_target_binds_a_remote_box() {
     assert_eq!(
         report.outcome,
         Ok(ProbedTarget {
-            status: TargetStatus::Planned,
+            status: TargetStatus::Ready,
             agents_written: 1,
         })
     );
@@ -426,7 +426,7 @@ async fn an_ssh_target_bound_by_another_box_is_probed_here() {
         assert_eq!(
             report.outcome,
             Ok(ProbedTarget {
-                status: TargetStatus::Planned,
+                status: TargetStatus::Ready,
                 agents_written: 0,
             })
         );
