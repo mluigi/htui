@@ -316,10 +316,15 @@ impl SshLauncher {
 
     /// A fresh token, live and minted; the minted tokens no longer live are answered (and
     /// forgotten), for this launch to kill first.
+    ///
+    /// The live snapshot is taken under the `minted` lock, the section that also makes a token
+    /// minted and live: a launch racing on this launcher never finds a sibling's fresh token
+    /// minted but not yet in its snapshot. Lock order `minted`, then `tokens` (an [`SshRemote`]'s
+    /// drop takes `tokens` alone).
     fn mint(&self) -> (String, Vec<String>) {
         let token = uuid::Uuid::new_v4().simple().to_string()[..12].to_owned();
-        let live = self.tokens.live(self.run);
         let mut minted = self.minted.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = self.tokens.live(self.run);
         let (kept, dead): (Vec<String>, Vec<String>) =
             minted.drain(..).partition(|old| live.contains(old));
         *minted = kept;

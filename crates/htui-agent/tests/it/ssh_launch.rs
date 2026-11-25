@@ -853,6 +853,54 @@ async fn a_live_turn_is_untouched_by_the_next() {
     await_group_gone(group).await;
 }
 
+/// Wraps racing on one launcher (a session's parallel tool calls) never take a sibling's live
+/// token for dead: each launch's command kills nothing while every remote is held.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "racing wraps run under no TUI panic hook"
+)]
+fn concurrent_wraps_never_kill_a_live_sibling() {
+    const THREADS: usize = 8;
+    const WRAPS: usize = 50;
+    let rig = Rig::new();
+    let launcher = rig.bare();
+    let start = std::sync::Barrier::new(THREADS);
+    let held: Vec<Wrapped> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    (0..WRAPS)
+                        .map(|_| {
+                            launcher
+                                .wrap(&sh("true"), Path::new("."), false)
+                                .expect("wrap")
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a wrapping thread"))
+            .collect()
+    });
+    let killing: Vec<&String> = held
+        .iter()
+        .map(|wrapped| wrapped.local.args.last().expect("command"))
+        .filter(|command| command.contains("htui-kill"))
+        .collect();
+    assert!(
+        killing.is_empty(),
+        "{} of {} launches kill a live sibling, e.g. {:?}",
+        killing.len(),
+        held.len(),
+        killing.first()
+    );
+    assert_eq!(rig.tokens.live(rig.run).len(), THREADS * WRAPS);
+}
+
 // ---------------------------------------------------------------------------------------------
 // P27: the run's sweep
 // ---------------------------------------------------------------------------------------------
