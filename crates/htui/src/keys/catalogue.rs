@@ -720,6 +720,9 @@ pub enum Act {
     SkillsToolsToggle,
     /// `skills.tools_project`: the Tools view's next scope project (MOD-128 M1 D11).
     SkillsToolsProject,
+    /// `skills.tools_probe`: the Tools view reads every entry's readiness and latest version
+    /// again, the runtime's cache bypassed (MOD-128 M2 D10).
+    SkillsToolsProbe,
     /// `skills.library.import`: import skills from a path.
     LibraryImport,
     /// `skills.library.info`: rename and describe the selected skill.
@@ -2137,6 +2140,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "tools_project",
         &["p"],
         "next project",
+    ),
+    // skills/tools.rs (MOD-128 M2 D10): the readiness refresh; `t` is free in the Tools stack.
+    row(
+        Act::SkillsToolsProbe,
+        Skills,
+        "tools_probe",
+        &["t"],
+        "refresh readiness",
     ),
     // [skills.library]
     // library.rs:753.
@@ -3564,6 +3575,7 @@ mod tests {
         Act::RequirementsNew,
         Act::SkillsToolsToggle,
         Act::SkillsToolsProject,
+        Act::SkillsToolsProbe,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3865,6 +3877,7 @@ mod tests {
             Act::RequirementsNew => 292,
             Act::SkillsToolsToggle => 293,
             Act::SkillsToolsProject => 294,
+            Act::SkillsToolsProbe => 295,
         }
     }
 
@@ -3956,9 +3969,9 @@ mod tests {
     }
 
     /// MOD-128 M1 D11: the Tools view's switch is `space` and its project cycle `p`, in
-    /// `[skills]`.
+    /// `[skills]`; MOD-128 M2 D10: its readiness refresh is `t`.
     #[test]
-    fn skills_tools_keys_are_space_and_p() {
+    fn skills_tools_keys_are_space_p_and_t() {
         let toggle = Act::SkillsToolsToggle
             .spec()
             .expect("tools_toggle has a row");
@@ -3971,6 +3984,11 @@ mod tests {
         assert_eq!(project.context, Context::Skills);
         assert_eq!(project.name, "tools_project");
         assert_eq!(project.defaults, ["p"]);
+        let probe = Act::SkillsToolsProbe.spec().expect("tools_probe has a row");
+        assert_eq!(probe.context, Context::Skills);
+        assert_eq!(probe.name, "tools_probe");
+        assert_eq!(probe.defaults, ["t"]);
+        assert_eq!(probe.help, "refresh readiness");
     }
 
     #[test]
@@ -4013,7 +4031,8 @@ mod tests {
         // MOD-117 M3 D14: `workspaces.start_stop`, 277.
         // MOD-118 M3 D16: the compose modal's fifteen, 292; `requirements.new`, 293.
         // MOD-128 M1 D11: `skills.tools_toggle` and `skills.tools_project`, 295.
-        assert_eq!(CATALOGUE.len(), 295);
+        // MOD-128 M2 D10: `skills.tools_probe`, 296.
+        assert_eq!(CATALOGUE.len(), 296);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

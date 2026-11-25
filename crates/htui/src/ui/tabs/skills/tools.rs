@@ -14,18 +14,30 @@
 //! [`StoreRequest::SetBundleSwitch`]; the [`StoreReply::BundleSwitched`] answer replaces that
 //! project's switches, or, when only its re-read failed, keeps the rows held and says so. An
 //! observed part (a daemon, a binary) follows its entry and takes no
-//! switch. `skills.tools_project` cycles the scope's projects. Probe and install status are the
-//! next milestone's; this view names none. The view holds no store handle (`R-NF-3`).
+//! switch. `skills.tools_project` cycles the scope's projects.
+//!
+//! What each entry is worth on this box is read, not stored (MOD-128 M2 D5, D6, D8): when first
+//! shown the view asks the agent runtime for [`StoreRequest::BundleReadiness`] (how ready every
+//! entry is) and [`StoreRequest::ToolVersions`] (the latest release of each installable tool),
+//! once; `skills.tools_probe` asks again with `refresh`. An entry row says its state word
+//! (`ready: <word>`); the record sets the installed version against the latest by the install
+//! plan's own comparison, words each part, shows the daemon's own version and the detail line,
+//! and, for an entry with LLM data, where a provider was seen from this process (D7: `seen in
+//! <name>` or `not seen here`, never `not configured`). Nothing here starts anything: the
+//! runtime runs the one read-only command the catalogue names. The view holds no store handle
+//! (`R-NF-3`).
 //!
 //! No tool is named here (D12, the `the_bundle_code_names_no_tool` sweep): every name, command
-//! and argument shown comes from the catalogue.
+//! and argument shown comes from the catalogue or the reply.
 
 use core::cell::Cell;
 
+use htui_agent::install::tool::older;
 use htui_core::model::bundle::{
     BundleCatalogue, BundleEntry, BundlePart, BundlePartKind, Effective, EffectiveEntry,
     StateSource, bundled, effective, entry_default, stored_switch,
 };
+use htui_core::model::readiness::{EntryStatus, LlmSeen, Readiness};
 use htui_core::model::{BundleSwitch, ProjectId};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -40,7 +52,7 @@ use super::{Detail, DetailPane, render_detail, view_chips};
 use crate::app::{Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
 use crate::skills::{BUNDLE_REQUEST_NAMES, BundleProject, READ_NAME, SkillsSnapshot};
-use crate::store_worker::{StoreReply, StoreRequest};
+use crate::store_worker::{StoreReply, StoreRequest, ToolLatest};
 use crate::ui::Theme;
 use crate::ui::kit::chips::key_line;
 use crate::ui::kit::list::{self, Row, RowKind};
@@ -74,8 +86,30 @@ const OBSERVED: &str = "an observed part follows its entry";
 /// `tools_toggle` on a part while its entry is off: the part's own switch would not show.
 const ENTRY_OFF: &str = "its entry is off: switch the entry on first";
 
-/// What the record says in place of the next milestone's probe and install status.
-const NEXT_MILESTONE: &str = "install and readiness: next milestone";
+/// [`StoreRequest::BundleReadiness`]'s name: its refusal is this view's to say (MOD-128 M2 D5).
+const READINESS_NAME: &str = "bundle_readiness";
+
+/// [`StoreRequest::ToolVersions`]'s name: its refusal is this view's to say.
+const VERSIONS_NAME: &str = "tool_versions";
+
+/// A read in flight, or not yet answered.
+const READING: &str = "reading\u{2026}";
+
+/// `tools_probe` while a read is still out: the runtime would join it, so nothing is sent.
+const STILL_READING: &str = "the readiness read is still in flight";
+
+/// The latest release could not be read.
+const LATEST_UNKNOWN: &str = "latest unknown";
+
+/// D7: where a provider was not seen. Never `not configured`: the daemon's own environment is
+/// not readable from here.
+const LLM_NOT_SEEN: &str = "not seen here (the daemon's own env is not readable)";
+
+/// A fact the readiness read did not give.
+const UNREAD: &str = "not read";
+
+/// The readiness answer has no row for an entry the catalogue lists.
+const NO_ROW: &str = "no row for this entry";
 
 /// A switch that landed although its re-read failed, before the re-read's sentence.
 const SWITCHED: &str = "switched";
@@ -92,16 +126,22 @@ const BROWSE_HINT: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, ""),
     Hint::One(Act::SkillsToolsToggle, "switch"),
     Hint::One(Act::SkillsToolsProject, "project"),
+    Hint::One(Act::SkillsToolsProbe, "probe"),
 ];
 
 /// The list pane's keys while browsing: the view's own acts, not the motion keys, so both fit
-/// the 32-cell list pane.
-const LIST_HINT: HintSpec = DETAIL_HINT;
+/// the 32-cell list pane. The readiness refresh is on the wider record pane's and the shell's
+/// activity pane's.
+const LIST_HINT: HintSpec = &[
+    Hint::One(Act::SkillsToolsToggle, "switch"),
+    Hint::One(Act::SkillsToolsProject, "project"),
+];
 
 /// The record pane's keys while browsing.
 const DETAIL_HINT: HintSpec = &[
     Hint::One(Act::SkillsToolsToggle, "switch"),
     Hint::One(Act::SkillsToolsProject, "project"),
+    Hint::One(Act::SkillsToolsProbe, "probe"),
 ];
 
 /// The D6 sentence of an `mcp_server` part the seed could not link: a server of that name is a
@@ -129,6 +169,73 @@ pub(super) struct ToolsView {
     busy: Option<&'static str>,
     /// The last outcome.
     notice: Option<Notice>,
+    /// The readiness of every entry, as the agent runtime last read it (MOD-128 M2 D5).
+    ready: Read<Vec<EntryStatus>>,
+    /// The latest release of every installable tool (D6).
+    latest: Read<Vec<ToolLatest>>,
+    /// Whether the first show has asked for both reads (D10).
+    asked: bool,
+}
+
+/// One read of this box: its last answer, why the last one was refused, and whether another is
+/// out. A refresh keeps the rows until the answer replaces them.
+#[derive(Debug)]
+struct Read<T> {
+    /// The last answer, `None` before the first one or after a refusal.
+    rows: Option<T>,
+    /// Why the last read was refused.
+    refused: Option<String>,
+    /// A request is in flight.
+    reading: bool,
+}
+
+impl<T> Default for Read<T> {
+    fn default() -> Self {
+        Self {
+            rows: None,
+            refused: None,
+            reading: false,
+        }
+    }
+}
+
+impl<T> Read<T> {
+    /// The answer landed.
+    fn answered(&mut self, rows: T) {
+        self.rows = Some(rows);
+        self.refused = None;
+        self.reading = false;
+    }
+
+    /// The read was refused: the rows held are not what the box says now, so they go.
+    fn refused(&mut self, why: &str) {
+        self.rows = None;
+        self.refused = Some(why.to_owned());
+        self.reading = false;
+    }
+}
+
+impl<'a> Look<'a> {
+    /// The entry's row, when the read gave one.
+    const fn status(self) -> Option<&'a EntryStatus> {
+        match self {
+            Self::Of(status) => Some(status),
+            Self::Pending | Self::Refused(_) | Self::Missing => None,
+        }
+    }
+}
+
+/// What the readiness read holds for one entry.
+#[derive(Debug, Clone, Copy)]
+enum Look<'a> {
+    /// No answer yet.
+    Pending,
+    /// The read was refused: why.
+    Refused(&'a str),
+    /// The answer has no row for the entry.
+    Missing,
+    /// The entry's row.
+    Of(&'a EntryStatus),
 }
 
 /// One list row: an entry (`part: None`) or one of its parts, by key.
@@ -243,13 +350,33 @@ impl ToolsView {
     }
 
     /// The scope changed: the entries, the switches and the write in flight belong to the
-    /// workspace that was left. The notice survives.
+    /// workspace that was left. The notice survives, and so do the box's readings: they are not
+    /// the workspace's, and their replies still land.
     pub(super) fn on_scope_change(&mut self) {
         let notice = self.notice.take();
+        let ready = core::mem::take(&mut self.ready);
+        let latest = core::mem::take(&mut self.latest);
         *self = Self {
             notice,
+            ready,
+            latest,
+            asked: self.asked,
             ..Self::default()
         };
+    }
+
+    /// The view came to be shown (D10): the first time, both reads are asked, as a cached read
+    /// is answered at once; nothing polls, and only `tools_probe` asks again.
+    pub(super) fn on_shown(&mut self, ctx: &Ctx<'_>) {
+        if !core::mem::replace(&mut self.asked, true) {
+            self.ask(false, ctx);
+        }
+    }
+
+    /// Whether this view says a refused `request` itself, so the shell keeps it off its status
+    /// line.
+    pub(super) fn absorbs_failure(request: &str) -> bool {
+        request == READINESS_NAME || request == VERSIONS_NAME
     }
 
     /// A key the tab did not take for the view switch: each candidate act of the chord through
@@ -271,6 +398,7 @@ impl ToolsView {
                 }
                 Act::SkillsToolsToggle => self.toggle(ctx),
                 Act::SkillsToolsProject => self.next_project(),
+                Act::SkillsToolsProbe => self.probe(ctx),
                 Act::PaneScrollDown | Act::PaneScrollUp | Act::PanePageDown | Act::PanePageUp => {
                     return self.scroll.apply(act, self.pane_rows.get());
                 }
@@ -310,6 +438,14 @@ impl ToolsView {
                 Ok(switches) => self.switched(*project, switches),
                 Err(why) => self.switched_unread(why, ctx.keys()),
             },
+            StoreReply::BundleReadiness(rows) => self.ready.answered(rows.clone()),
+            StoreReply::ToolVersions(rows) => self.latest.answered(rows.clone()),
+            StoreReply::Failed { request, message } if *request == READINESS_NAME => {
+                self.ready.refused(message);
+            }
+            StoreReply::Failed { request, message } if *request == VERSIONS_NAME => {
+                self.latest.refused(message);
+            }
             StoreReply::Failed { request, message } if *request == READ_NAME => {
                 self.unavailable = Some(message.clone());
             }
@@ -452,6 +588,25 @@ impl ToolsView {
         }))
     }
 
+    /// Asks for both reads, `refresh` bypassing the runtime's cache (D5, D10); the rows held stay
+    /// until the answers replace them.
+    fn ask(&mut self, refresh: bool, ctx: &Ctx<'_>) {
+        self.ready.reading = true;
+        self.latest.reading = true;
+        ctx.request(StoreRequest::BundleReadiness { refresh });
+        ctx.request(StoreRequest::ToolVersions { refresh });
+    }
+
+    /// `tools_probe`: both reads again, fresh; not while one is out.
+    fn probe(&mut self, ctx: &Ctx<'_>) {
+        if self.ready.reading || self.latest.reading {
+            self.notice = Some(Notice::Info(STILL_READING.to_owned()));
+            return;
+        }
+        self.notice = None;
+        self.ask(true, ctx);
+    }
+
     /// `tools_project`: the next scope project, wrapping.
     fn next_project(&mut self) {
         let count = self
@@ -484,6 +639,108 @@ impl ToolsView {
                 .find(|stored| stored.key == entry)
                 .is_some_and(|stored| stored.parts.iter().any(|link| link.part == part))
         })
+    }
+
+    /// What the readiness read holds for entry `key`.
+    fn look(&self, key: &str) -> Look<'_> {
+        match (&self.ready.rows, &self.ready.refused) {
+            (Some(rows), _) => rows
+                .iter()
+                .find(|row| row.key == key)
+                .map_or(Look::Missing, Look::Of),
+            (None, Some(why)) => Look::Refused(why),
+            (None, None) => Look::Pending,
+        }
+    }
+
+    /// The state word an entry's list row shows: the reason of an `unknown` is the record's.
+    fn ready_word(&self, key: &str) -> String {
+        match self.look(key) {
+            Look::Pending => READING.to_owned(),
+            Look::Refused(_) | Look::Missing => {
+                Readiness::Unknown { why: String::new() }.word().to_owned()
+            }
+            Look::Of(status) => status.readiness.word().to_owned(),
+        }
+    }
+
+    /// An entry's state as the record says it: the word and what it was seen as, `unknown (<why>)`
+    /// for a read that could not be made, and `reading…` beside the rows held while another read
+    /// is out.
+    fn ready_text(&self, key: &str) -> String {
+        let said = match self.look(key) {
+            Look::Pending => return READING.to_owned(),
+            Look::Refused(why) => unknown(why),
+            Look::Missing => unknown(NO_ROW),
+            Look::Of(status) => match &status.readiness {
+                Readiness::WrongSurface { found, want } => {
+                    format!("{} (found {found}, want {want})", status.readiness.word())
+                }
+                Readiness::Unknown { why } => unknown(why),
+                other => other.word().to_owned(),
+            },
+        };
+        if self.ready.reading || self.latest.reading {
+            format!("{said} \u{b7} {READING}")
+        } else {
+            said
+        }
+    }
+
+    /// The installed version: `not installed`, `installed` for a tool that has no version.
+    fn installed_text(&self, key: &str) -> String {
+        match self.look(key) {
+            Look::Pending => READING.to_owned(),
+            Look::Refused(_) | Look::Missing => "unknown".to_owned(),
+            Look::Of(status) => match status.installed.as_deref() {
+                None => "not installed".to_owned(),
+                Some("") => "installed".to_owned(),
+                Some(version) => version.to_owned(),
+            },
+        }
+    }
+
+    /// The latest release of the entry's install key, set against what is installed by the install
+    /// plan's own comparison ([`older`], D6): `<latest> · update available`, `<latest> · current`,
+    /// the bare release when nothing comparable is installed, or `latest unknown`.
+    fn latest_text(&self, def: &BundleEntry, installed: Option<&str>) -> String {
+        let (rows, refused) = (&self.latest.rows, &self.latest.refused);
+        let Some(rows) = rows else {
+            return match refused {
+                Some(why) => format!("{LATEST_UNKNOWN}: {why}"),
+                None => READING.to_owned(),
+            };
+        };
+        let latest = def
+            .install
+            .as_deref()
+            .and_then(|key| rows.iter().find(|row| row.key == key))
+            .map(|row| &row.latest);
+        match latest {
+            None => LATEST_UNKNOWN.to_owned(),
+            Some(Err(why)) => format!("{LATEST_UNKNOWN}: {why}"),
+            Some(Ok(latest)) => match installed.filter(|version| !version.is_empty()) {
+                Some(version) if older(version, latest) => {
+                    format!("{latest} \u{b7} update available")
+                }
+                Some(_) => format!("{latest} \u{b7} current"),
+                None => latest.clone(),
+            },
+        }
+    }
+
+    /// D7: where an LLM provider was seen from this process, as a sentence.
+    fn llm_text(&self, key: &str) -> String {
+        match self.look(key) {
+            Look::Pending => READING.to_owned(),
+            Look::Refused(_) | Look::Missing => UNREAD.to_owned(),
+            Look::Of(status) => match &status.llm {
+                LlmSeen::Env(name) => format!("seen in {name}"),
+                LlmSeen::File(path) => format!("seen in {}", path.replace("{home}", "~")),
+                LlmSeen::NotSeen => LLM_NOT_SEEN.to_owned(),
+                LlmSeen::NotProbed => UNREAD.to_owned(),
+            },
+        }
     }
 
     /// What the chosen project has on, or the defaults when there is none (a coding project's,
@@ -623,7 +880,7 @@ impl ToolsView {
                 .iter()
                 .flat_map(|entry| {
                     core::iter::once(Row {
-                        line: Line::styled(entry_row(entry), theme.base),
+                        line: Line::styled(self.entry_row(entry), theme.base),
                         kind: RowKind::Item,
                     })
                     .chain(entry.parts.iter().map(|part| {
@@ -718,28 +975,13 @@ impl ToolsView {
             {
                 Some(part) => {
                     let linked = self.linked(entry.key, &part.part.key);
-                    part_record(&mut lines, entry, part, linked, width, theme);
+                    self.part_record(&mut lines, entry, part, linked, width, theme);
                 }
-                None => entry_record(&mut lines, entry, width, theme),
+                None => self.entry_record(&mut lines, entry, width, theme),
             }
         }
         (title, Detail::Lines(lines))
     }
-}
-
-/// An entry's list row: its name, its state and where it comes from, its roles, and whether it is
-/// the mandatory reader.
-fn entry_row(entry: &EffectiveEntry<'_>) -> String {
-    let mut row = format!(
-        "  {} \u{b7} {} \u{b7} {}",
-        entry.entry.name,
-        state_text(entry.state, true),
-        roles_text(entry.entry)
-    );
-    if entry.entry.mandatory_reader {
-        row.push_str(" \u{b7} mandatory reader");
-    }
-    row
 }
 
 /// A part's list row, indented under its entry: its key, its state, then its kind (the state
@@ -799,168 +1041,281 @@ fn header(text: String, theme: &Theme) -> Line<'static> {
     )
 }
 
-/// An entry's record: its description, install key, languages, version range, preset, excerpt
-/// command and hygiene, its tool counts, then the tools by name (they scroll).
-fn entry_record(
-    lines: &mut Vec<Line<'static>>,
-    entry: &EffectiveEntry<'_>,
-    width: usize,
-    theme: &Theme,
-) {
-    let def = entry.entry;
-    lines.push(header(
-        format!("{} \u{b7} {}", def.name, state_text(entry.state, true)),
-        theme,
-    ));
-    if !def.description.is_empty() {
-        lines.push(Line::styled(def.description.clone(), theme.dim));
-    }
-    lines.push(Line::default());
-    let mut roles = roles_text(def);
-    if def.mandatory_reader {
-        roles.push_str(" \u{b7} mandatory reader");
-    }
-    lines.extend(field("roles", roles, width, theme));
-    let none = || "none".to_owned();
-    lines.extend(field(
-        "install",
-        def.install.clone().unwrap_or_else(none),
-        width,
-        theme,
-    ));
-    let languages = if def.languages.is_empty() {
-        none()
-    } else {
-        def.languages.join(", ")
-    };
-    lines.extend(field("languages", languages, width, theme));
-    lines.extend(field("version", version_text(def), width, theme));
-    lines.extend(field(
-        "preset",
-        def.preset.clone().unwrap_or_else(none),
-        width,
-        theme,
-    ));
-    lines.extend(field(
-        "excerpt",
-        def.excerpt.as_ref().map_or_else(none, |excerpt| {
-            command_line(&excerpt.command, &excerpt.args)
-        }),
-        width,
-        theme,
-    ));
-    let mut hygiene = Vec::new();
-    if !def.hygiene.env.is_empty() {
-        hygiene.push(format!("env {}", pairs_text(&def.hygiene.env)));
-    }
-    if !def.hygiene.args.is_empty() {
-        hygiene.push(format!("args {}", def.hygiene.args.join(" ")));
-    }
-    let hygiene = if hygiene.is_empty() {
-        none()
-    } else {
-        hygiene.join(" \u{b7} ")
-    };
-    lines.extend(field("hygiene", hygiene, width, theme));
-    lines.extend(field(
-        "expected tools",
-        def.expected_tools.len().to_string(),
-        width,
-        theme,
-    ));
-    lines.extend(field(
-        "edit tools",
-        def.edit_tools.len().to_string(),
-        width,
-        theme,
-    ));
-    lines.push(Line::default());
-    lines.push(Line::styled(NEXT_MILESTONE, theme.dim));
-    for (label, names) in [
-        ("expected tools", &def.expected_tools),
-        ("edit tools", &def.edit_tools),
-    ] {
-        if names.is_empty() {
-            continue;
-        }
-        lines.push(Line::default());
-        lines.push(Line::styled(label, theme.dim));
-        lines.extend(
-            names
-                .iter()
-                .map(|name| Line::styled(format!("  {name}"), theme.base)),
-        );
-    }
+/// `unknown (<why>)`: a read that could not be made, with what went wrong.
+fn unknown(why: &str) -> String {
+    format!(
+        "{} ({why})",
+        Readiness::Unknown { why: String::new() }.word()
+    )
 }
 
-/// A part's record: its kind and state, an `mcp_server` part's command line and env and the entry
-/// it is part of (or the D6 sentence), an observed part's probe.
-fn part_record(
-    lines: &mut Vec<Line<'static>>,
-    entry: &EffectiveEntry<'_>,
-    part: &htui_core::model::bundle::EffectivePart<'_>,
-    linked: bool,
-    width: usize,
-    theme: &Theme,
-) {
-    lines.push(header(
-        format!(
-            "{} \u{203a} {} \u{b7} {}",
+impl ToolsView {
+    /// An entry's list row: its name, how ready it is (right after the name, so the 32-cell list
+    /// still shows it), its state and where it comes from, its roles, and whether it is the
+    /// mandatory reader.
+    fn entry_row(&self, entry: &EffectiveEntry<'_>) -> String {
+        let mut row = format!(
+            "  {} \u{b7} ready: {} \u{b7} {} \u{b7} {}",
             entry.entry.name,
-            part.part.key,
-            state_text(part.state, false)
-        ),
-        theme,
-    ));
-    lines.push(Line::styled(kind_text(entry.entry, part.part), theme.dim));
-    lines.push(Line::default());
-    match &part.part.kind {
-        BundlePartKind::McpServer { server } => {
-            if !server.description.is_empty() {
+            self.ready_word(entry.key),
+            state_text(entry.state, true),
+            roles_text(entry.entry)
+        );
+        if entry.entry.mandatory_reader {
+            row.push_str(" \u{b7} mandatory reader");
+        }
+        row
+    }
+
+    /// An entry's record: its description, how ready it is, installed against latest, the
+    /// daemon's version, the LLM fact and each part's word, then its install key, languages,
+    /// version range, preset, excerpt command and hygiene, its tool counts, then the tools by
+    /// name (they scroll).
+    fn entry_record(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        entry: &EffectiveEntry<'_>,
+        width: usize,
+        theme: &Theme,
+    ) {
+        let def = entry.entry;
+        lines.push(header(
+            format!("{} \u{b7} {}", def.name, state_text(entry.state, true)),
+            theme,
+        ));
+        if !def.description.is_empty() {
+            lines.push(Line::styled(def.description.clone(), theme.dim));
+        }
+        lines.push(Line::default());
+        self.entry_facts(lines, entry, width, theme);
+        let mut roles = roles_text(def);
+        if def.mandatory_reader {
+            roles.push_str(" \u{b7} mandatory reader");
+        }
+        lines.extend(field("roles", roles, width, theme));
+        let none = || "none".to_owned();
+        lines.extend(field(
+            "install",
+            def.install.clone().unwrap_or_else(none),
+            width,
+            theme,
+        ));
+        let languages = if def.languages.is_empty() {
+            none()
+        } else {
+            def.languages.join(", ")
+        };
+        lines.extend(field("languages", languages, width, theme));
+        lines.extend(field("version", version_text(def), width, theme));
+        lines.extend(field(
+            "preset",
+            def.preset.clone().unwrap_or_else(none),
+            width,
+            theme,
+        ));
+        lines.extend(field(
+            "excerpt",
+            def.excerpt.as_ref().map_or_else(none, |excerpt| {
+                command_line(&excerpt.command, &excerpt.args)
+            }),
+            width,
+            theme,
+        ));
+        let mut hygiene = Vec::new();
+        if !def.hygiene.env.is_empty() {
+            hygiene.push(format!("env {}", pairs_text(&def.hygiene.env)));
+        }
+        if !def.hygiene.args.is_empty() {
+            hygiene.push(format!("args {}", def.hygiene.args.join(" ")));
+        }
+        let hygiene = if hygiene.is_empty() {
+            none()
+        } else {
+            hygiene.join(" \u{b7} ")
+        };
+        lines.extend(field("hygiene", hygiene, width, theme));
+        lines.extend(field(
+            "expected tools",
+            def.expected_tools.len().to_string(),
+            width,
+            theme,
+        ));
+        lines.extend(field(
+            "edit tools",
+            def.edit_tools.len().to_string(),
+            width,
+            theme,
+        ));
+        for (label, names) in [
+            ("expected tools", &def.expected_tools),
+            ("edit tools", &def.edit_tools),
+        ] {
+            if names.is_empty() {
+                continue;
+            }
+            lines.push(Line::default());
+            lines.push(Line::styled(label, theme.dim));
+            lines.extend(
+                names
+                    .iter()
+                    .map(|name| Line::styled(format!("  {name}"), theme.base)),
+            );
+        }
+    }
+
+    /// What the reads say of an entry (MOD-128 M2 D6, D7), then a blank line: its state, the
+    /// installed version against the latest, the daemon's own version, the detail line, the LLM
+    /// fact (for an entry with LLM data) and each part's word.
+    fn entry_facts(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        entry: &EffectiveEntry<'_>,
+        width: usize,
+        theme: &Theme,
+    ) {
+        let (def, key) = (entry.entry, entry.key);
+        let status = self.look(key).status();
+        lines.extend(field("ready", self.ready_text(key), width, theme));
+        lines.extend(field("installed", self.installed_text(key), width, theme));
+        lines.extend(field(
+            "latest",
+            self.latest_text(def, status.and_then(|status| status.installed.as_deref())),
+            width,
+            theme,
+        ));
+        if let Some(version) = status.and_then(|status| status.daemon_version.as_deref()) {
+            lines.extend(field("daemon version", version.to_owned(), width, theme));
+        }
+        if def.ready.llm.is_some() {
+            lines.extend(field("llm provider", self.llm_text(key), width, theme));
+        }
+        if let Some(status) = status {
+            if let Some(detail) = extra_detail(status) {
+                lines.extend(field("detail", detail.to_owned(), width, theme));
+            }
+            let parts = def
+                .parts
+                .iter()
+                .map(|part| format!("{} {}", part.key, status.part_word(part)))
+                .collect::<Vec<_>>()
+                .join(" \u{b7} ");
+            lines.extend(field("parts", parts, width, theme));
+        }
+        lines.push(Line::default());
+    }
+
+    /// A part's record: its kind and state, an `mcp_server` part's command line and env and the
+    /// entry it is part of (or the D6 sentence), an observed part's probe, then the part's word
+    /// from the readiness read and, for a daemon, its own version and the detail line, for a
+    /// binary, where it was found.
+    fn part_record(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        entry: &EffectiveEntry<'_>,
+        part: &htui_core::model::bundle::EffectivePart<'_>,
+        linked: bool,
+        width: usize,
+        theme: &Theme,
+    ) {
+        lines.push(header(
+            format!(
+                "{} \u{203a} {} \u{b7} {}",
+                entry.entry.name,
+                part.part.key,
+                state_text(part.state, false)
+            ),
+            theme,
+        ));
+        lines.push(Line::styled(kind_text(entry.entry, part.part), theme.dim));
+        lines.push(Line::default());
+        match &part.part.kind {
+            BundlePartKind::McpServer { server } => {
+                if !server.description.is_empty() {
+                    lines.extend(field(
+                        "description",
+                        server.description.clone(),
+                        width,
+                        theme,
+                    ));
+                }
                 lines.extend(field(
-                    "description",
-                    server.description.clone(),
+                    "command",
+                    command_line(&server.command, &server.args),
                     width,
                     theme,
                 ));
+                if !server.env.is_empty() {
+                    lines.extend(field("env", pairs_text(&server.env), width, theme));
+                }
+                lines.extend(field("part of", entry.key.to_owned(), width, theme));
             }
-            lines.extend(field(
-                "command",
-                command_line(&server.command, &server.args),
-                width,
-                theme,
-            ));
-            if !server.env.is_empty() {
-                lines.extend(field("env", pairs_text(&server.env), width, theme));
+            BundlePartKind::Daemon => {}
+            BundlePartKind::Binary { probe } => {
+                lines.extend(field("probe", probe.clone(), width, theme));
             }
-            lines.extend(field("part of", entry.key.to_owned(), width, theme));
-            if !linked {
+        }
+        let look = self.look(entry.key);
+        let word = match look {
+            Look::Pending => READING.to_owned(),
+            Look::Refused(why) => unknown(why),
+            Look::Missing => unknown(NO_ROW),
+            Look::Of(status) => status.part_word(part.part),
+        };
+        lines.extend(field("status", word, width, theme));
+        if let Some(status) = look.status() {
+            match &part.part.kind {
+                BundlePartKind::Daemon => {
+                    if let Some(version) = &status.daemon_version {
+                        lines.extend(field("version", version.clone(), width, theme));
+                    }
+                    if let Some(detail) = extra_detail(status) {
+                        lines.extend(field("detail", detail.to_owned(), width, theme));
+                    }
+                }
+                BundlePartKind::Binary { .. } => {
+                    if let Some(path) = &status.path {
+                        lines.extend(field("path", path.clone(), width, theme));
+                    }
+                }
+                BundlePartKind::McpServer { .. } => {}
+            }
+        }
+        match &part.part.kind {
+            BundlePartKind::McpServer { server } if !linked => {
                 lines.push(Line::default());
                 lines.push(Line::styled(not_linked(&server.name), theme.warning));
             }
-        }
-        BundlePartKind::Daemon => {
-            lines.push(Line::styled(OBSERVED, theme.dim));
-        }
-        BundlePartKind::Binary { probe } => {
-            lines.extend(field("probe", probe.clone(), width, theme));
-            lines.push(Line::styled(OBSERVED, theme.dim));
+            BundlePartKind::McpServer { .. } => {}
+            BundlePartKind::Daemon | BundlePartKind::Binary { .. } => {
+                lines.push(Line::default());
+                lines.push(Line::styled(OBSERVED, theme.dim));
+            }
         }
     }
-    lines.push(Line::default());
-    lines.push(Line::styled(NEXT_MILESTONE, theme.dim));
+}
+
+/// The detail line of a status when it says more than its state already does: an `unknown`
+/// carries its reason in the state's own words.
+fn extra_detail(status: &EntryStatus) -> Option<&str> {
+    let detail = status.detail.as_str();
+    let said = matches!(&status.readiness, Readiness::Unknown { why } if why == detail);
+    (!detail.is_empty() && !said).then_some(detail)
 }
 
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, Utc};
     use crossterm::event::{KeyCode, KeyModifiers};
     use htui_core::fixtures::ids;
+    use htui_core::model::readiness::{EntryStatus, LlmSeen, Readiness};
     use htui_core::model::{McpServerId, Scope, StoredBundle, StoredPart};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     use super::*;
     use crate::app::{Action, Emit, TopBarState};
     use crate::skills::{BundleSnapshot, ProjectSkills};
-    use crate::store_worker::Origin;
+    use crate::store_worker::{Origin, ToolLatest};
     use crate::ui::tabs::skills::SkillsTab;
 
     /// What a `Ctx` borrows, held by the test.
@@ -996,7 +1351,8 @@ mod tests {
             )
         }
 
-        /// The switch requests sent since the last call; any other request panics.
+        /// The switch requests sent since the last call; any other request but the two reads
+        /// (see [`probes`](Self::probes)) panics.
         fn sent(&self) -> Vec<Sent> {
             self.emit
                 .take()
@@ -1008,8 +1364,31 @@ mod tests {
                         part,
                         enabled,
                     }) => Some((project, entry, part, enabled)),
+                    Action::Store(
+                        StoreRequest::BundleReadiness { .. } | StoreRequest::ToolVersions { .. },
+                    ) => None,
                     Action::Store(other) => panic!("only switches are sent, not {other:?}"),
                     _ => None,
+                })
+                .collect()
+        }
+
+        /// The readiness and latest-version reads sent since the last call, as `(request name,
+        /// refresh)` in the order sent; any other request panics.
+        fn probes(&self) -> Vec<(&'static str, bool)> {
+            self.emit
+                .take()
+                .into_iter()
+                .filter_map(|action| {
+                    let Action::Store(request) = action else {
+                        return None;
+                    };
+                    let name = request.name();
+                    match request {
+                        StoreRequest::BundleReadiness { refresh }
+                        | StoreRequest::ToolVersions { refresh } => Some((name, refresh)),
+                        other => panic!("only the two reads are sent, not {other:?}"),
+                    }
                 })
                 .collect()
         }
@@ -1090,7 +1469,7 @@ mod tests {
         shown
             .iter()
             .flat_map(|entry| {
-                core::iter::once(entry_row(entry)).chain(
+                core::iter::once(view.entry_row(entry)).chain(
                     entry
                         .parts
                         .iter()
@@ -1150,8 +1529,8 @@ mod tests {
         let texts = row_texts(&view);
         assert_eq!(
             texts[0],
-            "  Gortex \u{b7} on \u{b7} default for coding \u{b7} reader, excerpt \u{b7} \
-             mandatory reader"
+            "  Gortex \u{b7} ready: reading\u{2026} \u{b7} on \u{b7} default for coding \u{b7} \
+             reader, excerpt \u{b7} mandatory reader"
         );
         assert_eq!(
             texts[1],
@@ -1168,7 +1547,7 @@ mod tests {
         );
         assert_eq!(
             texts[4],
-            "  Graphify \u{b7} off \u{b7} default \u{b7} architecture"
+            "  Graphify \u{b7} ready: reading\u{2026} \u{b7} off \u{b7} default \u{b7} architecture"
         );
         assert_eq!(
             texts[5],
@@ -1203,7 +1582,9 @@ mod tests {
                 entry.key
             );
         }
-        assert!(row_texts(&view)[0].starts_with("  Gortex \u{b7} off \u{b7} default \u{b7}"));
+        assert!(row_texts(&view)[0].starts_with(
+            "  Gortex \u{b7} ready: reading\u{2026} \u{b7} off \u{b7} default \u{b7}"
+        ));
         let (title, _) = view.detail(&bench.theme, 80);
         assert_eq!(title, "for notes (research)");
     }
@@ -1541,5 +1922,484 @@ mod tests {
         assert!(bench.sent().is_empty());
         assert_eq!(view.notice, Some(Notice::Info(NO_PROJECT.to_owned())));
         assert!(row_texts(&view)[0].contains("on \u{b7} default for coding"));
+    }
+
+    // --- readiness, installed against latest and the LLM fact (MOD-128 M2 T4) ------------------
+
+    /// A status for `key`: how ready it is and the version installed (`None`: not installed).
+    fn status(key: &str, readiness: Readiness, installed: Option<&str>) -> EntryStatus {
+        EntryStatus {
+            key: key.to_owned(),
+            readiness,
+            installed: installed.map(str::to_owned),
+            path: installed.map(|_| format!("/opt/bin/{key}")),
+            daemon_version: None,
+            llm: LlmSeen::NotProbed,
+            detail: String::new(),
+            read_at: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    /// A `BundleReadiness` reply: one status per catalogue entry in key order, the first entry's
+    /// as given and every other one ready.
+    fn statuses_with(first: EntryStatus) -> StoreReply {
+        StoreReply::BundleReadiness(
+            bundled()
+                .entries
+                .keys()
+                .map(|key| {
+                    if *key == first.key {
+                        first.clone()
+                    } else {
+                        status(key, Readiness::Ready, Some("1.0.0"))
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// A latest-version row for the seed key `key`.
+    fn latest(key: &str, version: Result<&str, &str>) -> ToolLatest {
+        ToolLatest {
+            key: key.to_owned(),
+            probe: key.to_owned(),
+            latest: version.map(str::to_owned).map_err(str::to_owned),
+            read_at: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    /// A view over one coding project that has been shown: both reads asked, nothing answered.
+    fn shown_view(bench: &Bench) -> ToolsView {
+        let mut view = view(
+            snapshot(vec![project(ids::PROJECT_HTUI, "htui", true)], Vec::new()),
+            bench,
+        );
+        view.on_shown(&bench.ctx());
+        assert_eq!(bench.probes().len(), 2);
+        view
+    }
+
+    /// The record pane's lines for the cursor row at `width` cells, one string.
+    fn record(view: &ToolsView, bench: &Bench, width: usize) -> String {
+        match view.detail(&bench.theme, width).1 {
+            Detail::Lines(lines) => lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => panic!("the record's lines"),
+        }
+    }
+
+    /// The whole view drawn at `width` x `height`, one string of rows.
+    fn drawn(view: &ToolsView, bench: &Bench, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a terminal");
+        terminal
+            .draw(|frame| view.render(frame, frame.area(), &bench.ctx()))
+            .expect("the frame draws");
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// D10: the view asks for the readiness and the latest versions once, when first shown, and
+    /// never again by itself; a scope change keeps what it read and asks nothing.
+    #[test]
+    fn the_first_show_asks_for_both_reads_once() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let mut view = view(
+            snapshot(vec![project(ids::PROJECT_HTUI, "htui", true)], Vec::new()),
+            &bench,
+        );
+        assert!(bench.probes().is_empty(), "a snapshot asks for nothing");
+        view.on_shown(&bench.ctx());
+        assert_eq!(
+            bench.probes(),
+            [("bundle_readiness", false), ("tool_versions", false)]
+        );
+        view.on_shown(&bench.ctx());
+        assert!(bench.probes().is_empty(), "once");
+        view.on_reply(
+            &statuses_with(status("gortex", Readiness::Warming, Some("0.64.11"))),
+            &mut bench.ctx(),
+        );
+        view.on_scope_change();
+        view.on_reply(
+            &StoreReply::Skills(Box::new(snapshot(
+                vec![project(ids::PROJECT_HTUI, "htui", true)],
+                Vec::new(),
+            ))),
+            &mut bench.ctx(),
+        );
+        view.on_shown(&bench.ctx());
+        assert!(bench.probes().is_empty(), "a scope change asks nothing");
+        assert!(
+            row_texts(&view)[0].contains("ready: warming"),
+            "{:?}",
+            row_texts(&view)
+        );
+    }
+
+    /// D10: `tools_probe` asks for both reads again with `refresh: true`, once while they are in
+    /// flight, and again after the answers.
+    #[test]
+    fn the_probe_key_reads_both_again_fresh() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let mut view = shown_view(&bench);
+        view.on_reply(
+            &statuses_with(status("gortex", Readiness::Ready, Some("0.64.11"))),
+            &mut bench.ctx(),
+        );
+        view.on_reply(
+            &StoreReply::ToolVersions(vec![latest("gortex", Ok("0.64.11"))]),
+            &mut bench.ctx(),
+        );
+        assert_eq!(
+            press(&mut view, &bench, KeyCode::Char('t')),
+            Handled::Consumed
+        );
+        assert_eq!(
+            bench.probes(),
+            [("bundle_readiness", true), ("tool_versions", true)]
+        );
+        // The previous rows stay, and the record says it is reading again.
+        assert!(
+            row_texts(&view)[0].contains("ready: ready"),
+            "{:?}",
+            row_texts(&view)
+        );
+        assert!(
+            record(&view, &bench, 100).contains("ready \u{b7} reading\u{2026}"),
+            "{}",
+            record(&view, &bench, 100)
+        );
+        // Not twice while the answer is out.
+        press(&mut view, &bench, KeyCode::Char('t'));
+        assert!(bench.probes().is_empty());
+        assert_eq!(
+            view.notice,
+            Some(Notice::Info(STILL_READING.to_owned())),
+            "and it says why nothing went"
+        );
+        view.on_reply(
+            &statuses_with(status("gortex", Readiness::Warming, Some("0.64.11"))),
+            &mut bench.ctx(),
+        );
+        view.on_reply(
+            &StoreReply::ToolVersions(vec![latest("gortex", Ok("0.64.11"))]),
+            &mut bench.ctx(),
+        );
+        assert!(row_texts(&view)[0].contains("ready: warming"));
+        assert!(!record(&view, &bench, 100).contains("reading"));
+        press(&mut view, &bench, KeyCode::Char('t'));
+        assert_eq!(
+            bench.probes(),
+            [("bundle_readiness", true), ("tool_versions", true)]
+        );
+    }
+
+    /// Before the first answer the rows and the record say `reading…`, and no version is
+    /// invented.
+    #[test]
+    fn before_the_answer_everything_reads_reading() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let view = shown_view(&bench);
+        assert!(
+            row_texts(&view)[0].contains("ready: reading\u{2026}"),
+            "{:?}",
+            row_texts(&view)
+        );
+        let record = record(&view, &bench, 100);
+        for label in ["ready", "installed", "latest"] {
+            assert!(
+                record.contains(&format!("{label:<15} reading\u{2026}")),
+                "{label}: {record}"
+            );
+        }
+    }
+
+    /// All six states, in the row and in the record; `unknown` and `wrong surface` carry their
+    /// reason in the record, and no state says anything about starting a daemon.
+    #[test]
+    fn the_six_states_are_worded() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let cases = [
+            (
+                Readiness::NotInstalled,
+                None,
+                "not installed",
+                "not installed",
+            ),
+            (
+                Readiness::NotRunning,
+                Some("0.64.11"),
+                "not running",
+                "not running",
+            ),
+            (Readiness::Warming, Some("0.64.11"), "warming", "warming"),
+            (
+                Readiness::WrongSurface {
+                    found: "0.63.0".to_owned(),
+                    want: ">=0.64.11, <0.65.0".to_owned(),
+                },
+                Some("0.63.0"),
+                "wrong surface",
+                "wrong surface (found 0.63.0, want >=0.64.11, <0.65.0)",
+            ),
+            (Readiness::Ready, Some("0.64.11"), "ready", "ready"),
+            (
+                Readiness::Unknown {
+                    why: "the daemon did not answer in 5000 ms".to_owned(),
+                },
+                Some("0.64.11"),
+                "unknown",
+                "unknown (the daemon did not answer in 5000 ms)",
+            ),
+        ];
+        for (readiness, installed, word, said) in cases {
+            let mut view = shown_view(&bench);
+            view.on_reply(
+                &statuses_with(status("gortex", readiness, installed)),
+                &mut bench.ctx(),
+            );
+            let row = row_texts(&view).swap_remove(0);
+            assert!(
+                row.starts_with(&format!(
+                    "  Gortex \u{b7} ready: {word} \u{b7} on \u{b7} default for coding"
+                )),
+                "{row}"
+            );
+            let record = record(&view, &bench, 100);
+            assert!(
+                record.contains(&format!("{:<15} {said}", "ready")),
+                "{word}: {record}"
+            );
+            let frame = drawn(&view, &bench, 120, 36).to_lowercase();
+            for banned in ["start", "launch", "not configured"] {
+                assert!(!frame.contains(banned), "{word} says {banned}: {frame}");
+            }
+        }
+    }
+
+    /// A refused read is `unknown (<why>)` for readiness and `latest unknown: <why>` for the
+    /// latest, the refusal ends the read, and the shell's status line is left out of it.
+    #[test]
+    fn a_refused_read_says_unknown_with_its_reason() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let mut view = shown_view(&bench);
+        view.on_reply(
+            &StoreReply::Failed {
+                request: StoreRequest::BundleReadiness { refresh: false }.name(),
+                message: "no agent runtime in this build".to_owned(),
+            },
+            &mut bench.ctx(),
+        );
+        view.on_reply(
+            &StoreReply::Failed {
+                request: StoreRequest::ToolVersions { refresh: false }.name(),
+                message: "rate limited".to_owned(),
+            },
+            &mut bench.ctx(),
+        );
+        assert!(
+            row_texts(&view)[0].starts_with("  Gortex \u{b7} ready: unknown \u{b7} on"),
+            "{:?}",
+            row_texts(&view)
+        );
+        let record = record(&view, &bench, 100);
+        assert!(
+            record.contains("unknown (no agent runtime in this build)"),
+            "{record}"
+        );
+        assert!(record.contains("latest unknown: rate limited"), "{record}");
+        assert!(ToolsView::absorbs_failure("bundle_readiness"));
+        assert!(ToolsView::absorbs_failure("tool_versions"));
+        assert!(!ToolsView::absorbs_failure("skills"));
+        press(&mut view, &bench, KeyCode::Char('t'));
+        assert_eq!(bench.probes().len(), 2, "a refusal ends the read");
+    }
+
+    /// D6: installed against latest by the install plan's own comparison: `update available`,
+    /// `current`, `latest unknown`, and not installed with a release out.
+    #[test]
+    fn installed_is_set_against_latest() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let cases = [
+            (
+                Some("0.64.11"),
+                Some(Ok("0.64.12")),
+                "0.64.11",
+                "0.64.12 \u{b7} update available",
+            ),
+            (
+                Some("0.64.11"),
+                Some(Ok("v0.64.11")),
+                "0.64.11",
+                "v0.64.11 \u{b7} current",
+            ),
+            (
+                Some("0.65.0"),
+                Some(Ok("0.64.12")),
+                "0.65.0",
+                "0.64.12 \u{b7} current",
+            ),
+            (
+                Some("0.64.11"),
+                Some(Err("rate limited")),
+                "0.64.11",
+                "latest unknown: rate limited",
+            ),
+            (Some("0.64.11"), None, "0.64.11", "latest unknown"),
+            (None, Some(Ok("0.64.12")), "not installed", "0.64.12"),
+            (Some(""), Some(Ok("0.64.12")), "installed", "0.64.12"),
+        ];
+        for (installed, latest_row, installed_said, latest_said) in cases {
+            let mut view = shown_view(&bench);
+            let readiness = if installed.is_some() {
+                Readiness::Ready
+            } else {
+                Readiness::NotInstalled
+            };
+            view.on_reply(
+                &statuses_with(status("gortex", readiness, installed)),
+                &mut bench.ctx(),
+            );
+            view.on_reply(
+                &StoreReply::ToolVersions(
+                    latest_row
+                        .map(|row| latest("gortex", row))
+                        .into_iter()
+                        .collect(),
+                ),
+                &mut bench.ctx(),
+            );
+            let record = record(&view, &bench, 100);
+            assert!(
+                record.contains(&format!("{:<15} {installed_said}\n", "installed")),
+                "{installed:?}: {record}"
+            );
+            assert!(
+                record.contains(&format!("{:<15} {latest_said}\n", "latest")),
+                "{installed:?} {latest_row:?}: {record}"
+            );
+        }
+    }
+
+    /// D7: the LLM line says where a provider was seen or that it was not seen here, never
+    /// `not configured`, and only for an entry whose catalogue data has an LLM probe.
+    #[test]
+    fn the_llm_line_says_seen_or_not_seen_here() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let cases = [
+            (
+                LlmSeen::Env("PROVIDER_VAR".to_owned()),
+                "seen in PROVIDER_VAR",
+            ),
+            (
+                LlmSeen::File("{home}/.tool/config.yaml".to_owned()),
+                "seen in ~/.tool/config.yaml",
+            ),
+            (
+                LlmSeen::NotSeen,
+                "not seen here (the daemon's own env is not readable)",
+            ),
+            (LlmSeen::NotProbed, "not read"),
+        ];
+        for (seen, said) in cases {
+            let mut view = shown_view(&bench);
+            let mut gortex = status("gortex", Readiness::Ready, Some("0.64.11"));
+            gortex.llm = seen;
+            view.on_reply(&statuses_with(gortex), &mut bench.ctx());
+            let record = record(&view, &bench, 100);
+            assert!(
+                record.contains(&format!("{:<15} {said}", "llm provider")),
+                "{said}: {record}"
+            );
+            assert!(!record.to_lowercase().contains("not configured"));
+        }
+        // An entry with no LLM data has no line, whatever the status holds.
+        let mut view = shown_view(&bench);
+        let mut graphify = status("graphify", Readiness::Ready, Some("0.9.119"));
+        graphify.llm = LlmSeen::NotSeen;
+        view.on_reply(&statuses_with(graphify), &mut bench.ctx());
+        for _ in 0..4 {
+            press(&mut view, &bench, KeyCode::Char('j'));
+        }
+        let record = record(&view, &bench, 100);
+        assert!(record.starts_with("Graphify"), "{record}");
+        assert!(!record.contains("llm provider"), "{record}");
+        // Before the answer the line reads `reading…`, for the entry that has one.
+        let view = shown_view(&bench);
+        assert!(
+            record_of(&view, &bench).contains(&format!("{:<15} reading\u{2026}", "llm provider"))
+        );
+    }
+
+    /// The record of the cursor row, as [`record`] at 100 cells.
+    fn record_of(view: &ToolsView, bench: &Bench) -> String {
+        record(view, bench, 100)
+    }
+
+    /// An entry's record carries the daemon's version, the detail line and each part's word; a
+    /// part's record carries its own word, and a daemon part its version.
+    #[test]
+    fn the_records_carry_the_part_words_the_daemon_version_and_the_detail() {
+        let bench = Bench::new(vec![ids::PROJECT_HTUI]);
+        let mut view = shown_view(&bench);
+        let mut gortex = status("gortex", Readiness::NotRunning, Some("0.64.11"));
+        gortex.detail = "daemon not reachable".to_owned();
+        view.on_reply(&statuses_with(gortex), &mut bench.ctx());
+        let entry = record_of(&view, &bench);
+        for line in [
+            "detail          daemon not reachable",
+            "parts           mcp not running \u{b7} daemon not running \u{b7} binary 0.64.11",
+        ] {
+            assert!(entry.contains(line), "{line}: {entry}");
+        }
+        assert!(!entry.contains("daemon version"), "{entry}");
+
+        let mut gortex = status("gortex", Readiness::Ready, Some("0.64.11"));
+        gortex.daemon_version = Some("0.64.12".to_owned());
+        view.on_reply(&statuses_with(gortex), &mut bench.ctx());
+        let entry = record_of(&view, &bench);
+        assert!(entry.contains("daemon version  0.64.12"), "{entry}");
+        assert!(
+            entry.contains("parts           mcp ready \u{b7} daemon running \u{b7} binary 0.64.11"),
+            "{entry}"
+        );
+        // mcp, daemon, binary.
+        press(&mut view, &bench, KeyCode::Char('j'));
+        assert!(
+            record_of(&view, &bench).contains(&format!("{:<15} ready", "status")),
+            "{}",
+            record_of(&view, &bench)
+        );
+        press(&mut view, &bench, KeyCode::Char('j'));
+        let daemon = record_of(&view, &bench);
+        assert!(
+            daemon.contains(&format!("{:<15} running", "status")),
+            "{daemon}"
+        );
+        assert!(daemon.contains("version         0.64.12"), "{daemon}");
+        press(&mut view, &bench, KeyCode::Char('j'));
+        let binary = record_of(&view, &bench);
+        assert!(
+            binary.contains(&format!("{:<15} 0.64.11", "status")),
+            "{binary}"
+        );
+        assert!(
+            binary.contains("path            /opt/bin/gortex"),
+            "{binary}"
+        );
+        // A part's switch is as it was: an observed part still takes none.
+        press(&mut view, &bench, KeyCode::Char(' '));
+        assert!(bench.sent().is_empty());
+        assert_eq!(view.notice, Some(Notice::Info(OBSERVED.to_owned())));
     }
 }

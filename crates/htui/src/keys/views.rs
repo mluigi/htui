@@ -993,7 +993,7 @@ pub const ENV_PRESETS_FORM: Stack<'static> = Stack::new(&[
 pub const ENV_PRESETS_CONFIRM: Stack<'static> =
     Stack::new(&[Layer::view(Context::SkillsLibrary, &[]), CONFIRM, MODAL]);
 
-/// Skills > Tools, browsing (MOD-128 M1 D11): no form and no question. The view's two `[skills]`
+/// Skills > Tools, browsing (MOD-128 M1 D11): no form and no question. The view's three `[skills]`
 /// acts sit beside the switch in one `skills` layer, as the view layer only inherits a shared
 /// act a wider layer offers; then `reload` and the list and pane keys. `tools_project`'s `p`
 /// wins over `layout.next_preset`'s below it (`SHADOWING`, MOD-115 M2 D4a).
@@ -1006,6 +1006,7 @@ pub const TOOLS_BROWSE: Stack<'static> = Stack::new(&[
             Act::SkillsPrevView,
             Act::SkillsToolsToggle,
             Act::SkillsToolsProject,
+            Act::SkillsToolsProbe,
         ],
     ),
     Layer::only(Context::Common, &[Act::Reload]),
@@ -2602,8 +2603,18 @@ mod tests {
         assert_eq!(resolve(TOOLS_BROWSE, "l"), [Act::SkillsSwitchView]);
         assert_eq!(resolve(TOOLS_BROWSE, "h"), [Act::SkillsPrevView]);
         assert_eq!(resolve(TOOLS_BROWSE, "r"), [Act::Reload]);
+        // MOD-128 M2 D10: `t` refreshes the readiness read, free in this stack.
+        assert_eq!(resolve(TOOLS_BROWSE, "t"), [Act::SkillsToolsProbe]);
         for spec in ["n", "e", "d", "a"] {
             assert_eq!(resolve(TOOLS_BROWSE, spec), [], "{spec}");
+        }
+        for stack in [
+            LIBRARY_BROWSE,
+            TEMPLATES_BROWSE,
+            MCP_BROWSE,
+            COMMANDS_BROWSE,
+        ] {
+            assert_eq!(resolve(stack, "t"), [], "`t` is the Tools view's alone");
         }
         assert_eq!(resolve(LIBRARY_BROWSE, "space"), []);
         assert_eq!(

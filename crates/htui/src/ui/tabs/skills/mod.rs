@@ -396,13 +396,23 @@ impl SkillsTab {
     }
 
     /// The next view.
-    fn toggle(&mut self) {
+    fn toggle(&mut self, ctx: &Ctx<'_>) {
         self.view = self.view.next();
+        self.shown(ctx);
     }
 
     /// The previous view.
-    fn toggle_back(&mut self) {
+    fn toggle_back(&mut self, ctx: &Ctx<'_>) {
         self.view = self.view.prev();
+        self.shown(ctx);
+    }
+
+    /// The shown view came to be shown: the Tools view reads the box once, the first time
+    /// (MOD-128 M2 D10); the other views read on the tab's activation (blueprint D34).
+    fn shown(&mut self, ctx: &Ctx<'_>) {
+        if self.view == View::Tools {
+            self.tools.on_shown(ctx);
+        }
     }
 }
 
@@ -429,6 +439,18 @@ impl Tab for SkillsTab {
         self.commands.on_scope_change();
         self.env_presets.on_scope_change();
         self.tools.on_scope_change();
+    }
+
+    /// The tab came to the front, or the scope changed under it: when it is on the Tools view,
+    /// that view is shown now (MOD-128 M2 D10).
+    fn on_activate(&mut self, ctx: &mut Ctx<'_>) {
+        self.shown(ctx);
+    }
+
+    /// The Tools view says the refusal of its two reads itself, in its rows (MOD-128 M2 D10), so
+    /// the shell's status line does not repeat it.
+    fn absorbs_failure(&self, request: &str) -> bool {
+        ToolsView::absorbs_failure(request)
     }
 
     /// MOD-22 review M-1: a bracketed paste into the active view's open prompt, form or editor.
@@ -490,11 +512,11 @@ impl Tab for SkillsTab {
                 .first()
             {
                 Some(&Act::SkillsSwitchView) => {
-                    self.toggle();
+                    self.toggle(ctx);
                     return Handled::Consumed;
                 }
                 Some(&Act::SkillsPrevView) => {
-                    self.toggle_back();
+                    self.toggle_back(ctx);
                     return Handled::Consumed;
                 }
                 _ => {}
@@ -568,7 +590,7 @@ impl Tab for SkillsTab {
     /// the skill or template it held, wherever a create, an import or a delete moved it, else
     /// on its row (clamped). Nothing while either view is taking keys: a move would leave a
     /// prompt or an editor behind.
-    fn restore(&mut self, loc: &TabLoc, _ctx: &mut Ctx<'_>) -> bool {
+    fn restore(&mut self, loc: &TabLoc, ctx: &mut Ctx<'_>) -> bool {
         let target = View::ALL
             .into_iter()
             .find(|view| loc.subtab == Some(view.id()));
@@ -577,6 +599,7 @@ impl Tab for SkillsTab {
         }
         if let Some(view) = target {
             self.view = view;
+            self.shown(ctx);
         }
         let row = loc.cursor.as_deref().is_some_and(|cursor| match self.view {
             View::Skills => self.library.restore_cursor(cursor),
@@ -613,7 +636,7 @@ mod tests {
     use ratatui::style::Modifier;
 
     use super::*;
-    use crate::app::{Emit, TopBarState};
+    use crate::app::{Action, Emit, TopBarState};
     use crate::keys::Keys;
     use crate::store_worker::Origin;
     use crate::ui::Theme;
@@ -750,6 +773,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The reads the Tools view asked for since the last call, as `(request name, refresh)`; any
+    /// other request panics.
+    fn reads(bench: &Bench) -> Vec<(&'static str, bool)> {
+        bench
+            .emit
+            .take()
+            .into_iter()
+            .filter_map(|action| {
+                let Action::Store(request) = action else {
+                    return None;
+                };
+                let name = request.name();
+                match request {
+                    StoreRequest::BundleReadiness { refresh }
+                    | StoreRequest::ToolVersions { refresh } => Some((name, refresh)),
+                    other => panic!("only the Tools view's reads are asked, not {other:?}"),
+                }
+            })
+            .collect()
+    }
+
+    /// MOD-128 M2 D10: the Tools view asks for the readiness and the latest versions when it is
+    /// first shown, by either view key or by the tab coming to the front on it, and never again
+    /// by itself; the two refusals are the view's to say.
+    #[test]
+    fn the_tools_view_asks_for_its_reads_once_when_first_shown() {
+        let bench = Bench::new(Theme::default());
+        let key = |code| KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE);
+        let asked = [("bundle_readiness", false), ("tool_versions", false)];
+        let mut tab = SkillsTab::new();
+        // The other views ask nothing of the box.
+        tab.on_activate(&mut bench.ctx());
+        assert_eq!(tab.on_key(key('l'), &mut bench.ctx()), Handled::Consumed);
+        assert!(reads(&bench).is_empty());
+        // `skills.prev_view` from the Skills view wraps to the Tools view.
+        let mut tab = SkillsTab::new();
+        assert_eq!(tab.on_key(key('h'), &mut bench.ctx()), Handled::Consumed);
+        assert_eq!(tab.view, View::Tools);
+        assert_eq!(reads(&bench), asked);
+        // Away and back: nothing new.
+        tab.on_key(key('l'), &mut bench.ctx());
+        tab.on_key(key('h'), &mut bench.ctx());
+        assert!(reads(&bench).is_empty());
+        // A tab that opens on the Tools view (a history location) asks on activation.
+        let mut tab = SkillsTab::new();
+        tab.view = View::Tools;
+        tab.on_activate(&mut bench.ctx());
+        assert_eq!(reads(&bench), asked);
+        tab.on_activate(&mut bench.ctx());
+        assert!(reads(&bench).is_empty());
+        // And one restored onto it from another view.
+        let mut tab = SkillsTab::new();
+        let loc = TabLoc {
+            subtab: Some(View::Tools.id()),
+            subtab_title: None,
+            cursor: Some("0:gortex".to_owned()),
+        };
+        assert!(tab.restore(&loc, &mut bench.ctx()));
+        assert_eq!(reads(&bench), asked);
+        assert!(tab.absorbs_failure("bundle_readiness"));
+        assert!(tab.absorbs_failure("tool_versions"));
+        assert!(!tab.absorbs_failure("skills"));
     }
 
     /// MOD-115 M4 E5: `skills.switch_view` (no key change) moves the active chip.
