@@ -224,8 +224,8 @@ fn label(item: &Item, links: &LinkGraph, id: ItemId) -> String {
 ///
 /// MOD-145 P17: `folders` are the item's folder trees by step (rows whose repo is a plain
 /// folder). Each tree of a `done` step is one more table row, sorted as the commit rows are, its
-/// `commits` cell `folder: <n> files changed` (a `copy` read back), `folder: not copied back`
-/// (a `copy` with no count) or `in place` (`local`). No folder tree, the body's bytes are the
+/// `commits` cell `folder: <n> files changed` (`1 file changed`; a `copy` read back),
+/// `folder: not copied back` (a `copy` with no count) or `in place` (`local`). No folder tree, the body's bytes are the
 /// ones written before MOD-145.
 #[must_use]
 #[expect(
@@ -386,6 +386,7 @@ struct Row {
 fn folder_cell(tree: &RunStepTree) -> String {
     match (tree.mode, tree.files_changed) {
         (Isolation::Local, _) => "in place".to_owned(),
+        (_, Some(1)) => "folder: 1 file changed".to_owned(),
         (_, Some(changed)) => format!("folder: {changed} files changed"),
         (_, None) => "folder: not copied back".to_owned(),
     }
@@ -1041,6 +1042,15 @@ mod tests {
             &unlinked(),
         );
         assert_eq!(shown.rows, 4);
+    }
+
+    /// MOD-145 F2 O-L7: one file is singular, every other count plural.
+    #[test]
+    fn a_folder_cell_counts_files_in_the_singular_and_the_plural() {
+        let cell = |changed| folder_cell(&folder_tree(1, 2, Isolation::Copy, Some(changed)));
+        assert_eq!(cell(1), "folder: 1 file changed");
+        assert_eq!(cell(0), "folder: 0 files changed");
+        assert_eq!(cell(2), "folder: 2 files changed");
     }
 
     /// MOD-145 P17 (MOD-133 D11's rule): no folder tree, the body's bytes are today's.

@@ -11,6 +11,8 @@
 //! wrote it, so a sync interrupted part-way is simply run again. A write the source cannot take
 //! inside the folder (below a symlink or a file it does not remove, or onto a directory still
 //! holding the person's files) is a conflict too: a copy-back never writes outside the folder.
+//! The walk is `copy`'s for a [`CopySource::Folder`]: a `.git` at any depth, special files and
+//! the temporary files below are never read, recorded or written.
 //!
 //! Everything here is synchronous; `isolate::real::GixIsolator` calls it under `spawn_blocking`.
 //! Writes are atomic per file (a sibling `.<name>.htui-tmp-<nonce>`, then `rename`): `tempfile`
@@ -27,6 +29,26 @@ use super::copy::{self, CopySource, Exclude};
 
 /// The manifest format's version (`"v"`).
 pub const MANIFEST_VERSION: u32 = 1;
+
+/// What a copy-back's temporary sibling carries between its target's name and its nonce.
+const SYNC_TEMP_MARKER: &str = ".htui-tmp-";
+
+/// Whether `name` is a copy-back's temporary sibling, `.<name>.htui-tmp-<nonce>` with a 32-digit
+/// lowercase hex nonce: what a crash between its write and its rename leaves in the folder. Never
+/// one of the person's files: the walk skips it and [`apply_sync`] sweeps it.
+#[must_use]
+pub fn is_sync_temp(name: &str) -> bool {
+    name.starts_with('.')
+        && name
+            .rsplit_once(SYNC_TEMP_MARKER)
+            .is_some_and(|(target, nonce)| {
+                target.len() > 1
+                    && nonce.len() == 32
+                    && nonce
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+}
 
 /// The prefix a symlink's digest is taken over, ahead of its target text, so a link and a file
 /// whose bytes spell the same target never read as equal.
@@ -91,12 +113,14 @@ pub fn manifest_of(src: &Path, excludes: &[Exclude]) -> Result<Manifest, Isolate
         }
         let key = relative_key(src, entry.path())?;
         let digest = if kind.is_symlink() {
-            let target = std::fs::read_link(entry.path())?;
+            let target = std::fs::read_link(entry.path())
+                .map_err(|err| copy::io_at(err, "reading the link", entry.path()))?;
             let mut bytes = SYMLINK_DIGEST_PREFIX.to_vec();
             bytes.extend_from_slice(target.to_string_lossy().as_bytes());
             sha256_hex_bytes(&bytes)
         } else {
-            sha256_hex_file(entry.path())?
+            sha256_hex_file(entry.path())
+                .map_err(|err| copy::io_at(err, "hashing", entry.path()))?
         };
         files.insert(key, digest);
     }
@@ -132,7 +156,9 @@ fn relative_key(root: &Path, path: &Path) -> Result<String, IsolateError> {
 /// [`IsolateError::Io`] when a directory, the temporary file or the rename fails.
 pub fn write_manifest(path: &Path, manifest: &Manifest) -> Result<String, IsolateError> {
     let bytes = manifest.to_bytes()?;
-    write_atomically(path, |temp| std::fs::write(temp, &bytes))?;
+    write_atomically(path, |temp| {
+        std::fs::write(temp, &bytes).map_err(|err| copy::io_at(err, "writing", temp))
+    })?;
     Ok(sha256_hex_bytes(&bytes))
 }
 
@@ -272,8 +298,30 @@ fn kind_at(path: &Path) -> Result<Option<std::fs::FileType>, IsolateError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta.file_type())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(IsolateError::Io(err)),
+        Err(err) => Err(IsolateError::Io(copy::io_at(err, "reading", path))),
     }
+}
+
+/// Removes every copy-back temporary file ([`is_sync_temp`]) a crash left under `source_root`
+/// (never below a `.git`, never through a symlink), so none survives a later copy-back.
+fn sweep_sync_temps(source_root: &Path) -> Result<(), IsolateError> {
+    for entry in walkdir::WalkDir::new(source_root)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| entry.file_name() != ".git")
+    {
+        let entry = entry.map_err(copy::walk_error)?;
+        if entry.file_type().is_dir() || !entry.file_name().to_str().is_some_and(is_sync_temp) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(IsolateError::Io(copy::io_at(err, "removing", entry.path()))),
+        }
+    }
+    Ok(())
 }
 
 /// Removes the directory `dir` and the empty directories under it; anything else under it fails
@@ -294,10 +342,12 @@ fn remove_empty_tree(dir: &Path) -> std::io::Result<()> {
 /// it). Removals go first so a path whose kind the copy changed (a symlink or a file become a
 /// directory, a directory become a file) is applied, never written through the old one. Refuses
 /// a plan with conflicts, or with a write [`blocked_writes`] names, without writing anything.
+/// Before the first removal, the temporary files an earlier copy-back's crash left in the source
+/// are swept (F2 O-L5).
 ///
 /// # Errors
 /// [`IsolateError::Refused`] for a plan with conflicts or blocked writes; [`IsolateError::Io`]
-/// for any read, removal or write.
+/// for any read, removal or write, naming its path.
 pub fn apply_sync(
     plan: &SyncPlan,
     copy_root: &Path,
@@ -316,25 +366,36 @@ pub fn apply_sync(
             blocked.join(", ")
         )));
     }
+    sweep_sync_temps(source_root)?;
     for path in &plan.removals {
-        match std::fs::remove_file(source_root.join(path)) {
+        let at = source_root.join(path);
+        match std::fs::remove_file(&at) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(IsolateError::Io(err)),
+            Err(err) => return Err(IsolateError::Io(copy::io_at(err, "removing", &at))),
         }
     }
     for path in &plan.writes {
         let from = copy_root.join(path);
         let to = source_root.join(path);
         if kind_at(&to)?.is_some_and(|kind| kind.is_dir()) {
-            remove_empty_tree(&to)?;
+            remove_empty_tree(&to)
+                .map_err(|err| copy::io_at(err, "removing the directory", &to))?;
         }
-        let meta = std::fs::symlink_metadata(&from)?;
+        let meta =
+            std::fs::symlink_metadata(&from).map_err(|err| copy::io_at(err, "reading", &from))?;
         if meta.file_type().is_symlink() {
-            let link = std::fs::read_link(&from)?;
-            write_atomically(&to, |temp| make_symlink(&link, temp))?;
+            let link = std::fs::read_link(&from)
+                .map_err(|err| copy::io_at(err, "reading the link", &from))?;
+            write_atomically(&to, |temp| {
+                make_symlink(&link, temp).map_err(|err| copy::io_at(err, "linking", temp))
+            })?;
         } else {
-            write_atomically(&to, |temp| std::fs::copy(&from, temp).map(|_| ()))?;
+            write_atomically(&to, |temp| {
+                std::fs::copy(&from, temp)
+                    .map(|_| ())
+                    .map_err(|err| copy::io_at(err, "copying", &from))
+            })?;
         }
     }
     Ok(())
@@ -352,12 +413,17 @@ fn write_atomically(
             target.display()
         )))
     })?;
-    std::fs::create_dir_all(parent)?;
+    std::fs::create_dir_all(parent).map_err(|err| copy::io_at(err, "creating", parent))?;
     let mut name = std::ffi::OsString::from(".");
     name.push(target.file_name().unwrap_or_default());
-    name.push(format!(".htui-tmp-{}", uuid::Uuid::now_v7().simple()));
+    name.push(format!(
+        "{SYNC_TEMP_MARKER}{}",
+        uuid::Uuid::now_v7().simple()
+    ));
     let temp = parent.join(name);
-    let written = fill(&temp).and_then(|()| std::fs::rename(&temp, target));
+    let written = fill(&temp).and_then(|()| {
+        std::fs::rename(&temp, target).map_err(|err| copy::io_at(err, "renaming onto", target))
+    });
     if let Err(err) = written {
         let _ = std::fs::remove_file(&temp);
         return Err(IsolateError::Io(err));
@@ -558,6 +624,28 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o755, "mode bits are kept");
         }
+    }
+
+    /// F2 O-L1: a write whose file in the copy is gone fails naming the path it failed on.
+    #[test]
+    fn an_apply_failure_names_the_path() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (copy, source) = (dir.path().join("copy"), dir.path().join("source"));
+        for path in [&copy, &source] {
+            std::fs::create_dir_all(path).expect("dir");
+        }
+        let plan = super::SyncPlan {
+            changed: vec!["gone.md".into()],
+            conflicts: Vec::new(),
+            writes: vec!["gone.md".into()],
+            removals: Vec::new(),
+        };
+        let err = apply_sync(&plan, &copy, &source).expect_err("nothing to copy");
+        assert!(
+            err.to_string()
+                .contains(&copy.join("gone.md").display().to_string()),
+            "{err}"
+        );
     }
 
     /// `apply_sync` on its own never writes through a symlink of the source: a write below one

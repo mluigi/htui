@@ -39,9 +39,13 @@ pub const DEFAULT_COPY_EXCLUDE: [&str; 7] = [
 ///
 /// [`Checkout`](CopySource::Checkout) is a git checkout and every behaviour below is today's, byte
 /// for byte: D35's `.git` check, a measure that counts `.git` and a copy that carries it.
-/// [`Folder`](CopySource::Folder) is a plain folder: no `.git` check, and a top-level `.git` is
-/// left out of the measure, the copy and the manifest (`isolate::folder`) — it is not the folder's
-/// material, and a copy-back must never write into a repository.
+/// [`Folder`](CopySource::Folder) is a plain folder: no `.git` check, only the project's own
+/// excludes ([`excludes_for`]), and a `.git` at any depth (a directory or a gitfile), every
+/// special file (a FIFO, a socket, a device) and a copy-back's temporary file are left out of the
+/// measure, the copy and the manifest (`isolate::folder`). A `.git` is not the folder's material,
+/// so a copy-back never writes into a repository's own data (a nested repository's working files
+/// are the folder's like any other); a special file has no bytes to copy, and reading a FIFO
+/// would block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopySource {
     /// A git checkout (D35).
@@ -148,6 +152,18 @@ pub fn excludes(project: &[String]) -> Vec<Exclude> {
         .collect()
 }
 
+/// MOD-145 F2 O-M3: the excludes of a copy of `source`. A checkout takes [`excludes`] (D35's
+/// default when the project names none); a folder takes the project's own list and nothing
+/// else, since a folder's `out/` or `dist/` is as likely documents as build output, and an
+/// excluded path is neither copied nor copied back.
+#[must_use]
+pub fn excludes_for(project: &[String], source: CopySource) -> Vec<Exclude> {
+    match source {
+        CopySource::Folder if project.is_empty() => Vec::new(),
+        CopySource::Checkout | CopySource::Folder => excludes(project),
+    }
+}
+
 /// Bytes of every file [`copy_tree`] would copy: a `walkdir` over `src` pruning any directory an
 /// exclude names (`htui_store::vector_sync`'s bounded walk, blueprint F-H).
 ///
@@ -206,7 +222,8 @@ pub fn measure_within_cap(
 /// The one walk [`measure`], [`copy_tree`] and a folder's manifest (`isolate::folder`) run:
 /// depth-first, links never followed, any directory (or file) whose name an exclude matches pruned
 /// whole, the root itself never pruned, and no `*.lock` file under the source's own `.git` (see
-/// [`is_git_lock`]). A [`CopySource::Folder`] also prunes its top-level `.git` whole.
+/// [`is_git_lock`]). A [`CopySource::Folder`] also prunes a `.git` at any depth, every special
+/// file and a copy-back's temporary file (`folder::is_sync_temp`).
 pub(super) fn walk(
     src: &Path,
     excludes: &[Exclude],
@@ -223,7 +240,7 @@ pub(super) fn walk(
             if entry.depth() == 0 {
                 return true;
             }
-            if source == CopySource::Folder && entry.depth() == 1 && entry.file_name() == ".git" {
+            if source == CopySource::Folder && !folder_material(entry) {
                 return false;
             }
             if is_git_lock(&root, entry) {
@@ -232,6 +249,17 @@ pub(super) fn walk(
             let name = entry.file_name().to_string_lossy();
             !owned.iter().any(|exclude| exclude.matches(&name))
         })
+}
+
+/// Whether a walk entry below a folder's root is the folder's material ([`CopySource::Folder`]):
+/// not a `.git`, not a special file, not a copy-back's temporary file.
+fn folder_material(entry: &walkdir::DirEntry) -> bool {
+    let kind = entry.file_type();
+    if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+        return false;
+    }
+    let name = entry.file_name();
+    name != ".git" && !name.to_str().is_some_and(super::folder::is_sync_temp)
 }
 
 /// A `*.lock` file anywhere under `<root>/.git/`: somebody else's write in flight at the moment of
@@ -251,11 +279,20 @@ fn is_git_lock(root: &Path, entry: &walkdir::DirEntry) -> bool {
             .is_ok_and(|relative| relative.starts_with(".git"))
 }
 
-/// A `walkdir` failure as this crate's error, keeping the `io::Error` when there is one.
+/// `err` with what was being done and to which path in its text, its kind kept.
+pub(super) fn io_at(err: std::io::Error, doing: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(err.kind(), format!("{doing} {}: {err}", path.display()))
+}
+
+/// A `walkdir` failure as this crate's error, keeping the `io::Error` (and naming the path it
+/// failed on) when there is one.
 pub(super) fn walk_error(err: walkdir::Error) -> IsolateError {
     let path = err.path().map(Path::to_path_buf);
     match err.into_io_error() {
-        Some(io) => IsolateError::Io(io),
+        Some(io) => IsolateError::Io(match &path {
+            Some(path) => io_at(io, "walking", path),
+            None => io,
+        }),
         None => IsolateError::Io(std::io::Error::other(match path {
             Some(path) => format!("walking {}: a cycle of symbolic links", path.display()),
             None => "walking the copy source: a cycle of symbolic links".to_owned(),
@@ -325,7 +362,8 @@ pub fn partial_path(dst: &Path) -> PathBuf {
 /// `scratch_root` on a different mount from the repository is the same code path as one beside it
 /// (blueprint H-26).
 ///
-/// A [`CopySource::Folder`] skips [`check_source`] and leaves its top-level `.git` behind.
+/// A [`CopySource::Folder`] skips [`check_source`] and leaves behind what its walk prunes
+/// ([`CopySource::Folder`]).
 ///
 /// # Errors
 /// [`IsolateError::Refused`] from [`check_source`] for a checkout, before anything is created;
@@ -459,7 +497,7 @@ mod tests {
     use super::super::git::testkit::{commit_file, repo_with_one_commit};
     use super::{
         CopySource, DEFAULT_COPY_EXCLUDE, Exclude, copy_into_partial, copy_tree, excludes,
-        finish_partial, measure, measure_within_cap, partial_path,
+        excludes_for, finish_partial, measure, measure_within_cap, partial_path, walk,
     };
 
     /// Every relative path under `root`, sorted, directories with a trailing `/`.
@@ -1071,6 +1109,68 @@ mod tests {
                 "a.md"
             ],
             "the source's .git is untouched"
+        );
+    }
+
+    /// F2 O-M3: a folder is copied under the project's own list only, never the build
+    /// directories [`DEFAULT_COPY_EXCLUDE`] names for a checkout; a checkout keeps D35's default.
+    #[test]
+    fn a_folder_takes_only_the_project_s_own_excludes() {
+        assert_eq!(excludes_for(&[], CopySource::Checkout), excludes(&[]));
+        assert!(excludes_for(&[], CopySource::Folder).is_empty());
+        let named = vec!["out/".to_owned()];
+        assert_eq!(excludes_for(&named, CopySource::Folder), excludes(&named));
+        assert_eq!(excludes_for(&named, CopySource::Checkout), excludes(&named));
+    }
+
+    /// Every file (not directory) [`walk`] yields under `src` for `source`, sorted.
+    fn walked(src: &Path, source: CopySource) -> Vec<String> {
+        let mut seen: Vec<String> = walk(src, &[], source)
+            .map(|entry| entry.expect("the walk reads"))
+            .filter(|entry| !entry.file_type().is_dir())
+            .map(|entry| {
+                entry
+                    .path()
+                    .strip_prefix(src)
+                    .expect("under the root")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        seen.sort();
+        seen
+    }
+
+    /// F2 O-L4: a folder's walk prunes a `.git` at any depth (a nested repository's directory or
+    /// a gitfile) and every special file, a FIFO a read would block on and a socket; a
+    /// checkout's walk keeps a nested `.git` (a submodule's) as it always did.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_walk_prunes_dot_git_at_any_depth_and_special_files() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let src = dir.path().join("notes");
+        lay_out(
+            &src,
+            &[
+                ("a.md", 3),
+                ("sub/.git/HEAD", 41),
+                ("sub/s.md", 5),
+                ("deep/er/.git", 9),
+            ],
+        );
+        let made = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "a FIFO is made");
+        let _socket =
+            std::os::unix::net::UnixListener::bind(src.join("sock")).expect("a socket is made");
+
+        assert_eq!(walked(&src, CopySource::Folder), ["a.md", "sub/s.md"]);
+        let checkout = walked(&src, CopySource::Checkout);
+        assert!(
+            checkout.contains(&"sub/.git/HEAD".to_owned()),
+            "{checkout:?}"
         );
     }
 }

@@ -107,10 +107,11 @@ pub fn copy_tree_vanished(path: &Path) -> String {
 const FOLDER_CONFLICT_NAMED: usize = 20;
 
 /// MOD-145 P8: the folder's copy and its source both changed `paths` since the copy was made, each
-/// to something else, so the copy-back refuses and writes nothing. The first 20 paths are named,
-/// then `and <n> more`.
+/// to something else, so the copy-back refuses and writes nothing. The copy is named (F2 O-M2),
+/// since that is where the agent's version of each path waits; then the first 20 paths, then
+/// `and <n> more`.
 #[must_use]
-pub fn folder_conflict(repo: &str, paths: &[String]) -> String {
+pub fn folder_conflict(repo: &str, copy: &Path, paths: &[String]) -> String {
     let named = paths
         .iter()
         .take(FOLDER_CONFLICT_NAMED)
@@ -118,9 +119,36 @@ pub fn folder_conflict(repo: &str, paths: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     match paths.len().checked_sub(FOLDER_CONFLICT_NAMED) {
-        Some(more) if more > 0 => format!("folder_conflict: {repo}: {named}, and {more} more"),
-        _ => format!("folder_conflict: {repo}: {named}"),
+        Some(more) if more > 0 => format!(
+            "folder_conflict: {repo} (copy at {}): {named}, and {more} more",
+            copy.display()
+        ),
+        _ => format!(
+            "folder_conflict: {repo} (copy at {}): {named}",
+            copy.display()
+        ),
     }
+}
+
+/// MOD-145 F2 O-L1: a copy-back's filesystem failure with the folder's name ahead of its text;
+/// a refusal already names it.
+fn in_folder(repo: &str, err: IsolateError) -> IsolateError {
+    match err {
+        IsolateError::Io(io) => {
+            IsolateError::Io(std::io::Error::new(io.kind(), format!("{repo}: {io}")))
+        }
+        other => other,
+    }
+}
+
+/// MOD-145 F2 O-M1: the copy's manifest is not the one written when the copy was made (its digest
+/// is not the row's base): the agent can reach it from its `cwd`, so nothing is copied back.
+#[must_use]
+pub fn folder_manifest_changed(repo: &str) -> String {
+    format!(
+        "folder_manifest_changed: {repo}: the copy's manifest is not the one written when the \
+         copy was made, so nothing is copied back"
+    )
 }
 
 /// MOD-145 P8: the folder's copy has no manifest, so what the step changed in it is unknown and
@@ -1171,7 +1199,7 @@ impl GixIsolator {
         let path = cwd.join(&checkout.name);
         let manifest = folder::manifest_path_for(&path)
             .ok_or_else(|| IsolateError::Refused(folder_manifest_missing(&checkout.name)))?;
-        let excludes = copy::excludes(&self.config.copy_exclude);
+        let excludes = copy::excludes_for(&self.config.copy_exclude, copy::CopySource::Folder);
 
         let found = if path.exists() {
             let read = manifest.clone();
@@ -1228,7 +1256,8 @@ impl GixIsolator {
     }
 
     /// MOD-145 P8: one folder `copy` row's plan, read on the blocking pool: its manifest, the
-    /// copy now and the source now. A missing copy or manifest refuses.
+    /// copy now and the source now. A missing copy or manifest refuses, and so does a manifest
+    /// whose digest is not the row's base (F2 O-M1): it sits one `..` from the agent's `cwd`.
     async fn folder_plan(
         &self,
         tree: &RunStepTree,
@@ -1242,12 +1271,16 @@ impl GixIsolator {
             .ok_or_else(|| IsolateError::Refused(folder_manifest_missing(&checkout.name)))?;
         let (source_root, owned) = (
             checkout.local_path.clone(),
-            copy::excludes(&self.config.copy_exclude),
+            copy::excludes_for(&self.config.copy_exclude, copy::CopySource::Folder),
         );
+        let (repo, base) = (checkout.name.clone(), tree.base_ref.clone());
         blocking(move || {
-            let Some((manifest, _)) = folder::read_manifest(&manifest)? else {
-                return Ok(None);
+            let Some((manifest, hex)) = folder::read_manifest(&manifest)? else {
+                return Err(IsolateError::Refused(folder_manifest_missing(&repo)));
             };
+            if folder_copy_base(&hex) != base {
+                return Err(IsolateError::Refused(folder_manifest_changed(&repo)));
+            }
             let copy = folder::manifest_of(&copy_path, &owned)?;
             let source = folder::manifest_of(&source_root, &owned)?;
             let mut plan = folder::plan_sync(&manifest, &copy, &source);
@@ -1258,10 +1291,9 @@ impl GixIsolator {
                 plan.conflicts.extend(blocked);
                 plan.conflicts.sort();
             }
-            Ok(Some(plan))
+            Ok(plan)
         })
-        .await?
-        .ok_or_else(|| IsolateError::Refused(folder_manifest_missing(&checkout.name)))
+        .await
     }
 
     /// `capture` for one row, without the guard release the caller owns.
@@ -2810,7 +2842,9 @@ impl Isolator for GixIsolator {
 
     /// MOD-145 P8: every folder `copy` row planned first (manifest, copy now, source now); any
     /// conflict refuses with every conflicting folder named and nothing written; then each plan
-    /// is applied. A row of another mode or kind is ignored; no `git` is involved.
+    /// is applied. A row of another mode or kind is ignored; no `git` is involved. A row whose
+    /// `files_changed` is set was copied back already (F2 O-L6: recovery re-runs reconcile) and is
+    /// skipped. A filesystem failure names the folder (F2 O-L1).
     fn sync_folders<'a>(
         &'a self,
         step: StepId,
@@ -2820,14 +2854,22 @@ impl Isolator for GixIsolator {
             let _ = step;
             let mut planned = Vec::new();
             let mut conflicts = Vec::new();
-            for tree in trees
-                .iter()
-                .filter(|tree| tree.mode == Isolation::Copy && self.is_folder_row(tree))
-            {
+            for tree in trees.iter().filter(|tree| {
+                tree.mode == Isolation::Copy
+                    && tree.files_changed.is_none()
+                    && self.is_folder_row(tree)
+            }) {
                 let checkout = self.checkout_of(tree)?.clone();
-                let plan = self.folder_plan(tree, &checkout).await?;
+                let plan = self
+                    .folder_plan(tree, &checkout)
+                    .await
+                    .map_err(|err| in_folder(&checkout.name, err))?;
                 if !plan.conflicts.is_empty() {
-                    conflicts.push(folder_conflict(&checkout.name, &plan.conflicts));
+                    conflicts.push(folder_conflict(
+                        &checkout.name,
+                        Path::new(&tree.path),
+                        &plan.conflicts,
+                    ));
                 }
                 planned.push((tree, checkout, plan));
             }
@@ -2838,7 +2880,9 @@ impl Isolator for GixIsolator {
             for (tree, checkout, plan) in planned {
                 let files_changed = u32::try_from(plan.changed.len()).unwrap_or(u32::MAX);
                 let (copy_path, source) = (PathBuf::from(&tree.path), checkout.local_path);
-                blocking(move || folder::apply_sync(&plan, &copy_path, &source)).await?;
+                blocking(move || folder::apply_sync(&plan, &copy_path, &source))
+                    .await
+                    .map_err(|err| in_folder(&checkout.name, err))?;
                 synced.push(FolderSync {
                     repo: tree.repo_id,
                     files_changed,

@@ -119,8 +119,8 @@ Each tree row of a step records the mode its repo got, so a step can hold a work
 beside a copy of a folder; every tree is `<run>/<step>/<repo name>/` under the box's trees
 directory. A folder has no commits, branch, remote or integration record: its steps write no
 commit row, no run branch names it, and it integrates `local` only. The item's close-out table
-gives each folder tree of a `done` step a row: `folder: <n> files changed`, `folder: not copied
-back`, or `in place` (`local`). Two more refusals when the run starts: a phase that fans out
+gives each folder tree of a `done` step a row: `folder: <n> files changed` (`folder: 1 file
+changed`), `folder: not copied back`, or `in place` (`local`). Two more refusals when the run starts: a phase that fans out
 above 1 over a folder it copies (only one copy can go back), and a `divide` phase with a folder in
 scope (its parts are merged with git). A driven target never runs a folder (see
 [`htui-docker.md`](htui-docker.md#what-a-run-does)).
@@ -129,9 +129,12 @@ scope (its parts are merged with git). A driven target never runs a folder (see
 
 When a step copies a folder, htui also writes a **manifest**: the sha256 of every file the copy
 starts with (a symlink by its target text), at `<run>/manifests/<step>/<repo name>.json` beside the
-run's trees, outside the session's working directory, so the agent never sees it. The project's
-copy excludes and `copy_max_total_bytes` apply as for a git repo; a top-level `.git` in the folder
-is never copied, recorded or written back. The tree's base reads `folder:sha256:<digest of the
+run's trees, outside the session's working directory, so the agent never sees it. Only the
+project's own copy excludes apply: the build directories a git repo's copy skips when the project
+names none (`target/`, `node_modules/`, `out/`, `dist/`, ...) are a folder's like any other, since
+a folder's `out/` is as likely documents. `copy_max_total_bytes` applies as for a git repo. A
+`.git` at any depth (a nested repository's own data) and special files (FIFOs, sockets, devices)
+are never copied, recorded or written back. The tree's base reads `folder:sha256:<digest of the
 manifest>`, and a folder worked in place `folder:local`. A copy left without its manifest by a
 crash is made again when the step is retried.
 
@@ -140,7 +143,9 @@ the agent added, changed or deleted in the copy since the manifest is written to
 removed from it, one file at a time through a temporary file and a rename. Excluded paths are never
 read or written, and nothing outside the folder is ever written. The count goes on the tree row and
 into the close-out. A copy-back cut short (a crash, a lapsed lease) is simply run again: a file the
-folder already holds as the copy has it counts as written. The copy and its manifest go with the
+folder already holds as the copy has it counts as written, and a temporary file the crash left in
+the folder (`.<name>.htui-tmp-<nonce>`) is removed first. A tree row that already has its count is
+not copied back a second time. The copy and its manifest go with the
 run's directory when the run is cleaned up; the folder itself is never removed.
 
 ### `folder_conflict`: you and the agent changed the same file
@@ -151,12 +156,13 @@ too, to something else. One conflict anywhere refuses the whole copy-back, and n
 any folder of the step: the step stays `done`, the run parks, and the item gets the note
 
 ```
-reconcile refused for step <step> at position <n>: folder_conflict: <repo>: <path>, <path>; the step stays `done` and the run is parked
+reconcile refused for step <step> at position <n>: folder_conflict: <repo> (copy at <copy>): <path>, <path>; the step stays `done` and the run is parked
 ```
 
-naming the first 20 paths, then `and <n> more`. To clear it, **resolve each named file**: make the
-file in the folder and the file in the step's copy (`<run>/<step>/<repo name>/<path>` under the
-box's trees directory, kept while the run is parked) the same, holding your version, the agent's
+naming the step's copy and the first 20 paths, then `and <n> more`. To clear it, **resolve each
+named file**: make the file in the folder and the file in the step's copy (`<copy>/<path>`, kept
+while the run is parked; cancelling the run removes it with the run's directory, so take what you
+want from it first) the same, holding your version, the agent's
 or a merge of both. Then **Unblock** the item (`u`): the run reconciles the step again and copies
 the folder back, now with no conflict. A file you put back as it was when the step started takes
 the agent's version.
@@ -164,6 +170,10 @@ the agent's version.
 `folder_manifest_missing: <repo>: the copy's manifest is gone, so nothing is copied back` parks the
 run the same way when the manifest was removed by hand: nothing can tell the agent's changes from
 the folder's any more. Copy what you want from the step's copy by hand, then cancel the run.
+`folder_manifest_changed: <repo>: the copy's manifest is not the one written when the copy was
+made, so nothing is copied back` parks it the same way when the manifest's digest is no longer the
+tree's base (the manifest sits next to the session's folder, where a step could rewrite it); the
+remedy is the same.
 
 ### Runs with no repo
 

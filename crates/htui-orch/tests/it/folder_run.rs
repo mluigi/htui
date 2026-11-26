@@ -441,7 +441,7 @@ async fn a_folder_only_run_under_copy_lands_the_edit_in_the_folder() {
 
     let body = fix.close_out().await;
     assert!(
-        body.contains("| notes | 0 | prd | 1 | folder: 1 files changed |"),
+        body.contains("| notes | 0 | prd | 1 | folder: 1 file changed |"),
         "{body}"
     );
 }
@@ -609,6 +609,14 @@ async fn a_persons_edit_of_the_same_file_parks_the_run() {
         .find(|step| step.phase_name == "prd")
         .expect("the prd step");
     assert_eq!(prd.status, StepStatus::Done);
+    let copy = fix
+        .orch
+        .store
+        .step_trees(prd.id)
+        .await
+        .expect("MemStore never fails a read")[0]
+        .path
+        .clone();
     let notes_text: Vec<String> = fix
         .orch
         .store
@@ -620,7 +628,8 @@ async fn a_persons_edit_of_the_same_file_parks_the_run() {
         .collect();
     assert!(
         notes_text.iter().any(|body| body.starts_with(&format!(
-            "reconcile refused for step {} at position 0: folder_conflict: notes: a.md",
+            "reconcile refused for step {} at position 0: folder_conflict: notes (copy at {copy}): \
+             a.md",
             prd.id
         ))),
         "{notes_text:?}"

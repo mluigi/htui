@@ -20,7 +20,7 @@ use htui_core::prompt::digest::sha256_hex_bytes;
 use htui_orch::isolate::git::Cli;
 use htui_orch::isolate::git::not_on_path;
 use htui_orch::isolate::git::testkit::{commit_file, repo_with_one_commit};
-use htui_orch::isolate::real::{folder_conflict, folder_manifest_missing};
+use htui_orch::isolate::real::{folder_conflict, folder_manifest_changed, folder_manifest_missing};
 use htui_orch::isolate::{
     FolderSync, GixIsolator, Isolator as _, IsolatorConfig, Prepared, RepoCheckout, ResetReport,
 };
@@ -58,11 +58,24 @@ fn checkout(path: &Path, name: &str, vcs: Vcs, is_primary: bool) -> RepoCheckout
 /// An isolator over `repos` with its scratch root at `<dir>/trees`; `git` `None` builds it as
 /// on a box with no usable `git`, so any `git` child it tried to spawn would refuse.
 fn isolator(dir: &Path, repos: &[(RepoId, RepoCheckout)], git: Option<Cli>) -> GixIsolator {
+    isolator_excluding(dir, repos, git, &[])
+}
+
+/// [`isolator`] whose project names `copy_exclude`.
+fn isolator_excluding(
+    dir: &Path,
+    repos: &[(RepoId, RepoCheckout)],
+    git: Option<Cli>,
+    copy_exclude: &[&str],
+) -> GixIsolator {
     GixIsolator::with_git(
         IsolatorConfig {
             repos: repos.iter().cloned().collect::<BTreeMap<_, _>>(),
             scratch_root: dir.join("trees"),
-            copy_exclude: Vec::new(),
+            copy_exclude: copy_exclude
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect(),
             copy_max_total_bytes: 1 << 30,
             box_id: BoxId::new(),
         },
@@ -131,10 +144,11 @@ async fn a_folder_under_worktree_is_copied_with_a_manifest_outside_the_session()
         ],
     );
     let id = RepoId::new();
-    let isolator = isolator(
+    let isolator = isolator_excluding(
         dir.path(),
         &[(id, checkout(&notes, "notes", Vcs::Folder, true))],
         None,
+        &["target/"],
     );
     let (run, step) = (RunId::new(), StepId::new());
 
@@ -155,7 +169,7 @@ async fn a_folder_under_worktree_is_copied_with_a_manifest_outside_the_session()
     assert_eq!(read(&copy.join("sub/b.md")), "beta\n");
     assert!(
         !copy.join("target").exists(),
-        "an excluded directory is not copied"
+        "a directory the project excludes is not copied"
     );
 
     let manifest = manifest_path(dir.path(), run, step, "notes");
@@ -412,7 +426,8 @@ async fn capture_gives_no_commit_row_for_a_folder() {
     assert_eq!(commits[0].after_hash, Some(after));
 }
 
-/// The prepared copy of the folder `notes` (and its id), on an isolator with no `git`.
+/// The prepared copy of the folder `notes` (and its id), on an isolator with no `git` whose
+/// project excludes `target/`.
 async fn copied(
     dir: &Path,
     files: &[(&str, &str)],
@@ -426,10 +441,11 @@ async fn copied(
 ) {
     let notes = folder(dir, "notes", files);
     let id = RepoId::new();
-    let isolator = isolator(
+    let isolator = isolator_excluding(
         dir,
         &[(id, checkout(&notes, "notes", Vcs::Folder, true))],
         None,
+        &["target/"],
     );
     let (run, step) = (RunId::new(), StepId::new());
     let prepared = isolator
@@ -589,12 +605,16 @@ async fn a_conflict_refuses_and_writes_nothing_in_any_folder() {
         err.to_string(),
         format!(
             "isolation refused: {}",
-            folder_conflict("notes", &["a.md".to_owned()])
+            folder_conflict("notes", &copy_of("notes"), &["a.md".to_owned()])
         )
     );
     assert_eq!(
         err.to_string(),
-        "isolation refused: folder_conflict: notes: a.md"
+        format!(
+            "isolation refused: folder_conflict: notes (copy at {}): a.md",
+            copy_of("notes").display()
+        ),
+        "the sentence names the copy, where the agent's version waits"
     );
     assert_eq!(
         read(&docs.join("x.md")),
@@ -707,7 +727,7 @@ async fn a_write_the_source_cannot_take_in_place_is_a_conflict() {
         err.to_string(),
         format!(
             "isolation refused: {}",
-            folder_conflict("notes", &["d".to_owned(), "sub/new.md".to_owned()])
+            folder_conflict("notes", &copy, &["d".to_owned(), "sub/new.md".to_owned()])
         )
     );
     assert!(picture(&outside).is_empty(), "nothing written outside");
@@ -834,17 +854,276 @@ async fn base_over_a_mixed_scope_names_the_git_repo_only() {
     assert_eq!(base, BTreeMap::from([(core_id, head)]));
 }
 
-/// P8: the conflict sentence names the first 20 paths, then counts the rest.
+/// P8: the conflict sentence names the copy (F2 O-M2), then the first 20 paths, then counts the
+/// rest.
 #[test]
 fn folder_conflict_names_twenty_paths_then_counts_the_rest() {
     let paths: Vec<String> = (1..=23).map(|n| format!("p{n}.md")).collect();
     let named = paths[..20].join(", ");
+    let copy = Path::new("/trees/run/step/notes");
     assert_eq!(
-        folder_conflict("notes", &paths),
-        format!("folder_conflict: notes: {named}, and 3 more")
+        folder_conflict("notes", copy, &paths),
+        format!("folder_conflict: notes (copy at /trees/run/step/notes): {named}, and 3 more")
     );
     assert_eq!(
-        folder_conflict("notes", &paths[..20]),
-        format!("folder_conflict: notes: {named}")
+        folder_conflict("notes", copy, &paths[..20]),
+        format!("folder_conflict: notes (copy at /trees/run/step/notes): {named}")
+    );
+}
+
+/// F2 O-M1: the manifest sits one `..` from the agent's `cwd`, so a step can rewrite it. One
+/// whose digest is not the row's base refuses the copy-back, and nothing is written: here the
+/// rewrite claims the person's edit of `a.md` was what the copy started with, which would have let
+/// the agent's `a.md` overwrite it with no conflict.
+#[tokio::test]
+async fn a_rewritten_manifest_refuses_the_copy_back_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (isolator, _, copy, step, rows, run) =
+        copied(dir.path(), &[("a.md", "alpha\n"), ("b.md", "beta\n")]).await;
+    let source = dir.path().join("notes");
+    std::fs::write(source.join("a.md"), "the person's\n").expect("the person edits a.md");
+    std::fs::write(copy.join("a.md"), "the agent's\n").expect("the agent edits a.md");
+    std::fs::write(copy.join("new.md"), "new\n").expect("and adds a file");
+    std::fs::write(
+        manifest_path(dir.path(), run, step, "notes"),
+        format!(
+            r#"{{"v":1,"files":{{"a.md":"{}","b.md":"{}"}}}}"#,
+            sha256_hex_bytes(b"the person's\n"),
+            sha256_hex_bytes(b"beta\n")
+        ),
+    )
+    .expect("the manifest is rewritten");
+
+    let err = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        err.to_string(),
+        format!("isolation refused: {}", folder_manifest_changed("notes"))
+    );
+    assert_eq!(read(&source.join("a.md")), "the person's\n");
+    assert!(!source.join("new.md").exists(), "nothing written");
+}
+
+/// F2 O-M3: a folder's copy takes the project's own excludes only, never the build directories a
+/// checkout skips by default: a docs folder's `out/report.md` is in the copy, an agent's
+/// `dist/index.md` comes back, and a project that names `out/` still leaves it out.
+#[tokio::test]
+async fn a_folder_copy_keeps_build_named_directories_the_project_does_not_exclude() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let notes = folder(
+        dir.path(),
+        "notes",
+        &[
+            ("a.md", "alpha\n"),
+            ("out/report.md", "report\n"),
+            ("node_modules/n.md", "n\n"),
+        ],
+    );
+    let id = RepoId::new();
+    let repos = [(id, checkout(&notes, "notes", Vcs::Folder, true))];
+    let isolator = isolator(dir.path(), &repos, None);
+    let step = StepId::new();
+    let prepared = isolator
+        .prepare(RunId::new(), step, &[id], Isolation::Copy, None)
+        .await
+        .expect("the folder copies");
+    let copy = PathBuf::from(&prepared.trees[0].tree.path);
+    assert_eq!(read(&copy.join("out/report.md")), "report\n");
+    assert_eq!(read(&copy.join("node_modules/n.md")), "n\n");
+    std::fs::create_dir_all(copy.join("dist")).expect("the agent makes dist");
+    std::fs::write(copy.join("dist/index.md"), "index\n").expect("the agent writes in dist");
+    std::fs::write(copy.join("out/report.md"), "report, edited\n").expect("and edits out");
+
+    let synced = isolator
+        .sync_folders(step, &rows(&prepared))
+        .await
+        .expect("no conflict");
+    assert_eq!(
+        synced,
+        vec![FolderSync {
+            repo: id,
+            files_changed: 2
+        }]
+    );
+    assert_eq!(read(&notes.join("dist/index.md")), "index\n");
+    assert_eq!(read(&notes.join("out/report.md")), "report, edited\n");
+
+    let excluding = isolator_excluding(dir.path(), &repos, None, &["out/"]);
+    let prepared = excluding
+        .prepare(RunId::new(), StepId::new(), &[id], Isolation::Copy, None)
+        .await
+        .expect("the folder copies");
+    let copy = PathBuf::from(&prepared.trees[0].tree.path);
+    assert!(!copy.join("out").exists(), "the project's own list applies");
+    assert_eq!(read(&copy.join("node_modules/n.md")), "n\n");
+}
+
+/// F2 O-L1: a copy-back that fails on the filesystem names the folder and the path it failed on.
+#[tokio::test]
+async fn a_copy_back_io_failure_names_the_repo_and_the_path() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (isolator, _, copy, step, rows, _) = copied(dir.path(), &[("a.md", "alpha\n")]).await;
+    std::fs::write(copy.join("a.md"), "edited\n").expect("the agent edits");
+    let source = dir.path().join("notes");
+    std::fs::rename(&source, dir.path().join("moved")).expect("the folder moves away");
+
+    let err = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect_err("the folder is gone");
+    let text = err.to_string();
+    assert!(text.starts_with("notes: "), "{text}");
+    assert!(
+        text.contains(&source.display().to_string()),
+        "the path is named: {text}"
+    );
+}
+
+/// F2 O-L5: a crash between a copy-back's temporary write and its rename leaves
+/// `.<name>.htui-tmp-<nonce>` in the folder. The next copy-back sweeps it before applying, it is
+/// never one of the person's files, and a file of the person's that only looks like one is kept.
+#[tokio::test]
+async fn a_temporary_file_a_crash_left_is_swept_before_the_copy_back() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (isolator, id, copy, step, rows, _) =
+        copied(dir.path(), &[("a.md", "alpha\n"), ("sub/b.md", "beta\n")]).await;
+    let source = dir.path().join("notes");
+    let stale = [
+        source.join(".a.md.htui-tmp-0198c0de00007000800000000000000a"),
+        source.join("sub/.b.md.htui-tmp-0198c0de00007000800000000000000b"),
+    ];
+    for path in &stale {
+        std::fs::write(path, "half written\n").expect("the crash's leftover");
+    }
+    let lookalike = source.join(".plan.htui-tmp-mine");
+    std::fs::write(&lookalike, "the person's\n").expect("the person's own file");
+    std::fs::write(copy.join("a.md"), "edited\n").expect("the agent edits");
+
+    let synced = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect("no conflict");
+    assert_eq!(
+        synced,
+        vec![FolderSync {
+            repo: id,
+            files_changed: 1
+        }]
+    );
+    for path in &stale {
+        assert!(!path.exists(), "{} is swept", path.display());
+    }
+    assert_eq!(read(&lookalike), "the person's\n");
+    assert_eq!(read(&source.join("a.md")), "edited\n");
+}
+
+/// F2 O-L6: recovery re-runs a `done` step's reconcile, and with it the copy-back. A row whose
+/// `files_changed` is set was copied back already, so it is not synced again, and the person's
+/// edit made since is no conflict.
+#[tokio::test]
+async fn a_row_already_copied_back_is_not_synced_again() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let (isolator, id, copy, step, mut rows, _) = copied(dir.path(), &[("a.md", "alpha\n")]).await;
+    std::fs::write(copy.join("a.md"), "the agent's\n").expect("the agent edits");
+    let synced = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect("no conflict");
+    assert_eq!(
+        synced,
+        vec![FolderSync {
+            repo: id,
+            files_changed: 1
+        }]
+    );
+    rows[0].files_changed = Some(1);
+    let source = dir.path().join("notes");
+    std::fs::write(source.join("a.md"), "the person's, later\n").expect("the person edits");
+
+    let again = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect("nothing to copy back");
+    assert!(again.is_empty(), "{again:?}");
+    assert_eq!(read(&source.join("a.md")), "the person's, later\n");
+}
+
+/// F2 O-L4: a folder's copy leaves out a `.git` at any depth (a nested repository's own data is
+/// never copied, recorded or written back, even when the agent makes one in the copy) and every
+/// special file: a FIFO here, which a read would block on.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_nested_dot_git_and_a_fifo_are_left_out_of_a_folder_copy() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let notes = folder(
+        dir.path(),
+        "notes",
+        &[
+            ("a.md", "alpha\n"),
+            ("sub/.git/HEAD", "ref\n"),
+            ("sub/s.md", "s\n"),
+        ],
+    );
+    let made = std::process::Command::new("mkfifo")
+        .arg(notes.join("pipe"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success(), "a FIFO is made");
+    let id = RepoId::new();
+    let isolator = isolator(
+        dir.path(),
+        &[(id, checkout(&notes, "notes", Vcs::Folder, true))],
+        None,
+    );
+    let (run, step) = (RunId::new(), StepId::new());
+    let prepared = tokio::time::timeout(
+        Duration::from_secs(30),
+        isolator.prepare(run, step, &[id], Isolation::Copy, None),
+    )
+    .await
+    .expect("prepare never opens the FIFO")
+    .expect("the folder copies");
+    let copy = PathBuf::from(&prepared.trees[0].tree.path);
+    assert_eq!(
+        picture(&copy),
+        BTreeMap::from([
+            ("a.md".to_owned(), b"alpha\n".to_vec()),
+            ("sub/s.md".to_owned(), b"s\n".to_vec()),
+        ])
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(manifest_path(dir.path(), run, step, "notes")).expect("the manifest reads"),
+    )
+    .expect("the manifest is JSON");
+    assert_eq!(
+        manifest["files"]
+            .as_object()
+            .expect("files is an object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["a.md", "sub/s.md"]
+    );
+
+    std::fs::create_dir_all(copy.join("sub/.git")).expect("the agent makes sub/.git");
+    std::fs::write(copy.join("sub/.git/config"), "planted\n").expect("and a file in it");
+    std::fs::write(copy.join("sub/s.md"), "s, edited\n").expect("the agent edits");
+    let synced = isolator
+        .sync_folders(step, &rows(&prepared))
+        .await
+        .expect("no conflict");
+    assert_eq!(
+        synced,
+        vec![FolderSync {
+            repo: id,
+            files_changed: 1
+        }]
+    );
+    assert_eq!(read(&notes.join("sub/s.md")), "s, edited\n");
+    assert!(
+        !notes.join("sub/.git/config").exists(),
+        "nothing is written into a nested .git"
     );
 }
