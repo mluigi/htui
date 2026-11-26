@@ -16,8 +16,9 @@
 //! - `testkit` (feature `test-support`, Unix) is a fake docker CLI for tests without a daemon.
 //!
 //! Every name htui gives a container or a volume is derived ([`run_name`], [`home_volume`],
-//! [`probe_name`]), and every one carries the labels below, so nothing is stored to find them
-//! again and a sweep never touches what another box, another server, or a person, made.
+//! [`probe_name`], [`install_name`]), and every one carries the labels below, so nothing is stored
+//! to find them again and a sweep never touches what another box, another server, or a person,
+//! made.
 
 use htui_core::model::{RunId, TargetId};
 
@@ -74,8 +75,8 @@ pub const LABEL_BOX: &str = "htui.box";
 /// The label naming the server (store instance or Postgres database) that made a run container
 /// or volume (MOD-44 R1 C-H1): a sweep only releases runs carrying its own store's server id.
 pub const LABEL_SERVER: &str = "htui.server";
-/// The label saying what a container or volume is for: [`ROLE_RUN`], [`ROLE_PROBE`] or
-/// [`ROLE_HOME`].
+/// The label saying what a container or volume is for: [`ROLE_RUN`], [`ROLE_PROBE`],
+/// [`ROLE_INSTALL`] or [`ROLE_HOME`].
 pub const LABEL_ROLE: &str = "htui.role";
 /// The label naming the run a run container or volume belongs to.
 pub const LABEL_RUN: &str = "htui.run";
@@ -92,6 +93,8 @@ pub const LABEL_HELPER: &str = "htui.helper";
 pub const ROLE_RUN: &str = "run";
 /// [`LABEL_ROLE`] of a probe container.
 pub const ROLE_PROBE: &str = "probe";
+/// [`LABEL_ROLE`] of an install container (MOD-131 M4 P57).
+pub const ROLE_INSTALL: &str = "install";
 /// [`LABEL_ROLE`] of a target's home volume.
 pub const ROLE_HOME: &str = "home";
 
@@ -112,6 +115,13 @@ pub fn home_volume(target: TargetId) -> String {
 #[must_use]
 pub fn probe_name(target: TargetId) -> String {
     format!("htui-probe-{target}")
+}
+
+/// The start of the target's install container names, `htui-install-<target>` (MOD-131 M4 P57):
+/// each install site adds a suffix of its own ([`crate::ssh::install::open`]).
+#[must_use]
+pub fn install_name(target: TargetId) -> String {
+    format!("htui-install-{target}")
 }
 
 /// No usable docker CLI on this box; `detail` says what was tried.
@@ -291,6 +301,10 @@ mod tests {
         assert_eq!(
             probe_name(target),
             "htui-probe-00000000-0000-0000-0000-000000000002"
+        );
+        assert_eq!(
+            install_name(target),
+            "htui-install-00000000-0000-0000-0000-000000000002"
         );
     }
 

@@ -140,11 +140,7 @@ pub async fn probe_target_within(
         .ok_or_else(|| target_not_bound(&target.name))?;
     let image = DockerLocator::of(target)?.image;
     let name = probe_container(target.id);
-    let removal = Removal {
-        cli: host.cli().clone(),
-        name: name.clone(),
-        armed: true,
-    };
+    let removal = Removal::new(host.cli().clone(), name.clone());
     let result = probe_in(host, req, child, &image, &name, timeout).await;
     removal.remove().await;
     result
@@ -169,28 +165,7 @@ async fn probe_in(
 ) -> Result<ChildProbe, String> {
     let target = &req.binding.target;
     let digest = image_id(host.cli(), image).await?;
-    host.ensure_home(target.id).await?;
-    let spec = ContainerSpec {
-        name: name.to_owned(),
-        labels: vec![
-            (LABEL_BOX.to_owned(), host.box_id().to_string()),
-            (LABEL_ROLE.to_owned(), ROLE_PROBE.to_owned()),
-            (LABEL_TARGET.to_owned(), target.id.to_string()),
-        ],
-        image: digest.clone(),
-        volumes: vec![(home_volume(target.id), HOME_DIR.to_owned())],
-        binds: vec![Bind {
-            source: host.helper().to_path_buf(),
-            target: HELPER_PATH.to_owned(),
-            read_only: true,
-        }],
-        workdir: HOME_DIR.to_owned(),
-    };
-    if let Started::NameInUse(err) = host.start_container(&spec).await? {
-        return Err(err);
-    }
-
-    let channel = DockerChannel::new(host.cli().clone(), name.to_owned(), HOME_DIR.to_owned());
+    let channel = start_helper_container(host, target.id, &digest, name, ROLE_PROBE).await?;
     helper_runs(&channel, HELPER_PATH, DOCKER_TIMEOUT, &|line| {
         helper_cannot_run(image, line)
     })
@@ -217,8 +192,54 @@ async fn probe_in(
     })
 }
 
+/// `target`'s home volume, then the helper container `name` from the image `image_id` (plan P13
+/// step 3; MOD-131 M4 P57): labelled with `host`'s box, `role` and the target, the home volume
+/// at [`HOME_DIR`], `host`'s helper bound read-only at [`HELPER_PATH`], working in [`HOME_DIR`]
+/// and its volume roots handed to `host`'s user. Answers the channel into it, every exec in
+/// [`HOME_DIR`].
+///
+/// The probe container ([`ROLE_PROBE`]) and an install site's container
+/// ([`ROLE_INSTALL`](super::ROLE_INSTALL)) are both made here; the caller owns its removal
+/// ([`Removal`]), armed before this is called.
+///
+/// # Errors
+/// Docker's failure, as a sentence; a name already in use is docker's own sentence.
+pub(crate) async fn start_helper_container(
+    host: &DockerHost,
+    target: TargetId,
+    image_id: &str,
+    name: &str,
+    role: &str,
+) -> Result<DockerChannel, String> {
+    host.ensure_home(target).await?;
+    let spec = ContainerSpec {
+        name: name.to_owned(),
+        labels: vec![
+            (LABEL_BOX.to_owned(), host.box_id().to_string()),
+            (LABEL_ROLE.to_owned(), role.to_owned()),
+            (LABEL_TARGET.to_owned(), target.to_string()),
+        ],
+        image: image_id.to_owned(),
+        volumes: vec![(home_volume(target), HOME_DIR.to_owned())],
+        binds: vec![Bind {
+            source: host.helper().to_path_buf(),
+            target: HELPER_PATH.to_owned(),
+            read_only: true,
+        }],
+        workdir: HOME_DIR.to_owned(),
+    };
+    if let Started::NameInUse(err) = host.start_container(&spec).await? {
+        return Err(err);
+    }
+    Ok(DockerChannel::new(
+        host.cli().clone(),
+        name.to_owned(),
+        HOME_DIR.to_owned(),
+    ))
+}
+
 /// `image`'s ID, pulling it first only when it is absent from this box (plan P4).
-async fn image_id(cli: &DockerCli, image: &str) -> Result<String, String> {
+pub(crate) async fn image_id(cli: &DockerCli, image: &str) -> Result<String, String> {
     let id = match inspect_image(cli, image).await? {
         Some(id) => id,
         None => {
@@ -550,16 +571,33 @@ pub(crate) fn last_line(out: &ExecOutput) -> String {
     }
 }
 
-/// The probe container's removal (plan P13 step 8): [`Removal::remove`] awaits it, and a guard
-/// dropped without it, by a cancelled probe, removes the container from a spawned task.
-struct Removal {
+/// A helper container's removal (plan P13 step 8; MOD-131 M4 P57): [`Removal::remove`] awaits
+/// it, and a guard dropped without it, by a cancelled probe or a dropped install site, removes
+/// the container from a spawned task.
+#[derive(Debug)]
+pub(crate) struct Removal {
     cli: DockerCli,
     name: String,
     armed: bool,
 }
 
 impl Removal {
-    async fn remove(mut self) {
+    /// The removal of the container `name` through `cli`, armed.
+    pub(crate) fn new(cli: DockerCli, name: String) -> Self {
+        Self {
+            cli,
+            name,
+            armed: true,
+        }
+    }
+
+    /// The container's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `rm -f` of the container, now; a failure is a warning.
+    pub(crate) async fn remove(mut self) {
         self.armed = false;
         remove_logged(&self.cli, &self.name).await;
     }
@@ -578,8 +616,8 @@ impl Drop for Removal {
         } else {
             tracing::warn!(
                 container = %name,
-                "a cancelled probe outside a runtime could not remove its container; remove it \
-                 with docker rm -f"
+                "a dropped helper container guard outside a runtime could not remove its \
+                 container; remove it with docker rm -f"
             );
         }
     }
@@ -591,7 +629,7 @@ async fn remove_logged(cli: &DockerCli, name: &str) {
         tracing::warn!(
             container = %name,
             %error,
-            "the probe container was not removed; remove it with docker rm -f"
+            "the helper container was not removed; remove it with docker rm -f"
         );
     }
 }
