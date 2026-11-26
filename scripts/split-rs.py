@@ -2710,7 +2710,8 @@ def _compatible(before, after, new_mods):
 
 def _augment(i, seen, bs, as_, match, new_mods):
     """One step of bipartite matching: try to give before-test i an after-test (Kuhn's algorithm)."""
-    for j, a in enumerate(as_):
+    for j in sorted(range(len(as_)), key=lambda j: as_[j] != bs[i]):  # the very module first: a block that stayed
+        a = as_[j]
         if j in seen or not _compatible(bs[i], a, new_mods):
             continue
         seen.add(j)

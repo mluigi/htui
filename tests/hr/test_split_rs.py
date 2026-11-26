@@ -2472,6 +2472,15 @@ class M3VerifyTest(Tmp):
         self.passes(base, "src/a/b.rs")
         self.fails_after(base, "src/a/b/area.rs", "pub(in crate::a) fn sup_fn", "pub(in crate::z) fn sup_fn", "src/a/b.rs")
 
+    def test_a_block_that_stayed_is_not_paired_with_its_twin_in_a_child_read_before_it(self):
+        self.write("engine.rs", "mod early;\n\npub struct Engine;\n\nimpl Engine {\n    fn a(&self) {}\n\n    fn b(&self) {}\n}\n")
+        self.write("engine/early.rs", "//! Early.\n")
+        base = self.commit_all()
+        code, out, err = run("split", self.p("engine.rs"), "--into", "later", "--impl", "impl Engine", "--item", "a", "--doc", "L.")
+        self.assertEqual(code, 0, err)
+        self.assertIn("mod early;\nmod later;\n", self.read("engine.rs"))
+        self.passes(base)
+
     def test_fails_on_one_changed_token_in_a_moved_member(self):
         base = self.inherent_split()
         report = self.fails_after(base, "engine/reading.rs", "super::local() + 1", "super::local() + 2")
