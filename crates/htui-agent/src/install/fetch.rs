@@ -173,6 +173,46 @@ pub(crate) async fn download_url(
     })
 }
 
+/// The sha256 of a file already on disk — an archive another machine uploaded into `.staging/`
+/// (plan MOD-131 P56) — in the spelling [`download`] reports, read on a blocking thread.
+///
+/// # Errors
+///
+/// [`InstallError::Io`] when the file cannot be opened or read, or the blocking task fails.
+pub async fn hash_file(path: &Path) -> Result<Downloaded, InstallError> {
+    let owned = path.to_path_buf();
+    let answer = crate::contained::spawn_blocking(move || -> std::io::Result<(String, u64)> {
+        use std::io::Read;
+
+        let mut file = std::fs::File::open(&owned)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut bytes = 0_u64;
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            bytes += read as u64;
+        }
+        Ok((hex(&hasher.finalize()), bytes))
+    })
+    .await;
+    match answer {
+        Ok(Ok((sha256, bytes))) => Ok(Downloaded {
+            path: path.to_path_buf(),
+            sha256,
+            bytes,
+        }),
+        Ok(Err(error)) => Err(io("read", path, &error)),
+        Err(error) => Err(InstallError::Io {
+            what: format!("hash {}", path.display()),
+            message: error.to_string(),
+        }),
+    }
+}
+
 /// Plan D2's verification, as one decision: whether the digest that will be recorded was
 /// *published* or merely *computed*.
 ///

@@ -12,10 +12,12 @@
 //! document is refused before the `HEAD`, and the disk arithmetic is last because it is the only
 //! one that needs the size.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use htui_core::model::Agent;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::archive::ArchiveFormat;
@@ -45,6 +47,11 @@ use crate::tools::env_override_key;
 /// 7. Whether the registry's arguments differ from the row's, which the consent text says out
 ///    loud rather than resolving silently in the registry's favour.
 ///
+/// Composed of three seams (plan MOD-131 P54) so a target can answer the disk half from another
+/// machine: `declared` (step 1 minus the root), [`RootFacts::read`] (the root and what is on it)
+/// and [`plan_from`] (steps 2–7 over those facts). On this box the registry cache lives under the
+/// same root the tree lands in, as it always has.
+///
 /// # Errors
 ///
 /// [`PlanError`], one variant per thing the user can act on.
@@ -54,9 +61,28 @@ pub async fn plan(
     env: &ProbeEnv,
     now: DateTime<Utc>,
 ) -> Result<InstallPlan, PlanError> {
-    let config = installer.config();
+    let declared = declared(agent)?;
+    let facts = RootFacts::gather(env, &declared.id, installer.config().disk_override).await?;
+    plan_from(installer, agent, &facts, &facts.root, now).await
+}
 
-    // 1. The row alone.
+/// What the row declares about its own install, before any root is known (plan MOD-131 P54).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Declared {
+    /// The registry entry id (`discovery.install.id`).
+    pub id: String,
+    /// The `discovery.tools` key whose glob must resolve what is written.
+    pub tool: String,
+    /// That glob's per-platform extra arguments, for step 7's comparison.
+    pub platform_args: BTreeMap<String, Vec<String>>,
+}
+
+/// Step 1 of [`plan`] without the root: [`PlanError::NoSource`] and [`PlanError::NoGlobTool`].
+///
+/// # Errors
+///
+/// Those two, naming the row.
+pub(crate) fn declared(agent: &Agent) -> Result<Declared, PlanError> {
     let launch: AgentLaunch = serde_json::from_value(agent.launch.clone()).map_err(|error| {
         // A row whose launch document does not parse declares nothing, including a source. The
         // probe reaches the same conclusion for the same document and says so in its own log.
@@ -69,24 +95,137 @@ pub async fn plan(
         agent: agent.name.clone(),
     };
     let discovery = launch.discovery.as_ref().ok_or_else(no_source)?;
-    let declared = discovery.install.as_ref().ok_or_else(no_source)?;
+    let install = discovery.install.as_ref().ok_or_else(no_source)?;
     // One source today. The `match` is what a second one has to be answered for, rather than a
     // `_` arm that would silently install from the wrong registry.
-    match declared.source {
+    match install.source {
         InstallSource::AcpRegistry => {}
     }
-    let Some(ToolProbe::Glob { platform, .. }) = discovery.tools.get(&declared.tool) else {
+    let Some(ToolProbe::Glob { platform, .. }) = discovery.tools.get(&install.tool) else {
         return Err(PlanError::NoGlobTool {
             agent: agent.name.clone(),
-            tool: declared.tool.clone(),
+            tool: install.tool.clone(),
         });
     };
-    let root = install_root(env).ok_or(PlanError::NoRoot {
-        var: INSTALL_ROOT_VAR,
-    })?;
+    Ok(Declared {
+        id: install.id.clone(),
+        tool: install.tool.clone(),
+        platform_args: platform
+            .iter()
+            .map(|(key, glob)| (key.clone(), glob.args.clone()))
+            .collect(),
+    })
+}
+
+/// The install root and what is on it, as one machine answers (plan MOD-131 P54, A11).
+///
+/// [`plan`] reads them on this box; a target's `target-install` verb reads them on the target and
+/// sends them back as JSON, so [`plan_from`] decides from the **remote** disk without this box
+/// ever looking at a path that is not its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootFacts {
+    /// [`install_root`] of the machine that answered.
+    pub root: PathBuf,
+    /// That machine's home: a target's root is compared relative to it (plan MOD-131 A11).
+    pub home: PathBuf,
+    /// That machine's [`crate::probe::platform_key`].
+    pub platform: String,
+    /// [`Layout::existing_versions`] of the entry under `root`.
+    pub existing_versions: Vec<String>,
+    /// The entry's manifest under `root` ([`Manifest::load`]: absent or unreadable is empty).
+    pub manifest: Manifest,
+    /// Free bytes under `root`, or the injected number; `None` when nothing answered.
+    pub available_bytes: Option<u64>,
+}
+
+impl RootFacts {
+    /// The facts of `env`'s root for the registry entry `id`.
+    ///
+    /// `disk_override` is [`InstallConfig::disk_override`](super::InstallConfig::disk_override):
+    /// when `Some` it is the free space, and the filesystem is not asked.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError::NoRoot`] when the token is unset, or when `env` has no home.
+    pub async fn read(
+        env: &ProbeEnv,
+        id: &str,
+        disk_override: Option<u64>,
+    ) -> Result<Self, PlanError> {
+        let no_root = || PlanError::NoRoot {
+            var: INSTALL_ROOT_VAR,
+        };
+        let root = install_root(env).ok_or_else(no_root)?;
+        let home = env.home.clone().ok_or_else(no_root)?;
+        Ok(Self::at(root, home, env.platform.clone(), id, disk_override).await)
+    }
+
+    /// [`read`](Self::read) for [`plan`] on this box, where the home is not a fact the plan uses:
+    /// a box with a root and no home plans exactly as it did before the facts existed.
+    async fn gather(
+        env: &ProbeEnv,
+        id: &str,
+        disk_override: Option<u64>,
+    ) -> Result<Self, PlanError> {
+        let root = install_root(env).ok_or(PlanError::NoRoot {
+            var: INSTALL_ROOT_VAR,
+        })?;
+        let home = env.home.clone().unwrap_or_default();
+        Ok(Self::at(root, home, env.platform.clone(), id, disk_override).await)
+    }
+
+    /// The disk half: versions, manifest, free space.
+    async fn at(
+        root: PathBuf,
+        home: PathBuf,
+        platform: String,
+        id: &str,
+        disk_override: Option<u64>,
+    ) -> Self {
+        let layout = Layout::new(root.clone());
+        let existing_versions = layout.existing_versions(id).await;
+        let manifest = Manifest::load(&layout.manifest(id)).await;
+        // D11. The injected number wins so a test can state a full disk without owning one; with
+        // none, the filesystem answers for itself.
+        let available_bytes = match disk_override {
+            Some(injected) => Some(injected),
+            None => available_space(root.clone()).await,
+        };
+        Self {
+            root,
+            home,
+            platform,
+            existing_versions,
+            manifest,
+            available_bytes,
+        }
+    }
+}
+
+/// Steps 2–7 of [`plan`] over `facts`, in the same order and with the same errors (plan MOD-131
+/// P54).
+///
+/// Every path in the plan — the install directory, an outranking version, the disk refusal, the
+/// manual steps — is under `facts.root`, which may be another machine's. The registry cache is
+/// not: it is read and written under `cache_root`, which is always this box's (plan MOD-131 A1).
+///
+/// # Errors
+///
+/// [`PlanError`], as [`plan`].
+pub async fn plan_from(
+    installer: &Installer,
+    agent: &Agent,
+    facts: &RootFacts,
+    cache_root: &Path,
+    now: DateTime<Utc>,
+) -> Result<InstallPlan, PlanError> {
+    let config = installer.config();
+    let declared = declared(agent)?;
+    let root = facts.root.clone();
+    let platform_key = facts.platform.as_str();
 
     // 2. The document.
-    let (document, source) = read_registry(installer.http(), config, &root, now)
+    let (document, source) = read_registry(installer.http(), config, cache_root, now)
         .await
         .map_err(|error| match error {
             RegistryError::Malformed(message) => PlanError::Malformed { message },
@@ -95,7 +234,7 @@ pub async fn plan(
                 manual: Box::new(ManualSteps {
                     registry_url: registry_url(&config.registry_base),
                     id: declared.id.clone(),
-                    platform: env.platform.clone(),
+                    platform: platform_key.to_owned(),
                     version: None,
                     unpack_into: root.join(&declared.id).join("<version>"),
                     cmd: None,
@@ -108,15 +247,16 @@ pub async fn plan(
         .ok_or_else(|| PlanError::UnknownId {
             id: declared.id.clone(),
         })?;
-    let binary = entry
-        .distribution
-        .binary
-        .get(&env.platform)
-        .ok_or_else(|| PlanError::NotAvailable {
-            id: entry.id.clone(),
-            version: entry.version.clone(),
-            platform: env.platform.clone(),
-        })?;
+    let binary =
+        entry
+            .distribution
+            .binary
+            .get(platform_key)
+            .ok_or_else(|| PlanError::NotAvailable {
+                id: entry.id.clone(),
+                version: entry.version.clone(),
+                platform: platform_key.to_owned(),
+            })?;
     let format = ArchiveFormat::for_url(&binary.archive).ok_or_else(|| PlanError::Unsupported {
         url: binary.archive.clone(),
     })?;
@@ -126,7 +266,7 @@ pub async fn plan(
 
     // 3. The disk as it already is.
     let layout = Layout::new(root.clone());
-    let existing_versions = layout.existing_versions(&entry.id).await;
+    let existing_versions = facts.existing_versions.clone();
     if let Some(offered) = version_key(&entry.version) {
         for installed in &existing_versions {
             if version_key(installed).is_some_and(|found| found > offered) {
@@ -140,7 +280,7 @@ pub async fn plan(
     }
 
     // 4. The manifest.
-    let manifest = Manifest::load(&layout.manifest(&entry.id)).await;
+    let manifest = &facts.manifest;
     let consent = manifest
         .consent_covers(entry.license.as_deref(), entry.license_url.as_deref())
         .then(|| manifest.consent.clone())
@@ -166,12 +306,8 @@ pub async fn plan(
         }
     };
 
-    // 6. D11. The injected number wins so a test can state a full disk without owning one; with
-    // none, the filesystem answers for itself.
-    let available_bytes = match config.disk_override {
-        Some(injected) => Some(injected),
-        None => available_space(root.clone()).await,
-    };
+    // 6. D11, on the free space the facts report.
+    let available_bytes = facts.available_bytes;
     let need_bytes = content_length.map(|size| size.saturating_mul(config.headroom_factor));
     if let (Some(available), Some(need)) = (available_bytes, need_bytes)
         && available < need
@@ -185,9 +321,10 @@ pub async fn plan(
     }
 
     // 7. The arguments the row would append on this platform.
-    let row_args = platform
-        .get(&env.platform)
-        .map_or(&[][..], |glob| glob.args.as_slice());
+    let row_args = declared
+        .platform_args
+        .get(platform_key)
+        .map_or(&[][..], Vec::as_slice);
 
     Ok(InstallPlan {
         agent_id: agent.id,
@@ -196,7 +333,7 @@ pub async fn plan(
         registry_id: entry.id.clone(),
         registry_name: entry.name.clone(),
         version: entry.version.clone(),
-        platform: env.platform.clone(),
+        platform: platform_key.to_owned(),
         archive_url: binary.archive.clone(),
         format,
         content_length,

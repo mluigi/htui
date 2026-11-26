@@ -79,6 +79,86 @@ pub async fn install(
     progress: &mut (dyn FnMut(InstallProgress) + Send),
     cancel: &CancellationToken,
 ) -> Result<InstallOutcome, InstallError> {
+    install_from(installer, job, ArchiveSource::Download, progress, cancel).await
+}
+
+/// An archive another machine already put at
+/// [`Layout::staging_archive`]`(id, version, nonce)` (plan MOD-131 P56): the upload's nonce, and the
+/// sha256 that machine computed before sending it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uploaded<'a> {
+    /// The nonce the upload named its staging file with ([`layout::nonce`]'s shape).
+    pub nonce: &'a str,
+    /// Lowercase hex sha256 of the bytes the sender sent.
+    pub sha256: &'a str,
+}
+
+/// [`install`] from an archive already uploaded into this root's `.staging/` (plan MOD-131 P56).
+///
+/// Step 1 is the only difference: instead of a download, the uploaded file is hashed
+/// ([`fetch::hash_file`]) and must hash to [`Uploaded::sha256`] — a killed sender can leave a
+/// short file that its `mv` still promoted. A file that does not is
+/// [`InstallError::Transport`] with nothing unpacked and the upload removed. Every later step —
+/// the published digest, the unpack, the set-aside, the promote, the glob check, the probe, the
+/// rollback, the retention and the manifest — is [`install`]'s, unchanged.
+///
+/// # Errors
+///
+/// As [`install`], and [`InstallError::PlanChanged`] when the nonce is not one
+/// [`layout::nonce`] makes (it names a path, so it is checked before anything is touched).
+pub async fn install_uploaded(
+    installer: &Installer,
+    job: InstallJob<'_>,
+    upload: Uploaded<'_>,
+    progress: &mut (dyn FnMut(InstallProgress) + Send),
+    cancel: &CancellationToken,
+) -> Result<InstallOutcome, InstallError> {
+    if !is_nonce(upload.nonce) {
+        return Err(InstallError::PlanChanged {
+            what: format!(
+                "the upload's nonce {:?} is not one this installer makes",
+                upload.nonce
+            ),
+        });
+    }
+    let source = ArchiveSource::Uploaded {
+        nonce: upload.nonce,
+        sha256: upload.sha256,
+    };
+    install_from(installer, job, source, progress, cancel).await
+}
+
+/// `<pid>-<micros>`, both halves digits: [`layout::nonce`]'s shape, and nothing that could name
+/// a path outside `.staging/`.
+fn is_nonce(nonce: &str) -> bool {
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    nonce
+        .split_once('-')
+        .is_some_and(|(pid, micros)| numeric(pid) && numeric(micros))
+}
+
+/// Where step 1 gets the archive (plan MOD-131 P56).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ArchiveSource<'a> {
+    /// Streamed from the archive URL into staging, as MOD-20 always has.
+    Download,
+    /// Already in staging under `nonce`, put there by a sender whose bytes hashed to `sha256`.
+    Uploaded {
+        /// The upload's nonce.
+        nonce: &'a str,
+        /// The sender's sha256.
+        sha256: &'a str,
+    },
+}
+
+/// The nine steps of [`install`] from either source.
+async fn install_from(
+    installer: &Installer,
+    job: InstallJob<'_>,
+    source: ArchiveSource<'_>,
+    progress: &mut (dyn FnMut(InstallProgress) + Send),
+    cancel: &CancellationToken,
+) -> Result<InstallOutcome, InstallError> {
     let plan = job.plan;
     let id = plan.registry_id.as_str();
     let version = plan.version.as_str();
@@ -100,7 +180,8 @@ pub async fn install(
     };
 
     // Steps 0–5.
-    let staged = stage_and_promote(installer, &input, &layout, progress, cancel).await?;
+    let staged =
+        stage_and_promote_from(installer, &input, source, &layout, progress, cancel).await?;
 
     // Step 6. From here `cancel` is ignored: the rename already happened, and a box that has the
     // tree is better served by the truth about it than by a rollback nobody asked for.
@@ -219,8 +300,35 @@ pub(crate) async fn stage_and_promote(
     progress: &mut (dyn FnMut(InstallProgress) + Send),
     cancel: &CancellationToken,
 ) -> Result<Promoted, InstallError> {
-    let staging = Staging::new(layout, input.id, input.version);
-    match staged(installer, input, layout, &staging, progress, cancel).await {
+    stage_and_promote_from(
+        installer,
+        input,
+        ArchiveSource::Download,
+        layout,
+        progress,
+        cancel,
+    )
+    .await
+}
+
+/// [`stage_and_promote`] from either [`ArchiveSource`]: an uploaded archive's staging entries are
+/// named with the upload's nonce, so the archive is already where step 1 would have written it,
+/// and a failure removes it like any other entry of this run.
+pub(crate) async fn stage_and_promote_from(
+    installer: &Installer,
+    input: &ArchiveInput<'_>,
+    source: ArchiveSource<'_>,
+    layout: &Layout,
+    progress: &mut (dyn FnMut(InstallProgress) + Send),
+    cancel: &CancellationToken,
+) -> Result<Promoted, InstallError> {
+    let staging = match source {
+        ArchiveSource::Download => Staging::new(layout, input.id, input.version),
+        ArchiveSource::Uploaded { nonce, .. } => {
+            Staging::with_nonce(layout, input.id, input.version, nonce.to_owned())
+        }
+    };
+    match staged(installer, input, source, layout, &staging, progress, cancel).await {
         Ok(promoted) => Ok(promoted),
         Err(error) => {
             staging.discard().await;
@@ -244,7 +352,12 @@ struct Staging {
 impl Staging {
     /// The archive, the tree and the nonce that names them both.
     fn new(layout: &Layout, id: &str, version: &str) -> Self {
-        let nonce = layout::nonce();
+        Self::with_nonce(layout, id, version, layout::nonce())
+    }
+
+    /// The same names, composed from a nonce chosen elsewhere: an upload's, whose archive is
+    /// already at [`Layout::staging_archive`] (plan MOD-131 P56).
+    fn with_nonce(layout: &Layout, id: &str, version: &str, nonce: String) -> Self {
         Self {
             archive: layout.staging_archive(id, version, &nonce),
             tree: layout.staging_tree(id, version, &nonce),
@@ -289,6 +402,7 @@ pub(crate) struct Promoted {
 async fn staged(
     installer: &Installer,
     input: &ArchiveInput<'_>,
+    source: ArchiveSource<'_>,
     layout: &Layout,
     staging: &Staging,
     progress: &mut (dyn FnMut(InstallProgress) + Send),
@@ -305,18 +419,37 @@ async fn staged(
         .await?;
     stop_if_cancelled(cancel)?;
 
-    // 1.
-    let downloaded = fetch::download_url(
-        installer,
-        input.url,
-        input.content_length,
-        &staging.archive,
-        &mut throttle,
-        progress,
-        cancel,
-        input.network,
-    )
-    .await?;
+    // 1. Downloaded here, or uploaded by another machine and hashed here: the bytes must be the
+    // ones the sender hashed before the published digest is worth comparing (plan MOD-131 P56).
+    let downloaded = match source {
+        ArchiveSource::Download => {
+            fetch::download_url(
+                installer,
+                input.url,
+                input.content_length,
+                &staging.archive,
+                &mut throttle,
+                progress,
+                cancel,
+                input.network,
+            )
+            .await?
+        }
+        ArchiveSource::Uploaded { sha256, .. } => {
+            let hashed = fetch::hash_file(&staging.archive).await?;
+            if !sha256.trim().eq_ignore_ascii_case(&hashed.sha256) {
+                return Err(InstallError::Transport {
+                    message: format!(
+                        "the uploaded archive {} hashes to {}, not the {sha256} that was sent; \
+                         nothing was unpacked",
+                        hashed.path.display(),
+                        hashed.sha256,
+                    ),
+                });
+            }
+            hashed
+        }
+    };
     stop_if_cancelled(cancel)?;
 
     // 2. Between the last byte and the first entry, which is the only place a digest check is

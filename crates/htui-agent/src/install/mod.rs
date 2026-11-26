@@ -43,9 +43,9 @@ pub mod tool;
 pub use archive::ArchiveFormat;
 pub use layout::{Layout, SweepReport};
 pub use manifest::{Consent, InstallRecord, Manifest};
-pub use plan::plan;
+pub use plan::{RootFacts, plan, plan_from};
 pub use registry::{BinaryEntry, Distribution, RegistryAgent, RegistryDocument, RegistrySource};
-pub use run::install;
+pub use run::{Uploaded, install, install_uploaded};
 
 /// The ACP registry's `latest` directory: `<base>/registry.json` is the document.
 ///
@@ -231,6 +231,8 @@ wire_enum!(
         Planning => "planning",
         /// Streaming the archive to `.staging/`.
         Downloading => "downloading",
+        /// Sending the downloaded archive to a target (plan MOD-131 P56).
+        Uploading => "uploading",
         /// Comparing the computed sha256 with the published one.
         Verifying => "verifying",
         /// Writing the tree out of the archive.

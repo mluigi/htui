@@ -179,7 +179,8 @@ pub use install::{
     ArchiveFormat, Consent, DISK_HEADROOM_FACTOR, InstallConfig, InstallError, InstallJob,
     InstallOutcome, InstallPhase, InstallPlan, InstallProgress, InstallRecord, Installer, Layout,
     Manifest, ManualSteps, PlanError, REGISTRY_BASE, RegistryAgent, RegistryDocument,
-    RegistrySource, STAGING_MAX_AGE, SweepReport, Throttle, install, plan as plan_install,
+    RegistrySource, RootFacts, STAGING_MAX_AGE, SweepReport, Throttle, Uploaded, install,
+    install_uploaded, plan as plan_install, plan_from as plan_install_from,
 };
 // `plan_tool_install`/`install_tool`, not `plan`/`install`: the agent installer holds the bare
 // names, and at the crate root a tool's pre-flight must say which target it plans (MOD-179 D1).
