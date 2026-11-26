@@ -1267,10 +1267,15 @@ async fn target_ssh_docker_a_run_works_in_its_container_on_the_remote_and_is_rel
 }
 
 /// Plan P40, P42: a run cancelled while a process of one of its sessions still runs in its
-/// container: the release removes the container, which ends the group (`docker rm -f`), its
-/// volume, the run's directory on the remote and its own here.
+/// container: the release removes the container with `docker rm -f` (which ends every process in
+/// it on a real daemon), its volume, the run's directory on the remote and its own here.
+///
+/// The product's part is the `rm -f <container>` call. The group's end is the fixture's: the fake
+/// docker's `rm` kills nothing, so [`KILLING_DOCKER`] kills the group on that call, and the check
+/// only shows the call reached the remote's `docker` while the session still ran (review B-L1).
+/// `ssh_docker_live` shows a real `rm -f` ending the group.
 #[tokio::test]
-async fn target_ssh_docker_cancelling_a_run_kills_its_containers_group_and_removes_the_run() {
+async fn target_ssh_docker_cancelling_a_run_removes_its_container_with_rm_f_and_the_run() {
     let Some(git) = skip_without_git!() else {
         return;
     };
@@ -1313,8 +1318,7 @@ async fn target_ssh_docker_cancelling_a_run_kills_its_containers_group_and_remov
         "{outcome:?}"
     );
     assert_eq!(fix.orch.run(run).await.status, RunStatus::Cancelled);
-    await_group_gone(group).await;
-    fix.assert_gone(run).await;
+    // The product's part: the release forced the container's removal.
     let removed: Vec<Vec<String>> = fix
         .docker
         .calls()
@@ -1325,8 +1329,11 @@ async fn target_ssh_docker_cancelling_a_run_kills_its_containers_group_and_remov
         removed
             .iter()
             .any(|call| call.contains(&"-f".to_owned()) && call.contains(&run_name(run))),
-        "{removed:?}"
+        "the release runs `docker rm -f <container>`: {removed:?}"
     );
+    fix.assert_gone(run).await;
+    // The fixture's part: KILLING_DOCKER ended the kept session's group on that `rm`.
+    await_group_gone(group).await;
 }
 
 /// MOD-131 D1: a target whose machine refuses this box's key fails prepare with the host's own
