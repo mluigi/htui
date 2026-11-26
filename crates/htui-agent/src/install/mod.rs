@@ -38,6 +38,7 @@ pub mod manifest;
 pub mod plan;
 pub mod registry;
 pub mod run;
+pub mod target;
 pub mod tool;
 
 pub use archive::ArchiveFormat;
