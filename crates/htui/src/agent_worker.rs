@@ -22409,7 +22409,7 @@ done
         fn the_kind_refusal_names_the_target() {
             assert!(
                 probe_kind_refused("local")
-                    .starts_with("target local: only a docker or ssh target")
+                    .starts_with("target local: only a docker, ssh or ssh_docker target")
             );
         }
 
