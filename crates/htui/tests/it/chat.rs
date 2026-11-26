@@ -2442,9 +2442,11 @@ async fn a_rebound_thoughts_key_folds_and_t_is_inert() {
 #[tokio::test]
 async fn a_back_rebound_onto_i_leaves_the_replay() {
     // MOD-179 M2: `[common] back = ["i"]` alone now clashes with `settings.boxes.install` in
-    // the Boxes code tools list, so the file moves that one aside.
+    // the Boxes code tools list, and MOD-131 M4 with `settings.targets.install` in the Targets
+    // agents list, so the file moves both aside.
     let keys = htui::keys::load_str(
-        "version = 1\n[common]\nback = [\"i\"]\n[settings.boxes]\ninstall = [\"I\"]\n",
+        "version = 1\n[common]\nback = [\"i\"]\n[settings.boxes]\ninstall = [\"I\"]\n\
+         [settings.targets]\ninstall = [\"I\"]\n",
     )
     .expect("the key file loads");
     let mut harness = Harness::demo()
