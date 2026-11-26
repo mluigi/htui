@@ -1295,14 +1295,15 @@ async fn pin_checkouts<H: htui_core::store::WorkerHost>(
     Ok(checked_out(host, writer, box_id)
         .await?
         .into_iter()
-        .map(|(repo, path)| {
-            (
+        // MOD-145: a folder has no branch and is never pinned.
+        .filter_map(|(repo, path)| {
+            Some((
                 repo.id,
                 PinCheckout {
                     path,
-                    default_branch: repo.default_branch,
+                    default_branch: repo.default_branch?,
                 },
-            )
+            ))
         })
         .collect())
 }
@@ -6358,8 +6359,9 @@ mod role_gate {
                 project_id: ids::PROJECT_HTUI,
                 name: primary.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no repo yet");
@@ -6601,8 +6603,9 @@ mod role_gate {
                 project_id: ids::PROJECT_HTUI,
                 name: "beta".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the name is fresh");
@@ -6963,8 +6966,9 @@ mod role_gate {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project holds no repo of this name");

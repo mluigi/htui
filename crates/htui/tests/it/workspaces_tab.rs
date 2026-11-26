@@ -224,8 +224,9 @@ async fn a_project_row_shows_its_repos_description_and_item_counts() {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: primary,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("a repo is created");

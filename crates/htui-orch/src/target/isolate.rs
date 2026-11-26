@@ -578,6 +578,7 @@ impl ChannelIsolator {
                     path: self.root.join(&tree).to_string_lossy().into_owned(),
                     base_ref: base.clone(),
                     dirty: false,
+                    files_changed: None,
                 },
                 before_hash: base,
             });
@@ -1435,6 +1436,7 @@ impl ChannelIsolator {
                     path: self.root.join(&place.clone).to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty,
+                    files_changed: None,
                 },
                 before_hash: before,
             });

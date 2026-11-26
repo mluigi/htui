@@ -792,6 +792,7 @@ mod tests {
             subgraph_graph_id: None,
             subgraph_source: None,
             updated_at: Utc::now(),
+            needs_repo: false,
         }
     }
 

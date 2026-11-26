@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use htui_core::model::{
     BoxId, NewProject, NewRepo, NewWorkspace, Project, ProjectId, ProjectPatch, ProjectRef, Repo,
-    RepoBoxPath, RepoId, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspaceProject,
+    RepoBoxPath, RepoId, Vcs, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspaceProject,
     WorkspaceSummary, workspace_folder,
 };
 use htui_core::root_path::canonical_root;
@@ -406,8 +406,9 @@ pub async fn serve_with_home(
                     project_id: *project,
                     name: name.clone(),
                     remote_url: remote_url.clone(),
-                    default_branch: default_branch.clone(),
+                    default_branch: Some(default_branch.clone()),
                     is_primary: *is_primary,
+                    vcs: Vcs::Git,
                 })
                 .await?;
             reread(&writer, ws, this_box).await

@@ -2301,8 +2301,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "d9-cwd".into(),
                 remote_url: None,
-                default_branch: "main".into(),
+                default_branch: Some("main".into()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("a repo");

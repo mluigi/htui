@@ -512,7 +512,7 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use crate::model::{GraphScope, RepoId, Status, WorkspaceId};
+    use crate::model::{GraphScope, RepoId, Status, Vcs, WorkspaceId};
 
     const EPOCH: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
@@ -526,11 +526,13 @@ mod tests {
             project_id: ProjectId::default(),
             name: name.to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: primary,
             created_at: EPOCH,
             updated_at: EPOCH,
             integrate: None,
+            archived_at: None,
+            vcs: Vcs::Git,
         }
     }
 

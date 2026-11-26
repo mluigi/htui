@@ -61,8 +61,9 @@ async fn repo(
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: remote.map(str::to_owned),
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");
@@ -396,8 +397,9 @@ async fn an_isolator_error_skips_the_passs_other_records_for_that_remote() {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: Some(remote.to_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the repo is fresh");

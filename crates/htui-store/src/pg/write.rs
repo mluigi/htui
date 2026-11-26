@@ -3456,9 +3456,9 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
                                       planner_agent_id, planner_model, integrate_persona_id,
                                       integrate_agent_id, integrate_model, max_parts,
                                       deadline_seconds, judge_agent_id, judge_model,
-                                      subgraph_graph_id, subgraph_source)
+                                      subgraph_graph_id, subgraph_source, needs_repo)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
+                $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)
         RETURNING id                   AS "id: PhaseId",
                   graph_id             AS "graph_id: StepGraphId",
                   position,
@@ -3491,6 +3491,7 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
                   judge_model,
                   subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
                   subgraph_source      AS "subgraph_source: SubgraphSource",
+                  needs_repo,
                   updated_at
         "#,
         phase.id.as_uuid(),
@@ -3525,6 +3526,7 @@ async fn insert_phase<'e, E: PgExecutor<'e>>(
         phase.judge_model.as_deref(),
         phase.subgraph_graph_id.map(StepGraphId::as_uuid),
         phase.subgraph_source.map(SubgraphSource::as_str),
+        phase.needs_repo,
     )
     .fetch_one(executor)
     .await
@@ -3603,7 +3605,7 @@ async fn update_kept_phase(
             palette = $19, plan_scope = $20, planner_persona_id = $21, planner_agent_id = $22,
             planner_model = $23, integrate_persona_id = $24, integrate_agent_id = $25,
             integrate_model = $26, max_parts = $27, deadline_seconds = $28, judge_agent_id = $29,
-            judge_model = $30, subgraph_graph_id = $31, subgraph_source = $32
+            judge_model = $30, subgraph_graph_id = $31, subgraph_source = $32, needs_repo = $33
          WHERE id = $1 AND graph_id = $2
         "#,
         phase.id.as_uuid(),
@@ -3638,6 +3640,7 @@ async fn update_kept_phase(
         phase.judge_model.as_deref(),
         phase.subgraph_graph_id.map(StepGraphId::as_uuid),
         phase.subgraph_source.map(SubgraphSource::as_str),
+        phase.needs_repo,
     )
     .execute(conn)
     .await?;
@@ -6822,14 +6825,16 @@ impl WriteStore for PgStore {
         let created = sqlx::query_as!(
             Repo,
             r#"
-            INSERT INTO repo (id, project_id, name, remote_url, default_branch, is_primary)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO repo (id, project_id, name, remote_url, default_branch, is_primary, vcs)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING id         AS "id: RepoId",
                       project_id AS "project_id: ProjectId",
                       name,
                       remote_url,
                       default_branch,
                       is_primary,
+                      archived_at,
+                      vcs        AS "vcs: htui_core::model::Vcs",
                       integrate  AS "integrate: IntegrateMode",
                       created_at,
                       updated_at
@@ -6840,6 +6845,7 @@ impl WriteStore for PgStore {
             new.remote_url,
             new.default_branch,
             new.is_primary,
+            new.vcs.as_str(),
         )
         .fetch_one(&mut *tx)
         .await
@@ -6903,6 +6909,8 @@ impl WriteStore for PgStore {
                       remote_url,
                       default_branch,
                       is_primary,
+                      archived_at,
+                      vcs        AS "vcs: htui_core::model::Vcs",
                       integrate  AS "integrate: IntegrateMode",
                       created_at,
                       updated_at
@@ -7644,6 +7652,7 @@ impl WriteStore for PgStore {
                    judge_model,
                    subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
                    subgraph_source      AS "subgraph_source: SubgraphSource",
+                   needs_repo,
                    updated_at
               FROM step_graph_phase WHERE id = $1
                FOR UPDATE
@@ -7737,6 +7746,7 @@ impl WriteStore for PgStore {
                       judge_model,
                       subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
                       subgraph_source      AS "subgraph_source: SubgraphSource",
+                      needs_repo,
                       updated_at
             "#,
             id.as_uuid(),

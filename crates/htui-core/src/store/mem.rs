@@ -4221,9 +4221,11 @@ impl State {
             id: new.id,
             project_id: new.project_id,
             name: new.name,
+            vcs: new.vcs,
             remote_url: new.remote_url,
             default_branch: new.default_branch,
             is_primary: new.is_primary,
+            archived_at: None,
             // MOD-133 D2: a repo is created on its project's default.
             integrate: None,
             created_at: now,
@@ -4277,7 +4279,7 @@ impl State {
             row.remote_url = remote_url;
         }
         if let Some(default_branch) = patch.default_branch {
-            row.default_branch = default_branch;
+            row.default_branch = Some(default_branch);
         }
         if let Some(is_primary) = patch.is_primary {
             row.is_primary = is_primary;
@@ -17451,7 +17453,6 @@ mod tests {
     use super::{FollowUpPayload, MemStore};
     use crate::clock::{Clock as _, TestClock};
     use crate::fixtures::ids;
-    use crate::model::ResolveScope;
     use crate::model::{ACTIVITY_PAGE, ActivityClass, ActivityEvent, ActivityKind};
     use crate::model::{
         AgentBox, AgentId, AnswerOutcome, BatchClose, BoxId, BoxProbe, CancelRequest, ChatRunSpec,
@@ -17468,6 +17469,7 @@ mod tests {
         executor_scrub_refusal,
     };
     use crate::model::{EdgeId, EdgeKind, GraphScope, PhasePart, StepGraphEdge};
+    use crate::model::{ResolveScope, Vcs};
     use crate::prompt::settings::SettingKey;
     use crate::prompt::{DEFAULT_TEMPLATES, body_of};
     use crate::store::ActivityStore as _;
@@ -21570,8 +21572,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: Vcs::Git,
             })
             .await
             .expect("the repo lands")
@@ -21866,8 +21869,9 @@ mod tests {
                 project_id: project,
                 name: "m43-core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: Vcs::Git,
             })
             .await
             .expect("a primary repo");
@@ -23594,6 +23598,7 @@ mod tests {
             path: "/tmp/tree".to_owned(),
             base_ref: "main".to_owned(),
             dirty,
+            files_changed: None,
         };
 
         store

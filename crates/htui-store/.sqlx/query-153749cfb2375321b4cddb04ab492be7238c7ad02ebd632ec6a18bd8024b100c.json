@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE step_graph_phase SET\n                name          = COALESCE($3, name),\n                position      = COALESCE($4, position),\n                template_name = COALESCE($5, template_name),\n                gate_hard     = COALESCE($6, gate_hard),\n                input_kinds   = COALESCE($7, input_kinds),\n                persona_id    = CASE WHEN $8::bool THEN $9::uuid ELSE persona_id END\n             WHERE id = $1 AND updated_at = $2\n            RETURNING id                   AS \"id: PhaseId\",\n                      graph_id             AS \"graph_id: StepGraphId\",\n                      position,\n                      name,\n                      fan_out,\n                      gate                 AS \"gate: htui_core::model::Gate\",\n                      gate_hard,\n                      retry_limit,\n                      input_kinds,\n                      output_kind,\n                      isolation            AS \"isolation: Isolation\",\n                      command_queue        AS \"command_queue: htui_core::model::CommandQueue\",\n                      verify_command,\n                      template_name,\n                      template_version,\n                      token_budget,\n                      persona_id           AS \"persona_id: PersonaId\",\n                      split                AS \"split: Split\",\n                      palette,\n                      plan_scope           AS \"plan_scope: PlanScope\",\n                      planner_persona_id   AS \"planner_persona_id: PersonaId\",\n                      planner_agent_id     AS \"planner_agent_id: AgentId\",\n                      planner_model,\n                      integrate_persona_id AS \"integrate_persona_id: PersonaId\",\n                      integrate_agent_id   AS \"integrate_agent_id: AgentId\",\n                      integrate_model,\n                      max_parts,\n                      deadline_seconds,\n                      judge_agent_id       AS \"judge_agent_id: AgentId\",\n                      judge_model,\n                      subgraph_graph_id    AS \"subgraph_graph_id: StepGraphId\",\n                      subgraph_source      AS \"subgraph_source: SubgraphSource\",\n                      updated_at\n            ",
+  "query": "\n            UPDATE step_graph_phase SET\n                name          = COALESCE($3, name),\n                position      = COALESCE($4, position),\n                template_name = COALESCE($5, template_name),\n                gate_hard     = COALESCE($6, gate_hard),\n                input_kinds   = COALESCE($7, input_kinds),\n                persona_id    = CASE WHEN $8::bool THEN $9::uuid ELSE persona_id END\n             WHERE id = $1 AND updated_at = $2\n            RETURNING id                   AS \"id: PhaseId\",\n                      graph_id             AS \"graph_id: StepGraphId\",\n                      position,\n                      name,\n                      fan_out,\n                      gate                 AS \"gate: htui_core::model::Gate\",\n                      gate_hard,\n                      retry_limit,\n                      input_kinds,\n                      output_kind,\n                      isolation            AS \"isolation: Isolation\",\n                      command_queue        AS \"command_queue: htui_core::model::CommandQueue\",\n                      verify_command,\n                      template_name,\n                      template_version,\n                      token_budget,\n                      persona_id           AS \"persona_id: PersonaId\",\n                      split                AS \"split: Split\",\n                      palette,\n                      plan_scope           AS \"plan_scope: PlanScope\",\n                      planner_persona_id   AS \"planner_persona_id: PersonaId\",\n                      planner_agent_id     AS \"planner_agent_id: AgentId\",\n                      planner_model,\n                      integrate_persona_id AS \"integrate_persona_id: PersonaId\",\n                      integrate_agent_id   AS \"integrate_agent_id: AgentId\",\n                      integrate_model,\n                      max_parts,\n                      deadline_seconds,\n                      judge_agent_id       AS \"judge_agent_id: AgentId\",\n                      judge_model,\n                      subgraph_graph_id    AS \"subgraph_graph_id: StepGraphId\",\n                      subgraph_source      AS \"subgraph_source: SubgraphSource\",\n                      needs_repo,\n                      updated_at\n            ",
   "describe": {
     "columns": [
       {
@@ -357,6 +357,17 @@
       },
       {
         "ordinal": 32,
+        "name": "needs_repo",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "step_graph_phase",
+            "name": "needs_repo"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -413,8 +424,9 @@
       true,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "09d99f21ac2eea79bcb6cb317471ab54da85f155cbc71a5a5be7c2b51f178063"
+  "hash": "153749cfb2375321b4cddb04ab492be7238c7ad02ebd632ec6a18bd8024b100c"
 }

@@ -1055,9 +1055,12 @@ async fn frozen_integrate<S: htui_core::store::WorkerStore>(
     }
     let repos = store.repos(project).await?;
     let mut default: Option<std::result::Result<IntegrateMode, String>> = None;
+    // MOD-145 P12: a folder integrates locally only (`chk_repo_git_fields`): no record, no run
+    // branch, whatever the project's default says.
     for repo in scope
         .iter()
         .filter_map(|id| repos.iter().find(|repo| repo.id == *id))
+        .filter(|repo| repo.vcs.is_git())
     {
         let mode = match repo.integrate {
             Some(mode) => mode,
@@ -1130,7 +1133,10 @@ async fn frozen_integrate<S: htui_core::store::WorkerStore>(
             IntegrateSnapshot {
                 mode,
                 remote: remote.to_owned(),
-                target_branch: repo.default_branch.clone(),
+                target_branch: repo
+                    .default_branch
+                    .clone()
+                    .expect("a git repo has a default branch (chk_repo_git_fields)"),
                 run_branch,
             },
         );
@@ -3811,8 +3817,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: Some("https://forge.example/o/core.git".to_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -3992,8 +3999,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -4046,8 +4054,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -4567,8 +4576,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -5239,8 +5249,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -9404,8 +9415,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                     project_id: ids::PROJECT_HTUI,
                     name: "web".to_owned(),
                     remote_url: None,
-                    default_branch: "main".to_owned(),
+                    default_branch: Some("main".to_owned()),
                     is_primary: false,
+                    vcs: htui_core::model::Vcs::Git,
                 })
                 .await
                 .expect("the fixture project takes a second repo");

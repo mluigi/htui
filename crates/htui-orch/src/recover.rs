@@ -977,6 +977,7 @@ mod tests {
             path: format!("/work/{repo}"),
             base_ref: format!("base-of-{repo}"),
             dirty,
+            files_changed: None,
         }
     }
 

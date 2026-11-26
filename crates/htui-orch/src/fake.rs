@@ -1129,6 +1129,7 @@ impl Isolator for FakeIsolator {
                             path: tree_path(repo),
                             base_ref: base.clone(),
                             dirty: false,
+                            files_changed: None,
                         },
                         before_hash: base,
                     }
@@ -5308,6 +5309,7 @@ mod tests {
                 path: format!("/fake/trees/integrate/{repo}"),
                 base_ref: format!("fake:group-base:{repo}"),
                 dirty: false,
+                files_changed: None,
             })
             .collect();
         let parts = parts

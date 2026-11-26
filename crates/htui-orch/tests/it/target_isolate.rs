@@ -309,6 +309,7 @@ async fn target_isolate_prepare_makes_a_worktree_under_the_steps_dir_on_its_bran
             path: tree.to_string_lossy().into_owned(),
             base_ref: world.base.clone(),
             dirty: false,
+            files_changed: None,
         }
     );
     assert_eq!(
@@ -869,6 +870,7 @@ async fn target_isolate_base_and_the_refusals() {
         path: "/elsewhere/core".to_owned(),
         base_ref: world.base.clone(),
         dirty: false,
+        files_changed: None,
     };
     let refused = isolator
         .capture(outside.run_step_id, std::slice::from_ref(&outside))
@@ -1231,6 +1233,7 @@ mod in_place {
                 path: clone.to_string_lossy().into_owned(),
                 base_ref: world.base.clone(),
                 dirty: false,
+                files_changed: None,
             }
         );
 

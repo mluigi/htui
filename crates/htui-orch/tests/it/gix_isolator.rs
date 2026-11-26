@@ -318,8 +318,9 @@ async fn make_repo(store: &MemStore, dir: &Path, name: &str, is_primary: bool) -
             project_id: ids::PROJECT_HTUI,
             name: name.to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project holds no repo of this name");

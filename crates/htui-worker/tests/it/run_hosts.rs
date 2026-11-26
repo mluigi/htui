@@ -144,8 +144,9 @@ async fn checkout(store: &MemStore, root: &Path, name: &str) -> RepoId {
             project_id: ids::PROJECT_HTUI,
             name: name.to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project holds no repo of this name");
@@ -618,8 +619,9 @@ async fn missing_docker_case() {
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");
@@ -792,8 +794,9 @@ async fn driven_demo(root: &Path) -> FakeOrchestrator {
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");

@@ -297,6 +297,7 @@ pub fn phase_row(
         subgraph_graph_id: None,
         subgraph_source: None,
         updated_at: now,
+        needs_repo: false,
     }
 }
 

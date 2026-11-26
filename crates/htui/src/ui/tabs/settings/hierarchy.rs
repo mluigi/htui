@@ -33,7 +33,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use htui_core::model::{IntegrateMode, ProjectId, ProjectPatch, RepoId, RepoPatch, Scope};
+use htui_core::model::{IntegrateMode, ProjectId, ProjectPatch, RepoId, RepoPatch, Scope, Vcs};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
@@ -598,7 +598,12 @@ impl HierarchySection {
                                     "    {}{}  {}  {}  {}",
                                     entry.repo.name,
                                     if entry.repo.is_primary { PRIMARY } else { "" },
-                                    entry.repo.default_branch,
+                                    // MOD-145: a folder has no branch; its kind stands there.
+                                    entry
+                                        .repo
+                                        .default_branch
+                                        .as_deref()
+                                        .unwrap_or(Vcs::Folder.as_str()),
                                     entry.repo.remote_url.as_deref().unwrap_or("\u{2014}"),
                                     entry
                                         .local_path
@@ -982,7 +987,10 @@ impl HierarchySection {
                 let fields = vec![
                     Field::required("name", &repo.repo.name),
                     Field::optional("remote url", repo.repo.remote_url.as_deref().unwrap_or("")),
-                    Field::required("default branch", &repo.repo.default_branch),
+                    Field::required(
+                        "default branch",
+                        repo.repo.default_branch.as_deref().unwrap_or(""),
+                    ),
                 ];
                 // MOD-133 M2 E8: the mode row, holding the stored column; `None` is the project's
                 // default, named by what it reads as now.

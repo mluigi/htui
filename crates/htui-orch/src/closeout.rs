@@ -559,11 +559,13 @@ mod tests {
             project_id: project(),
             name: name.to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: n == 1,
             created_at: at(1, 9),
             updated_at: at(1, 9),
             integrate: None,
+            archived_at: None,
+            vcs: htui_core::model::Vcs::Git,
         }
     }
 

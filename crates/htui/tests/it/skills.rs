@@ -243,8 +243,9 @@ async fn add_repo(store: &MemStore, name: &str, is_primary: bool) -> RepoId {
             project_id: ids::PROJECT_HTUI,
             name: name.to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the repo write");

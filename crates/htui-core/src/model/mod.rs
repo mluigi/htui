@@ -190,9 +190,11 @@ pub use env_preset::{
 pub use event::{EventKind, EventRole, SessionEvent, StepTail};
 pub use hand_written::HandWrittenError;
 pub use hierarchy::{
-    NewProject, NewRepo, NewWorkspace, PROJECTS_DIR, Project, ProjectPatch, ProjectRef,
-    ProjectType, Repo, RepoBoxPath, RepoPatch, WORKSPACES_DIR, Workspace, WorkspaceBoxPath,
-    WorkspacePatch, WorkspaceProject, WorkspaceSummary, project_folder, slug_of, workspace_folder,
+    FOLDER_LOCAL_BASE, NewProject, NewRepo, NewWorkspace, PROJECTS_DIR, Project, ProjectPatch,
+    ProjectRef, ProjectType, Repo, RepoBoxPath, RepoPatch, Vcs, VcsRefusal, WORKSPACES_DIR,
+    Workspace, WorkspaceBoxPath, WorkspacePatch, WorkspaceProject, WorkspaceSummary,
+    folder_copy_base, folder_needs_git, folder_not_cloneable, is_folder_base, project_folder,
+    slug_of, workspace_folder,
 };
 pub use ids::{
     AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, ComponentId, ComponentKindId,

@@ -693,6 +693,7 @@ mod tests {
                         subgraph_graph_id: None,
                         subgraph_source: None,
                         updated_at: now,
+                        needs_repo: false,
                     },
                     agents: Vec::new(),
                     parts: Vec::new(),

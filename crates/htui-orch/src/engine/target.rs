@@ -370,11 +370,15 @@ where
         repo: &Repo,
         local_branch: &str,
     ) -> Result<Result<(), String>, EngineError> {
+        // MOD-145: a folder has no branch to seed a target from; it never leaves its box.
+        let Some(base_branch) = repo.default_branch.clone() else {
+            return Ok(Err(htui_core::model::folder_not_cloneable(&repo.name)));
+        };
         let dir = target_dir(run.id, repo.id);
         let request = PrepareRepo {
             run: run.id,
             repo: repo.id,
-            base_branch: repo.default_branch.clone(),
+            base_branch,
             remote_url: repo.remote_url.clone(),
             target_dir: dir.clone(),
             run_branch: run_branch(run.id),

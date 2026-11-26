@@ -909,8 +909,9 @@ async fn accept_writes_nothing(refusing: FakeComponentOps) {
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");
@@ -1190,8 +1191,9 @@ async fn accept_verify_gets_the_component_env() {
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            UPDATE repo SET\n                name           = COALESCE($3, name),\n                remote_url     = CASE WHEN $4 THEN $5 ELSE remote_url END,\n                default_branch = COALESCE($6, default_branch),\n                is_primary     = COALESCE($7, is_primary),\n                integrate      = CASE WHEN $8 THEN $9 ELSE integrate END\n             WHERE id = $1 AND updated_at = $2\n            RETURNING id         AS \"id: RepoId\",\n                      project_id AS \"project_id: ProjectId\",\n                      name,\n                      remote_url,\n                      default_branch,\n                      is_primary,\n                      integrate  AS \"integrate: IntegrateMode\",\n                      created_at,\n                      updated_at\n            ",
+  "query": "\n            SELECT id         AS \"id: RepoId\",\n                   project_id AS \"project_id: ProjectId\",\n                   name,\n                   remote_url,\n                   default_branch,\n                   is_primary,\n                   archived_at,\n                   vcs        AS \"vcs: htui_core::model::Vcs\",\n                   integrate  AS \"integrate: IntegrateMode\",\n                   created_at,\n                   updated_at\n              FROM repo\n             WHERE project_id = $1\n             ORDER BY name COLLATE \"C\"\n            ",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,28 @@
       },
       {
         "ordinal": 6,
+        "name": "archived_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "archived_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "vcs: htui_core::model::Vcs",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "vcs"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "integrate: IntegrateMode",
         "type_info": "Text",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +114,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -105,15 +127,7 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Timestamptz",
-        "Text",
-        "Bool",
-        "Text",
-        "Text",
-        "Bool",
-        "Bool",
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -121,12 +135,14 @@
       false,
       false,
       true,
+      true,
       false,
+      true,
       false,
       true,
       false,
       false
     ]
   },
-  "hash": "6bf07815ea5056780fac37175ef84219b6f12936c6b237a2a77baa9741ed6b1d"
+  "hash": "fc4801669354831c25179e514ed3112c7d0a37fc7359fea24351ab752741fb26"
 }

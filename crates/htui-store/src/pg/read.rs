@@ -975,7 +975,8 @@ impl ReadStore for PgStore {
                    mode        AS "mode: Isolation",
                    path,
                    base_ref,
-                   dirty
+                   dirty,
+                   files_changed
               FROM run_step_tree WHERE run_step_id = $1 ORDER BY repo_id
             "#,
             step.as_uuid(),
@@ -3918,6 +3919,8 @@ impl PgStore {
                    remote_url,
                    default_branch,
                    is_primary,
+                   archived_at,
+                   vcs        AS "vcs: htui_core::model::Vcs",
                    integrate  AS "integrate: IntegrateMode",
                    created_at,
                    updated_at
@@ -3980,6 +3983,7 @@ impl PgStore {
                    judge_model,
                    subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
                    subgraph_source      AS "subgraph_source: SubgraphSource",
+                   needs_repo,
                    updated_at
               FROM step_graph_phase WHERE id = $1
             "#,
@@ -4005,6 +4009,8 @@ impl PgStore {
                    remote_url,
                    default_branch,
                    is_primary,
+                   archived_at,
+                   vcs        AS "vcs: htui_core::model::Vcs",
                    integrate  AS "integrate: IntegrateMode",
                    created_at,
                    updated_at
@@ -4846,6 +4852,7 @@ pub(crate) async fn phase_rows_on<'e, E: PgExecutor<'e>>(
                    judge_model,
                    subgraph_graph_id    AS "subgraph_graph_id: StepGraphId",
                    subgraph_source      AS "subgraph_source: SubgraphSource",
+                   needs_repo,
                    updated_at
               FROM step_graph_phase
              WHERE graph_id = $1

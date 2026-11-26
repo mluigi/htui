@@ -378,10 +378,12 @@ where
     ) -> Option<PinView> {
         let pin = entry.freshness.pin.as_ref()?;
         let repo = repos.iter().find(|repo| Some(repo.id) == pin.repo_id)?;
+        // MOD-145: a folder has no branch, so its pin cannot be checked.
+        let branch = repo.default_branch.as_deref()?;
         match self
             .parts
             .isolator
-            .pin_view(repo.id, &repo.default_branch, &pin.commit, &pin.paths)
+            .pin_view(repo.id, branch, &pin.commit, &pin.paths)
             .await
         {
             Ok(view) => view,

@@ -5201,9 +5201,10 @@ async fn step_tree_rows_cascade_with_their_step() {
             id: RepoId::new(),
             project_id: ids::PROJECT_HTUI,
             name: "cascade".to_owned(),
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
             remote_url: None,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the repo lands")
@@ -5219,6 +5220,7 @@ async fn step_tree_rows_cascade_with_their_step() {
                 path: "/srv/trees/prd".to_owned(),
                 base_ref: "main".to_owned(),
                 dirty: false,
+                files_changed: None,
             }],
         )
         .await
@@ -5661,8 +5663,9 @@ async fn inherent_orchestration_reads_answer_the_fixture() {
             project_id: ids::PROJECT_HTUI,
             name: "core".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("create the repo the path hangs off")
@@ -6367,9 +6370,10 @@ async fn upsert_step_tree_writes_the_primary_isolation_path() {
                 id: RepoId::new(),
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
                 remote_url: None,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the repo lands")
@@ -6399,6 +6403,7 @@ async fn upsert_step_tree_writes_the_primary_isolation_path() {
         path: path.to_owned(),
         base_ref: "main".to_owned(),
         dirty: false,
+        files_changed: None,
     };
     // `docs` first, so batch order and the rule disagree.
     db.store
@@ -8398,8 +8403,9 @@ async fn mod_77_repo(db: &common::TestDb) -> RepoId {
             project_id: ids::PROJECT_HTUI,
             name: "mod-77".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("create the repo")
@@ -8722,6 +8728,7 @@ async fn upsert_step_tree_takes_the_step_first() {
         path: "/srv/trees/mod-77".to_owned(),
         base_ref: "main".to_owned(),
         dirty: false,
+        files_changed: None,
     };
     let answer = assert_takes_the_step_first(&db, run, step, async move {
         store
@@ -9754,6 +9761,7 @@ async fn upsert_step_tree_locks_the_step_for_update_up_front() {
         path: "/srv/trees/mod-77".to_owned(),
         base_ref: "main".to_owned(),
         dirty: false,
+        files_changed: None,
     };
     let answer = assert_locks_the_step_for_update_up_front(&db, step, async move {
         store
@@ -11120,8 +11128,9 @@ async fn a_stopped_run_is_live_everywhere_but_the_top_bar_on_both_stores() {
         project_id: ids::PROJECT_HTUI,
         name: "mod-125".to_owned(),
         remote_url: None,
-        default_branch: "main".to_owned(),
+        default_branch: Some("main".to_owned()),
         is_primary: true,
+        vcs: htui_core::model::Vcs::Git,
     };
     pg.create_repo(repo.clone()).await.expect("pg repo");
     mem.create_repo(repo.clone()).await.expect("mem repo");
@@ -17343,8 +17352,9 @@ async fn box_target_and_box_choices_see_another_machine() {
             project_id: project,
             name: "m43-core".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("a primary repo");

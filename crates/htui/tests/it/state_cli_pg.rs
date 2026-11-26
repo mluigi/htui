@@ -689,8 +689,9 @@ async fn cwd_scopes_to_the_registered_checkout() {
             project_id: ids::PROJECT_HTUI,
             name: "mod-92-cwd".into(),
             remote_url: None,
-            default_branch: "main".into(),
+            default_branch: Some("main".into()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("a repo");
@@ -1355,8 +1356,9 @@ async fn live_qdrant_a_search_over_an_index_answers_in_scope() {
             project_id: ids::PROJECT_HTUI,
             name: "r1-search-cwd".into(),
             remote_url: None,
-            default_branch: "main".into(),
+            default_branch: Some("main".into()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("a repo");

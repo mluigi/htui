@@ -70,7 +70,7 @@ use crate::model::{
     PREPARE_KEY, PREPARE_POSITION, RequestCollect, RunCollect, collect_column_is_blank,
     collect_hash_refused,
 };
-use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog};
+use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog, Vcs};
 use crate::model::{
     ENV_PRESET_NAME_MAX, EnvPreset, EnvPresetId, EnvPresetPatch, NewEnvPreset,
     env_preset_patch_refusal, new_env_preset_refusal,
@@ -7966,8 +7966,9 @@ fn new_repo(project: ProjectId, name: &str, is_primary: bool) -> NewRepo {
         project_id: project,
         name: name.to_owned(),
         remote_url: Some(format!("git@example.invalid:{name}.git")),
-        default_branch: "main".to_owned(),
+        default_branch: Some("main".to_owned()),
         is_primary,
+        vcs: Vcs::Git,
     }
 }
 
@@ -8021,6 +8022,7 @@ fn new_phase(graph: StepGraphId, position: i32, name: &str) -> StepGraphPhase {
         subgraph_graph_id: None,
         subgraph_source: None,
         updated_at: Utc::now(),
+        needs_repo: false,
     }
 }
 
@@ -9066,6 +9068,40 @@ async fn repo_round_trip_and_primary_flag<S: WriteStore>(store: &S) {
             .collect::<Vec<_>>(),
         vec![(ids::BOX, "/src/two".to_owned())],
         "{CASE}: the per-box checkout path is replaced in place (R-BOX-4)"
+    );
+
+    // MOD-145 P3: a folder round-trips its kind, with no remote and no branch; a git row reads
+    // back as git, live.
+    let notes = store
+        .create_repo(NewRepo {
+            vcs: Vcs::Folder,
+            remote_url: None,
+            default_branch: None,
+            ..new_repo(ids::PROJECT_HTUI, "notes", false)
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (
+            notes.vcs,
+            notes.remote_url.as_deref(),
+            notes.default_branch.as_deref(),
+            notes.archived_at,
+        ),
+        (Vcs::Folder, None, None, None),
+        "{CASE}: the create answers the folder as written"
+    );
+    let rows = store.repos(ids::PROJECT_HTUI).await.expect(CASE);
+    assert_eq!(
+        rows.iter().find(|row| row.id == notes.id),
+        Some(&notes),
+        "{CASE}: the folder reads back as it was created"
+    );
+    assert!(
+        rows.iter()
+            .filter(|row| row.id != notes.id)
+            .all(|row| row.vcs == Vcs::Git && row.default_branch.is_some() && row.is_live()),
+        "{CASE}: every other row is a live git repo with its branch, got {rows:?}"
     );
 }
 
@@ -16635,6 +16671,7 @@ fn step_rows(step: StepId, repo: RepoId, label: &str) -> (RunStepTree, RunStepCo
             path: format!("/srv/trees/{label}/core"),
             base_ref: "main".to_owned(),
             dirty: false,
+            files_changed: None,
         },
         RunStepCommit {
             run_step_id: step,
@@ -23395,6 +23432,7 @@ async fn trees_and_commits_round_trip<S: WriteStore>(store: &S) {
         ),
         base_ref: "main".to_owned(),
         dirty,
+        files_changed: None,
     };
     // `STEP_R2_PRD` belongs to the fixture's `RUN_2`; `run_steps` is the only read that carries
     // `run_step.isolation_path` through the seam.
@@ -23457,6 +23495,10 @@ async fn trees_and_commits_round_trip<S: WriteStore>(store: &S) {
     assert!(
         trees.first().is_some_and(|row| row.dirty),
         "{CASE}: and it replaced on the key"
+    );
+    assert!(
+        trees.iter().all(|row| row.files_changed.is_none()),
+        "{CASE}: no folder was synced, so `files_changed` reads back None (MOD-145 P3)"
     );
 
     let stray = RunStepTree {
@@ -27496,7 +27538,10 @@ fn integrate_entry(repo: &Repo, mode: IntegrateMode) -> (RepoId, IntegrateSnapsh
                 .remote_url
                 .clone()
                 .expect("new_repo gives every repo a remote"),
-            target_branch: repo.default_branch.clone(),
+            target_branch: repo
+                .default_branch
+                .clone()
+                .expect("new_repo gives every repo a branch"),
             run_branch: None,
         },
     )
@@ -28634,7 +28679,10 @@ async fn waiting_candidates_hold_an_open_item_over_a_refused_landing<S: WriteSto
                 repo: repo.id,
                 repo_name: repo.name.clone(),
                 mode: IntegrateMode::Push,
-                target_branch: repo.default_branch.clone(),
+                target_branch: repo
+                    .default_branch
+                    .clone()
+                    .expect("new_repo gives every repo a branch"),
                 refusal: record
                     .refusal
                     .clone()
@@ -39493,6 +39541,8 @@ async fn replace_graph_round_trips_every_node_field<S: WriteStore>(store: &S) {
         // bound in the planner's or the integrator's place reads back wrong.
         row.judge_agent_id = Some(ids::AGENT_CLAUDE_CLI);
         row.judge_model = Some("haiku".to_owned());
+        // MOD-145 P9: written by the replace, read back by every phase read.
+        row.needs_repo = true;
         row
     };
     let mut body = body_now(CASE, store, graph).await;
@@ -39534,6 +39584,22 @@ async fn replace_graph_round_trips_every_node_field<S: WriteStore>(store: &S) {
         body_now(CASE, store, graph).await,
         answer,
         "{CASE}: graph_body reads the same"
+    );
+    let needs_repo: Vec<(String, bool)> = store
+        .phases(graph)
+        .await
+        .expect(CASE)
+        .into_iter()
+        .map(|phase| (phase.name, phase.needs_repo))
+        .collect();
+    assert_eq!(
+        needs_repo,
+        vec![
+            ("plan".to_owned(), false),
+            ("split".to_owned(), true),
+            ("merge".to_owned(), true),
+        ],
+        "{CASE}: `needs_repo` round-trips on a kept node and a new one (MOD-145 P9)"
     );
 
     // Review R1 B-L1: a JSON `null` predicate is no predicate. An `if` edge carrying one is

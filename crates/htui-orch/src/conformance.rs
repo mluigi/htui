@@ -2533,8 +2533,9 @@ async fn primary_repo<O: Orchestrate>(orch: &O) -> RepoId {
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");
@@ -5647,8 +5648,9 @@ async fn the_same_paths_in_two_repos_run_concurrently<H: CaseHarness>(harness: &
             project_id: ids::PROJECT_HTUI,
             name: "web".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no `web` repo yet");
@@ -9574,8 +9576,9 @@ async fn a_capture_pins_the_repo_that_keeps_the_most_paths<H: CaseHarness>(harne
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no repo yet");
@@ -21637,8 +21640,9 @@ async fn driven_repos<O: Orchestrate>(orch: &O) -> (RepoId, RepoId) {
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: Some("https://forge.example/o/htui.git".to_owned()),
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");
@@ -21662,8 +21666,9 @@ async fn driven_repos<O: Orchestrate>(orch: &O) -> (RepoId, RepoId) {
             project_id: ids::PROJECT_HTUI,
             name: "docs".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("a second repo of another name");

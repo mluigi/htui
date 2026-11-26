@@ -602,6 +602,10 @@ pub struct StepGraphPhase {
     /// items; `None` on every other node.
     #[serde(default)]
     pub subgraph_source: Option<SubgraphSource>,
+    /// `step_graph_phase.needs_repo` (MOD-145 P9): the phase cannot run without a repo; a run
+    /// of a repo-less project refuses at resolve. Seeds write `false`.
+    #[serde(default)]
+    pub needs_repo: bool,
     /// `step_graph_phase.updated_at`.
     pub updated_at: DateTime<Utc>,
 }

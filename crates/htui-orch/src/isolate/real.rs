@@ -757,6 +757,7 @@ impl GixIsolator {
                     path: checkout.local_path.to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty,
+                    files_changed: None,
                 },
                 before_hash: before,
             });
@@ -831,6 +832,7 @@ impl GixIsolator {
                     path: path.to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty: false,
+                    files_changed: None,
                 },
                 before_hash: before,
             });
@@ -968,6 +970,7 @@ impl GixIsolator {
                     path: path.to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty: false,
+                    files_changed: None,
                 },
                 before_hash: before,
             });
@@ -5000,6 +5003,7 @@ mod tests {
             path: dir.path().join("nowhere").to_string_lossy().into_owned(),
             base_ref: head.clone(),
             dirty: false,
+            files_changed: None,
         }];
         let committed = vec![RunStepCommit {
             run_step_id: rows[0].run_step_id,
@@ -6091,6 +6095,7 @@ mod tests {
                 .into_owned(),
             base_ref: "0".repeat(40),
             dirty: false,
+            files_changed: None,
         });
 
         let report = isolator.reset(step, &trees).await.expect("reset answers");
@@ -6513,6 +6518,7 @@ mod tests {
                     .into_owned(),
                 base_ref: "0".repeat(40),
                 dirty: false,
+                files_changed: None,
             }
         }));
 
