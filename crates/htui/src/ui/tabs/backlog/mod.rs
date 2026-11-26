@@ -719,12 +719,14 @@ impl Tab for BacklogTab {
             self.filter.clone_from(&self.shown);
         }
         // MOD-13 milestone 5 E4, the `N`/`e` rule one level down: a compose area opens only while
-        // neither form captures above it, so the item form and a sub-tab's area are never both
-        // open.
+        // neither form nor the status request modal captures above it, so a sub-tab's area never
+        // opens behind them.
         if matches!(
             reply,
             StoreReply::NoteForm { .. } | StoreReply::DocumentForm(_)
-        ) && (self.form.is_some() || self.item_form.is_some())
+        ) && (self.form.is_some()
+            || self.item_form.is_some()
+            || self.status_request.is_some())
         {
             return;
         }

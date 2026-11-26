@@ -1941,3 +1941,51 @@ async fn decided_elsewhere_on_status_request_closes_modal_and_rereads_waiting() 
         "expected waiting re-read: {actions:?}"
     );
 }
+
+/// MOD-154 R1 M2: `NoteForm` / `DocumentForm` arriving while the status request modal is open is
+/// dropped so no sub-tab compose area opens behind the modal.
+#[tokio::test]
+async fn a_compose_read_answered_under_a_status_request_modal_opens_nothing() {
+    use crate::hand_written::DocumentFormContext;
+    use crate::ui::tabs::backlog::detail::DocumentsTab;
+    use htui_core::model::Status;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let Selection::Item(item) = bench.first else {
+        panic!("the first row is an item")
+    };
+    let req = feat_1_status_request(&store, Status::Blocked, None, "waiting").await;
+
+    let mut tab = bench.tab();
+    tab.detail.on_item_change(Some(item));
+    assert!(tab.detail.select_id(NotesTab::ID));
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('a')),
+        Handled::Consumed
+    );
+    sent(&bench);
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    tab.on_reply(&StoreReply::NoteForm { item }, &mut bench.ctx());
+    assert!(
+        !tab.detail.captures_input(),
+        "NoteForm must be dropped while status request modal is open"
+    );
+
+    press(&mut tab, &bench, KeyCode::Esc);
+    assert!(tab.status_request.is_none());
+    assert!(tab.detail.select_id(DocumentsTab::ID));
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('a')),
+        Handled::Consumed
+    );
+    sent(&bench);
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    tab.on_reply(
+        &StoreReply::DocumentForm(Box::new(DocumentFormContext { item, base: None })),
+        &mut bench.ctx(),
+    );
+    assert!(
+        !tab.detail.captures_input(),
+        "DocumentForm must be dropped while status request modal is open"
+    );
+}
