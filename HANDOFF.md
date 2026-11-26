@@ -15,6 +15,22 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-26):** **MOD-131 is done** (`docs/decisions/mod/mod-131.md`; four milestones on
+`hr/MOD-131`, M1-M3 merged on main, M4 `cd6c9479..3ebe96cc` on the branch): a Linux box drives `ssh` and `ssh_docker`
+targets on another Linux machine of the same arch. Settings › Targets adds and probes them from any box (system `ssh`,
+`BatchMode`, per-target ControlMaster; this box's `htui` uploaded as helper; OS/arch and stream-local forwarding
+refused at probe with the cause named; the remote box filled and `probed from <box>` recorded); a run prepares a clone on
+the remote (or in a per-run container on its docker for `ssh_docker`), runs each agent step there through `ssh -T` with
+a per-session forwarded relay socket and token, secrets and MCP config by stdin preamble, leaves no process behind, and
+collects the branch home; any box that reaches the target may drive it. A missing agent is installed in-app (`a` agents,
+`i` install behind the consent pane, `x` cancel): downloaded and digest-checked here, uploaded, unpacked by
+`htui target-install` there, then the whole target is re-probed; only `agy` declares a source today. Logins stay printed.
+Follow-ups MOD-188 (off Linux, cross-arch) and MOD-189 (exec-stream relay, shared with MOD-184). Owed on the host:
+`scripts/hr collect MOD-131`, the full gate on the merged tree, the live `ssh_live`/`ssh_docker_live` sets in htui-agent,
+htui-orch and htui (with M4's install cases; OpenSSH >= 8.7) against a real sshd and docker, a real CLI and ACP agent on
+both kinds from the TUI, a real `claude` reading its config through the `/proc` link, a real in-app `agy` install on both
+kinds, and the Windows build.
+
 **Current status (2026-11-26):** **MOD-154 is done** (`docs/decisions/mod/mod-154.md`; built on `hr/MOD-154`):
 the `item_status` MCP tool now records typed `status_request` proposals (`open` / `blocked` / `closed`, optional
 resolution, reason up to 2048 bytes, max 20/run, step ID) without writing notes or moving `item.status`; own-run
@@ -38,20 +54,6 @@ the merged-tree Postgres gate, the Windows build, one status read while a daemon
 read of the four tools. Open for the maintainer: Serena's `--agent-interface tools` flag and the Graphify/Headroom
 version floors. MOD-129, MOD-177, MOD-178 and MOD-180 are no longer blocked.
 
-**Current status (2026-11-25):** **MOD-118 is done** (`docs/decisions/mod/mod-118.md`; built on `hr/MOD-118`, four
-milestones): requirements live in Workspaces. A requirements sub-tab per workspace (`W-`) and per project shows a nested
-tree with coverage glyphs, covering items, "split into ⇢" and "↑ from" rows and history jumps; `v` turns it into a rataflow
-graph; `N` opens a resizable describe → light-model rewrite → review modal that mints requirements, and a workspace
-requirement's project splits, in one transaction; agents propose changes with `requirement_propose` (new, amend,
-withdraw, split), stored as requirement drafts that no read, prompt or coverage sees until a person accepts them from the
-waiting-on-you list or the sub-tab (keep or drop each split part). Migration `0058_requirement_drafts` (online-only; the
-numbers share the `draft:<n>` space), the 21st MCP tool, no new key. Gate on `01670b53`: 11,788/11,788 (one load flake
-passed on retry); the fix round ran its own checks only, so the full gate is owed on the host with: the graph at the real
-terminal sizes (dotted edges and the cursor border at 80 columns), one rewrite with the real `light_model`,
-`requirement_rewrite` runs absent from every search hit and transcript read (`R-ID-6`), a batch deadlock (`40P01`) read as
-an ordinary failed write, a real agent session using `requirement_propose` once per kind and a person accepting it, the
-`0058` renumber behind whatever lands first, and the Windows build.
-
 ## Parallel runs (2026-11-26)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
@@ -62,7 +64,6 @@ items it follows are done.
 
 **Wave 1 (together)**
 
-- MOD-131: opus
 - MOD-145: opus
 - MOD-167: opus
 - MOD-136: opus
@@ -315,87 +316,6 @@ items it follows are done.
   not the worker, resolves project secrets. Blocked on MOD-47. MOD-10 is done (`docs/decisions/mod/mod-10.md`):
   the executing box resolves a project's secrets with the machine identity in its own keyring; a headless worker
   without one refuses, and delivering it is this item's.
-- [ ] **MOD-131 - Driven targets: ssh and docker exec launch, MCP relay tunnel, remote bootstrap**
-  (from ANA-42, `docs/ANA-42.md` §7.2-§7.4, §7.6; §8 accepted 2026-11-14). `R-ORCH-15`, `R-AGT-11`,
-  `R-AGT-5`, `R-SEC-2`, `R-BOX-4`. The `TargetTransport` launch decorator under `TransportBuilder` for
-  `ssh -T`, a docker context and `docker exec -i`; relay socket forwarding with the token as a stdin
-  preamble (spike stream-local forwarding and `sun_path` length first, §9); a per-target `htui` helper
-  path shipped from this box; remote probe, install and login through the channel; secrets injected into
-  the exec's environment. Not blocked: MOD-44 is done (`docs/decisions/mod/mod-44.md`), MOD-130 is done (`docs/decisions/mod/mod-130.md`). **ANA-39 input
-  (2026-11-17, `docs/ANA-39.md` §7.5, §7.6):** on a driven target the reader (Gortex) runs beside the agent, so it
-  is probed, installed and indexed on the target; the excerpt provider (MOD-180) is skipped and recorded there
-  until it is routed through the `TargetTransport`.
-  **From MOD-132 (2026-11-17, PRD D3, D6; `docs/decisions/mod/mod-132.md`):** implement `TargetChannel` for `ssh -T`
-  and a docker context, and make each step's worktree inside the clone prepare registers as the target box's checkout
-  (until then a driven run's agent steps work on this box, D6). Then widen `RUNNABLE_KINDS` to `ssh` and
-  `ssh_docker`. Prepare, the wait at `collect`, the bundle collect, its Waiting row and its key come with the seam.
-  **From MOD-44 (2026-11-24, `docs/decisions/mod/mod-44.md`):** reuse the `TargetChannel` for `docker exec` and its
-  fake CLI (`htui_agent::docker::{cli, channel, testkit}`), the probe through a channel (`box_probe::child`,
-  `htui child-probe`, `docker::probe::probe_target`, `record_target_probe`), the launch decorator and remote stop
-  (`placement::LaunchDecorator`, `RemoteStop`, `docker::launch`), the relay mount and its stale-socket recreate,
-  `RunHost`, `TargetOps::{open, release, held, place}`, `ChannelIsolator`, `TreeSnapshots`, `PlacedShell`, the add form
-  of Settings › Targets (a kind choice is this item's) and `target::resolve`. `RUNNABLE_KINDS` gains `ssh`/`ssh_docker`
-  here.
-  **From MOD-117 (2026-11-24, `docs/decisions/mod/mod-117.md`, Q-A):** `prepare_stage` refuses a driven run whose
-  project has workspace components, right after the binding read and before `targets.open`
-  (`components_not_on_target(kind)`); an ssh target inherits that refusal until MOD-187 gives it a route.
-  **Phase 1 landed (hr/MOD-131, 2026-11-25, `4ce8a16f..82ac53eb`):** routed PRD
-  (`.claude/prds/mod-131-driven-ssh-targets.prd.md`, four milestones; maintainer D1 any box that reaches an ssh
-  target drives it, D2 in-app install, D3 Linux to Linux same arch, D4 a refused forward is refused at probe; spike in
-  `.claude/prds/mod-131-spike/`). M1 (`.claude/plans/mod-131-m1-ssh-channel-and-remote-box.plan.md`): the ssh
-  `TargetChannel` (`htui_agent::ssh::{cli, channel, host, probe, testkit}`: `SshCli` with a per-target ControlMaster,
-  `SshLocator`, `shell::quote`, the shared `KILL_SCRIPT`/`STARTED` in `target_channel::remote`, pid files in a private
-  `~/.cache/htui/run`), the helper upload (`HelperBinary`, `ensure_helper`), the probe over ssh (platform, quoting
-  canary, helper, forwarding check, child-probe), `SshHost` as a `RunHost` (`htui_orch::target::ssh`, not wired in
-  production); store: migration 0057 `target.probed_by_box_id` (cache 0017), `Probed.image_digest` optional,
-  `bind_remote_box` (remote machine boxes, kept out of `box_choices`/`box_target`), `delete_target` refuses a bound ssh
-  target, `run_start_refusal` skips machine-not-here for ssh kinds; Settings › Targets adds and probes ssh targets
-  from any box (`AddSshTarget`, `probed from <box>`), Boxes shows `remote · ssh target <name>`; `docs/htui-ssh.md`;
-  live tests in the `live-ssh` nextest group (`HTUI_TEST_SSHD`). `RUNNABLE_KINDS` is unchanged: an ssh target reads
-  `planned` until M2. Deferred from the review: a bound ssh target whose host is edited keeps its old remote box (the
-  probe skips the bind and never rewrites `hostname`); Settings › Boxes still edits a remote box's executor, as for
-  container boxes. Owed on the host: the live ssh set against the system OpenSSH, a real fish/zsh login shell for the
-  canary, the gate on the merged tree.
-  **Phase 2 landed (hr/MOD-131, 2026-11-25, `e9df4674..718b6288`):** M2 (`.claude/plans/mod-131-m2-agents-run-over-ssh.plan.md`,
-  P20-P34): agent sessions run on an ssh target. `placement::StdinPreamble` (env, unset names, staged files, relay link)
-  is encoded before the spawn and written to the client's stdin (`spawn_wrapped`, 20 s deadline);
-  `htui_agent::ssh::launch::{SshLauncher, SshRemote, LiveTokens}` gives each session its own connection
-  (`ControlMaster=no`) with a per-session `-R <run>/.htui/<tok>.sock`, the token and secrets never in argv; the hidden
-  helper verb `htui target-session` (uploaded `htui`) reads the preamble, stages the CLI `--mcp-config` in a memfd
-  behind a `/proc/<pid>/fd/<n>` link (maintainer OQ-1: memfd, 0600 file in the run's 0700 `.htui` as fallback), holds
-  SIGINT/SIGTERM and passes a stop to the agent; the live-token rule replaces "kill failed tokens" (every open sweeps
-  dead groups behind a per-sweep mark; ssh pid files carry a start-time/boot-id proof, `SSH_KILL_SCRIPT`). `SshHost`
-  opens/sweeps/releases runs and is wired into production through `htui_orch::target::kinds::KindTargets` (docker | ssh,
-  per-side warn-once), one host per server kept across rebuilds, the helper read once per process from
-  `/proc/self/exe`; D1 refusal `target_unreachable_from`. `RUNNABLE_KINDS` gains `ssh` (Linux); `ssh_docker` stays
-  planned (M3). Review: 5 medium + 18 low fixed (F1-F3). Agent forwarding opt-in deferred (MOD-108). Owed on the host:
-  the live ssh set against the system OpenSSH, a real `claude` CLI reading its config through the `/proc` link (else the
-  file fallback becomes the default), a CLI and an ACP agent end to end from the TUI, the gate on the merged tree.
-  **Phase 3 landed (hr/MOD-131, 2026-11-26, `60345079..4d532893`):** M3 (`.claude/plans/mod-131-m3-remote-docker.plan.md`,
-  P35-P49, fact-check A1-A12): an `ssh_docker` target runs a per-run container on the remote's docker. The remote's own
-  docker CLI is driven over the ssh channel (`DockerCli::over_ssh`, `ssh::remote_docker`: `REMOTE_DOCKER_WRAPPER` with its
-  `htui-docker: run` marker so a login's stderr never reaches docker's classifiers; transport sentences
-  `ssh_docker_{no_cli,daemon_unreachable,permission_denied}`); `DockerHost` gains a remote mode (`RemoteRuns`, helper
-  mount, `LABEL_HELPER` recreates a container whose helper changed, session dir `/opt/htui/.htui`, pid dir
-  `/tmp/pids-<run>`); `SshLauncher` hops into the container (`ContainerHop`, the sweep runs inside it, a lost link kills
-  the exec's group there); `SshDockerHost` composes `SshHost` with it (a target whose docker fails is warned and skipped
-  in `held`). Store: `bind_remote_container` (`NewRemoteContainer` with the machine's arch, no migration; machine ==
-  container refused in both stores; `attach_child_box` now takes a docker target only). Orch: `KindTargets` gains the
-  ssh_docker side (`with_ssh_docker`; a run keeps its routed side apart from the sweep's holders, so `session` never
-  falls back to a stale copy), `SshProductionHost` a second lazy host; `RUNNABLE_KINDS` gains `ssh_docker` (Linux).
-  Settings › Targets adds and probes ssh_docker targets (`AddSshDockerTarget`; retiring a bound one names the kept
-  `htui-home-<id>` volume and the `ssh … docker volume rm` to drop it), Boxes shows `ssh_docker target <name>`;
-  `docs/htui-ssh.md` ssh_docker section. Live `ssh_docker_live` modules in htui-agent, htui-orch and htui; the live
-  docker, ssh and ssh_docker cases now share one serial nextest group, `live-docker-ssh`. Review (rust-reviewer): 1 high,
-  5 medium, 11 low fixed (F1-F3), two fix-round verifier lows in a follow-up; rejected: `LABEL_HELPER` by content (the helper path already names
-  version and hash), the fake container's pid dir under the fake's base (`/tmp/pids-*` is named by orch and worker
-  tests). Deferred: `SshHost::open` skipping the host-side sweep for a hop run (O1, ~2 execs per open); a per-host place
-  word for `image_gone` and the probe's "on this box" (O3, cosmetic); a `LABEL_VIA` so sides sharing one daemon never
-  list each other's run containers (O4, harmless: releases are idempotent); under `cargo test` the live modules of one
-  `it` binary hold separate `ONE_AT_A_TIME` locks (nextest serialises them). Owed on the host: `ssh_docker_live`
-  (`cargo nextest run --workspace --all-features --run-ignored only -E 'binary(it) and test(/^ssh_docker_live::/)'`)
-  against a real sshd and docker, a real CLI and an ACP agent on an ssh_docker target from the TUI, the gate on the
-  merged tree.
 - [ ] **MOD-134 - Forge adapter and push/forge credentials** (from ANA-34, `docs/ANA-34.md` §7.4,
   §7.5). `R-ORCH-14`, `R-BOX-4`, `R-STO-1`, `R-SEC-2`, `R-SEC-3`, `R-SEC-4`. A forge adapter with four
   verbs (push a branch, open or update a PR, set auto-merge, read PR state); OneDev REST first
@@ -672,6 +592,9 @@ items it follows are done.
   **From MOD-44 (2026-11-24, `docs/decisions/mod/mod-44.md`, D4):** a container target's login is a printed command
   (`login_command`: `docker run --rm -it … --entrypoint sh <image> -l` over the `htui-home-<target>` volume); an
   in-app login inside a container would run it through the target channel.
+  **From MOD-131 M4 (2026-11-26, `docs/decisions/mod/mod-131.md`):** its npm/mise routes must also run through the target
+  channel on ssh and ssh_docker targets; the claude rows still declare no install source, so a target answers MOD-20's
+  `NoSource` for them (M4 OQ-3).
 - [ ] **MOD-106 - Enforce one primary repo per project** (from the 2026-10-14 requirements audit).
   `R-ENT-3`. The schema stops two primaries (`uq_repo_primary`) but not zero: a project with repos
   and no primary is reachable (`crates/htui/src/ui/tabs/settings/hierarchy.rs:684`), and
@@ -860,6 +783,8 @@ items it follows are done.
   session): settle together. MOD-115 is done (`docs/decisions/mod/mod-115.md`); the coordinator groups are blocked on MOD-136 (from ANA-34).
   ANA-36 §7.2 adds design input: name the htui agent's tool surface; a secret is entered through a TUI
   form, never passed as a tool argument.
+  **From MOD-131 M4 (2026-11-26, `docs/decisions/mod/mod-131.md`, OQ-1):** the htui agent's "install on a remote box"
+  asks for permission with the same `TargetInstallPlan`/`TargetInstallConfirm` pair as the Settings › Targets consent pane.
 - [ ] **MOD-123 - Settings redesign** (from the UI redesign review, `docs/ui-redesign-findings-2026-10-15.md` §4.5). `R-TUI-8`,
   `R-ORCH-15`, `R-ORCH-1`, `R-ENT-17`. Fields edit on their row with help beneath; `←`/`→` change a
   choice or toggle, saved at once; Connection renamed **Postgres**; Backlog › Hierarchy removed (its
@@ -939,6 +864,9 @@ items it follows are done.
   **From MOD-44 (2026-11-24, `docs/decisions/mod/mod-44.md`):** a coding session in a container runs whatever reader
   the image carries; its probe is `child-probe`'s and its excerpts come from tree snapshots with the built-in ranker
   (MOD-44 M2 P29b). Reader admission on a container target belongs here.
+  **From MOD-131 M4 (2026-11-26, `docs/decisions/mod/mod-131.md`, OQ-2):** tools on a target are not installed by M4; the
+  channel installer (archive downloaded here, uploaded, then `htui target-install` there) is the route for a tool archive,
+  and a manager route on a target is a command through the channel.
 - [ ] **MOD-178 - Agent-row tool dialect and context deny set** (from ANA-39, `docs/ANA-39.md` §7.1, §7.2,
   §8 Q4, Q12). `R-AGT-5`, `R-MCP-4`, `R-LATER-7`, `R-ENT-13`. Move `claude::tool_names` into agent-row data
   (`tool_names`, `search_commands`, `extra_deny`), seeded for `claude-cli`, `claude` and `agy`. In a coding
@@ -1041,6 +969,8 @@ items it follows are done.
   container's UID/GID story on Docker Desktop. macOS is the same problem (a Linux helper; Docker Desktop does not, in
   general, connect a host Unix socket bind-mounted into a container) and is not filed yet. Runtime checks with MOD-16.
   Not blocked: MOD-44 is done (`docs/decisions/mod/mod-44.md`).
+  **From MOD-131 M4 (2026-11-26, `docs/decisions/mod/mod-131.md`):** the relay over the `docker exec -i` stream is
+  shared with MOD-189 (the same relay for ssh servers that refuse forwarding): build it once for both.
 - [ ] **MOD-185 - Install an agent into a container target** (from MOD-44 M1 Q-1,
   `.claude/plans/mod-44-m1-container-channel-and-box.plan.md`). `R-AGT-10`, `R-AGT-9`. htui's agent installer (the
   ACP registry source) and MOD-179's `archive` tool route download and unpack on this box's disk, which a docker
@@ -1048,6 +978,9 @@ items it follows are done.
   login shell htui prints (MOD-44 D4). Install inside the container through the target channel into the target's home
   volume (`htui-home-<target>`), as a permission card (`R-AGT-11`), then re-probe. Not blocked: MOD-44 is done
   (`docs/decisions/mod/mod-44.md`).
+  **From MOD-131 M4 (2026-11-26, `docs/decisions/mod/mod-131.md`):** the M4 install container over a local `DockerHost`
+  is the wiring: `htui_agent::ssh::install`'s container site, `install::target`, the helper verb `htui target-install` and
+  the `TargetInstallPlan`/`TargetInstallConfirm` requests, with a docker-here site instead of a remote one (M4 OQ-4).
 - [ ] **MOD-186 - Chat with a step of a container run** (from MOD-44 M3 fact-check, maintainer 2026-11-24,
   `.claude/plans/mod-44-m3-a-person-can-start-one.plan.md`). `R-ORCH-15`, `R-MCP-1`. Promoting a step of a driven run
   (one whose steps ran in a docker target's container) to a chat is refused with `PromoteDriven` (MOD-44 R1 O-H2,
@@ -1065,7 +998,21 @@ items it follows are done.
   compose project per run on the target (the docker and ssh targets need that, not only another `ComponentOps`); point
   the step env (`StepEnv`: component vars and masked passwords) at the address the container sees, then lift the
   refusal. Also open: a promoted step's chat (`open_chat_lease`) gets no component env (Q-C). Related: MOD-44 (docker
-  target), MOD-131 (ssh target), MOD-184 (Windows container targets).
+  target), MOD-131 (ssh target, done: `docs/decisions/mod/mod-131.md`), MOD-184 (Windows container targets).
+- [ ] **MOD-188 - Driven ssh targets from macOS and Windows boxes, and cross-arch or non-Linux remotes** (from MOD-131,
+  PRD D3, `.claude/prds/mod-131-driven-ssh-targets.prd.md`; `docs/decisions/mod/mod-131.md`). `R-ORCH-15`, `R-NF-1`.
+  MOD-131 drives `ssh` and `ssh_docker` targets only from a Linux box to a Linux remote of the same CPU arch: the helper
+  is this box's own `htui`, uploaded, and the probe refuses any other platform with a sentence naming the mismatch.
+  Needs a per-platform helper for the remote (or a static relay-only helper, ANA-42 §9) and the macOS and Windows client
+  side (the system `ssh`, its ControlMaster and stream-local forwarding there, `RUNNABLE_KINDS` beyond Linux).
+  `TargetKind::owner()` for `Ssh | SshDocker` answers MOD-188 off Linux (MOD-131 M4 T9). Not blocked.
+- [ ] **MOD-189 - MCP relay over the exec stream for ssh servers that refuse forwarding** (from MOD-131, PRD D4,
+  `.claude/prds/mod-131-driven-ssh-targets.prd.md`; ANA-42 6.3 C; `docs/decisions/mod/mod-131.md`). `R-ORCH-15`,
+  `R-MCP-1`. MOD-131 carries the relay over a per-session forwarded Unix socket, so an sshd with
+  `AllowStreamLocalForwarding no` or `DisableForwarding yes` is refused at probe (the target reads `unreachable` with
+  the setting named). Carry the relay over the exec's stdio instead, multiplexed with the agent's own stream, and accept
+  such servers. Shared with MOD-184, whose Windows container relay needs the same exec-stream relay: build it once for
+  both. Not blocked.
 - [ ] **MOD-176 - Worktree resume without reflogs (`labels_between`)** (from MOD-125 M3, `docs/decisions/mod/mod-125.md`).
   `R-ORCH-16`. Resuming a stopped run retakes its worktrees without a reset (`Isolator::reacquire`) and refuses a
   checkout moved while stopped; `labels_between` tells an unmoved `htui/<W>` worktree branch point apart by its
@@ -1188,6 +1135,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 68 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |

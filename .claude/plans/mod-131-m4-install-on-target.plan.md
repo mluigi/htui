@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-131-driven-ssh-targets.prd.md`
 **Selected Milestone**: 4 — Install on a target
 **Complexity**: Large
-**Status**: planned (2026-11-26), against `a1ee55c0` (M3 merged: `60345079..4d532893`); fact-checked and amended the same day (A1-A11); OQ-1..OQ-4 answered by the maintainer (2026-11-26: the recommended answer each).
+**Status**: complete (2026-11-26, `cd6c9479..3ebe96cc`; review fixed in F1-F2); planned (2026-11-26), against `a1ee55c0` (M3 merged: `60345079..4d532893`); fact-checked and amended the same day (A1-A11; A12 from F1); OQ-1..OQ-4 answered by the maintainer (2026-11-26: the recommended answer each).
 **Routing**: PRD path (C2, C3, C4), ultracode for implement, run by `/handoff-run MOD-131` in the `hr/MOD-131`
 sandbox, which has **no `ssh`, `sshd` or `docker`**. Sandbox tests use M1's fake ssh
 (`htui_agent::ssh::testkit::FakeSsh`) and, for ssh_docker, its `docker` shim over MOD-44's fake docker
@@ -329,6 +329,10 @@ Every brief carries this section.
   - Tests (T3, T5): over FakeDocker, a plan made in one container is confirmed and installed in another over the same
     volume, and the next probe container finds the tree; a root outside `home` is refused; ssh behaves byte for byte
     as with an absolute check.
+- **A12 — roots over ssh outside the home (from F1, 2026-11-26; overrides A11 where they differ).** Over ssh an install
+  root outside the login's home (e.g. `HTUI_AGENTS_ROOT=/opt/agents`) still installs, so `same_root` keeps an
+  absolute-path fallback; roots are compared relative to the homes only for an install container (the request's
+  `relative_root`, set from the site); over ssh a `$HOME` that moved between plan and confirm is `PlanChanged`.
 
 ## Patterns to mirror
 

@@ -168,7 +168,7 @@ Settings › Targets kind choice and ssh fields; docs and HANDOFF notes.
 | 1 | The ssh channel and the remote box | A person adds an ssh target in Settings › Targets and probes it: htui reaches the remote non-interactively, uploads its helper, checks OS/arch and forwarding, and fills the remote box (tags, tools, agents, login commands). MOD-132's prepare and collect run against a remote run root. | complete | `.claude/plans/mod-131-m1-ssh-channel-and-remote-box.plan.md` |
 | 2 | Agents run over ssh | Agent sessions launch through the ssh decorator with token and secrets by stdin preamble, in worktrees on the remote, reach htui's MCP tools through a per-session forwarded socket, and leave nothing behind on cancel, end or a dropped link. `ssh` is runnable from any box that reaches it (D1). | complete | `.claude/plans/mod-131-m2-agents-run-over-ssh.plan.md` |
 | 3 | Remote docker | An `ssh_docker` target runs a per-run container on the remote's docker with the forwarded socket and helper mounted, end to end as docker-here does. | complete | `.claude/plans/mod-131-m3-remote-docker.plan.md` |
-| 4 | Install on a target | A missing agent on an ssh or ssh_docker target is installed in-app through the channel behind a permission card and re-probed (D2); docs, HANDOFF notes, the follow-ups filed. | pending | — |
+| 4 | Install on a target | A missing agent on an ssh or ssh_docker target is installed in-app through the channel behind a permission card and re-probed (D2); docs, HANDOFF notes, the follow-ups filed. | complete | `.claude/plans/mod-131-m4-install-on-target.plan.md` |
 
 ## Open Questions
 
@@ -180,8 +180,10 @@ Settings › Targets kind choice and ssh fields; docs and HANDOFF notes.
 - [ ] **`ssh_docker` reach:** a docker context on this box (`docker --context X`, ANA-42 §7.2) or the remote's `docker`
   CLI run through the ssh channel. The relay socket and helper must exist on the remote host for the bind mount either
   way. TBD in the M3 plan; the second needs no docker CLI on this box.
-- [ ] **Which MOD-179 install sources work on a remote** (npm prefix, mise, archive into the remote home) and what
-  needs root (out). TBD in the M4 plan by fact check.
+- [x] **Which MOD-179 install sources work on a remote** (npm prefix, mise, archive into the remote home) and what
+  needs root (out). Answered in the M4 plan, P50-P53 (2026-11-26): MOD-20's registry pipeline, archive downloaded
+  and verified on this box, uploaded and unpacked there by `htui target-install`; nothing needs root; npm/mise routes are
+  MOD-105's.
 
 ## Risks
 
