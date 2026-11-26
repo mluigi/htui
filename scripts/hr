@@ -18,14 +18,17 @@
 # missing choice is a usage error and a confirmation needs --yes.
 #
 # Environment (all optional):
-#   HR_ROOT       run dirs on the HDD        (default /media/projects/htui-hr)
+#   HR_ROOT       run dirs on the HDD        (default /media/projects/htui-hr); HR_STATE and HR_RUNS
+#                 default to .state and .runs inside it, so exporting HR_ROOT alone moves all three
 #   HR_SSD_ROOT   run dirs with `up --ssd`   (default ~/htui-hr)
-#   HR_STATE      ID leases, shared rw with every sandbox (default /media/projects/htui-hr/.state)
-#   HR_RUNS       run registry, host-only    (default /media/projects/htui-hr/.runs; never mounted)
+#   HR_STATE      ID leases, shared rw with every sandbox (default $HR_ROOT/.state)
+#   HR_RUNS       run registry, host-only    (default $HR_ROOT/.runs; never mounted)
 #   HR_HOST_REPO  host repo main worktree    (default: the main worktree of this script's repo)
 #   HR_IMAGE      toolchain image tag        (default htui-hr-dev)
 #   HR_MISE_PATH  PATH dirs for claude/uv/rg inside the sandbox (default: resolved from mise)
-#   HR_DOCKER     docker binary              (default docker; the tests stub it)
+#   HR_DOCKER     the docker command         (default docker, or `sudo docker` when the daemon socket
+#                 refuses this user and sudo is there, see "Docker as root"; split on blanks, so
+#                 HR_DOCKER="sudo docker" forces it, HR_DOCKER=docker forbids it; the tests stub it)
 #   HR_INTERACTIVE  auto (default: stdin and stdout are terminals) | 1 | 0
 #   HR_NO_GUM=1   behave as if gum were not installed
 #   HR_MODELS     /handoff-run stage models for the session attach starts, e.g. implementer=sonnet (forwarded by name)
@@ -39,6 +42,13 @@
 #             uncollected, conflict, vanished lease file, no confirmation), 2 usage / missing
 #             dependency (a malformed ITEM included), 3 external failure (docker, git clone/fetch,
 #             IO), an invalid registry entry, or a tampered cargo-volume mount point.
+#
+# Docker as root (Omarchy, and any host where /var/run/docker.sock is root:docker and you are not in
+# the group): scripts/hr itself always runs as you, so the image, the run dirs, the clone and the
+# sandbox's uid stay yours; only the docker commands go through `sudo`. It keeps the variables compose
+# reads (SUDO_KEEP_ENV) and nothing else, HOME included, so root's docker config is root's. The
+# password is asked once up front (`sudo -v`) and again, in the foreground, if it lapses before a
+# spinner; with no terminal run `sudo -v` first. Never run `sudo scripts/hr`: it is refused.
 #
 # Run registry $HR_RUNS/<ITEM> (owned by this script; key=value, written tmp+mv under flock
 # $HR_RUNS/.lock, parsed and validated, never sourced). HR_RUNS is host-only: the registry names
@@ -67,11 +77,17 @@ WF_DIR="$SELF_ROOT/.claude/skills/handoff-run/scripts"
 # shellcheck source=../.claude/skills/handoff-run/scripts/workflow-patterns.sh
 source "$WF_DIR/workflow-patterns.sh"
 
-DOCKER="${HR_DOCKER:-docker}"
+DOCKER=()             # the docker argv, set by resolve_docker before any verb runs
+DOCKER_HINT=docker    # how a message tells you to type it
 IMAGE="${HR_IMAGE:-htui-hr-dev}"
-DEFAULT_STATE=/media/projects/htui-hr/.state
-STATE="$(realpath -ms "${HR_STATE:-$DEFAULT_STATE}")"
-RUNS="$(realpath -ms "${HR_RUNS:-/media/projects/htui-hr/.runs}")"
+# HR_ROOT moves everything: the state dir and the run registry default to dot-directories inside it,
+# so one exported variable is enough on a host that has no /media/projects (hr-mint, which the host
+# skills run, derives the same defaults from the same variables).
+DEFAULT_ROOT=/media/projects/htui-hr
+DEFAULT_STATE=$DEFAULT_ROOT/.state
+ROOT_HDD="$(realpath -ms "${HR_ROOT:-$DEFAULT_ROOT}")"
+STATE="$(realpath -ms "${HR_STATE:-$ROOT_HDD/.state}")"
+RUNS="$(realpath -ms "${HR_RUNS:-$ROOT_HDD/.runs}")"
 RUNS_LOCK="$RUNS/.lock"
 LEASE_MARK="$RUNS/.leases-initialized"
 # How LEASE_MARK names a state dir: symlinks resolved, so any spelling of the same dir matches
@@ -79,7 +95,6 @@ LEASE_MARK="$RUNS/.leases-initialized"
 STATE_KEY="$(realpath -m -- "$STATE")"
 MIGRATED_MARK="$RUNS/.migrated"
 OLD_RUNS="$STATE/runs"
-ROOT_HDD="$(realpath -ms "${HR_ROOT:-/media/projects/htui-hr}")"
 ROOT_SSD="$(realpath -ms "${HR_SSD_ROOT:-$HOME/htui-hr}")"
 CARGO_VOLUME=htui-hr-cargo
 TAB=$'\t'
@@ -150,6 +165,7 @@ spin() {
     local title="$1"
     shift
     if fancy; then
+        docker_auth
         gum spin --show-error --title "$title" -- "$@"
     else
         "$@"
@@ -164,6 +180,55 @@ confirm() {
     interactive || die 1 "needs confirmation: pass --yes (or run it in a terminal) — $prompt"
     need_gum
     gum confirm "$prompt"
+}
+
+# ---- docker ----
+
+# The variables a docker call needs from this environment when it goes through sudo, which drops the
+# rest: every ${X} compose.hr.yaml reads, the three `compose exec -e NAME` forwards (the value rides
+# the environment, never a command line) and the terminal. A bats case pins the compose part to the
+# file, so a new variable cannot be left out unnoticed.
+SUDO_KEEP_ENV=HR_AGY_DIR,HR_CARGO_EMPTY,HR_CLAUDE_JSON,HR_CLAUDE_MASK,HR_CLAUDE_PROJECT,HR_CPUS,HR_GID,HR_GIT_EMAIL,HR_GIT_NAME,HR_HOME,HR_HOST_REPO,HR_IMAGE,HR_ITEM,HR_MISE_PATH,HR_SRC,HR_STATE_HOST,HR_TMP,HR_UID,TERM,COLORTERM,ANTHROPIC_API_KEY,HR_MODELS,HR_GORTEX_WAIT
+
+# resolve_docker — sets DOCKER, the argv of every docker call (COMPOSE starts with it). HR_DOCKER
+# wins: one executable as given (its path may hold blanks), else split on blanks. Unset: plain
+# `docker` when the daemon answers this user; `sudo docker` when the socket refuses it
+# ("permission denied while trying to connect") and sudo is installed. Only docker runs as root.
+resolve_docker() {
+    local probe
+    if [[ -n "${HR_DOCKER:-}" ]]; then
+        if [[ -x "$HR_DOCKER" ]]; then
+            DOCKER=("$HR_DOCKER")
+        else
+            read -r -a DOCKER <<<"$HR_DOCKER"
+        fi
+        [[ ${#DOCKER[@]} -gt 0 ]] || die 2 "HR_DOCKER is blank"
+    else
+        DOCKER=(docker)
+        if command -v docker >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+            probe="$(timeout 20 docker version --format '{{.Server.Version}}' 2>&1 >/dev/null </dev/null)"
+            case "$probe" in
+                *'permission denied while trying to connect'*) DOCKER=(sudo docker) ;;
+            esac
+        fi
+    fi
+    if [[ "${DOCKER[0]##*/}" == sudo ]]; then
+        DOCKER=("${DOCKER[0]}" "--preserve-env=$SUDO_KEEP_ENV" "${DOCKER[@]:1}")
+        DOCKER_HINT="sudo docker"
+        docker_auth
+    fi
+}
+
+# docker_auth — when docker goes through sudo, make sure sudo will not ask for a password in the
+# middle of a command: under `gum spin`, or `timeout` (a background process group), the prompt
+# cannot be answered. Quiet when the credentials are cached or sudo asks nothing for docker; else
+# asks now, in the foreground, or says what to do when there is no terminal to ask on.
+docker_auth() {
+    [[ "${DOCKER[0]:-}" == sudo || "${DOCKER[0]:-}" == */sudo ]] || return 0
+    "${DOCKER[0]}" -n true 2>/dev/null && return 0
+    "${DOCKER[0]}" -n "${DOCKER[@]:1}" --version >/dev/null 2>&1 </dev/null && return 0
+    interactive || die 2 "docker needs sudo here and its password cannot be asked without a terminal — run \`sudo -v\` first (or put yourself in the docker group)"
+    "${DOCKER[0]}" -v || die 2 "sudo did not authenticate; docker needs it here"
 }
 
 now_utc() { date -u +%FT%TZ; }
@@ -252,14 +317,14 @@ exit $rc'
 # 0 clean, 1 dirty or unverifiable (any failure fails closed). After load_run.
 clone_status_check() {
     local name="hr-check-${PROJECT#hr-}-$$" out rc
-    out="$(timeout 300 "$DOCKER" run --rm --pull never --name "$name" --network none --cap-drop ALL \
+    out="$(timeout 300 "${DOCKER[@]}" run --rm --pull never --name "$name" --network none --cap-drop ALL \
         --security-opt no-new-privileges -u "$(id -u):$(id -g)" -v "$SRC:$HOST:ro" -w "$HOST" \
         --entrypoint bash "$IMAGE" -c "$CHECK_SCRIPT" hr-check "$HOST" 2>&1)"
     rc=$?
     case "$rc" in
         0) return 0 ;;
         1) printf '%s\n' "$out" ;;
-        124) "$DOCKER" rm -f "$name" >/dev/null 2>&1
+        124) "${DOCKER[@]}" rm -f "$name" >/dev/null 2>&1
              printf 'the status check timed out after 300 s\n' ;;
         *) printf 'the status check failed (docker run exit %s):\n%s\n' "$rc" "$out" ;;
     esac
@@ -371,7 +436,8 @@ write_reg() {
 RUNS_FD=''
 lock_runs() {
     [[ -n "$RUNS_FD" ]] && return 0
-    mkdir -p "$RUNS" 2>/dev/null || die 3 "cannot create $RUNS"
+    mkdir -p "$RUNS" 2>/dev/null \
+        || die 3 "cannot create $RUNS$([[ -n "${HR_RUNS:-}" ]] || echo " — export HR_ROOT=<a directory you can write> to keep runs elsewhere (default $DEFAULT_ROOT)")"
     exec {RUNS_FD}>>"$RUNS_LOCK" || die 3 "cannot open $RUNS_LOCK"
     flock -w 30 "$RUNS_FD" || die 3 "timed out waiting for $RUNS_LOCK"
 }
@@ -662,7 +728,7 @@ done'
 # the volume is shared, and a swapped mount point is a sign to look at, not to erase.
 cargo_volume_ok() {
     local out rc
-    out="$(timeout 120 "$DOCKER" run --rm --pull never --network none --cap-drop ALL \
+    out="$(timeout 120 "${DOCKER[@]}" run --rm --pull never --network none --cap-drop ALL \
         --security-opt no-new-privileges -u "$(id -u):$(id -g)" -v "$CARGO_VOLUME:/v:ro" \
         --entrypoint sh "$IMAGE" -c "$CARGO_CHECK_SCRIPT" hr-cargo-check /v 2>&1)"
     rc=$?
@@ -670,7 +736,7 @@ cargo_volume_ok() {
     [[ -z "$out" ]] && return 0
     local n list=''
     while IFS= read -r n; do list+=" $n"; done < <(no_ctl <<<"$out")
-    die 3 "the shared cargo volume $CARGO_VOLUME has the wrong kind of entry (or a symlink) where compose mounts:${list} — a sandbox replaced it. Inspect it, then remove it: docker run --rm -v $CARGO_VOLUME:/v --entrypoint rm $IMAGE -rf --$(printf ' /v/%s' ${list})"
+    die 3 "the shared cargo volume $CARGO_VOLUME has the wrong kind of entry (or a symlink) where compose mounts:${list} — a sandbox replaced it. Inspect it, then remove it: $DOCKER_HINT run --rm -v $CARGO_VOLUME:/v --entrypoint rm $IMAGE -rf --$(printf ' /v/%s' ${list})"
 }
 
 # resolve_mise_path STRICT — HR_MISE_PATH unless preset: claude and uv (required; before the stale
@@ -730,7 +796,7 @@ host_env() {
 
 set_compose() { # $1=project
     PROJECT="$1"
-    COMPOSE=("$DOCKER" compose -p "$PROJECT" -f "$COMPOSE_FILE")
+    COMPOSE=("${DOCKER[@]}" compose -p "$PROJECT" -f "$COMPOSE_FILE")
 }
 
 # load_run ITEM STRICT — registry + env for an existing run.
@@ -789,12 +855,13 @@ cmd_build() {
     local -a args=(build -t "$IMAGE" -f "$SELF_ROOT/docker/hr/Dockerfile"
         --build-arg "HR_USER=$(id -un)" --build-arg "HR_UID=$(id -u)"
         --build-arg "HR_GID=$(id -g)" --build-arg "HR_HOME=$HOME" "$SELF_ROOT/docker/hr")
-    if fancy; then
-        gum spin --show-output --title "Building $IMAGE" -- "$DOCKER" "${args[@]}" || die 3 "docker build failed"
-    else
-        "$DOCKER" "${args[@]}" || die 3 "docker build failed"
-    fi
-    "$DOCKER" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
+    # Never under `gum spin`: Docker draws its own progress (BuildKit redraws lines in place on a
+    # terminal), and gum holds the output back and replays it in one burst, so the redraws land as
+    # a long scroll of repeated lines instead of an updating display.
+    docker_auth
+    ! fancy || echo "hr: building $IMAGE" >&2
+    "${DOCKER[@]}" "${args[@]}" || die 3 "docker build failed"
+    "${DOCKER[@]}" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
     echo "hr: built $IMAGE for $(id -un) ($(id -u):$(id -g), $HOME)"
 }
 
@@ -802,12 +869,12 @@ cmd_build() {
 check_image() {
     local fmt='{{index .Config.Labels "hr.uid"}} {{index .Config.Labels "hr.gid"}} {{index .Config.Labels "hr.home"}}'
     local labels want
-    if ! labels="$("$DOCKER" image inspect -f "$fmt" "$IMAGE" 2>/dev/null)"; then
+    if ! labels="$("${DOCKER[@]}" image inspect -f "$fmt" "$IMAGE" 2>/dev/null)"; then
         if interactive; then
             need_gum
             gum confirm "Image $IMAGE not found. Build it now?" || die 2 "image $IMAGE not found — run scripts/hr build"
             cmd_build
-            labels="$("$DOCKER" image inspect -f "$fmt" "$IMAGE" 2>/dev/null)" || die 3 "image $IMAGE still missing after build"
+            labels="$("${DOCKER[@]}" image inspect -f "$fmt" "$IMAGE" 2>/dev/null)" || die 3 "image $IMAGE still missing after build"
         else
             die 2 "image $IMAGE not found — run scripts/hr build"
         fi
@@ -918,10 +985,16 @@ cmd_up() {
     host_env 1
     mkdir -p "$HOME/.headroom" "$HOME/.serena" "$HOME/.cache/uv" "$HOST/.remember" "$RUNS" \
         || die 3 "cannot create the host-side mount sources"
-    [[ "$STATE" == "$DEFAULT_STATE" ]] \
-        || warn "HR_STATE is non-default: export HR_STATE=$STATE in your shell profile, or host skill mints will not see the leases"
+    if [[ "$STATE" != "$DEFAULT_STATE" ]]; then
+        # The host skills mint through hr-mint in their own shell: it must find the same state dir.
+        if [[ -n "${HR_STATE:-}" ]]; then
+            warn "HR_STATE is non-default: export HR_STATE=$STATE in your shell profile, or host skill mints will not see the leases"
+        else
+            warn "HR_ROOT is non-default: export HR_ROOT=$ROOT_HDD in your shell profile, or host skill mints will not see the leases"
+        fi
+    fi
     init_leases
-    "$DOCKER" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
+    "${DOCKER[@]}" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
     cargo_volume_ok
 
     # 7. clone, under the runs lock
@@ -1136,7 +1209,7 @@ cmd_attach() {
         agy_mcp_config "${RUN[run_dir]}" || die 3 "cannot create $HR_AGY_DIR/mcp_config.json"
         agy_seed_home "${RUN[run_dir]}" || die 3 "cannot seed $HR_AGY_DIR/home"
         make_bulk_dirs "${RUN[run_dir]}" || die 3 "cannot create ${RUN[run_dir]}/tmp"
-        "$DOCKER" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
+        "${DOCKER[@]}" volume create "$CARGO_VOLUME" >/dev/null || die 3 "cannot create volume $CARGO_VOLUME"
         cargo_volume_ok
         spin "Starting $PROJECT" "${COMPOSE[@]}" up -d --wait || die 3 "docker compose up failed for $PROJECT"
     fi
@@ -1596,6 +1669,15 @@ main() {
         verb="$(gum choose --header "scripts/hr — /handoff-run sandboxes" "${VERBS[@]}")" || exit 1
         MENU=1
     fi
+    case "$verb" in
+        build | up | attach | ls | collect | down | gc)
+            if [[ "$EUID" -eq 0 && -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
+                die 2 "do not run scripts/hr under sudo: the image, run dirs and clone would be root's. Run it as $SUDO_USER; it asks sudo for the docker commands itself when the daemon needs root"
+            fi
+            # --help answers from usage: no daemon probe, no sudo password.
+            case " $* " in *" -h "* | *" --help "*) ;; *) resolve_docker ;; esac
+            ;;
+    esac
     case "$verb" in
         up | attach | ls | collect | down | gc)
             check_runs_dir

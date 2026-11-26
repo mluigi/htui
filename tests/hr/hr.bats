@@ -2067,6 +2067,152 @@ GUM
 }
 
 # ---------------------------------------------------------------------------------------------
+# docker as root: hr itself runs as the user, only the docker commands go through sudo
+
+@test "61. HR_DOCKER=\"sudo docker\": every docker call goes through sudo, which keeps the compose contract and not HOME" {
+    hr_fake_sudo
+    export HR_DOCKER="$BATS_TEST_TMPDIR/bin/sudo $BATS_TEST_TMPDIR/bin/docker"
+    run --separate-stderr "$HR" up MOD-5 --cpus 6
+    [[ $status -eq 0 ]]
+    # The stub saw the contract through the fake sudo's scrubbed environment (env_reset).
+    local env="$HR_TEST_DOCKER_LOG.env" var
+    local -a required used names
+    mapfile -t required < <(grep -oE '\$\{[A-Z_]+:\?\}' "$HR_COMPOSE_FILE" | tr -d '${}:?' | sort -u)
+    [[ ${#required[@]} -ge 10 ]]
+    for var in "${required[@]}"; do
+        grep -qE "^$var=.+" "$env" || { echo "missing $var under sudo" >&2; return 1; }
+    done
+    grep -qx "HR_UID=$(id -u)" "$env"
+    grep -qx "HR_HOME=$HOME" "$env"
+    # No docker call went around sudo: the stub was called once for each sudo that ran it.
+    [[ "$(wc -l <"$HR_TEST_DOCKER_LOG.calls")" -ge 4 ]]
+    [[ "$(grep -c -- '--preserve-env=' "$HR_TEST_SUDO_LOG")" -eq "$(wc -l <"$HR_TEST_DOCKER_LOG.calls")" ]]
+    # The list: never HOME or PATH; every ${X} the compose file reads (a new one there must join
+    # SUDO_KEEP_ENV in scripts/hr, or a sudo run loses it without a word).
+    IFS=, read -r -a names <<<"$(grep -ohm1 -- '--preserve-env=[^ ]*' "$HR_TEST_SUDO_LOG" | sed 's/^--preserve-env=//')"
+    [[ ${#names[@]} -ge 10 ]]
+    [[ " ${names[*]} " != *" HOME "* && " ${names[*]} " != *" PATH "* ]]
+    mapfile -t used < <(grep -vE '^\s*#' "$HR_COMPOSE_FILE" | grep -oE '\$\{[A-Z][A-Z_0-9]*' | sed 's/^\${//' | sort -u)
+    [[ ${#used[@]} -ge 10 ]]
+    for var in "${used[@]}"; do
+        [[ " ${names[*]} " == *" $var "* ]] || { echo "SUDO_KEEP_ENV lacks $var" >&2; return 1; }
+    done
+}
+
+@test "62. no HR_DOCKER: a socket that refuses the user -> sudo docker; one that answers -> docker alone; --help probes nothing" {
+    hr_fake_sudo
+    unset HR_DOCKER
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+
+    HR_TEST_DOCKER_DENY=1 run --separate-stderr "$HR" up MOD-4
+    [[ $status -eq 0 ]]
+    grep -q -- " docker compose -p hr-mod-4 -f $HR_COMPOSE_FILE up -d --wait\$" "$HR_TEST_SUDO_LOG"
+    grep -qxF "compose -p hr-mod-4 -f $HR_COMPOSE_FILE up -d --wait" "$HR_TEST_DOCKER_LOG"
+
+    : >"$HR_TEST_SUDO_LOG"
+    run --separate-stderr "$HR" up MOD-5
+    [[ $status -eq 0 ]]
+    [[ ! -s "$HR_TEST_SUDO_LOG" ]]
+    grep -qxF "compose -p hr-mod-5 -f $HR_COMPOSE_FILE up -d --wait" "$HR_TEST_DOCKER_LOG"
+
+    : >"$HR_TEST_DOCKER_LOG"
+    HR_TEST_DOCKER_DENY=1 run --separate-stderr "$HR" up --help
+    [[ $status -eq 0 ]]
+    [[ "$output" == *'Usage'* ]]
+    [[ ! -s "$HR_TEST_SUDO_LOG" && ! -s "$HR_TEST_DOCKER_LOG" ]]
+}
+
+@test "63. HR_DOCKER=docker keeps hr off sudo even where the socket refuses the user" {
+    hr_fake_sudo
+    export HR_DOCKER=docker PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    HR_TEST_DOCKER_DENY=1 run --separate-stderr "$HR" up MOD-5
+    [[ $status -eq 0 ]]
+    [[ ! -s "$HR_TEST_SUDO_LOG" ]]
+    grep -qxF "compose -p hr-mod-5 -f $HR_COMPOSE_FILE up -d --wait" "$HR_TEST_DOCKER_LOG"
+}
+
+@test "64. sudo wants a password: no terminal -> 2 naming sudo -v, nothing run; a terminal -> asked once, up front" {
+    hr_fake_sudo
+    export HR_DOCKER="$BATS_TEST_TMPDIR/bin/sudo $BATS_TEST_TMPDIR/bin/docker"
+    HR_TEST_SUDO=needpw run --separate-stderr "$HR" build
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *'sudo -v'* ]]
+    [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+
+    : >"$HR_TEST_SUDO_LOG"
+    HR_TEST_SUDO=needpw HR_INTERACTIVE=1 HR_NO_GUM=1 run --separate-stderr "$HR" build
+    [[ $status -eq 0 ]]
+    [[ "$(grep -cx -- '-v' "$HR_TEST_SUDO_LOG")" -eq 1 ]]
+    grep -q '^build -t htui-hr-dev ' "$HR_TEST_DOCKER_LOG"
+
+    rm -f "$HR_TEST_SUDO_LOG.cached"   # the password lapsed
+    HR_TEST_SUDO=fail HR_INTERACTIVE=1 HR_NO_GUM=1 run --separate-stderr "$HR" build
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *'did not authenticate'* ]]
+}
+
+@test "64b. build never runs docker under gum spin: gum buffers the output and replays BuildKit's redraws as scrolling text" {
+    # A fake gum on PATH makes `fancy` true (HR_INTERACTIVE=1, gum present) and records every call.
+    printf '#!/bin/sh\necho "$*" >>"%s"\nexit 0\n' "$BATS_TEST_TMPDIR/gum.log" >"$BATS_TEST_TMPDIR/bin/gum"
+    chmod +x "$BATS_TEST_TMPDIR/bin/gum"
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" HR_INTERACTIVE=1 run --separate-stderr "$HR" build
+    [[ $status -eq 0 ]]
+    [[ "$stderr" == *'hr: building htui-hr-dev'* ]]
+    grep -q '^build -t htui-hr-dev ' "$HR_TEST_DOCKER_LOG"
+    [[ ! -e "$BATS_TEST_TMPDIR/gum.log" ]]
+}
+
+@test "66. HR_ROOT alone moves the run dirs, the registry and the state dir, and hr-mint finds the same state" {
+    unset HR_STATE HR_RUNS
+    export HR_ROOT="$BATS_TEST_TMPDIR/elsewhere"
+    run --separate-stderr "$HR" up MOD-5
+    [[ $status -eq 0 ]]
+    [[ -d "$HR_ROOT/MOD-5/src" ]]
+    [[ -f "$HR_ROOT/.runs/MOD-5" ]]
+    [[ -f "$HR_ROOT/.state/id-leases.tsv" ]]
+    # Not the built-in default, so up says which one variable to export for the host's mints.
+    [[ "$stderr" == *"export HR_ROOT=$HR_ROOT in your shell profile"* ]]
+    # The host's mint, given the same HR_ROOT and nothing else, has leasing on at that state dir.
+    run "$HR_MINT" --leasing
+    [[ $status -eq 0 ]]
+    run --separate-stderr "$HR" ls --tsv
+    [[ $status -eq 0 && "$output" == *MOD-5* ]]
+    # An explicit HR_STATE or HR_RUNS still wins over the derived default.
+    export HR_STATE="$BATS_TEST_TMPDIR/other-state" HR_RUNS="$BATS_TEST_TMPDIR/other-runs"
+    run --separate-stderr "$HR" up MOD-4
+    [[ $status -eq 0 ]]
+    [[ -f "$HR_RUNS/MOD-4" && -f "$HR_STATE/id-leases.tsv" ]]
+    [[ "$stderr" == *"export HR_STATE=$HR_STATE in your shell profile"* ]]
+}
+
+@test "65b. the Docker cases' live_docker: plain when the user's daemon answers, sudo -n when only root's does" {
+    hr_fake_sudo
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    live_docker info
+    [[ ! -s "$HR_TEST_SUDO_LOG" ]]
+    rm -f "$BATS_TEST_TMPDIR/.live-docker"
+    export HR_TEST_DOCKER_DENY=1
+    live_docker info
+    live_docker ps -aq
+    [[ "$(grep -c '^-n --\|^-n docker' "$HR_TEST_SUDO_LOG")" -ge 2 ]]
+    grep -qx -- '-n docker ps -aq' "$HR_TEST_SUDO_LOG"
+    # No sudo and a refused socket: plain docker, whose own error the caller sees (the case skips).
+    rm -f "$BATS_TEST_TMPDIR/.live-docker"
+    HR_TEST_SUDO=needpw run live_docker info
+    [[ $status -ne 0 ]]
+}
+
+@test "65. scripts/hr under sudo is refused (it would build and run as root); help still answers" {
+    unshare -Ur true 2>/dev/null || skip "no user namespaces: cannot be root here"
+    SUDO_USER=someone run --separate-stderr unshare -Ur "$HR" build
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *'do not run scripts/hr under sudo'* ]]
+    [[ ! -s "$HR_TEST_DOCKER_LOG" ]]
+    SUDO_USER=someone run --separate-stderr unshare -Ur "$HR" --help
+    [[ $status -eq 0 ]]
+}
+
+# ---------------------------------------------------------------------------------------------
 # Docker (real image and daemon; fixture host repo; run once: bats --filter-tags docker tests/hr/hr.bats)
 
 # bats test_tags=docker
@@ -2074,9 +2220,9 @@ GUM
     hr_docker_setup --no-image TOOL-9001
     run --separate-stderr "$HR" build
     [[ $status -eq 0 ]]
-    run docker image inspect -f '{{index .Config.Labels "hr.uid"}} {{index .Config.Labels "hr.gid"}} {{index .Config.Labels "hr.home"}}' htui-hr-dev
+    run live_docker image inspect -f '{{index .Config.Labels "hr.uid"}} {{index .Config.Labels "hr.gid"}} {{index .Config.Labels "hr.home"}}' htui-hr-dev
     [[ "$output" == "$(id -u) $(id -g) $HOME" ]]
-    docker volume inspect htui-hr-cargo >/dev/null
+    live_docker volume inspect htui-hr-cargo >/dev/null
 }
 
 # bats test_tags=docker
@@ -2103,7 +2249,7 @@ GUM
     [[ "$(dexec TOOL-9001 stat -c %U "$HR_HOST_REPO/.remember")" == "$(id -un)" ]]
     # Exposed-only ports (5432/tcp, 6333/tcp) are listed too; a published one reads host:port->port.
     local ports
-    ports="$(docker ps --filter label=com.docker.compose.project=hr-tool-9001 --format '{{.Names}} {{.Ports}}')"
+    ports="$(live_docker ps --filter label=com.docker.compose.project=hr-tool-9001 --format '{{.Names}} {{.Ports}}')"
     echo "$ports"
     [[ "$(wc -l <<<"$ports")" -eq 3 ]]
     [[ "$ports" != *'->'* ]]
@@ -2193,7 +2339,7 @@ GUM
     # Residual: the extracted crate sources are a per-run volume, owned by the user.
     dexec TOOL-9001 mountpoint -q "$HOME/.cargo/registry/src"
     [[ "$(dexec TOOL-9001 stat -c %U "$HOME/.cargo/registry/src")" == "$(id -un)" ]]
-    [[ "$(docker volume ls -q --filter label=com.docker.compose.project=hr-tool-9001 | grep -c '_cargo-src$')" -eq 1 ]]
+    [[ "$(live_docker volume ls -q --filter label=com.docker.compose.project=hr-tool-9001 | grep -c '_cargo-src$')" -eq 1 ]]
 
     run --separate-stderr "$HR" ls
     [[ "$output" == *'TOOL-9001'*'running'* ]]
@@ -2220,13 +2366,13 @@ GUM
     hr_docker_setup TOOL-9001
     run --separate-stderr "$HR" up TOOL-9001
     [[ $status -eq 0 ]]
-    [[ -n "$(docker volume ls -q --filter label=com.docker.compose.project=hr-tool-9001)" ]]
+    [[ -n "$(live_docker volume ls -q --filter label=com.docker.compose.project=hr-tool-9001)" ]]
     run --separate-stderr "$HR" down TOOL-9001 --purge --yes
     echo "$output"; echo "$stderr"
     [[ $status -eq 0 ]]
-    [[ -z "$(docker volume ls -q --filter label=com.docker.compose.project=hr-tool-9001)" ]]
-    [[ -z "$(docker ps -aq --filter label=com.docker.compose.project=hr-tool-9001)" ]]
-    docker volume inspect htui-hr-cargo >/dev/null
+    [[ -z "$(live_docker volume ls -q --filter label=com.docker.compose.project=hr-tool-9001)" ]]
+    [[ -z "$(live_docker ps -aq --filter label=com.docker.compose.project=hr-tool-9001)" ]]
+    live_docker volume inspect htui-hr-cargo >/dev/null
     [[ ! -e "$HR_ROOT/TOOL-9001" && ! -e "$(reg_of TOOL-9001)" ]]
 }
 

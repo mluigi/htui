@@ -30,7 +30,7 @@
 #   - HR_SANDBOX=1, no state dir or no lease file: mint and prune exit 1; --init exits 1 (the
 #     lease file is created and restored on the host, never in a sandbox).
 #   - host, no lease file but a stamped lock, or scripts/hr's host-only record
-#     ${HR_RUNS:-/media/projects/htui-hr/.runs}/.leases-initialized naming this state dir
+#     ${HR_RUNS:-$HR_ROOT/.runs}/.leases-initialized naming this state dir
 #     ("lease file vanished"): mint, prune and --init exit 1, --leasing exits 0. The record
 #     matters because a sandbox can delete the lock (and its stamp) too; it is never read with
 #     HR_SANDBOX=1. `--init --force` recreates an empty lease file; check first that no live run
@@ -46,8 +46,9 @@
 # that row is the floor that keeps a clone taken before the merge from re-minting (F1).
 #
 # Owner: --branch B, else hr/$HR_ITEM when set (inside a sandbox), else "host".
-# State: $HR_STATE, else /media/projects/htui-hr/.state. scripts/hr's record: $HR_RUNS, else
-# /media/projects/htui-hr/.runs (host only; read, never written here). Lease file id-leases.tsv; lock
+# State: $HR_STATE, else $HR_ROOT/.state. scripts/hr's record: $HR_RUNS, else $HR_ROOT/.runs (host
+# only; read, never written here); HR_ROOT is /media/projects/htui-hr unless set, as in scripts/hr, so
+# one exported HR_ROOT points both at the same place. Lease file id-leases.tsv; lock
 # id-leases.lock (separate, so prune's tmp+mv never swaps the locked inode; never removed).
 # Lock wait: $HR_MINT_LOCK_TIMEOUT seconds (default 30).
 # R (default: this script's repo) only selects the HANDOFF/DECISIONS data; next-item-id.sh and
@@ -476,12 +477,12 @@ done
 [[ -n "$MODE" ]] || { usage >&2; exit 2; }
 [[ $FORCE -eq 0 || "$MODE" == init ]] || { echo "hr-mint: --force only goes with --init" >&2; usage >&2; exit 2; }
 
-STATE="${HR_STATE:-/media/projects/htui-hr/.state}"
+STATE="${HR_STATE:-${HR_ROOT:-/media/projects/htui-hr}/.state}"
 LEASES="$STATE/id-leases.tsv"
 LOCK="$STATE/id-leases.lock"
 # The state dir as scripts/hr's record names it: symlinks resolved (both sides compared so).
 STATE_NORM="$(realpath -m -- "$STATE")"
-RUNS_MARK="${HR_RUNS:-/media/projects/htui-hr/.runs}/.leases-initialized"
+RUNS_MARK="${HR_RUNS:-${HR_ROOT:-/media/projects/htui-hr}/.runs}/.leases-initialized"
 
 if [[ ! "${HR_MINT_LOCK_TIMEOUT:-30}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     die 2 "HR_MINT_LOCK_TIMEOUT must be a number of seconds, got '${HR_MINT_LOCK_TIMEOUT}'"

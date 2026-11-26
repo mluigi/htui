@@ -22,6 +22,7 @@ Linux only. The design, and why it is built this way, is in
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Building the image](#building-the-image)
+- [Docker through sudo](#docker-through-sudo)
 - [Starting a run](#starting-a-run)
 - [Working in a run](#working-in-a-run)
 - [New item IDs across runs](#new-item-ids-across-runs)
@@ -36,8 +37,10 @@ Linux only. The design, and why it is built this way, is in
 
 ## Requirements
 
-- **Docker 26 or newer with Compose v2** (`docker compose version`). Your user must be able to run
-  `docker` without `sudo`.
+- **Docker 26 or newer with Compose v2** (`docker compose version`), reachable by your user:
+  either you are in the `docker` group, or you have `sudo` (Omarchy keeps the socket root-only).
+  With `sudo`, `scripts/hr` still runs as you and uses `sudo` for the docker commands alone; see
+  [Docker through sudo](#docker-through-sudo). Never run `sudo scripts/hr` itself.
 - **`gum`** for the menus (`apt install gum`). Every verb also takes plain arguments, so scripts and
   non-interactive shells work without it.
 - **The host tools under `~/.local`**, installed through mise as usual: `claude`, `gortex`,
@@ -102,6 +105,31 @@ to match `rust-toolchain.toml` and `Cargo.lock`, so bump it together with them. 
 `cargo-nextest`, the gate's test runner (TOOL-17): an image built before that has none, and the
 gate's `test` step fails in it until you run `scripts/hr build`. `down --purge` and `gc` need the
 image too: they check a clone in a throwaway container of it.
+
+## Docker through sudo
+
+When the Docker socket refuses your user (`permission denied while trying to connect to the docker
+API`, as on Omarchy) and `sudo` is installed, `scripts/hr` runs every docker command as
+`sudo docker …` without being told. Nothing else changes: the script, the image's uid/gid/home, the
+run directories, the clone and the registry all stay yours. That is why `sudo scripts/hr …` is
+refused (`do not run scripts/hr under sudo`): it would build the image for root and leave root-owned
+files in your run directories.
+
+- **The password** is asked once, up front (`sudo -v`), and again, in the foreground, if it lapses
+  before a spinner. Without a terminal (a script, a hook, a pipe) `scripts/hr` exits `2` and says
+  so: run `sudo -v` in a terminal first and the command within sudo's timeout, or put yourself in the
+  `docker` group.
+- **The environment** sudo hands docker is the variables compose reads (the env contract in the
+  header of `docker/hr/compose.hr.yaml`), the terminal type, and `ANTHROPIC_API_KEY`, `HR_MODELS` and
+  `HR_GORTEX_WAIT` for `attach`; nothing else. `HOME` is not among them, so docker uses root's own
+  config and puts nothing root-owned in your home. Your sudoers policy has to let you keep them (the
+  usual `ALL` rule does); otherwise sudo says it is not allowed to set the environment variables.
+- **`HR_DOCKER`** overrides the choice. `HR_DOCKER=docker` never uses sudo (and fails with docker's
+  own error); `HR_DOCKER="sudo docker"` always does. It is split on blanks unless it names one
+  executable. Set it the same way for every call.
+- The recipes in this document that type `docker` by hand (`docker volume rm htui-hr-cargo`, the
+  `docker run … rm -rf` of [Troubleshooting](#troubleshooting)) need `sudo` in front on such a host;
+  the message `scripts/hr` prints already has it.
 
 ## Starting a run
 
@@ -496,10 +524,10 @@ scripts/hr gc [--yes]
 
 | What | Where | Change with |
 |---|---|---|
-| Run directory: clone, `target/`, `claude.json`, `cargo-empty`, `claude-mask/`, `agy/`, `tmp/` (the container's `/tmp`) | `/media/projects/htui-hr/<ITEM>/` | `HR_ROOT`; `--ssd` → `HR_SSD_ROOT` (`~/htui-hr`) |
+| Run directory: clone, `target/`, `claude.json`, `cargo-empty`, `claude-mask/`, `agy/`, `tmp/` (the container's `/tmp`) | `$HR_ROOT/<ITEM>/` (`HR_ROOT` is `/media/projects/htui-hr` unless set) | `HR_ROOT`; `--ssd` → `HR_SSD_ROOT` (`~/htui-hr`) |
 | The run's agy files: `settings.json` (its settings copy), `mcp_config.json` (its MCP set), `home/` (its conversations and the rest of its agy state) | `<run directory>/agy/` (`HR_AGY_DIR`) | — |
-| ID leases: `id-leases.tsv`, `id-leases.lock` | `/media/projects/htui-hr/.state/` (`/hr-state` inside, shared read-write) | `HR_STATE` — every run and the host must agree |
-| Run registry, its `.lock`, `.leases-initialized`, `.migrated` | `/media/projects/htui-hr/.runs/` (host only, never mounted) | `HR_RUNS` — never inside `HR_STATE` (exit `2`) |
+| ID leases: `id-leases.tsv`, `id-leases.lock` | `$HR_ROOT/.state/` (`/hr-state` inside, shared read-write) | `HR_STATE` (else follows `HR_ROOT`) — every run and the host must agree |
+| Run registry, its `.lock`, `.leases-initialized`, `.migrated` | `$HR_ROOT/.runs/` (host only, never mounted) | `HR_RUNS` (else follows `HR_ROOT`) — never inside `HR_STATE` (exit `2`) |
 | Gortex store, extracted crate sources (`~/.cargo/registry/src`) | per-run Docker volumes, under `/var/lib/docker` | — |
 | Postgres data | a tmpfs in the run's `postgres` container (RAM, up to 8 GB; emptied when the container restarts) | — |
 | Qdrant storage | a tmpfs in the run's `qdrant` container (RAM, up to 2 GB; emptied when the container restarts) | — |
@@ -509,11 +537,18 @@ scripts/hr gc [--yes]
 These are environment variables read by `scripts/hr`. Set them the same way for every call, not
 only `up`:
 
+- **To keep everything somewhere else, export `HR_ROOT` once**, in your shell profile (a directory you
+  can write; the default `/media/projects/htui-hr` assumes a disk mounted at `/media/projects`). The state
+  directory and the run registry follow it (`$HR_ROOT/.state`, `$HR_ROOT/.runs`), and so do the host
+  skills' ID mints: `hr-mint` derives the same defaults from the same variable. `HR_STATE` and
+  `HR_RUNS` still override either one on its own. A new `HR_ROOT` starts with an empty registry, so
+  runs made under the old one are not listed or touched until you set it back: `down --purge` them
+  first.
 - The registry records each run's directory as exactly `HR_ROOT/<ITEM>` or `HR_SSD_ROOT/<ITEM>`.
   Change `HR_ROOT` or `HR_SSD_ROOT` after `up` and that run's entry is invalid — every verb that
   reads it exits `3` (`ls` and `gc` read them all) until you set them back.
-- Export a non-default `HR_STATE` in your shell profile, or host skill mints won't see the leases:
-  `hr-mint` on the host reads the same variable.
+- Export a non-default `HR_ROOT` (or `HR_STATE`) in your shell profile, or host skill mints won't
+  see the leases: `hr-mint` on the host reads the same variables. `up` warns about it each time.
 - A registry in the old place, `$HR_STATE/runs`, is moved to `HR_RUNS` once per state directory
   (`moved N registry entries …`) and then validated like any other; `HR_RUNS/.migrated` records
   that. After that nothing is read from `$HR_STATE/runs` again — every sandbox can write there — and
@@ -784,6 +819,15 @@ mise (or point `HR_MISE_PATH` at its directory), and keep the sync script at
 login is shared. Missing servers: the run gets only the ones Claude has for this repo; a server
 added to `~/.claude.json` later reaches a run as described for Claude's MCP servers below.
 
+**`docker needs sudo here and its password cannot be asked without a terminal`** (exit `2`). The
+socket refuses your user, so `scripts/hr` goes through `sudo`, which wants a password and has no
+terminal to ask on. Run `sudo -v` in a terminal and repeat the command, or join the `docker` group
+([Docker through sudo](#docker-through-sudo)). **`sudo did not authenticate`** is the same prompt
+failing.
+
+**`do not run scripts/hr under sudo`** (exit `2`). Run it as yourself; it asks `sudo` for the docker
+commands on its own.
+
 **`up` says `run scripts/hr build` or `rebuild`.** The image is missing, or was built for a
 different uid, gid or home directory. Run `scripts/hr build`.
 
@@ -864,7 +908,7 @@ save collide, an entry can land interleaved. This is a known, accepted limitatio
 ## Tests
 
 ```
-bats --filter-tags '!docker' tests/hr              # 114 cases (84 hr, 29 hr-mint, 1 task-lane); stub docker, fixture repos
+bats --filter-tags '!docker' tests/hr              # 122 cases (92 hr, 29 hr-mint, 1 task-lane); stub docker, fixture repos
 bats --filter-tags docker tests/hr/hr.bats         # D1–D5; real image and containers
 python3 -I -B -m unittest discover -s tests/hr -p 'test_task_lane.py'   # the task-lane case on its own
 ```
@@ -876,6 +920,12 @@ plain `attach` left unchanged. `task-lane.bats` runs `tests/hr/test_task_lane.py
 drives `.claude/skills/handoff-run/scripts/task_lane.py`, the agy `run_workflow` twin of
 `task-lane.js`, against fake `run_workflow` primitives. None of them starts agy or touches your
 `~/.gemini`: they use the fake home directory.
+
+Case 66 pins that `HR_ROOT` alone moves the run dirs, the registry, the state dir and `hr-mint`.
+Cases 61–65b cover the sudo path (`HR_DOCKER`, the detection, the kept environment, the password
+prompt, the refusal of `sudo scripts/hr`, and that `build` never runs docker under `gum spin`) with a fake `sudo` that scrubs the environment as the real
+one does. On a host where Docker needs sudo, run `sudo -v` before the Docker cases: they use
+`sudo -n docker` when your own access is refused, and skip when that fails too.
 
 The fast cases stub `docker`, use a fake home directory and never need a terminal. The Docker cases
 use your real `$HOME` mounts and a real Docker daemon, but still clone from a fixture repo whose

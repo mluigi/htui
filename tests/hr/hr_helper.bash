@@ -22,7 +22,8 @@ hr_clear_env() {
         HR_ROOT HR_SSD_ROOT HR_RUNS HR_HOST_REPO XDG_CONFIG_HOME GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
         GIT_CONFIG_GLOBAL HR_TEST_DOCKER_IMAGE HR_TEST_DOCKER_RUNNING HR_TEST_DOCKER_FAIL_UP \
         HR_TEST_DOCKER_RUN HR_TEST_DOCKER_VOLUMES HR_CLAUDE_PROJECT HR_CLAUDE_MASK HR_AGY_DIR \
-        HR_AGY_SYNC HR_AGY_ORCHESTRATOR HR_ENGINE HR_MODELS
+        HR_AGY_SYNC HR_AGY_ORCHESTRATOR HR_ENGINE HR_MODELS HR_TEST_DOCKER_DENY HR_TEST_SUDO \
+        HR_TEST_SUDO_LOG HR_TEST_AS_ROOT HR_TEST_HOME SUDO_USER
 }
 
 # Per-test baseline for the non-Docker cases.
@@ -101,6 +102,7 @@ hr_stub_docker() {
     cat >"$HR_DOCKER" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$HR_TEST_DOCKER_LOG"
+echo >>"$HR_TEST_DOCKER_LOG.calls"   # one line per call; the log itself holds multi-line arguments
 if [[ "$1" == run ]]; then
     shift
     src='' dst='' wd='' ep=''
@@ -132,13 +134,19 @@ if [[ "$1" == run ]]; then
     cd "$src${wd#"$dst"}" || exit 125
     exec "$ep" "${args[@]}"
 fi
+# A socket that refuses this user (root:docker, user not in the group): only a process that went
+# through hr_fake_sudo (HR_TEST_AS_ROOT) is let in. HR_TEST_DOCKER_DENY=1 switches it on.
+if [[ "$1" == @(version|info) && -n "${HR_TEST_DOCKER_DENY:-}" && -z "${HR_TEST_AS_ROOT:-}" ]]; then
+    echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2
+    exit 1
+fi
 case "$1 ${2:-}" in
     "volume create") mkdir -p "$HR_TEST_DOCKER_VOLUMES/$3"; exit 0 ;;
     "image inspect")
         case "${HR_TEST_DOCKER_IMAGE:-ok}" in
             missing) echo "Error: No such image: ${*: -1}" >&2; exit 1 ;;
             mismatch) echo "4242 4242 /home/somebody-else"; exit 0 ;;
-            *) echo "$(id -u) $(id -g) $HOME"; exit 0 ;;
+            *) echo "$(id -u) $(id -g) ${HR_TEST_HOME:-$HOME}"; exit 0 ;;   # the labels the image was "built" with
         esac
         ;;
 esac
@@ -163,6 +171,47 @@ fi
 exit 0
 EOF
     chmod +x "$HR_DOCKER"
+}
+
+# hr_fake_sudo — a `sudo` in $BATS_TEST_TMPDIR/bin that behaves as the real one does where it matters
+# to hr: it logs its argv to $HR_TEST_SUDO_LOG, and runs the command in a scrubbed environment (env_reset:
+# PATH, a HOME that is not the user's, and only the variables --preserve-env= names; the HR_TEST_*
+# stub knobs are let through, they are the fixture and not the contract). HR_TEST_SUDO=needpw makes
+# `-n` fail ("a password is required") until a `-v` has succeeded, as if the password were typed and
+# cached (sudo's timestamp, here $HR_TEST_SUDO_LOG.cached); HR_TEST_SUDO=fail makes `-v` fail too.
+hr_fake_sudo() {
+    export HR_TEST_SUDO_LOG="$BATS_TEST_TMPDIR/sudo.log"
+    export HR_TEST_HOME="$HOME"   # the stub's image labels: its own HOME is the scrubbed one under sudo
+    hr_assert_tmp_path "$HR_TEST_SUDO_LOG" || return 1
+    : >"$HR_TEST_SUDO_LOG"
+    mkdir -p "$BATS_TEST_TMPDIR/bin"
+    cat >"$BATS_TEST_TMPDIR/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$HR_TEST_SUDO_LOG"
+keep='' nonint=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n) nonint=1; shift ;;
+        -v) [[ "${HR_TEST_SUDO:-ok}" == fail ]] && exit 1; : >"$HR_TEST_SUDO_LOG.cached"; exit 0 ;;
+        --preserve-env=*) keep="${1#*=}"; shift ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+[[ ( "${HR_TEST_SUDO:-ok}" == needpw || "${HR_TEST_SUDO:-ok}" == fail ) && $nonint -eq 1 \
+    && ! -e "$HR_TEST_SUDO_LOG.cached" ]] \
+    && { echo "sudo: a password is required" >&2; exit 1; }
+envs=("PATH=$PATH" HOME=/root-for-the-test HR_TEST_AS_ROOT=1)
+while IFS='=' read -r -d '' name value; do
+    [[ "$name" == HR_TEST_* ]] && envs+=("$name=$value")
+done < <(env -0)
+IFS=, read -r -a names <<<"$keep"
+for name in "${names[@]}"; do
+    [[ -n "${!name+x}" ]] && envs+=("$name=${!name}")
+done
+exec env -i "${envs[@]}" "$@"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/bin/sudo"
 }
 
 # hr_fake_agy — agy for `attach --agy` (TOOL-19 T2): an executable `agy` in a fake mise dir put
@@ -295,6 +344,24 @@ host_snapshot() {
 
 # ---- Docker-tagged cases ----
 
+# live_docker ARGS... — the real docker of the Docker-tagged cases: plain when this user's daemon
+# answers, `sudo -n docker` when only root's does (Omarchy; run `sudo -v` first: -n never prompts
+# inside a test). Chosen once per test and kept in a file, since dexec runs in command substitutions.
+# `scripts/hr` makes the same choice for itself (resolve_docker).
+live_docker() {
+    local f="$BATS_TEST_TMPDIR/.live-docker"
+    if [[ ! -s "$f" ]]; then
+        if docker info >/dev/null 2>&1; then
+            echo plain >"$f"
+        elif command -v sudo >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+            echo sudo >"$f"
+        else
+            echo plain >"$f"
+        fi
+    fi
+    if [[ "$(<"$f")" == sudo ]]; then sudo -n docker "$@"; else docker "$@"; fi
+}
+
 # hr_docker_setup [--no-image] ITEM... — real docker + real HOME; fixture host repo with the given
 # open items (TOOL-9xxx so no real run's project name can collide); HR_ROOT/HR_STATE under the
 # tmpdir. Skips unless the image is built (--no-image: the case builds it itself).
@@ -302,14 +369,14 @@ hr_docker_setup() {
     hr_base_setup || return 1
     local need_image=1
     [[ "${1:-}" == --no-image ]] && { need_image=0; shift; }
-    docker info >/dev/null 2>&1 || skip "docker daemon not reachable"
+    live_docker info >/dev/null 2>&1 || skip "docker daemon not reachable (needing sudo? run \`sudo -v\` first)"
     if [[ $need_image -eq 1 ]]; then
-        docker image inspect "${HR_IMAGE:-htui-hr-dev}" >/dev/null 2>&1 || skip "image htui-hr-dev not built (scripts/hr build)"
+        live_docker image inspect "${HR_IMAGE:-htui-hr-dev}" >/dev/null 2>&1 || skip "image htui-hr-dev not built (scripts/hr build)"
     fi
     local item proj
     for item in "$@"; do
         proj="hr-${item,,}"
-        [[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$proj")" ]] \
+        [[ -z "$(live_docker ps -aq --filter "label=com.docker.compose.project=$proj")" ]] \
             || skip "compose project $proj already exists"
     done
     local home="$HOME"
@@ -338,12 +405,12 @@ hr_docker_teardown() {
     local item proj ids
     for item in "${HR_DOCKER_ITEMS[@]}"; do
         proj="hr-${item,,}"
-        ids="$(docker ps -aq --filter "label=com.docker.compose.project=$proj")"
-        [[ -n "$ids" ]] && docker rm -f $ids >/dev/null 2>&1
-        ids="$(docker volume ls -q --filter "label=com.docker.compose.project=$proj")"
-        [[ -n "$ids" ]] && docker volume rm $ids >/dev/null 2>&1
-        ids="$(docker network ls -q --filter "label=com.docker.compose.project=$proj")"
-        [[ -n "$ids" ]] && docker network rm $ids >/dev/null 2>&1
+        ids="$(live_docker ps -aq --filter "label=com.docker.compose.project=$proj")"
+        [[ -n "$ids" ]] && live_docker rm -f $ids >/dev/null 2>&1
+        ids="$(live_docker volume ls -q --filter "label=com.docker.compose.project=$proj")"
+        [[ -n "$ids" ]] && live_docker volume rm $ids >/dev/null 2>&1
+        ids="$(live_docker network ls -q --filter "label=com.docker.compose.project=$proj")"
+        [[ -n "$ids" ]] && live_docker network rm $ids >/dev/null 2>&1
     done
     # `up` makes the fixture's (empty) project dir in ~/.claude/projects as the mount point of the
     # one project a run keeps; remove it again (rmdir: never anything with content in it).
@@ -357,5 +424,5 @@ hr_docker_teardown() {
 dexec() {
     local item="$1"
     shift
-    docker exec "hr-${item,,}-dev-1" "$@"
+    live_docker exec "hr-${item,,}-dev-1" "$@"
 }
