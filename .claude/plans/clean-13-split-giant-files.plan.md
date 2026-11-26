@@ -3,7 +3,7 @@
 **Source**: `HANDOFF.md` CLEAN-13 (no PRD: a refactor, no requirement to cite)
 **Selected Milestone**: M1 (inline test modules out, by topic) fully detailed; M2 and M3 outlined
 **Complexity**: Large (≈52K lines move in M1), but every move is mechanical
-**Status**: planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1). Code facts below were read through Gortex and
+**Status**: M1 landed (`a4ce0117`..`58d6f980`, reviewed, fix round applied); next: plan M3 to the 3K cap. Originally planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1). Code facts below were read through Gortex and
 `git show`/`git grep` on that commit.
 
 ## Maintainer decisions (2026-11-26, during M1)

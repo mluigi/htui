@@ -1025,6 +1025,13 @@ items it follows are done.
   suites into one file per area, `CASES` kept in place; (3) giant impl blocks by area, a trait impl
   (`impl WriteStore for PgStore`) keeping thin delegating methods. Land when few hr runs are in flight: open branches
   touching these files conflict on merge.
+  **Phase 1 landed (`a4ce0117`..`58d6f980`, 2026-11-26):** move (1) done. `scripts/split-rs.py` (outline, extract,
+  split, hoist, verify, selfcheck; tests `tests/hr/test_split_rs.py`) cut the inline tests of `engine.rs` (36.0K to
+  13.6K), `agent_worker.rs` (24.3K to 8.7K), `mem.rs` (27.0K to 17.7K) and `store_worker.rs` (11.6K to 5.9K) into
+  `<stem>/tests/` by topic, byte for byte; `verify` proves each (items identical per module, tests one to one,
+  cargo list equal). Maintainer, 2026-11-26: every file this item touches ends at **≤ 3K lines**, production code
+  included, and **M3 (impl blocks) runs before M2 (conformance)**. Plan:
+  `.claude/plans/clean-13-split-giant-files.plan.md` (M3 and M2 outlined; plan M3 to the cap next).
 - [ ] **MOD-175 - Qdrant collection admin calls get a longer client deadline than searches** (from TOOL-16).
   `R-STO-8`. `vector.rs::client_config` sets no timeout, so every call carries qdrant-client's default 5 s.
   Creating a collection and its five payload indexes (`ensure_collection`, reached from
