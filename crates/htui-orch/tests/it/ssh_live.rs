@@ -11,7 +11,7 @@
 //! ```
 //!
 //! (`HTUI_TEST_SSHD` names the `sshd`, read and never set.) Under nextest it shares the
-//! single-thread `live-ssh` group (`.config/nextest.toml`); under `cargo test` the module's
+//! single-thread `live-docker-ssh` group (`.config/nextest.toml`); under `cargo test` the module's
 //! `ONE_AT_A_TIME` lock serialises it.
 //!
 //! The remote is this box and this user: prepare opens the run's directory under this user's
@@ -1079,8 +1079,9 @@ async fn a_run_with_sessions_works_two_agent_steps_over_real_ssh() {
     assert_eq!(report.rest.run, RunStatus::Done, "{report:?}");
     assert_eq!(fix.local(LOCAL_BRANCH).await, Some(tip));
     assert!(!fix.run_dir(run).exists(), "the run's directory is gone");
-    // The home is this user's own, so only the directories htui writes there are searched.
-    for dir in [fix.home.join(RUNS_DIR), fix.home.join(".cache/htui")] {
+    // The home is this user's own, so only the directories htui writes there for this run are
+    // searched: another live case's run keeps its sockets under `htui-runs` too (review B-M2).
+    for dir in [fix.run_dir(run), fix.home.join(".cache/htui")] {
         assert_eq!(
             sockets_under(&dir),
             Vec::<PathBuf>::new(),
