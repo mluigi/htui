@@ -1626,5 +1626,1075 @@ class MainErrorsTest(Tmp):
         self.assertMessage(code, err, "rustfmt")
 
 
+# ---------------------------------------------------------------------------------------------------------
+# CLEAN-13 M3 T6: impl members, visibility, delegation and their proof
+# ---------------------------------------------------------------------------------------------------------
+
+OUTLINE_IMPLS = '''//! Outline fixture.
+
+use std::fmt;
+
+struct State {
+    n: u32,
+}
+
+impl State {
+    /// Makes one.
+    fn new() -> Self {
+        State { n: 0 }
+    }
+
+    // ---- reading ----
+
+    /// Reads.
+    #[cfg(unix)]
+    pub(super) fn read(&self) -> u32 {
+        self.n
+    }
+
+    const LIMIT: u32 = 3;
+}
+
+impl State {
+    fn again(&self) {}
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        Ok(())
+    }
+
+    type Alias = u32;
+}
+'''
+
+
+class OutlineImplTest(Tmp):
+    def outline(self, impl):
+        path = self.write("state.rs", OUTLINE_IMPLS)
+        return run("outline", path, "--impl", impl)
+
+    def test_lists_members_with_docs_cfg_vis_and_the_section_comment_of_the_next_member(self):
+        code, out, err = self.outline("impl State")
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertIn("3 members", lines[0])
+        self.assertIn("header: impl State", out)
+        self.assertEqual(
+            [ln for ln in lines if ln.startswith("L")],
+            ["L10-13 fn new", "L15-21 fn read [cfg(unix)] [pub(super)]", "L23-23 const LIMIT"],
+        )
+
+    def test_selects_by_first_line_and_by_repeat_number(self):
+        code, out, err = self.outline("L9")
+        self.assertEqual(code, 0, err)
+        self.assertIn("L23-23 const LIMIT", out)
+        code, out, err = self.outline("impl State#2")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 members", out.splitlines()[0])
+        self.assertIn("L27-27 fn again", out)
+        self.assertNotIn("fn new", out)
+
+    def test_a_trait_impls_members(self):
+        code, out, err = self.outline("impl fmt::Debug for State")
+        self.assertEqual(code, 0, err)
+        self.assertIn("L31-33 fn fmt", out)
+        self.assertIn("L35-35 type Alias", out)
+        self.assertIn("2 members", out.splitlines()[0])
+
+    def test_the_block_header_carries_attributes_and_where_clause(self):
+        text = "#[cfg(unix)]\nimpl<T> Foo<T>\nwhere\n    T: Clone,\n{\n    fn a(&self) {}\n}\n"
+        path = self.write("foo.rs", text)
+        code, out, err = run("outline", path, "--impl", "impl<T> Foo<T>")
+        self.assertEqual(code, 0, err)
+        self.assertIn("header: #[cfg(unix)] impl<T> Foo<T> where T: Clone", out)
+
+    def test_refuses_what_is_no_impl(self):
+        path = self.write("state.rs", OUTLINE_IMPLS)
+        for ref in ("State", "impl Nope", "L5"):
+            code, out, err = run("outline", path, "--impl", ref)
+            self.assertEqual(code, 1, ref)
+            self.assertIn("impl", err)
+
+    def test_refuses_a_block_whose_braces_share_lines_with_members(self):
+        path = self.write("one.rs", "impl X { fn a(&self) {} }\n")
+        code, out, err = run("outline", path, "--impl", "impl X")
+        self.assertEqual(code, 1)
+        self.assertIn("one.rs:1", err)
+
+
+IMPLS = '''//! Engine.
+
+use std::fmt;
+
+pub struct Engine<'a, S> {
+    store: &'a S,
+}
+
+/// Docs of the block.
+#[cfg(unix)]
+impl<'a, S> Engine<'a, S>
+where
+    S: Clone + fmt::Debug,
+    'a: 'static,
+{
+    /// Makes one.
+    pub fn new(store: &'a S) -> Self {
+        Engine { store }
+    }
+
+    // ---- reading ----
+
+    /// Reads.
+    #[cfg(unix)]
+    pub(super) fn read(&self) -> u32 {
+        super::base() + self::local() + 1
+    }
+
+    fn local() -> u32 {
+        let s = "super::x self::y"; // super::x self::y
+        1
+    }
+
+    const LIMIT: u32 = 3;
+}
+
+impl fmt::Debug for Engine<'_, ()> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "engine")
+    }
+}
+
+pub fn production() -> u32 {
+    1
+}
+
+fn helper() -> u32 {
+    production() + 1
+}
+'''
+
+IMPL = "impl<'a, S> Engine<'a, S>"
+BLOCK_HEAD = "#[cfg(unix)]\nimpl<'a, S> Engine<'a, S>\nwhere\n    S: Clone + fmt::Debug,\n    'a: 'static,\n{\n"
+
+
+class SplitImplTest(Tmp):
+    def test_members_move_into_a_new_block_with_the_header_and_the_cfg_but_no_docs(self):
+        path = self.write("engine.rs", IMPLS)
+        code, out, err = run("split", path, "--into", "reading", "--impl", IMPL, "--span", "read..local", "--doc", "Reading.")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.read("engine/reading.rs"),
+            "//! Reading.\n\nuse super::*;\n\n"
+            + BLOCK_HEAD
+            + "    // ---- reading ----\n\n"
+            "    /// Reads.\n"
+            "    #[cfg(unix)]\n"
+            "    pub(in super::super) fn read(&self) -> u32 {\n"
+            "        super::super::base() + super::local() + 1\n"
+            "    }\n\n"
+            "    pub(super) fn local() -> u32 {\n"
+            '        let s = "super::x self::y"; // super::x self::y\n'
+            "        1\n"
+            "    }\n"
+            "}\n",
+        )
+        parent = self.read("engine.rs")
+        self.assertIn("/// Docs of the block.\n#[cfg(unix)]\nimpl<'a, S> Engine<'a, S>\nwhere\n", parent)
+        self.assertIn(
+            "    /// Makes one.\n    pub fn new(store: &'a S) -> Self {\n        Engine { store }\n    }\n\n    const LIMIT: u32 = 3;\n}\n",
+            parent,
+        )
+        self.assertNotIn("fn read", parent)
+        self.assertNotIn("\n\n\n", parent)
+        self.assertTrue(parent.endswith("}\n\nmod reading;\n"), parent[-60:])
+        self.assertIn("2 members", out)
+
+    def test_the_outline_of_the_split_block_lists_what_is_left(self):
+        path = self.write("engine.rs", IMPLS)
+        self.assertEqual(run("split", path, "--into", "reading", "--impl", IMPL, "--item", "read", "--item", "local")[0], 0)
+        code, out, err = run("outline", path, "--impl", IMPL)
+        self.assertEqual(code, 0, err)
+        self.assertIn("2 members", out)
+        self.assertNotIn("fn read", out)
+
+    def test_append_merges_into_the_block_with_the_same_header(self):
+        path = self.write("engine.rs", IMPLS)
+        self.assertEqual(run("split", path, "--into", "reading", "--impl", IMPL, "--item", "read", "--doc", "R.")[0], 0)
+        before = self.tree()
+        code, out, err = run("split", path, "--into", "reading", "--impl", IMPL, "--item", "LIMIT")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.tree(), before)
+        code, out, err = run("split", path, "--into", "reading", "--impl", IMPL, "--item", "LIMIT", "--append")
+        self.assertEqual(code, 0, err)
+        child = self.read("engine/reading.rs")
+        self.assertEqual(child.count("impl<'a, S> Engine<'a, S>"), 1)
+        self.assertTrue(child.endswith("    }\n\n    const LIMIT: u32 = 3;\n}\n"), child[-80:])
+        self.assertEqual(self.read("engine.rs").count("mod reading;"), 1)
+
+    def test_append_adds_a_second_block_when_no_header_matches(self):
+        path = self.write("engine.rs", IMPLS + "\nimpl Engine<'static, ()> {\n    fn more(&self) {}\n}\n")
+        self.assertEqual(run("split", path, "--into", "reading", "--impl", IMPL, "--item", "read", "--doc", "R.")[0], 0)
+        code, out, err = run("split", path, "--into", "reading", "--impl", "impl Engine<'static, ()>", "--item", "more", "--append")
+        self.assertEqual(code, 0, err)
+        child = self.read("engine/reading.rs")
+        self.assertEqual(child.count("\nimpl"), 2)
+        self.assertIn("\n}\n\nimpl Engine<'static, ()> {\n    pub(super) fn more(&self) {}\n}\n", child)
+
+    def test_every_member_selected_moves_the_block_whole_with_its_docs(self):
+        path = self.write("engine.rs", IMPLS)
+        code, out, err = run("split", path, "--into", "all", "--impl", IMPL, "--span", "new..LIMIT", "--doc", "All.")
+        self.assertEqual(code, 0, err)
+        child = self.read("engine/all.rs")
+        self.assertIn("/// Docs of the block.\n" + BLOCK_HEAD + "    /// Makes one.\n    pub fn new(", child)
+        self.assertIn("    pub(in super::super) fn read(&self) -> u32 {", child)
+        self.assertIn("    pub(super) fn local() -> u32 {", child)
+        self.assertIn("    pub(super) const LIMIT: u32 = 3;\n}\n", child)
+        parent = self.read("engine.rs")
+        self.assertNotIn("impl<'a, S>", parent)
+        self.assertNotIn("Docs of the block", parent)
+        self.assertIn("impl fmt::Debug for Engine", parent)
+        self.assertTrue(parent.endswith("fn helper() -> u32 {\n    production() + 1\n}\n\nmod all;\n"), parent[-80:])
+
+    def test_a_trait_impl_is_refused_toward_delegate(self):
+        path = self.write("engine.rs", IMPLS)
+        before = self.tree()
+        code, out, err = run("split", path, "--into", "dbg", "--impl", "impl fmt::Debug for Engine<'_, ()>", "--item", "fmt")
+        self.assertEqual(code, 1)
+        self.assertIn("delegate", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_refusals_write_nothing(self):
+        path = self.write("engine.rs", IMPLS)
+        before = self.tree()
+        for args in (
+            ("--impl", "impl Nope", "--item", "read"),
+            ("--impl", IMPL, "--item", "nope"),
+            ("--impl", IMPL, "--span", "local..read"),
+            ("--impl", IMPL),
+            ("--impl", "Engine", "--item", "read"),
+        ):
+            code, out, err = run("split", path, "--into", "t", *args)
+            self.assertEqual(code, 1, args)
+        self.assertEqual(self.tree(), before)
+
+    def test_dry_run_writes_nothing(self):
+        path = self.write("engine.rs", IMPLS)
+        before = self.tree()
+        code, out, err = run("split", path, "--into", "reading", "--impl", IMPL, "--item", "read", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.tree(), before)
+        self.assertIn("reading.rs", out)
+
+    def test_a_minimal_split_has_exact_text(self):
+        path = self.write("engine.rs", "impl Foo {\n    fn a(&self) {}\n\n    fn b(&self) {}\n}\n")
+        code, out, err = run("split", path, "--into", "t", "--impl", "impl Foo", "--item", "a")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.read("engine.rs"), "impl Foo {\n    fn b(&self) {}\n}\n\nmod t;\n")
+        self.assertEqual(
+            self.read("engine/t.rs"),
+            "//! The `t` topic of `engine`.\n\nuse super::*;\n\nimpl Foo {\n    pub(super) fn a(&self) {}\n}\n",
+        )
+
+
+VIS_SRC = '''//! B.
+
+use std::fmt;
+
+fn private_fn() -> u32 {
+    super::up() + self::here()
+}
+
+pub(super) fn sup_fn() {}
+
+pub(self) fn self_fn() {}
+
+pub fn pub_fn() {}
+
+pub(crate) fn crate_fn() {}
+
+pub(in crate::x) fn in_fn() {}
+
+pub(in super::peer) fn peer_fn() {}
+
+pub struct Thing {
+    n: u32,
+}
+
+impl fmt::Debug for Thing {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        Ok(())
+    }
+}
+
+impl Thing {
+    fn secret(&self) -> u32 {
+        self.n
+    }
+
+    pub(super) fn open(&self) {}
+}
+
+mod walk;
+
+#[cfg(test)]
+mod tests;
+'''
+
+
+class VisTest(unittest.TestCase):
+    def test_vis_down_table(self):
+        for vis, base, want in (
+            ("", None, "pub(super)"),
+            ("pub(self)", None, "pub(super)"),
+            ("pub(super)", None, "pub(in super::super)"),
+            ("pub(super)", ["a", "b"], "pub(in crate::a)"),
+            ("pub(super)", ["a"], "pub(crate)"),
+            ("pub(in super::x)", None, "pub(in super::super::x)"),
+            ("pub(in super::x)", ["a", "b"], "pub(in super::super::x)"),
+            ("pub(in super)", None, "pub(in super::super)"),
+            ("pub(in self::x)", None, "pub(in super::x)"),
+            ("pub(in self)", None, "pub(in super)"),
+            ("pub", ["a"], "pub"),
+            ("pub(crate)", ["a"], "pub(crate)"),
+            ("pub(in crate::x)", None, "pub(in crate::x)"),
+        ):
+            self.assertEqual(S.vis_down(vis, base), want, (vis, base))
+
+    def test_rewrite_down_moves_self_to_super_and_hoist_undoes_it(self):
+        src = 'fn f() {\n    let _ = self::a::b();\n    let s = "self::a"; // self::a\n    let _ = x.self_like();\n}\n'
+        down = S.rewrite_down(src)
+        self.assertEqual(down, 'fn f() {\n    let _ = super::a::b();\n    let s = "self::a"; // self::a\n    let _ = x.self_like();\n}\n')
+        self.assertEqual(S.rewrite_up(down), src)
+
+
+class SplitVisTest(Tmp):
+    def test_vis_rewrite_of_every_form_under_src(self):
+        path = self.write("src/a/b.rs", VIS_SRC)
+        code, out, err = run("split", path, "--into", "area", "--vis", "--span", "private_fn..peer_fn", "--doc", "Area.")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.read("src/a/b/area.rs"),
+            "//! Area.\n\nuse super::*;\n\n"
+            "pub(super) fn private_fn() -> u32 {\n    super::super::up() + super::here()\n}\n\n"
+            "pub(in crate::a) fn sup_fn() {}\n\n"
+            "pub(super) fn self_fn() {}\n\n"
+            "pub fn pub_fn() {}\n\n"
+            "pub(crate) fn crate_fn() {}\n\n"
+            "pub(in crate::x) fn in_fn() {}\n\n"
+            "pub(in super::super::peer) fn peer_fn() {}\n",
+        )
+        parent = self.read("src/a/b.rs")
+        self.assertIn("mod walk;\nmod area;\npub use area::*;\n\n#[cfg(test)]\nmod tests;\n", parent)
+        self.assertNotIn("fn private_fn", parent)
+
+    def test_pub_super_without_src_becomes_in_super_super(self):
+        path = self.write("engine.rs", "pub(super) fn sup_fn() {}\n\nfn p() {}\n")
+        code, out, err = run("split", path, "--into", "area", "--vis", "--span", "sup_fn..p")
+        self.assertEqual(code, 0, err)
+        child = self.read("engine/area.rs")
+        self.assertIn("pub(in super::super) fn sup_fn() {}", child)
+        self.assertIn("pub(super) fn p() {}", child)
+
+    def test_the_parent_gets_a_glob_as_wide_as_the_widest_moved_item(self):
+        for source, glob in (
+            ("fn a() {}", "use area::*;"),
+            ("pub(self) fn a() {}", "use area::*;"),
+            ("pub(super) fn a() {}", "pub(super) use area::*;"),
+            ("pub(crate) fn a() {}", "pub(crate) use area::*;"),
+            ("pub fn a() {}", "pub use area::*;"),
+            ("pub(in super::x) fn a() {}", "pub(in super::x) use area::*;"),
+            ("fn a() {}\n\npub(crate) fn b() {}", "pub(crate) use area::*;"),
+            ("pub(crate) fn a() {}\n\npub fn b() {}\n\nfn c() {}", "pub use area::*;"),
+        ):
+            with self.subTest(source=source):
+                path = self.write("engine.rs", "fn marker() {}\n\n" + source + "\n")
+                code, out, err = run("split", path, "--into", "area", "--vis", "--span", "a..%s" % ("c" if "fn c" in source else "b" if "fn b" in source else "a"))
+                self.assertEqual(code, 0, err)
+                self.assertTrue(self.read("engine.rs").endswith("\nmod area;\n%s\n" % glob), self.read("engine.rs"))
+                shutil.rmtree(self.p("engine"))
+
+    def test_only_impls_moving_adds_no_glob(self):
+        path = self.write("engine.rs", "struct S;\n\nimpl S {\n    fn m(&self) {}\n}\n")
+        code, out, err = run("split", path, "--into", "area", "--vis", "--item", "impl S")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.read("engine.rs"), "struct S;\n\nmod area;\n")
+        self.assertEqual(
+            self.read("engine/area.rs"),
+            "//! The `area` topic of `engine`.\n\nuse super::*;\n\nimpl S {\n    pub(super) fn m(&self) {}\n}\n",
+        )
+
+    def test_the_mod_line_goes_after_the_last_non_test_mod(self):
+        path = self.write("engine.rs", "mod a;\nmod b;\n\nfn f() {}\n\n#[cfg(test)]\nmod tests;\n")
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "f")[0], 0)
+        self.assertEqual(self.read("engine.rs"), "mod a;\nmod b;\nmod area;\nuse area::*;\n\n#[cfg(test)]\nmod tests;\n")
+
+    def test_the_mod_line_goes_before_a_trailing_test_mod_when_there_is_no_other(self):
+        path = self.write("engine.rs", "fn f() {}\n\nfn g() {}\n\n#[cfg(test)]\nmod tests;\n")
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "f")[0], 0)
+        self.assertEqual(self.read("engine.rs"), "fn g() {}\n\nmod area;\nuse area::*;\n\n#[cfg(test)]\nmod tests;\n")
+
+    def test_the_mod_line_goes_to_the_end_without_any_mod(self):
+        path = self.write("engine.rs", "fn f() {}\n\nfn g() {}\n")
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "f")[0], 0)
+        self.assertEqual(self.read("engine.rs"), "fn g() {}\n\nmod area;\nuse area::*;\n")
+
+    def test_struct_and_its_impls_in_a_span_stay_and_are_listed(self):
+        path = self.write("src/a/b.rs", VIS_SRC)
+        code, out, err = run("split", path, "--into", "area", "--vis", "--span", "crate_fn..impl Thing", "--doc", "A.")
+        self.assertEqual(code, 0, err)
+        kept = out.split("kept", 1)[1]
+        for name in ("Thing", "impl fmt::Debug for Thing", "impl Thing"):
+            self.assertIn(name, kept)
+        parent = self.read("src/a/b.rs")
+        self.assertIn("pub struct Thing {", parent)
+        self.assertIn("impl fmt::Debug for Thing {", parent)
+        self.assertIn("    fn secret(&self) -> u32 {", parent)
+        self.assertNotIn("fn crate_fn", parent)
+        self.assertNotIn("struct", self.read("src/a/b/area.rs"))
+
+    def test_item_of_a_struct_is_refused(self):
+        path = self.write("src/a/b.rs", VIS_SRC)
+        before = self.tree()
+        code, out, err = run("split", path, "--into", "area", "--vis", "--item", "Thing")
+        self.assertEqual(code, 1)
+        self.assertIn("struct", err)
+        self.assertIn("Thing", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_item_of_an_inherent_impl_of_a_struct_moves_it_with_member_vis_rewritten(self):
+        path = self.write("src/a/b.rs", VIS_SRC)
+        code, out, err = run("split", path, "--into", "area", "--vis", "--item", "impl Thing", "--doc", "A.")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.read("src/a/b/area.rs"),
+            "//! A.\n\nuse super::*;\n\n"
+            "impl Thing {\n"
+            "    pub(super) fn secret(&self) -> u32 {\n        self.n\n    }\n\n"
+            "    pub(in crate::a) fn open(&self) {}\n"
+            "}\n",
+        )
+        parent = self.read("src/a/b.rs")
+        self.assertIn("mod walk;\nmod area;\n\n#[cfg(test)]\nmod tests;\n", parent)
+        self.assertNotIn("use area", parent)
+
+    def test_item_of_a_trait_impl_moves_it_as_is(self):
+        path = self.write("src/a/b.rs", VIS_SRC)
+        code, out, err = run("split", path, "--into", "area", "--vis", "--item", "impl fmt::Debug for Thing", "--doc", "A.")
+        self.assertEqual(code, 0, err)
+        self.assertIn(
+            "impl fmt::Debug for Thing {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        Ok(())\n    }\n}\n",
+            self.read("src/a/b/area.rs"),
+        )
+
+    def test_use_mod_macro_and_extern_stay(self):
+        path = self.write("engine.rs", "use std::fmt;\n\nmacro_rules! m {\n    () => {};\n}\n\nfn f() {}\n\nmod w;\n")
+        code, out, err = run("split", path, "--into", "area", "--vis", "--span", "use std::fmt..f")
+        self.assertEqual(code, 0, err)
+        kept = out.split("kept", 1)[1]
+        self.assertIn("use std::fmt", kept)
+        self.assertIn("macro_rules m", kept)
+        self.assertEqual(run("split", path, "--into", "other", "--vis", "--item", "w")[0], 1)
+
+    def test_without_vis_nothing_is_rewritten(self):
+        path = self.write("engine.rs", "fn f() {}\n\nfn g() {}\n")
+        code, out, err = run("split", path, "--into", "area", "--span", "f..g")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("pub(", self.read("engine/area.rs"))
+        self.assertNotIn("use area", self.read("engine.rs"))
+
+    def test_a_topic_named_like_an_item_is_refused_under_vis_too(self):
+        path = self.write("engine.rs", "fn f() {}\n\nfn g() {}\n")
+        before = self.tree()
+        code, out, err = run("split", path, "--into", "g", "--vis", "--item", "f")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.tree(), before)
+
+
+DELEGATE = '''//! Store.
+
+use std::collections::HashMap;
+
+pub struct PgStore;
+
+pub trait WriteStore {
+    async fn count(&self, ev: &[u8], x: Option<HashMap<u32, u32>>) -> usize;
+}
+
+#[allow(unused)]
+impl WriteStore for PgStore {
+    /// Counts the events.
+    ///
+    /// Longer.
+    async fn count(&self, ev: &[u8], x: Option<HashMap<u32, u32>>) -> usize {
+        let n = ev.len();
+        let _ = x;
+        let k = super::bump(n);
+        k + self::local()
+    }
+
+    async fn clear(&self) {
+        self.run("delete").await;
+        self.run("vacuum").await;
+        self.run("analyze").await;
+        self.run("done").await;
+    }
+
+    fn name(&self) -> &str {
+        let a = 1;
+        let b = a + 1;
+        let _ = b;
+        "pg"
+    }
+
+    async fn bump(&self, mut n: u32) -> u32 {
+        n += 1;
+        n *= 2;
+        n -= 1;
+        n
+    }
+
+    async fn make(label: &str) -> u32 {
+        let n = label.len() as u32;
+        let m = n + 1;
+        let o = m * 2;
+        o + 1
+    }
+
+    fn id(&self) -> u32 {
+        1
+    }
+}
+'''
+
+TRAIT_IMPL = "impl WriteStore for PgStore"
+LONG_BODY = "        let a = 1;\n        let b = 2;\n        let c = 3;\n        a + b + c\n"
+
+
+def store_with(member, header=TRAIT_IMPL):
+    return "//! S.\n\nstruct PgStore;\n\n%s {\n%s}\n" % (header, member)
+
+
+class DelegateTest(Tmp):
+    def delegate(self, *args, text=DELEGATE, rel="write.rs"):
+        path = self.write(rel, text)
+        return path, run("delegate", path, "--impl", TRAIT_IMPL, "--into", "area", *args)
+
+    def test_delegates_and_bodies_with_their_exact_text(self):
+        path, (code, out, err) = self.delegate("--span", "count..id", "--doc", "Area.")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.read("write/area.rs"),
+            "//! Area.\n\nuse super::*;\n\n"
+            "#[allow(unused)]\n"
+            "impl PgStore {\n"
+            "    /// Counts the events.\n"
+            "    ///\n"
+            "    /// Longer.\n"
+            "    pub(super) async fn count_impl(&self, ev: &[u8], x: Option<HashMap<u32, u32>>) -> usize {\n"
+            "        let n = ev.len();\n"
+            "        let _ = x;\n"
+            "        let k = super::super::bump(n);\n"
+            "        k + super::local()\n"
+            "    }\n\n"
+            "    pub(super) async fn clear_impl(&self) {\n"
+            '        self.run("delete").await;\n'
+            '        self.run("vacuum").await;\n'
+            '        self.run("analyze").await;\n'
+            '        self.run("done").await;\n'
+            "    }\n\n"
+            "    pub(super) fn name_impl(&self) -> &str {\n"
+            "        let a = 1;\n"
+            "        let b = a + 1;\n"
+            "        let _ = b;\n"
+            '        "pg"\n'
+            "    }\n\n"
+            "    pub(super) async fn bump_impl(&self, mut n: u32) -> u32 {\n"
+            "        n += 1;\n"
+            "        n *= 2;\n"
+            "        n -= 1;\n"
+            "        n\n"
+            "    }\n\n"
+            "    pub(super) async fn make_impl(label: &str) -> u32 {\n"
+            "        let n = label.len() as u32;\n"
+            "        let m = n + 1;\n"
+            "        let o = m * 2;\n"
+            "        o + 1\n"
+            "    }\n"
+            "}\n",
+        )
+        parent = self.read("write.rs")
+        self.assertIn(
+            "#[allow(unused)]\nimpl WriteStore for PgStore {\n"
+            "    fn count(&self, ev: &[u8], x: Option<HashMap<u32, u32>>) -> impl Future<Output = usize> {\n"
+            "        self.count_impl(ev, x)\n"
+            "    }\n\n"
+            "    fn clear(&self) -> impl Future<Output = ()> {\n"
+            "        self.clear_impl()\n"
+            "    }\n\n"
+            "    fn name(&self) -> &str {\n"
+            "        self.name_impl()\n"
+            "    }\n\n"
+            "    fn bump(&self, n: u32) -> impl Future<Output = u32> {\n"
+            "        self.bump_impl(n)\n"
+            "    }\n\n"
+            "    fn make(label: &str) -> impl Future<Output = u32> {\n"
+            "        Self::make_impl(label)\n"
+            "    }\n\n"
+            "    fn id(&self) -> u32 {\n"
+            "        1\n"
+            "    }\n"
+            "}\n\nmod area;\n",
+            parent,
+        )
+        self.assertNotIn("\n\n\n", parent)
+        self.assertIn("kept", out)
+        self.assertIn("id", out.split("kept", 1)[1])
+        self.assertIn("delegated 5", out)
+
+    def test_a_short_member_stays_whole_even_when_asked_for(self):
+        path, (code, out, err) = self.delegate("--item", "id", "--item", "count")
+        self.assertEqual(code, 0, err)
+        self.assertIn("fn id(&self) -> u32 {\n        1\n    }", self.read("write.rs"))
+        self.assertNotIn("id_impl", self.read("write/area.rs"))
+        self.assertIn("count_impl", self.read("write/area.rs"))
+
+    def test_only_short_members_selected_is_refused(self):
+        path, (code, out, err) = self.delegate("--item", "id")
+        self.assertEqual(code, 1)
+        self.assertIn("short", err)
+        self.assertFalse(self.exists("write/area.rs"))
+
+    def test_suffix_append_and_dry_run(self):
+        path, (code, out, err) = self.delegate("--item", "count", "--suffix", "_inner", "--doc", "A.")
+        self.assertEqual(code, 0, err)
+        self.assertIn("self.count_inner(ev, x)", self.read("write.rs"))
+        self.assertIn("async fn count_inner(", self.read("write/area.rs"))
+        before = self.tree()
+        code, out, err = run("delegate", path, "--impl", TRAIT_IMPL, "--into", "area", "--item", "clear")
+        self.assertEqual(code, 1, "the child exists")
+        self.assertEqual(self.tree(), before)
+        code, out, err = run("delegate", path, "--impl", TRAIT_IMPL, "--into", "area", "--item", "clear", "--item", "name", "--append", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.tree(), before)
+        self.assertIn("self.clear_impl()", out)
+        self.assertIn("pub(super) async fn clear_impl(&self) {", out)
+        code, out, err = run("delegate", path, "--impl", TRAIT_IMPL, "--into", "area", "--item", "clear", "--item", "name", "--append")
+        self.assertEqual(code, 0, err)
+        child = self.read("write/area.rs")
+        self.assertEqual(child.count("impl PgStore"), 1)
+        self.assertLess(child.index("count_inner"), child.index("clear_impl"))
+        self.assertEqual(self.read("write.rs").count("mod area;"), 1)
+
+    def test_dry_run_prints_delegates_and_bodies_and_writes_nothing(self):
+        path = self.write("write.rs", DELEGATE)
+        before = self.tree()
+        code, out, err = run("delegate", path, "--impl", TRAIT_IMPL, "--into", "area", "--span", "count..bump", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.tree(), before)
+        self.assertIn("    fn count(&self, ev: &[u8], x: Option<HashMap<u32, u32>>) -> impl Future<Output = usize> {\n        self.count_impl(ev, x)\n    }", out)
+        self.assertIn("    pub(super) async fn count_impl(&self, ev: &[u8], x: Option<HashMap<u32, u32>>) -> usize {", out)
+        self.assertIn("self.bump_impl(n)", out)
+
+    def test_a_long_signature_wraps_at_100_columns(self):
+        member = (
+            "    async fn long_name_here(&self, first_argument: &[u8], second_argument: Option<HashMap<String, Vec<u8>>>) -> Result<usize, String> {\n"
+            + LONG_BODY
+            + "    }\n"
+        )
+        path, (code, out, err) = self.delegate("--item", "long_name_here", text=store_with(member))
+        self.assertEqual(code, 0, err)
+        parent = self.read("write.rs")
+        self.assertIn(
+            "    fn long_name_here(\n"
+            "        &self,\n"
+            "        first_argument: &[u8],\n"
+            "        second_argument: Option<HashMap<String, Vec<u8>>>,\n"
+            "    ) -> impl Future<Output = Result<usize, String>> {\n"
+            "        self.long_name_here_impl(first_argument, second_argument)\n"
+            "    }\n",
+            parent,
+        )
+        for line in parent.splitlines():
+            self.assertLessEqual(len(line), 100, line)
+
+    def test_a_typed_receiver_and_method_generics_and_where_are_copied(self):
+        member = "    async fn g<T: Into<u32>>(&self, t: T) -> u32\n    where\n        T: Copy,\n    {\n" + LONG_BODY + "    }\n"
+        path, (code, out, err) = self.delegate("--item", "g", text=store_with(member))
+        self.assertEqual(code, 0, err)
+        self.assertIn("fn g<T: Into<u32>>(&self, t: T) -> impl Future<Output = u32>", self.read("write.rs"))
+        self.assertIn("self.g_impl(t)", self.read("write.rs"))
+        self.assertIn("where", self.read("write.rs").split("fn g<")[1].split("self.g_impl")[0])
+
+    def refuses(self, member, needle, header=TRAIT_IMPL, impl=TRAIT_IMPL, item=None, files=None):
+        path = self.write("src/write.rs", store_with(member, header))
+        self.write("Cargo.toml", '[package]\nname = "t"\nversion = "0.0.0"\nedition = "2024"\n')
+        for rel, text in (files or {}).items():
+            self.write(rel, text)
+        before = self.tree()
+        code, out, err = run("delegate", path, "--impl", impl, "--into", "area", "--item", item or "m")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn(needle, err)
+        self.assertEqual(self.tree(), before)
+
+    def test_refuses_a_pattern_parameter(self):
+        self.refuses("    async fn m(&self, (a, b): (u32, u32)) -> u32 {\n" + LONG_BODY + "    }\n", "pattern")
+        self.refuses("    async fn m(&self, _: u32) -> u32 {\n" + LONG_BODY + "    }\n", "pattern")
+        self.refuses("    async fn m(&self, ref a: u32) -> u32 {\n" + LONG_BODY + "    }\n", "pattern")
+
+    def test_refuses_a_cfg_member(self):
+        self.refuses("    #[cfg(unix)]\n    async fn m(&self) -> u32 {\n" + LONG_BODY + "    }\n", "cfg")
+
+    def test_refuses_a_generic_impl(self):
+        self.refuses(
+            "    async fn m(&self) -> u32 {\n" + LONG_BODY + "    }\n",
+            "generic",
+            header="impl<T> WriteStore for PgStore<T>",
+            impl="impl<T> WriteStore for PgStore<T>",
+        )
+
+    def test_refuses_a_derived_name_defined_anywhere_in_the_crate(self):
+        self.refuses(
+            "    async fn m(&self) -> u32 {\n" + LONG_BODY + "    }\n",
+            "m_impl",
+            files={"src/other.rs": "pub fn m_impl() {}\n"},
+        )
+
+    def test_refuses_a_member_that_is_not_a_fn(self):
+        self.refuses("    type Out = u32;\n    async fn m(&self) -> u32 {\n" + LONG_BODY + "    }\n", "not a fn", item="Out")
+
+    def test_refuses_unsafe_const_and_extern_fns(self):
+        self.refuses("    unsafe fn m(&self) -> u32 {\n" + LONG_BODY + "    }\n", "unsafe")
+        self.refuses("    const fn m(&self) -> u32 {\n" + LONG_BODY + "    }\n", "const")
+        self.refuses('    extern "C" fn m(&self) -> u32 {\n' + LONG_BODY + "    }\n", "extern")
+
+    def test_refuses_an_inherent_impl(self):
+        path = self.write("write.rs", store_with("    fn m(&self) -> u32 {\n" + LONG_BODY + "    }\n", "impl PgStore"))
+        code, out, err = run("delegate", path, "--impl", "impl PgStore", "--into", "area", "--item", "m")
+        self.assertEqual(code, 1)
+        self.assertIn("split", err)
+
+
+@unittest.skipUnless(HAVE_GIT and HAVE_RUSTFMT, "needs git and rustfmt")
+class M3VerifyTest(Tmp):
+    def fmt_all(self):
+        for d, _dirs, files in os.walk(self.root):
+            if ".git" in d.split(os.sep):
+                continue
+            for f in files:
+                if f.endswith(".rs"):
+                    r = subprocess.run(["rustfmt", "--edition", "2024", os.path.join(d, f)], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+
+    def verify(self, base, rel="engine.rs", *more):
+        return run("verify", "--base", base, "--no-cargo", *more, self.p(rel))
+
+    def passes(self, base, rel="engine.rs"):
+        code, out, err = self.verify(base, rel)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("verify ok", out)
+        return out
+
+    def fails_after(self, base, rel, old, new, root="engine.rs"):
+        text = self.read(rel)
+        self.assertEqual(text.count(old), 1, (rel, old))
+        self.write(rel, text.replace(old, new))
+        code, out, err = self.verify(base, root)
+        self.assertEqual(code, 1, out + err)
+        return out + err
+
+    def inherent_split(self):
+        self.write("engine.rs", IMPLS)
+        base = self.commit_all()
+        code, out, err = run("split", self.p("engine.rs"), "--into", "reading", "--impl", IMPL, "--span", "read..local", "--doc", "Reading.")
+        self.assertEqual(code, 0, err)
+        return base
+
+    def delegation(self):
+        self.write("engine.rs", DELEGATE)
+        base = self.commit_all()
+        code, out, err = run("delegate", self.p("engine.rs"), "--impl", TRAIT_IMPL, "--into", "area", "--span", "count..make", "--doc", "Area.")
+        self.assertEqual(code, 0, err)
+        return base
+
+    def vis_move(self):
+        self.write("engine.rs", IMPLS)
+        base = self.commit_all()
+        code, out, err = run("split", self.p("engine.rs"), "--into", "area", "--vis", "--span", "production..helper", "--doc", "Area.")
+        self.assertEqual(code, 0, err)
+        return base
+
+    def test_passes_on_an_inherent_split_as_written_and_after_rustfmt(self):
+        base = self.inherent_split()
+        out = self.passes(base)
+        self.assertIn("members", out)
+        self.fmt_all()
+        self.passes(base)
+
+    def test_passes_on_a_whole_inherent_block_move(self):
+        self.write("engine.rs", IMPLS)
+        base = self.commit_all()
+        self.assertEqual(run("split", self.p("engine.rs"), "--into", "all", "--impl", IMPL, "--span", "new..LIMIT", "--doc", "All.")[0], 0)
+        self.passes(base)
+        self.fmt_all()
+        self.passes(base)
+
+    def test_passes_on_a_whole_trait_impl_move(self):
+        self.write("engine.rs", IMPLS)
+        base = self.commit_all()
+        code, out, err = run("split", self.p("engine.rs"), "--into", "dbg", "--vis", "--item", "impl fmt::Debug for Engine<'_, ()>", "--doc", "Dbg.")
+        self.assertEqual(code, 0, err)
+        self.passes(base)
+        self.fmt_all()
+        self.passes(base)
+
+    def test_passes_on_a_delegation_and_counts_it(self):
+        base = self.delegation()
+        out = self.passes(base)
+        self.assertIn("delegated 5", out)
+        self.fmt_all()
+        out = self.passes(base)
+        self.assertIn("delegated 5", out)
+
+    def test_passes_on_a_vis_move_with_its_glob(self):
+        base = self.vis_move()
+        self.assertIn("pub use area::*;", self.read("engine.rs"))
+        self.passes(base)
+        self.fmt_all()
+        self.passes(base)
+
+    def test_passes_with_vis_scopes_resolved_under_src(self):
+        self.write("src/a/b.rs", "//! B.\n\nfn private_fn() {}\n\npub(super) fn sup_fn() {}\n\npub fn pub_fn() {}\n")
+        base = self.commit_all()
+        code, out, err = run("split", self.p("src/a/b.rs"), "--into", "area", "--vis", "--span", "private_fn..pub_fn", "--doc", "A.")
+        self.assertEqual(code, 0, err)
+        self.assertIn("pub(in crate::a) fn sup_fn", self.read("src/a/b/area.rs"))
+        self.passes(base, "src/a/b.rs")
+        self.fails_after(base, "src/a/b/area.rs", "pub(in crate::a) fn sup_fn", "pub(in crate::z) fn sup_fn", "src/a/b.rs")
+
+    def test_fails_on_one_changed_token_in_a_moved_member(self):
+        base = self.inherent_split()
+        report = self.fails_after(base, "engine/reading.rs", "super::local() + 1", "super::local() + 2")
+        self.assertIn("read", report)
+
+    def test_fails_on_a_widened_visibility(self):
+        base = self.inherent_split()
+        report = self.fails_after(base, "engine/reading.rs", "pub(in super::super) fn read", "pub(crate) fn read")
+        self.assertIn("visibility", report)
+
+    def test_fails_on_a_narrowed_visibility(self):
+        base = self.vis_move()
+        report = self.fails_after(base, "engine/area.rs", "pub(super) fn helper", "pub(self) fn helper")
+        self.assertIn("visibility", report)
+
+    def test_fails_on_a_hand_edited_delegate(self):
+        base = self.delegation()
+        self.fails_after(base, "engine.rs", "self.count_impl(ev, x)", "self.count_impl(ev, x).await")
+        self.write("engine.rs", self.read("engine.rs").replace("self.count_impl(ev, x).await", "self.count_impl(ev, x)"))
+        self.passes(base)
+        report = self.fails_after(base, "engine.rs", "self.count_impl(ev, x)", "self.count_impl(x, ev)")
+        self.assertIn("count", report)
+
+    def test_fails_when_a_body_was_renamed_to_another_name(self):
+        base = self.delegation()
+        self.fails_after(base, "engine/area.rs", "async fn count_impl(", "async fn count_other(")
+
+    def test_fails_when_a_delegated_body_is_not_pub_super(self):
+        base = self.delegation()
+        self.fails_after(base, "engine/area.rs", "pub(super) async fn count_impl(", "pub(crate) async fn count_impl(")
+
+    def test_fails_on_a_missing_glob_for_a_pub_item(self):
+        base = self.vis_move()
+        report = self.fails_after(base, "engine.rs", "pub use area::*;\n", "")
+        self.assertIn("glob", report)
+
+    def test_fails_on_a_glob_narrower_than_a_pub_item(self):
+        base = self.vis_move()
+        report = self.fails_after(base, "engine.rs", "pub use area::*;\n", "pub(crate) use area::*;\n")
+        self.assertIn("glob", report)
+
+    def test_fails_when_a_member_moved_into_a_block_with_another_cfg(self):
+        base = self.inherent_split()
+        self.fails_after(base, "engine/reading.rs", "#[cfg(unix)]\nimpl<'a, S>", "#[cfg(windows)]\nimpl<'a, S>")
+
+    def test_fails_on_a_new_block_with_docs(self):
+        base = self.inherent_split()
+        report = self.fails_after(base, "engine/reading.rs", "#[cfg(unix)]\nimpl<'a, S>", "/// New docs.\n#[cfg(unix)]\nimpl<'a, S>")
+        self.assertIn("docs", report)
+
+    def test_fails_when_the_base_block_loses_its_docs_or_attributes(self):
+        base = self.inherent_split()
+        self.fails_after(base, "engine.rs", "/// Docs of the block.\n", "")
+
+    def test_fails_when_a_block_is_left_empty(self):
+        base = self.inherent_split()
+        text = self.read("engine.rs")
+        start = text.index("    /// Makes one.")
+        end = text.index("    const LIMIT: u32 = 3;\n") + len("    const LIMIT: u32 = 3;\n")
+        self.write("engine.rs", text[:start] + text[end:])
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 1, out + err)
+
+    def test_fails_on_a_new_block_in_an_existing_module(self):
+        base = self.inherent_split()
+        text = self.read("engine.rs")
+        self.write("engine.rs", text + "\n#[cfg(unix)]\nimpl<'a, S> Engine<'a, S>\nwhere\n    S: Clone + fmt::Debug,\n    'a: 'static,\n{\n    fn extra(&self) {}\n}\n")
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 1, out + err)
+
+    def test_selfcheck_parses_every_impl_body(self):
+        self.write("engine.rs", IMPLS)
+        code, out, err = run("selfcheck", self.p("engine.rs"))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("2 impl bodies", out)
+        self.write("bad.rs", "impl X {\n    fn ok(&self) {}\n\n    not an item at all;\n}\n")
+        code, out, err = run("selfcheck", self.p("bad.rs"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("bad.rs:4", err)
+
+
+E2E_LIB = '''//! Demo store.
+
+use std::collections::HashMap;
+
+#[allow(async_fn_in_trait)]
+pub trait Store {
+    async fn total(&self, ev: &[u8], tag: &str) -> usize;
+    async fn label(&self, extra: Option<HashMap<String, u32>>) -> String;
+    fn kind(&self) -> &'static str;
+    async fn make(base: u32) -> u32;
+}
+
+pub struct Mem {
+    n: u32,
+}
+
+impl Mem {
+    pub fn new(n: u32) -> Self {
+        Mem { n }
+    }
+
+    fn bump(&self) -> u32 {
+        let a = self.n;
+        let b = a + 1;
+        b * 3
+    }
+
+    fn dbl(&self) -> u32 {
+        let one = self.bump();
+        let two = one * 2;
+        two + 1
+    }
+}
+
+impl Store for Mem {
+    async fn total(&self, ev: &[u8], tag: &str) -> usize {
+        let n = ev.len() + tag.len();
+        let extra = self.dbl() as usize;
+        let sum = n + extra;
+        sum + helper()
+    }
+
+    async fn label(&self, extra: Option<HashMap<String, u32>>) -> String {
+        let n = extra.map_or(0, |m| m.len());
+        let b = self.bump();
+        let mut text = format!("{n}-{b}-{}", helper());
+        text.push('!');
+        text
+    }
+
+    fn kind(&self) -> &'static str {
+        let a = 1;
+        let b = a + self.n;
+        if b > 0 {
+            "mem"
+        } else {
+            "none"
+        }
+    }
+
+    async fn make(base: u32) -> u32 {
+        let a = base + 1;
+        let b = a * 2;
+        let c = b + helper() as u32;
+        c + 1
+    }
+}
+
+fn helper() -> usize {
+    let a = 1;
+    a + 1
+}
+
+pub fn exported() -> u32 {
+    7
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
+    }
+
+    #[test]
+    fn totals() {
+        let m = Mem::new(1);
+        assert_eq!(block_on(m.total(&[1, 2, 3], "ab")), 20);
+        assert_eq!(block_on(Mem::make(3)), 11);
+    }
+
+    #[test]
+    fn labels() {
+        let m = Mem::new(1);
+        assert_eq!(block_on(m.label(None)), "0-6-2!");
+        assert_eq!(m.kind(), "mem");
+        assert_eq!(exported(), 7);
+    }
+}
+'''
+
+
+@unittest.skipUnless(HAVE_GIT and HAVE_RUSTFMT and HAVE_CARGO, "needs git, rustfmt and cargo")
+class M3EndToEndTest(Tmp):
+    def cargo(self, *args):
+        r = subprocess.run(["cargo", *args], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, "cargo %s:\n%s%s" % (" ".join(args), r.stdout[-1500:], r.stderr[-3000:]))
+
+    def test_delegate_split_impl_and_split_vis_build_lint_test_and_verify(self):
+        self.write(
+            "Cargo.toml",
+            '[package]\nname = "splitm3"\nversion = "0.0.0"\nedition = "2024"\n\n[lib]\npath = "src/lib.rs"\n',
+        )
+        self.write(".gitignore", "target/\nCargo.lock\n")
+        lib = self.write("src/lib.rs", E2E_LIB)
+        self.cargo("fmt")
+        base = self.commit_all()
+        self.cargo("test", "--offline", "-q")
+        steps = [
+            ("delegate", lib, "--impl", "impl Store for Mem", "--into", "store_bodies", "--span", "total..make", "--doc", "Store bodies."),
+            ("split", lib, "--into", "inherent", "--impl", "impl Mem", "--span", "bump..dbl", "--doc", "Inherent."),
+            ("split", lib, "--into", "free", "--vis", "--span", "helper..exported", "--doc", "Free."),
+        ]
+        for step in steps:
+            code, out, err = run(*step)
+            self.assertEqual(code, 0, (step, err))
+        self.cargo("fmt")
+        self.cargo("clippy", "--offline", "--all-targets", "--", "-D", "warnings")
+        self.cargo("test", "--offline", "-q")
+        code, out, err = run("verify", "--base", base, "--crate", "splitm3", lib)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("verify ok", out)
+        self.assertIn("delegated 4", out)
+        self.assertIn("cargo 2/2", out)
+
+
 if __name__ == "__main__":
     unittest.main()
