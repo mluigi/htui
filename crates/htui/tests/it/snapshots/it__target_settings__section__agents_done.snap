@@ -3,7 +3,7 @@ source: crates/htui/tests/it/target_settings.rs
 expression: frame
 ---
 ▌devbox  ssh  ready           agents on target devbox
- this box  local  ready      ▌agy         —                installable
+ this box  local  ready      ▌agy         unauthenticated  installable
                               claude      unauthenticated  no in-app source
                               claude-cli  —                no in-app source
 

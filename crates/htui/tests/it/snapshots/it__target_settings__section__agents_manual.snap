@@ -9,11 +9,9 @@ expression: frame
 
                               the registry could not be read
                               1. open https://example.invalid/registry.json and find the entry
-                             `demo-acp`
+                              `demo-acp`
                               2. take distribution.binary["linux-x86_64"].archive — that is demo-acp
-                             1.2.3
+                              1.2.3
                               3. unpack the whole archive into
-                             /home/ci/.local/share/htui/agents/demo-acp/1.2.3
+                              /home/ci/.local/share/htui/agents/demo-acp/1.2.3
                               4. make ./demo_server executable inside that directory
-                              or: set HTUI_TOOL_DEMO_SERVER to the command's absolute path and skip
-                             all of it

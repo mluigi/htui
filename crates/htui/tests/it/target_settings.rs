@@ -3536,16 +3536,17 @@ mod section {
             [StoreRequest::TargetInstallConfirm { plan: sent }] => assert_eq!(**sent, plan),
             other => panic!("one confirm: {other:?}"),
         }
+        // What production sends for the upload: one frame, nothing done yet.
         bench.reply(
             &mut section,
             &StoreReply::Install(InstallFrame::Progress {
                 phase: InstallPhase::Uploading,
-                done: 1024 * 1024,
+                done: 0,
                 total: Some(4 * 1024 * 1024),
             }),
         );
         let frame = self::frame(&bench, &section);
-        assert!(frame.contains("uploading 25%"), "{frame}");
+        assert!(frame.contains("uploading\u{2026}"), "{frame}");
         assert!(
             !self::flat(&frame).contains("license"),
             "the question closed: {frame}"
@@ -3567,10 +3568,24 @@ mod section {
             &StoreReply::Install(InstallFrame::TargetDone(Box::new(done.clone()))),
         );
         assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+        // The re-read: the target as the re-probe recorded it.
+        let mut reread = snapshot.clone();
+        reread
+            .rows
+            .iter_mut()
+            .find(|row| row.target.id == devbox.target.id)
+            .and_then(|row| row.agents.iter_mut().find(|row| row.id == agent.id))
+            .expect("the installed agent is listed")
+            .status = Some(ProbeStatus::Unauthenticated);
+        bench.reply(&mut section, &StoreReply::Targets(Box::new(reread)));
         let frame = self::frame(&bench, &section);
         assert!(
             self::flat(&frame).contains(&self::flat(&done.notice())),
             "{frame}"
+        );
+        assert!(
+            self::flat(&frame).contains(&format!("{} unauthenticated {INSTALLABLE}", agent.name)),
+            "the re-probed row: {frame}"
         );
         assert!(!frame.contains("cancelling"), "{frame}");
         snap("agents_done", &frame);
@@ -3652,8 +3667,24 @@ mod section {
         let frame = frame(&bench, &section);
         let flat = flat(&frame);
         assert!(flat.contains("the registry could not be read"), "{frame}");
+        // R12: `HTUI_TOOL_…` names this box's environment, which a remote target never reads.
         for line in steps.lines() {
-            assert!(flat.contains(&self::flat(&line)), "{line}: {frame}");
+            if line.starts_with("or: ") {
+                assert!(!flat.contains(&self::flat(&line)), "{line}: {frame}");
+            } else {
+                assert!(flat.contains(&self::flat(&line)), "{line}: {frame}");
+            }
+        }
+        assert!(!frame.contains("HTUI_TOOL_"), "{frame}");
+        // Every line of the pane, wrapped ones included, keeps the list's one-column gutter
+        // (column 29, after the targets list), which only the cursor's bar draws in.
+        for line in frame.lines() {
+            if let Some(cell) = line.chars().nth(29) {
+                assert!(
+                    cell == ' ' || cell == '\u{258c}',
+                    "the gutter: {line:?}\n{frame}"
+                );
+            }
         }
         assert!(!frame.contains("planning"), "{frame}");
         snap("agents_manual", &frame);
@@ -3663,6 +3694,26 @@ mod section {
         let frame = self::frame(&bench, &section);
         assert!(listing(&frame), "{frame}");
         assert!(!frame.contains("could not be read"), "{frame}");
+    }
+
+    /// R1: a `Failed` that ends a running install may follow a re-probe (the verb had started):
+    /// the notice says it and the section reads the targets again.
+    #[tokio::test]
+    async fn a_failed_install_says_it_and_reads_again() {
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        run_install(&snapshot, &bench, &mut section);
+        let message = "on devbox: the disk filled up \u{b7} the re-probe reads agy ready";
+        bench.reply(
+            &mut section,
+            &StoreReply::Install(InstallFrame::Failed {
+                message: message.to_owned(),
+                manual: None,
+            }),
+        );
+        assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+        let frame = frame(&bench, &section);
+        assert!(flat(&frame).contains(&flat(message)), "{frame}");
+        assert!(!bench.key_hint(&section).contains("x cancel"));
     }
 
     /// An agent install's plan and a code tool install's: frames of streams Targets never asked for.

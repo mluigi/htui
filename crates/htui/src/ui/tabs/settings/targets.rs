@@ -1065,8 +1065,13 @@ impl TargetsSection {
                     }
                 }
             }
-            // Also a plan task's: the installer could not be built, or the task panicked.
+            // Also a plan task's: the installer could not be built, or the task panicked. One that
+            // ends a running install may follow the target's re-probe (its verb had started, and
+            // the re-probe was recorded before this frame was sent), so the targets are read again.
             InstallFrame::Failed { message, .. } => {
+                if matches!(self.install, Install::Running { .. }) {
+                    ctx.request(StoreRequest::Targets);
+                }
                 self.install = Install::Idle;
                 self.probe_said(Notice::Error(message.clone()));
             }
@@ -1618,15 +1623,14 @@ impl TargetsSection {
             theme,
         );
 
-        let behind_gutter = |text: &str, style| Line::styled(format!(" {text}"), style);
         let mut pane: Vec<Line<'static>> = Vec::new();
         match &self.install {
             Install::Pending { plan } if plan.target == target => {
                 pane.push(Line::default());
                 pane.extend(
                     plan.consent_lines()
-                        .iter()
-                        .map(|line| behind_gutter(line, theme.base)),
+                        .into_iter()
+                        .map(|line| Line::styled(line, theme.base)),
                 );
             }
             Install::Manual {
@@ -1635,16 +1639,26 @@ impl TargetsSection {
                 message,
             } if *on == target => {
                 pane.push(Line::default());
-                pane.push(behind_gutter(message, theme.error));
+                pane.push(Line::styled(message.clone(), theme.error));
+                // MOD-20's `or: set HTUI_TOOL_…` names this box's environment, which the target's
+                // own runs never read: a target's steps stop at the tree.
+                let override_line = format!("or: set {} ", steps.override_key);
                 pane.extend(
                     steps
                         .lines()
-                        .iter()
-                        .map(|line| behind_gutter(line, theme.base)),
+                        .into_iter()
+                        .filter(|line| !line.starts_with(&override_line))
+                        .map(|line| Line::styled(line, theme.base)),
                 );
             }
             _ => {}
         }
+        // Behind the list's gutter cell, wrapped lines included: the pane starts one column in.
+        let pane_area = Rect {
+            x: pane_area.x.saturating_add(1),
+            width: pane_area.width.saturating_sub(1),
+            ..pane_area
+        };
         frame.render_widget(Paragraph::new(pane).wrap(Wrap { trim: false }), pane_area);
     }
 
