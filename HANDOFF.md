@@ -58,22 +58,23 @@ version floors. MOD-129, MOD-177, MOD-178 and MOD-180 are no longer blocked.
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
-`ID: suggested implementer model`, as the value for `--model implementer=<model>` (`sonnet` is the repo default for
-implementers and verifiers, `.claude/workflow-config.json`; `opus` here overrides it for that item). A later wave starts once the
+`ID: suggested implementer model`, as the value for `--model implementer=<model>` (every item runs on `sonnet`,
+the repo default for implementers and verifiers in `.claude/workflow-config.json`; the model is named per line so a
+future exception has a place). A later wave starts once the
 items it follows are done.
 
 **Wave 1 (together)**
 
-- MOD-145: opus
-- MOD-167: opus
-- MOD-136: opus
-- MOD-162: opus
-- MOD-47: opus
-- MOD-108: opus
-- MOD-129: opus
-- MOD-177: opus
-- MOD-178: opus
-- MOD-180: opus
+- MOD-145: sonnet
+- MOD-167: sonnet
+- MOD-136: sonnet
+- MOD-162: sonnet
+- MOD-47: sonnet
+- MOD-108: sonnet
+- MOD-129: sonnet
+- MOD-177: sonnet
+- MOD-178: sonnet
+- MOD-180: sonnet
 - MOD-114: sonnet
 
 **Wave 2**
@@ -83,7 +84,7 @@ items it follows are done.
 
 **Wave 3**
 
-- MOD-155: opus
+- MOD-155: sonnet
 
 ---
 
