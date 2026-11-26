@@ -1240,7 +1240,7 @@ impl GixIsolator {
         }
         let manifest = folder::manifest_path_for(&copy_path)
             .ok_or_else(|| IsolateError::Refused(folder_manifest_missing(&checkout.name)))?;
-        let (source, owned) = (
+        let (source_root, owned) = (
             checkout.local_path.clone(),
             copy::excludes(&self.config.copy_exclude),
         );
@@ -1249,8 +1249,16 @@ impl GixIsolator {
                 return Ok(None);
             };
             let copy = folder::manifest_of(&copy_path, &owned)?;
-            let source = folder::manifest_of(&source, &owned)?;
-            Ok(Some(folder::plan_sync(&manifest, &copy, &source)))
+            let source = folder::manifest_of(&source_root, &owned)?;
+            let mut plan = folder::plan_sync(&manifest, &copy, &source);
+            // A write the source cannot take inside the folder refuses like a conflict, so it
+            // too is caught before any folder of the step is written.
+            let blocked = folder::blocked_writes(&plan, &source_root)?;
+            if !blocked.is_empty() {
+                plan.conflicts.extend(blocked);
+                plan.conflicts.sort();
+            }
+            Ok(Some(plan))
         })
         .await?
         .ok_or_else(|| IsolateError::Refused(folder_manifest_missing(&checkout.name)))

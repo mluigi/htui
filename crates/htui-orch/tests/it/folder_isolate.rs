@@ -604,6 +604,122 @@ async fn a_conflict_refuses_and_writes_nothing_in_any_folder() {
     assert_eq!(read(&notes.join("a.md")), "the person's\n");
 }
 
+/// A path whose kind the copy changed comes back as its new kind: a symlink replaced by a
+/// directory becomes a real directory in the source (the link's target, outside the folder, is
+/// never written through), a file replaced by a directory and a directory replaced by a file
+/// likewise, and a second sync answers the same count with no conflict.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_path_whose_kind_the_copy_changed_comes_back_as_its_new_kind() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let outside = folder(dir.path(), "outside", &[("kept.md", "outside\n")]);
+    let notes = folder(
+        dir.path(),
+        "notes",
+        &[("cfg", "flat\n"), ("d/f.md", "f\n"), ("d/sub/g.md", "g\n")],
+    );
+    std::os::unix::fs::symlink("../outside", notes.join("docs")).expect("a symlink");
+    let (isolator, id, copy, step, rows, _) = copied(dir.path(), &[]).await;
+    assert!(
+        std::fs::symlink_metadata(copy.join("docs"))
+            .expect("the link is copied")
+            .file_type()
+            .is_symlink()
+    );
+    std::fs::remove_file(copy.join("docs")).expect("the agent drops the link");
+    std::fs::create_dir_all(copy.join("docs")).expect("for a directory");
+    std::fs::write(copy.join("docs/x.md"), "ex\n").expect("holding a file");
+    std::fs::remove_file(copy.join("cfg")).expect("the agent drops the file");
+    std::fs::create_dir_all(copy.join("cfg")).expect("for a directory");
+    std::fs::write(copy.join("cfg/a.md"), "a\n").expect("holding a file");
+    std::fs::remove_dir_all(copy.join("d")).expect("the agent drops the directory");
+    std::fs::write(copy.join("d"), "now a file\n").expect("for a file");
+
+    let synced = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect("every kind change applies");
+    // docs, docs/x.md, cfg, cfg/a.md, d, d/f.md, d/sub/g.md
+    assert_eq!(
+        synced,
+        vec![FolderSync {
+            repo: id,
+            files_changed: 7
+        }]
+    );
+    assert!(
+        !std::fs::symlink_metadata(notes.join("docs"))
+            .expect("docs is there")
+            .file_type()
+            .is_symlink(),
+        "docs is a real directory now"
+    );
+    assert_eq!(read(&notes.join("docs/x.md")), "ex\n");
+    assert_eq!(read(&notes.join("cfg/a.md")), "a\n");
+    assert_eq!(read(&notes.join("d")), "now a file\n");
+    assert_eq!(
+        picture(&outside),
+        BTreeMap::from([("kept.md".to_owned(), b"outside\n".to_vec())]),
+        "nothing is written through the old link"
+    );
+
+    let again = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect("crash-safe: S = C");
+    assert_eq!(
+        again,
+        vec![FolderSync {
+            repo: id,
+            files_changed: 7
+        }]
+    );
+}
+
+/// A write that would land under a symlink of the source (one the person made after the copy),
+/// or replace a directory still holding the person's files, can never be applied inside the
+/// folder: it refuses as a conflict, and nothing is written, the clean edit included.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_the_source_cannot_take_in_place_is_a_conflict() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let outside = folder(dir.path(), "outside", &[]);
+    let (isolator, _, copy, step, rows, _) = copied(
+        dir.path(),
+        &[("a.md", "alpha\n"), ("d/f.md", "f\n"), ("sub/s.md", "s\n")],
+    )
+    .await;
+    let notes = dir.path().join("notes");
+    std::fs::write(copy.join("a.md"), "the agent's\n").expect("a clean edit");
+    std::fs::write(copy.join("sub/new.md"), "new\n").expect("an addition under sub");
+    std::fs::remove_dir_all(copy.join("d")).expect("the agent drops d");
+    std::fs::write(copy.join("d"), "now a file\n").expect("for a file");
+    // The person, meanwhile: sub becomes a link out of the folder, and d gains a file.
+    std::fs::remove_dir_all(notes.join("sub")).expect("the person drops sub");
+    std::os::unix::fs::symlink("../outside", notes.join("sub")).expect("for a link");
+    std::fs::write(notes.join("d/theirs.md"), "theirs\n").expect("the person's file");
+
+    let err = isolator
+        .sync_folders(step, &rows)
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "isolation refused: {}",
+            folder_conflict("notes", &["d".to_owned(), "sub/new.md".to_owned()])
+        )
+    );
+    assert!(picture(&outside).is_empty(), "nothing written outside");
+    assert_eq!(
+        read(&notes.join("a.md")),
+        "alpha\n",
+        "nothing written at all"
+    );
+    assert_eq!(read(&notes.join("d/f.md")), "f\n");
+    assert_eq!(read(&notes.join("d/theirs.md")), "theirs\n");
+}
+
 /// A copy whose manifest is gone refuses its sync rather than guessing what changed.
 #[tokio::test]
 async fn sync_without_a_manifest_is_refused() {

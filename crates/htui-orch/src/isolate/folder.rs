@@ -8,7 +8,9 @@
 //! against M (added, changed or deleted) goes back to the source, unless the source moved too and to
 //! something else (`S ≠ M` and `S ≠ C`): that is a conflict, and a conflict anywhere writes nothing
 //! anywhere. A path where the source already equals the copy (`S = C`) is a previous sync that
-//! wrote it, so a sync interrupted part-way is simply run again.
+//! wrote it, so a sync interrupted part-way is simply run again. A write the source cannot take
+//! inside the folder (below a symlink or a file it does not remove, or onto a directory still
+//! holding the person's files) is a conflict too: a copy-back never writes outside the folder.
 //!
 //! Everything here is synchronous; `isolate::real::GixIsolator` calls it under `spawn_blocking`.
 //! Writes are atomic per file (a sibling `.<name>.htui-tmp-<nonce>`, then `rename`): `tempfile`
@@ -164,7 +166,8 @@ pub fn read_manifest(path: &Path) -> Result<Option<(Manifest, String)>, IsolateE
 pub struct SyncPlan {
     /// D: every path where the copy differs from the manifest, in byte order.
     pub changed: Vec<String>,
-    /// The paths of `changed` the source also moved, to something else (`S ≠ M` and `S ≠ C`).
+    /// The paths of `changed` the source also moved, to something else (`S ≠ M` and `S ≠ C`);
+    /// [`blocked_writes`] adds the writes the source cannot take inside the folder.
     pub conflicts: Vec<String>,
     /// The paths of `changed` the copy holds and the source does not match yet.
     pub writes: Vec<String>,
@@ -200,12 +203,101 @@ pub fn plan_sync(manifest: &Manifest, copy: &Manifest, source: &Manifest) -> Syn
     plan
 }
 
-/// Carries `plan` out: each write copied from `copy_root` to `source_root` (a temporary sibling,
-/// then `rename`; parents created; mode bits kept; a symlink re-created as one), each removal
-/// removed. Refuses a plan with conflicts without writing anything.
+/// The writes of `plan` the source at `source_root` cannot take inside the folder once the
+/// plan's removals are done, in plan order: a write below a symlink or a file of the source that
+/// is not itself removed (a link the person made since the copy would carry the write out of the
+/// folder), or onto a directory still holding anything the plan does not remove (the person's
+/// files, or an excluded path). The walk never follows a symlink.
 ///
 /// # Errors
-/// [`IsolateError::Refused`] for a plan with conflicts; [`IsolateError::Io`] for any write.
+/// [`IsolateError::Io`] when the source cannot be read.
+pub fn blocked_writes(plan: &SyncPlan, source_root: &Path) -> Result<Vec<String>, IsolateError> {
+    let removals: BTreeSet<&str> = plan.removals.iter().map(String::as_str).collect();
+    let mut blocked = Vec::new();
+    for path in &plan.writes {
+        if !write_fits(path, source_root, &removals)? {
+            blocked.push(path.clone());
+        }
+    }
+    Ok(blocked)
+}
+
+/// Whether the write of `path` lands inside `source_root` once `removals` are gone.
+fn write_fits(
+    path: &str,
+    source_root: &Path,
+    removals: &BTreeSet<&str>,
+) -> Result<bool, IsolateError> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let (_, ancestors) = parts.split_last().unwrap_or((&"", &[]));
+    let mut prefix = String::new();
+    for part in ancestors {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        match kind_at(&source_root.join(&prefix))? {
+            // Nothing stands here, so nothing stands further down either.
+            None => return Ok(true),
+            Some(kind) if kind.is_dir() => {}
+            // A file or a symlink: the write fits only once the plan has removed it.
+            Some(_) => return Ok(removals.contains(prefix.as_str())),
+        }
+    }
+    let target = source_root.join(path);
+    match kind_at(&target)? {
+        Some(kind) if kind.is_dir() => {
+            for entry in walkdir::WalkDir::new(&target)
+                .follow_links(false)
+                .min_depth(1)
+            {
+                let entry = entry.map_err(copy::walk_error)?;
+                if entry.file_type().is_dir() {
+                    continue;
+                }
+                let key = format!("{path}/{}", relative_key(&target, entry.path())?);
+                if !removals.contains(key.as_str()) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        // Nothing, a file or a symlink: the rename replaces it (a link, never its target).
+        _ => Ok(true),
+    }
+}
+
+/// The kind of what stands at `path` (never followed), or `None` when nothing does.
+fn kind_at(path: &Path) -> Result<Option<std::fs::FileType>, IsolateError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(IsolateError::Io(err)),
+    }
+}
+
+/// Removes the directory `dir` and the empty directories under it; anything else under it fails
+/// the removal (`DirectoryNotEmpty`), so nothing but directories is ever removed here.
+fn remove_empty_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_tree(&entry.path())?;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Carries `plan` out: first each removal removed, then each write copied from `copy_root` to
+/// `source_root` (a temporary sibling, then `rename`; parents created; mode bits kept; a symlink
+/// re-created as one; a directory the copy turned into a file goes once the removals emptied
+/// it). Removals go first so a path whose kind the copy changed (a symlink or a file become a
+/// directory, a directory become a file) is applied, never written through the old one. Refuses
+/// a plan with conflicts, or with a write [`blocked_writes`] names, without writing anything.
+///
+/// # Errors
+/// [`IsolateError::Refused`] for a plan with conflicts or blocked writes; [`IsolateError::Io`]
+/// for any read, removal or write.
 pub fn apply_sync(
     plan: &SyncPlan,
     copy_root: &Path,
@@ -217,22 +309,32 @@ pub fn apply_sync(
             plan.conflicts.join(", ")
         )));
     }
-    for path in &plan.writes {
-        let from = copy_root.join(path);
-        let to = source_root.join(path);
-        let meta = std::fs::symlink_metadata(&from)?;
-        if meta.file_type().is_symlink() {
-            let link = std::fs::read_link(&from)?;
-            write_atomically(&to, |temp| make_symlink(&link, temp))?;
-        } else {
-            write_atomically(&to, |temp| std::fs::copy(&from, temp).map(|_| ()))?;
-        }
+    let blocked = blocked_writes(plan, source_root)?;
+    if !blocked.is_empty() {
+        return Err(IsolateError::Refused(format!(
+            "a folder sync with conflicts: {}",
+            blocked.join(", ")
+        )));
     }
     for path in &plan.removals {
         match std::fs::remove_file(source_root.join(path)) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(IsolateError::Io(err)),
+        }
+    }
+    for path in &plan.writes {
+        let from = copy_root.join(path);
+        let to = source_root.join(path);
+        if kind_at(&to)?.is_some_and(|kind| kind.is_dir()) {
+            remove_empty_tree(&to)?;
+        }
+        let meta = std::fs::symlink_metadata(&from)?;
+        if meta.file_type().is_symlink() {
+            let link = std::fs::read_link(&from)?;
+            write_atomically(&to, |temp| make_symlink(&link, temp))?;
+        } else {
+            write_atomically(&to, |temp| std::fs::copy(&from, temp).map(|_| ()))?;
         }
     }
     Ok(())
@@ -456,5 +558,37 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o755, "mode bits are kept");
         }
+    }
+
+    /// `apply_sync` on its own never writes through a symlink of the source: a write below one
+    /// the plan does not remove refuses before anything is removed or written.
+    #[cfg(unix)]
+    #[test]
+    fn apply_sync_refuses_a_write_below_a_symlink_of_the_source() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (copy, source, outside) = (
+            dir.path().join("copy"),
+            dir.path().join("source"),
+            dir.path().join("outside"),
+        );
+        for path in [copy.join("sub"), source.clone(), outside.clone()] {
+            std::fs::create_dir_all(path).expect("dir");
+        }
+        std::fs::write(copy.join("sub/new.md"), "new").expect("file");
+        std::fs::write(source.join("gone.md"), "old").expect("file");
+        std::os::unix::fs::symlink("../outside", source.join("sub")).expect("a symlink");
+        let plan = super::SyncPlan {
+            changed: vec!["gone.md".into(), "sub/new.md".into()],
+            conflicts: Vec::new(),
+            writes: vec!["sub/new.md".into()],
+            removals: vec!["gone.md".into()],
+        };
+        assert_eq!(
+            super::blocked_writes(&plan, &source).expect("reads"),
+            ["sub/new.md"]
+        );
+        assert!(apply_sync(&plan, &copy, &source).is_err());
+        assert!(!outside.join("new.md").exists(), "nothing written outside");
+        assert!(source.join("gone.md").exists(), "nothing removed either");
     }
 }
