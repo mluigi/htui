@@ -62,6 +62,10 @@ The image needs:
   Install them outside `/home/htui`: that path is the target's logins volume, mounted over
   whatever the image has there.
 
+A docker target's agents still come from its image, or from what you install through its login
+shell ([Logging in](#logging-in)): Settings › Targets installs agents in-app on ssh and ssh_docker
+targets only, and an in-app install into a docker target is MOD-185.
+
 A reference Dockerfile, to adapt:
 
 ```dockerfile

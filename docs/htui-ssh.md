@@ -15,6 +15,7 @@ change one).
 - [Prerequisites](#prerequisites)
 - [Adding](#adding)
 - [Probing](#probing)
+- [Installing an agent](#installing-an-agent)
 - [Logging in](#logging-in)
 - [Runs](#runs)
 - [Retiring](#retiring)
@@ -100,6 +101,98 @@ target is shared by every box, and another box may reach it fine. When two boxes
 target at once, the second finds it bound by the first and probes that remote box. The outcome is
 the section's notice too.
 
+## Installing an agent
+
+An agent whose row declares an in-app source (the registry entry Settings › Agents installs on
+this box) is installed on a bound ssh target from **Settings › Targets**, from any box of yours:
+every remote call goes through this box's own `ssh` client, configuration and `known_hosts`, never
+through the box that probed the target.
+
+- `a` (`settings.targets.agents`) on a bound ssh or ssh_docker target opens its agents list,
+  headed `agents on target <name>`: one row per enabled agent, with its name, its status on the
+  target's remote box (`—` when no probe wrote one), and `installable`, `no in-app source`, or
+  the progress cell of the install that runs it. `Esc` (`common.back`) leaves the list, `r`
+  (`common.reload`) reads it again.
+- `i` (`settings.targets.install`) plans an install of the highlighted agent; its row reads
+  `planning…`. Planning asks the remote for its install root (the versions already there, its
+  install manifest, its free space), reads the registry here, and opens the question under the
+  list, for example:
+
+  ```
+  on      target devbox (ci@dev.example port 2222)
+  install <registry id> <version> for <agent> (<platform>)
+  from    <archive URL> — 41.2 MiB
+  into    /home/ci/.local/share/htui/agents/<registry id>/<version>
+  licence <licence> — y accepts these terms
+  digest  sha256 published: verified before unpacking
+  disk    3.1 GiB free, 164.8 MiB needed (4× the archive)
+  existing none
+  ```
+
+  The `into` line, the free space and the existing versions are the remote's. A registry entry
+  that publishes no digest says so on the `digest` line before anything is downloaded.
+- `y` (`confirm.yes`) installs exactly what the question shows; `n` or `Esc` declines
+  (`install declined`).
+- `x` (`settings.targets.cancel`) cancels the running install (see the rule below).
+
+A plan that fails because the registry or the archive cannot be reached shows the manual steps
+under the list instead, as Settings › Agents does.
+
+**The steps**, as the progress cell reads them:
+
+1. `downloading…`, `verifying…`: the archive is downloaded **on this box**, into a private
+   scratch directory, and its sha256 checked against the registry's. A mismatch fails the install
+   and nothing is sent to the remote. The remote needs no route to the registry, no proxy and no
+   `curl`, `tar` or `unzip`: it never fetches anything.
+2. `uploading…`: the verified archive goes over the ssh connection into `<root>/.staging/` on
+   the remote, under the root the remote reports at that moment (one that moved since the plan
+   fails the install: plan again). A staging entry left behind is removed by a later install once
+   it is an hour old.
+3. On the remote, `htui target-install` (the helper the probe uploaded) hashes the uploaded file
+   and refuses one that is not the archive this box downloaded, then runs the same pipeline as an
+   install on this box: the published digest again, the unpack (with its archive rules), the new
+   version set aside, promoted, probed, then kept or rolled back to the version before it. A
+   failed install never costs the version that worked.
+4. `probing…`: this box then probes **the whole target**, exactly as `p` does, and records
+   it on the target and its remote box with this box as the prober. The agent's status in that
+   probe is the verdict: `<agent> <version> installed on <target> · <status>`, or `… · the
+   re-probe failed: <why>`. A failed install reads `install of <version> on <target> failed:
+   <line>; <previous version> restored` (or `the tree is left in place` when there was none).
+   The remote pipeline's own probe only decides keep or roll back; the row is the re-probe's.
+
+**Where the tree lands.** Under the login's own data directory, as the login's user: nothing
+needs root. The root is `$HTUI_AGENTS_ROOT` when the login's environment sets it, else
+`$XDG_DATA_HOME/htui/agents`, else `~/.local/share/htui/agents`, and a version lives in
+`<root>/<registry id>/<version>/`. `htui child-probe` runs in the same login with the same
+environment, so every later probe finds the tree there. It survives the run, the probe and htui
+itself: it is outside `~/htui-runs`, and nothing htui removes on the remote touches it, a retire
+included.
+
+**Cancel.** `x` stops the install while it downloads, verifies and uploads (a partial upload is
+removed by the upload itself, or by the next install's sweep). Once `htui target-install` runs on
+the remote it finishes, as an install on this box does past its promote, within 30 minutes: the
+row reads `cancelling…` until it ends, and the target is re-probed as after any install.
+
+**What is refused**, each before anything is sent, and why:
+
+- a target of another kind: a docker target's agents come from its image (MOD-185 installs into
+  one), a machine's own target's from Settings › Agents;
+- a retired target, and an unbound one (probe it first: the install needs the remote box the
+  probe binds);
+- an agent with no in-app source (`no in-app source` in the list);
+- a second install, a login or a box probe on this box: one install at a time, since each ends by
+  writing an agent's row;
+- an install while this box probes a target, and a target probe (`p`) while an install runs:
+  the install ends with the target's whole re-probe, and two would race on its rows;
+- a remote of another OS or architecture than this box (the probe's sentence): this box's `htui`
+  runs there;
+- a remote where the helper does not run, and every refusal of an install on this box: no
+  archive for the remote's platform, too little free space **on the remote**, a newer version
+  already there.
+
+An agent installed this way that probes `unauthenticated` gets its `logins` line at once; log
+it in as below.
+
 ## Logging in
 
 An agent the probe finds installed but not logged in is listed `unauthenticated`, and the
@@ -113,7 +206,9 @@ ssh -t -p 2222 -l ci -- dev.example
 
 Run the command in a terminal on this box, log the agent in on the remote as its vendor documents,
 and leave the shell. Probe the target again (`p`): the agent then reads `ready`. htui stores no
-login and never sees one; in-app installs and logins come later (MOD-131 M4).
+login and never sees one. An agent missing on the remote is installed in-app
+([Installing an agent](#installing-an-agent)); its login stays this printed command (an in-app
+login is MOD-105).
 
 ## Runs
 
@@ -263,6 +358,25 @@ unreadable), or one before the target has its boxes, is reported and not recorde
 is bound, a failed probe records its error, whose first line is the detail's `why` (off Linux,
 its `probe error` row).
 
+### Installing an agent
+
+`a`, `i`, `y` and `x` work as on an ssh target ([Installing an agent](#installing-an-agent)),
+with the same steps, verdict and cancel rule. The question's `on` line names the place as
+`image <image> on <dest>`, and on the remote:
+
+- the remote machine is checked as for a probe (its platform, the helper uploaded and run), then
+  htui reads the login's ids and makes an **install container** of the target's image,
+  `htui-install-<target id>-<12 hex>`, as the probe container is made: the login's ids, the helper
+  at `/opt/htui/bin/htui` (which must run in the image), and the target's logins volume
+  `htui-home-<target id>` at `/home/htui`. The upload and `htui target-install` run in it, and
+  it is removed on every path, a cancel included;
+- the tree lands in `/home/htui/.local/share/htui/agents/<registry id>/<version>/`, on that
+  volume. Every probe and run container mounts it, so the tree survives the install container and
+  a new image; a retire leaves it with the volume. The image is never changed: agents baked into
+  it stay as they are;
+- an image whose `ENV` puts the install root outside `/home/htui` (`XDG_DATA_HOME` or
+  `HTUI_AGENTS_ROOT`) is refused: a tree there would go with the container.
+
 ### Logging in
 
 The `logins` line of an agent the probe found `unauthenticated` logs in inside a throwaway
@@ -275,8 +389,8 @@ ssh -t -p 2222 -l ci -- dev.example 'docker run --rm -it --user "$(id -u):$(id -
 ```
 
 The remote's shell expands `$(id -u)` and `$(id -g)`, so the container runs as the login's ids, as
-a run's does. Log in, leave the shell, and probe again (`p`). In-app logins come later (MOD-131
-M4).
+a run's does. Log in, leave the shell, and probe again (`p`). The login stays this printed
+command, for an agent installed in-app too (an in-app login is MOD-105).
 
 ### Runs
 
@@ -340,10 +454,11 @@ its container (whose `image_gone` still reads `on this box` for the remote's ima
 | A `docker compose` over ssh | `docker compose is not run on <dest> over ssh: a run's components start only on this box's own docker, so a run with components cannot use an ssh_docker target` |
 | The helper does not run in the image | `this box's htui cannot run inside image <image>: <line>; the image needs a libc this build runs on` |
 | Binding a remote container to another kind (a store refusal) | `only an ssh_docker target takes a remote machine and its container; <name> is <kind>` |
+| An install into an image whose `ENV` moves the install root off the logins volume | `image <image> puts the agents' install root at <root>, outside the home volume every container of the target mounts: an install there would go with the container; unset XDG_DATA_HOME and HTUI_AGENTS_ROOT in the image` |
 
 ## Sentences
 
-What the add, the probe, and later a run, say when something is refused. `<dest>` is
+What the add, the probe, an install, and later a run, say when something is refused. `<dest>` is
 `[user@]host`, then ` port <n>` when a port is set.
 
 | When | Sentence |
@@ -372,3 +487,12 @@ What the add, the probe, and later a run, say when something is refused. `<dest>
 | A command given variables | `a command on <dest> cannot be given variables: htui passes them to an ssh target on a session's stdin only, never as an argument` |
 | A CLI configuration that cannot be staged (outside its directory, or over 1 MiB in all) | `the file <path> cannot be staged on the ssh target: <why>` |
 | The helper could not set a session up (the agent never ran; exit 125) | `htui-exec: <why>`, for example `htui-exec: the session's stdin preamble was refused: <why>` |
+| An install on a target of another kind (`a` or `i`) | `target <name> is a docker target: installing an agent into one comes with MOD-185`; `target <name> runs on this box: install its agents in Settings › Agents` |
+| An install on a target no probe has bound | `target <name> is not bound to a box; attach one before probing it` (probe it with `p`) |
+| An install of an agent with no in-app source | ``nothing declares how to install `<agent>` `` (the list reads `no in-app source`) |
+| An install while another install, a login or a box probe runs on this box | `an install is already running for agent <id> on target <id>` (or the running one's own sentence) |
+| An install while this box probes a target | `a target probe is running on this box; try again once it has finished` |
+| A target probe (`p`) while a target install runs | `an agent install on a target is running on this box; probe once it has finished` |
+| The archive on the remote is not the one this box downloaded (`<dest>` reads `image <image> on <dest>` on ssh_docker) | `the archive uploaded to <dest> does not match the one this box downloaded (its sha256 differs), so it was removed and nothing was unpacked; check the target's disk space and install again` |
+| `htui target-install` answered something unreadable | `htui target-install on <dest> answered no readable report: <why>` |
+| The remote's helper speaks another install protocol | `htui target-install speaks protocol <n>, and the input is protocol <m>` |
