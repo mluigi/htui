@@ -1484,8 +1484,9 @@ mod section {
     use htui::ui::tabs::settings::targets::{
         ALL_LOGGED_IN, DOCKER_FORM_HEADER, LOCAL_NOTE, NO_CONTAINER, PROBING,
         SSH_DOCKER_FORM_HEADER, SSH_FORM_HEADER, UNKNOWN_PROBER, field_labels, local_elsewhere,
-        local_elsewhere_not_retired, local_not_retired, no_add_kind, retire_question,
-        retire_remote_question, retire_unbound_question, retired_remote,
+        local_elsewhere_not_retired, local_not_retired, no_add_kind, remote_volume_removal,
+        retire_question, retire_remote_container_question, retire_remote_question,
+        retire_unbound_question, retired_remote, retired_remote_container,
     };
     use htui::ui::tabs::settings::{SettingsSection, SettingsTab, TargetsSection};
     use htui_agent::docker::container::{HostUser, login_command};
@@ -2261,7 +2262,8 @@ mod section {
 
     /// MOD-131 M3 P46: a probed ssh_docker target names its container, its machine, the image's
     /// digest and the box that probed it, and draws the login command whole; `p` probes it and
-    /// `d` asks without a volume.
+    /// `d` asks naming the logins volume kept on the remote (F3), and once the retire applied the
+    /// notice gives the command that removes it there.
     #[tokio::test]
     async fn ssh_docker_probed() {
         let (store, backend, snapshot) = with_remote_dev().await;
@@ -2308,9 +2310,65 @@ mod section {
         );
         bench.key(&mut section, "d");
         let frame = self::frame(&bench, &section);
+        let volume = htui_agent::docker::home_volume(remote.target.id);
         assert!(
-            self::flat(&frame).contains(&self::flat(&retire_remote_question("remote-dev"))),
+            self::flat(&frame).contains(&self::flat(&retire_remote_container_question(
+                "remote-dev",
+                remote.target.id
+            ))),
             "{frame}"
+        );
+        assert!(self::flat(&frame).contains(&volume), "{frame}");
+
+        bench.key(&mut section, "y");
+        let request = requests(&bench).pop().expect("the retire");
+        let reply = serve(&backend, &request).await;
+        bench.reply(&mut section, &reply);
+        let frame = self::frame(&bench, &section);
+        let removal = format!("ssh -p 2222 -l ci -- dev.example docker volume rm {volume}");
+        assert!(
+            self::flat(&frame).contains(&self::flat(&retired_remote_container(
+                "remote-dev",
+                &removal
+            ))),
+            "{frame}"
+        );
+    }
+
+    /// MOD-131 M3 F3: the retire sentences of a bound ssh_docker target name its logins volume
+    /// on the remote and the command that removes it there, as `docs/htui-ssh.md` gives it.
+    #[test]
+    fn the_ssh_docker_retire_sentences() {
+        let id = TargetId::from_uuid(REMOTE_DEV);
+        let volume = htui_agent::docker::home_volume(id);
+        assert_eq!(
+            retire_remote_container_question("remote-dev", id),
+            format!(
+                "retire target remote-dev? Its container box and its remote machine stay listed \
+                 in Settings \u{203a} Boxes; the logins volume {volume} is kept on the remote."
+            )
+        );
+        let locator = htui_agent::ssh::SshLocator {
+            host: "dev.example".to_owned(),
+            user: Some("ci".to_owned()),
+            port: Some(2222),
+        };
+        assert_eq!(
+            remote_volume_removal(&locator, id),
+            format!("ssh -p 2222 -l ci -- dev.example docker volume rm {volume}")
+        );
+        let bare = htui_agent::ssh::SshLocator {
+            host: "dev.example".to_owned(),
+            user: None,
+            port: None,
+        };
+        assert_eq!(
+            remote_volume_removal(&bare, id),
+            format!("ssh -- dev.example docker volume rm {volume}")
+        );
+        assert_eq!(
+            retired_remote_container("remote-dev", "ssh -- h docker volume rm v"),
+            "retired target remote-dev \u{b7} ssh -- h docker volume rm v removes its logins"
         );
     }
 
@@ -2345,10 +2403,28 @@ mod section {
             assert!(flat.contains(line), "{line}: {frame}");
         }
         assert!(!flat.contains("more detail"), "{frame}");
+        assert!(!flat.contains("probe error"), "{frame}");
         snap("ssh_docker_probe_error", &frame);
 
-        // The machine lost its `docker` tag, and the target has no probe error.
+        // F3 (L6): where the kind reads `planned` (off Linux), the error's first line is the
+        // `probe error` row, as an ssh target's.
         let mut snapshot = snapshot;
+        snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.target.name == "remote-dev")
+            .expect("remote-dev")
+            .status = TargetStatus::Planned;
+        let (bench, section) = bench_on(&snapshot, "remote-dev").await;
+        let frame = self::frame(&bench, &section);
+        let flat = self::flat(&frame);
+        assert!(
+            flat.contains("probe error no `docker` on the PATH of dev.example's login"),
+            "{frame}"
+        );
+        assert!(!flat.contains("more detail"), "{frame}");
+
+        // The machine lost its `docker` tag, and the target has no probe error.
         let remote = snapshot
             .rows
             .iter_mut()

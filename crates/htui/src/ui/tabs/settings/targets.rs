@@ -24,6 +24,7 @@ use chrono::{DateTime, Utc};
 use crossterm::event::KeyEvent;
 use htui_agent::docker::container::DockerLocator;
 use htui_agent::docker::{home_volume, not_linux};
+use htui_agent::shell::quote;
 use htui_agent::ssh::docker::SshDockerLocator;
 use htui_agent::ssh::{
     SshLocator, ssh_host_refused, ssh_not_linux, ssh_port_refused, ssh_user_refused,
@@ -226,10 +227,46 @@ pub fn retire_question(name: &str, id: TargetId) -> String {
 /// A retire that applied (P41): the volume is the person's to remove.
 #[must_use]
 pub fn retired(name: &str, id: TargetId) -> String {
+    retired_with(name, &format!("docker volume rm {}", home_volume(id)))
+}
+
+/// The retire question of a bound ssh_docker target (MOD-131 M3 F3), before its answers: its
+/// boxes stay listed, and its logins volume is kept on the remote's docker.
+#[must_use]
+pub fn retire_remote_container_question(name: &str, id: TargetId) -> String {
     format!(
-        "retired target {name} \u{b7} docker volume rm {} removes its logins",
+        "retire target {name}? Its container box and its remote machine stay listed in Settings \
+         \u{203a} Boxes; the logins volume {} is kept on the remote.",
         home_volume(id)
     )
+}
+
+/// The command a person runs to remove target `id`'s logins volume on `locator`'s remote
+/// (MOD-131 M3 F3): `ssh [-p <port>] [-l <user>] -- <host> docker volume rm htui-home-<id>`,
+/// each word quoted as the login command's are, as `docs/htui-ssh.md` gives it.
+#[must_use]
+pub fn remote_volume_removal(locator: &SshLocator, id: TargetId) -> String {
+    let mut words = vec!["ssh".to_owned()];
+    if let Some(port) = locator.port {
+        words.extend(["-p".to_owned(), port.to_string()]);
+    }
+    if let Some(user) = &locator.user {
+        words.extend(["-l".to_owned(), quote(user)]);
+    }
+    words.extend(["--".to_owned(), quote(&locator.host)]);
+    format!("{} docker volume rm {}", words.join(" "), home_volume(id))
+}
+
+/// A retire of a bound ssh_docker target that applied (MOD-131 M3 F3): `command`
+/// ([`remote_volume_removal`]) removes its logins volume on the remote.
+#[must_use]
+pub fn retired_remote_container(name: &str, command: &str) -> String {
+    retired_with(name, command)
+}
+
+/// A retire that applied, with the command that removes the logins it kept.
+fn retired_with(name: &str, command: &str) -> String {
+    format!("retired target {name} \u{b7} {command} removes its logins")
 }
 
 /// A retire of a target with no volume that applied (MOD-131 P12): nothing is the person's to
@@ -457,8 +494,9 @@ struct Question {
     name: String,
     /// The token the question was asked on.
     expected: DateTime<Utc>,
-    /// Whether the target keeps a logins volume (a docker one), which the notice names.
-    volume: bool,
+    /// The command that removes the logins volume the target keeps, which the notice names: a
+    /// docker target's here, a bound ssh_docker target's on its remote (MOD-131 M3 F3).
+    removal: Option<String>,
     /// Whether `y` was pressed.
     sent: bool,
 }
@@ -646,20 +684,29 @@ impl TargetsSection {
             self.notice = Some(Notice::Error(refusal));
             return;
         }
-        let volume = row.target.kind == TargetKind::Docker;
-        let words = if volume {
-            retire_question(&row.target.name, row.target.id)
-        } else if row.bound.is_some() {
-            retire_remote_question(&row.target.name)
-        } else {
-            retire_unbound_question(&row.target.name)
+        let id = row.target.id;
+        let (words, removal) = match (row.target.kind, row.bound.is_some()) {
+            (TargetKind::Docker, _) => (
+                retire_question(&row.target.name, id),
+                Some(format!("docker volume rm {}", home_volume(id))),
+            ),
+            // Only a probe binds an ssh_docker target, before its image step makes the volume.
+            (TargetKind::SshDocker, true) => (
+                retire_remote_container_question(&row.target.name, id),
+                Some(SshDockerLocator::of(&row.target).map_or_else(
+                    |_| format!("docker volume rm {} on its remote", home_volume(id)),
+                    |locator| remote_volume_removal(&locator.ssh, id),
+                )),
+            ),
+            (_, true) => (retire_remote_question(&row.target.name), None),
+            (_, false) => (retire_unbound_question(&row.target.name), None),
         };
         let question = asked(&words, &answers(keys, views::TARGETS_CONFIRM));
         self.mode = Mode::Retire(Question {
             id: row.target.id,
             name: row.target.name.clone(),
             expected: row.target.updated_at,
-            volume,
+            removal,
             sent: false,
         });
         self.notice = Some(Notice::Info(question));
@@ -824,11 +871,10 @@ impl TargetsSection {
             (Some(RETIRE_NAME), Mode::Retire(question))
                 if !snapshot.rows.iter().any(|row| row.target.id == question.id) =>
             {
-                let notice = if question.volume {
-                    retired(&question.name, question.id)
-                } else {
-                    retired_remote(&question.name)
-                };
+                let notice = question.removal.as_deref().map_or_else(
+                    || retired_remote(&question.name),
+                    |command| retired_with(&question.name, command),
+                );
                 self.busy = None;
                 self.mode = Mode::Browse;
                 self.notice = Some(Notice::Info(notice));
@@ -1369,23 +1415,29 @@ fn ssh_rows(row: &TargetRow, status: String, why: String) -> Vec<(&'static str, 
             .as_ref()
             .map_or_else(|| NO_CONTAINER.to_owned(), |bound| bound.hostname.clone()),
     ));
-    if let Some(error) = &row.target.probe_error
-        && row.status == htui_core::model::TargetStatus::Planned
-    {
-        let line = error
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or_default();
-        rows.push(("probe error", line.to_owned()));
-    }
+    rows.extend(planned_probe_error(row));
     rows
+}
+
+/// The `probe error` row of an ssh or ssh_docker target whose kind reads `planned` (off Linux),
+/// where `why` does not show the last probe's error: its first non-blank line.
+fn planned_probe_error(row: &TargetRow) -> Option<(&'static str, String)> {
+    let error = row.target.probe_error.as_ref()?;
+    if row.status != htui_core::model::TargetStatus::Planned {
+        return None;
+    }
+    let line = error
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    Some(("probe error", line.to_owned()))
 }
 
 /// An ssh_docker target's own detail rows (MOD-131 M3 P46): where it reaches (`host`, `user`,
 /// `port`, a dash for what is left to ssh's configuration) and its `image`, the image's
 /// `digest`, its status and why, the `container` box it is bound to and the remote `machine`
-/// that box runs on.
+/// that box runs on, and, off Linux, the last probe's error, as an ssh target's (F3).
 fn ssh_docker_rows(row: &TargetRow, status: String, why: String) -> Vec<(&'static str, String)> {
     let dash = || "\u{2014}".to_owned();
     let mut rows = match SshDockerLocator::of(&row.target) {
@@ -1422,6 +1474,7 @@ fn ssh_docker_rows(row: &TargetRow, status: String, why: String) -> Vec<(&'stati
             .filter(|_| row.bound.is_some())
             .map_or_else(dash, |host| host.hostname.clone()),
     ));
+    rows.extend(planned_probe_error(row));
     rows
 }
 
