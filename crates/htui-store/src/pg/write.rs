@@ -181,7 +181,7 @@ use htui_core::store::traits::{
 };
 use htui_core::store::traits::{
     files_changed_negative, new_repo_refusal, no_folder_copy, repo_archived, repo_in_use,
-    repo_patch_refusal, successor_not_live,
+    repo_patch_refusal, step_has_trees, successor_not_live,
 };
 
 /// The refusal text for a kind that is unknown or belongs to another project.
@@ -10551,6 +10551,21 @@ impl WriteStore for PgStore {
         // `FOR SHARE` first, so an `archive_repo` (which holds the row `FOR UPDATE` and counts
         // the live runs scoping it) and this enqueue serialise: either the archive sees this run,
         // or this check sees the archived row.
+        //
+        // MOD-145 F1 S-M1: the project row is share-locked before them, so this path locks
+        // project then repo as every repo write does (`lock_repo_project`'s `FOR NO KEY UPDATE`
+        // conflicts with it). Without it a two-repo scope could share-lock the heir an
+        // `archive_repo` promotes (or the sibling an `update_repo` demotes) while waiting on the
+        // row that writer holds: a deadlock (`40P01`).
+        if !scope.is_empty() {
+            sqlx::query_scalar!(
+                r#"SELECT 1 AS "one!" FROM project WHERE id = $1 FOR SHARE"#,
+                new.project_id.as_uuid(),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
         sqlx::query_scalar!(
             "SELECT id FROM repo WHERE id = ANY($1) ORDER BY id FOR SHARE",
             &scope,
@@ -12781,7 +12796,9 @@ impl WriteStore for PgStore {
     }
 
     /// MOD-145 P15: the fence of [`upsert_step_tree`](WriteStore::upsert_step_tree) (the step's
-    /// update lock, then the run's share lock), then the column; `updated_at` is the trigger's.
+    /// update lock, then the run's share lock), then the column, unless the step has a tree
+    /// (MOD-145 F1 S-L4: the step's update lock holds off `upsert_step_tree`, so no tree slips
+    /// in between); `updated_at` is the trigger's.
     ///
     /// # Errors
     ///
@@ -12789,19 +12806,27 @@ impl WriteStore for PgStore {
     async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         step_fence(&mut tx, step, fence, StepLock::Update).await?;
-        sqlx::query!(
-            "UPDATE run_step SET isolation_path = $2 WHERE id = $1",
+        let written = sqlx::query!(
+            "UPDATE run_step SET isolation_path = $2 \
+              WHERE id = $1 \
+                AND NOT EXISTS (SELECT 1 FROM run_step_tree WHERE run_step_id = $1)",
             step.as_uuid(),
             path,
         )
         .execute(&mut *tx)
         .await
-        .map_err(map_sqlx)?;
+        .map_err(map_sqlx)?
+        .rows_affected();
+        // The fence proved the step is here, so no row written is a step with trees.
+        if written == 0 {
+            return Err(StoreError::Constraint(step_has_trees(step)));
+        }
         tx.commit().await.map_err(map_sqlx)
     }
 
     /// MOD-145 P8: under the fence (the step's update lock), the count's sign is judged in Rust
-    /// (`chk_run_step_tree_files_changed` is the backstop), the `copy` row is updated, and the
+    /// (`chk_run_step_tree_files_changed` is the backstop), the `copy` row of a folder repo is
+    /// updated (MOD-145 F1 S-L4: a git repo's `copy` row is [`no_folder_copy`]), and the
     /// step row is touched so `trg_run_step_updated_at` moves the mirror's cursor, as
     /// [`upsert_step_tree`](WriteStore::upsert_step_tree)'s `isolation_path` write does.
     ///
@@ -12824,7 +12849,8 @@ impl WriteStore for PgStore {
         }
         let written = sqlx::query!(
             "UPDATE run_step_tree SET files_changed = $3 \
-              WHERE run_step_id = $1 AND repo_id = $2 AND mode = 'copy'",
+              WHERE run_step_id = $1 AND repo_id = $2 AND mode = 'copy' \
+                AND repo_id IN (SELECT id FROM repo WHERE vcs = 'folder')",
             step.as_uuid(),
             repo.as_uuid(),
             files_changed,

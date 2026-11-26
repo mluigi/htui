@@ -167,7 +167,8 @@ use crate::store::traits::{
 use crate::store::traits::{document_already_pinned, document_outside_reach};
 use crate::store::traits::{
     files_changed_negative, folder_has_no_git_fields, folder_integrates_locally, git_needs_branch,
-    no_folder_copy, primary_required, repo_archived, repo_in_use, successor_not_live,
+    no_folder_copy, primary_required, repo_archived, repo_in_use, step_has_trees,
+    successor_not_live,
 };
 use crate::store::traits::{invalid_prefix, scope_row_run_workspace, workspace_prefix_taken};
 use crate::store::traits::{
@@ -636,6 +637,10 @@ pub const CASES: &[&str] = &[
     "set_isolation_path_writes_the_session_folder",
     "record_folder_sync_sets_files_changed",
     "record_folder_sync_refuses_a_row_that_is_not_a_copy",
+    // MOD-145 F1: the fix round's store and model findings (S-L3, S-L4)
+    "upsert_step_tree_leaves_files_changed_alone",
+    "record_folder_sync_refuses_a_git_repos_copy",
+    "set_isolation_path_refuses_a_step_with_trees",
     // MOD-133 M2: the landing state, the refused waiting row and the retry (E1-E5)
     "the_latest_done_runs_landing_derives_the_item_state",
     "waiting_candidates_hold_an_open_item_over_a_refused_landing",
@@ -2110,6 +2115,15 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "record_folder_sync_refuses_a_row_that_is_not_a_copy" => {
             boxed(record_folder_sync_refuses_a_row_that_is_not_a_copy, store).await;
+        }
+        "upsert_step_tree_leaves_files_changed_alone" => {
+            boxed(upsert_step_tree_leaves_files_changed_alone, store).await;
+        }
+        "record_folder_sync_refuses_a_git_repos_copy" => {
+            boxed(record_folder_sync_refuses_a_git_repos_copy, store).await;
+        }
+        "set_isolation_path_refuses_a_step_with_trees" => {
+            boxed(set_isolation_path_refuses_a_step_with_trees, store).await;
         }
         "the_latest_done_runs_landing_derives_the_item_state" => {
             boxed(the_latest_done_runs_landing_derives_the_item_state, store).await;
@@ -29302,6 +29316,119 @@ async fn record_folder_sync_refuses_a_row_that_is_not_a_copy<S: WriteStore>(stor
             .await,
         "run_step",
         "an unknown step",
+    );
+}
+
+/// MOD-145 F1 S-L3: `upsert_step_tree` never writes `files_changed`: a new row has none
+/// whatever the caller's row carries, and a re-upsert keeps the count `record_folder_sync` wrote.
+async fn upsert_step_tree_leaves_files_changed_alone<S: WriteStore>(store: &S) {
+    const CASE: &str = "upsert_step_tree_leaves_files_changed_alone";
+    let owner = Uuid::now_v7();
+    let notes = created_repo(CASE, store, new_folder(ids::PROJECT_HTUI, "notes", false)).await;
+    let (_, step) = leased_step(CASE, store, owner, seam_clock()).await;
+    let tree = |files_changed| RunStepTree {
+        run_step_id: step,
+        repo_id: notes.id,
+        mode: Isolation::Copy,
+        path: "/scratch/run/notes".to_owned(),
+        base_ref: crate::model::folder_copy_base(&"ab".repeat(32)),
+        dirty: false,
+        files_changed,
+    };
+    let count = async || store.step_trees(step).await.expect(CASE)[0].files_changed;
+    store
+        .upsert_step_tree(StepFence::Lease(owner), step, &[tree(Some(7))])
+        .await
+        .expect(CASE);
+    assert_eq!(count().await, None, "{CASE}: a new row has no count");
+    store
+        .record_folder_sync(StepFence::Lease(owner), step, notes.id, 3)
+        .await
+        .expect(CASE);
+    for carried in [None, Some(9)] {
+        store
+            .upsert_step_tree(StepFence::Lease(owner), step, &[tree(carried)])
+            .await
+            .expect(CASE);
+        assert_eq!(
+            count().await,
+            Some(3),
+            "{CASE}: a re-upsert carrying {carried:?} keeps the synced count"
+        );
+    }
+}
+
+/// MOD-145 F1 S-L4: `record_folder_sync` refuses the `copy` row of a git repo, writing nothing:
+/// only a folder has a copy-back to count.
+async fn record_folder_sync_refuses_a_git_repos_copy<S: WriteStore>(store: &S) {
+    const CASE: &str = "record_folder_sync_refuses_a_git_repos_copy";
+    let owner = Uuid::now_v7();
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let (_, step) = leased_step(CASE, store, owner, seam_clock()).await;
+    store
+        .upsert_step_tree(
+            StepFence::Lease(owner),
+            step,
+            &[RunStepTree {
+                run_step_id: step,
+                repo_id: core.id,
+                mode: Isolation::Copy,
+                path: "/scratch/run/core".to_owned(),
+                base_ref: "main".to_owned(),
+                dirty: false,
+                files_changed: None,
+            }],
+        )
+        .await
+        .expect(CASE);
+    refused_with(
+        CASE,
+        store
+            .record_folder_sync(StepFence::Lease(owner), step, core.id, 2)
+            .await,
+        &no_folder_copy(step, core.id),
+        "a git repo's copy row",
+    );
+    assert_eq!(
+        store.step_trees(step).await.expect(CASE)[0].files_changed,
+        None,
+        "{CASE}: the refusal wrote nothing"
+    );
+}
+
+/// MOD-145 F1 S-L4: `set_isolation_path` refuses a step that has trees (its path is the
+/// primary tree's, `upsert_step_tree`'s choice), writing nothing.
+async fn set_isolation_path_refuses_a_step_with_trees<S: WriteStore>(store: &S) {
+    const CASE: &str = "set_isolation_path_refuses_a_step_with_trees";
+    let owner = Uuid::now_v7();
+    let (run, step, _) = folder_copy_step(CASE, store, owner, Isolation::Copy).await;
+    let path_of = async || {
+        store
+            .run_steps(run)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .find(|row| row.id == step)
+            .unwrap_or_else(|| panic!("{CASE}: the step is listed"))
+            .isolation_path
+    };
+    assert_eq!(
+        path_of().await.as_deref(),
+        Some("/scratch/run/notes"),
+        "{CASE}: the tree named the path"
+    );
+    refused_with(
+        CASE,
+        store
+            .set_isolation_path(StepFence::Lease(owner), step, "/scratch/run/session")
+            .await,
+        &step_has_trees(step),
+        "a step with trees",
+    );
+    assert_eq!(
+        path_of().await.as_deref(),
+        Some("/scratch/run/notes"),
+        "{CASE}: the refusal wrote nothing"
     );
 }
 

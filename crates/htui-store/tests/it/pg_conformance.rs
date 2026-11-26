@@ -109,15 +109,16 @@ use htui_store::testkit as common;
 /// and MOD-131 M1 T1's four remote-box, prober and optional-digest cases (P9) make it 464,
 /// and MOD-131 M1 F1's bound-ssh-target delete case makes it 465,
 /// and MOD-131 M3 T3's three remote-container cases (P37) make it 468,
-/// and MOD-145 T3's twenty repo-law, archive and folder-write cases (P4) make it 488.
-const EXPECTED_CASES: usize = 488;
+/// and MOD-145 T3's twenty repo-law, archive and folder-write cases (P4) make it 488,
+/// and MOD-145 F1's three `files_changed` and folder-write precondition cases make it 491.
+const EXPECTED_CASES: usize = 491;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (488 since MOD-145 T3's twenty repo-law cases, 468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (491 since MOD-145 F1's three `files_changed` and folder-write precondition cases, 488 since MOD-145 T3's twenty repo-law cases, 468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \
@@ -1277,5 +1278,193 @@ async fn pg_an_archived_repo_leaves_box_choices() {
         vec!["core".to_owned()],
         "the archived repo is left out"
     );
+    db.drop_db().await;
+}
+
+/// MOD-145 F1 S-M1, Postgres only: a repo of `PROJECT_HTUI` named `name`.
+#[cfg(feature = "demo")]
+fn race_repo(name: &str, is_primary: bool) -> htui_core::model::NewRepo {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{NewRepo, RepoId, Vcs};
+
+    NewRepo {
+        id: RepoId::new(),
+        project_id: ids::PROJECT_HTUI,
+        name: name.to_owned(),
+        vcs: Vcs::Git,
+        remote_url: None,
+        default_branch: Some("main".to_owned()),
+        is_primary,
+    }
+}
+
+/// MOD-145 F1 S-M1, Postgres only: a run of `HTUI_ANA_2` (open, no live run) scoping `scope`.
+#[cfg(feature = "demo")]
+fn race_run(scope: Vec<htui_core::model::RepoId>) -> htui_core::model::NewRun {
+    use chrono::Utc;
+    use htui_core::fixtures::{demo_data, ids};
+    use htui_core::model::{NewRun, RunId, RunMode};
+
+    NewRun {
+        workspace_id: None,
+        id: RunId::new(),
+        project_id: ids::PROJECT_HTUI,
+        item_id: ids::HTUI_ANA_2,
+        mode: RunMode::Manual,
+        target_box_id: ids::BOX,
+        executing_box_id: None,
+        started_by: ids::USER,
+        graph_snapshot: serde_json::from_value(
+            demo_data().runs[0]
+                .graph_snapshot
+                .clone()
+                .expect("the fixture run carries a snapshot"),
+        )
+        .expect("the fixture snapshot decodes"),
+        repo_scope: scope,
+        queued_at: Utc::now(),
+        batch_id: None,
+        target: None,
+        parent_run_id: None,
+        parent_step_id: None,
+    }
+}
+
+/// MOD-145 F1 S-M1, Postgres only: waits until `count` backends of the test's database wait on a
+/// lock, so a race's steps start in a fixed order.
+#[cfg(feature = "demo")]
+async fn lock_waiters_reach(db: &common::TestDb, count: i64) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("pg_stat_activity");
+        if waiting >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{count} lock waiters never showed up");
+}
+
+/// MOD-145 F1 S-M1, Postgres only: `create_run` scoping two repos races `archive_repo` of the
+/// primary, whose heir is the repo the scope share-locks first. A held `FOR UPDATE` on the
+/// primary lines them up: the archive takes the project and waits on the row, then the enqueue
+/// starts. Without the enqueue's project share lock it took the heir and waited on the primary
+/// while the archive, released, promoted the heir: a deadlock (`40P01`). Now the enqueue waits
+/// on the project and refuses the archived repo (or, the other order, the archive refuses the
+/// repo the run scopes).
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_create_run_racing_the_primarys_archive_never_deadlocks() {
+    use htui_core::store::traits::{references_no_row, repo_in_use};
+    use htui_core::store::{CasOutcome, StoreError, WriteStore as _};
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return; // `common` printed the skip line already (plan D13).
+    };
+    let pg = &db.store;
+    let core = pg
+        .create_repo(race_repo("core", false))
+        .await
+        .expect("core");
+    let docs = pg
+        .create_repo(race_repo("docs", true))
+        .await
+        .expect("docs, the primary");
+    assert!(
+        core.id < docs.id,
+        "the scope share-locks core, the heir, first"
+    );
+    let mut held = db.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM repo WHERE id = $1 FOR UPDATE")
+        .bind(docs.id.as_uuid())
+        .execute(&mut *held)
+        .await
+        .expect("hold the primary");
+    let (archived, created, ()) = tokio::join!(
+        pg.archive_repo(docs.id, docs.updated_at, None),
+        async {
+            lock_waiters_reach(&db, 1).await;
+            pg.create_run(race_run(vec![docs.id, core.id])).await
+        },
+        async {
+            lock_waiters_reach(&db, 2).await;
+            held.commit().await.expect("release the primary");
+        },
+    );
+    match (archived, created) {
+        (Ok(CasOutcome::Applied(_)), Err(StoreError::Constraint(text))) => assert_eq!(
+            text,
+            references_no_row("run.repo_scope", docs.id, "repo"),
+            "the enqueue refuses the archived repo"
+        ),
+        (Err(StoreError::Constraint(text)), Ok(_)) => assert_eq!(
+            text,
+            repo_in_use("docs", 1),
+            "the archive refuses the repo the run scopes"
+        ),
+        other => panic!("one of the two must go first, got {other:?}"),
+    }
+    db.drop_db().await;
+}
+
+/// MOD-145 F1 S-M1, Postgres only: as above, against `update_repo` promoting the newer repo,
+/// which demotes the primary the scope share-locks first. Both commit.
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_create_run_racing_a_promotion_never_deadlocks() {
+    use htui_core::model::RepoPatch;
+    use htui_core::store::{CasOutcome, WriteStore as _};
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return; // `common` printed the skip line already (plan D13).
+    };
+    let pg = &db.store;
+    let core = pg
+        .create_repo(race_repo("core", false))
+        .await
+        .expect("core, the primary");
+    let docs = pg
+        .create_repo(race_repo("docs", false))
+        .await
+        .expect("docs");
+    assert!(core.is_primary && !docs.is_primary, "{core:?} {docs:?}");
+    assert!(
+        core.id < docs.id,
+        "the scope share-locks core, the demoted, first"
+    );
+    let mut held = db.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM repo WHERE id = $1 FOR UPDATE")
+        .bind(docs.id.as_uuid())
+        .execute(&mut *held)
+        .await
+        .expect("hold the promoted");
+    let (promoted, created, ()) = tokio::join!(
+        pg.update_repo(
+            docs.id,
+            docs.updated_at,
+            RepoPatch {
+                is_primary: Some(true),
+                ..RepoPatch::default()
+            },
+        ),
+        async {
+            lock_waiters_reach(&db, 1).await;
+            pg.create_run(race_run(vec![docs.id, core.id])).await
+        },
+        async {
+            lock_waiters_reach(&db, 2).await;
+            held.commit().await.expect("release the promoted");
+        },
+    );
+    assert!(
+        matches!(&promoted, Ok(CasOutcome::Applied(row)) if row.is_primary),
+        "the promotion commits: {promoted:?}"
+    );
+    created.expect("the enqueue commits");
     db.drop_db().await;
 }

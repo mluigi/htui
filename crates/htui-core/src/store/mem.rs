@@ -9554,8 +9554,20 @@ impl State {
                 (!primary, row.repo_id)
             })
             .map(|row| row.path.clone());
+        // MOD-145 F1 S-L3: `files_changed` is `record_folder_sync`'s alone, as on Postgres, whose
+        // upsert never names the column: a new row has none, a replaced row keeps its own.
         for row in trees {
-            self.step_trees.insert((step, row.repo_id), row.clone());
+            let files_changed = self
+                .step_trees
+                .get(&(step, row.repo_id))
+                .and_then(|stored| stored.files_changed);
+            self.step_trees.insert(
+                (step, row.repo_id),
+                RunStepTree {
+                    files_changed,
+                    ..row.clone()
+                },
+            );
         }
         if let Some(path) = chosen {
             // `require_step` above already proved the row is here.
@@ -9568,7 +9580,7 @@ impl State {
     }
 
     /// [`WriteStore::set_isolation_path`] (MOD-145 P15): the fence of [`State::upsert_step_tree`],
-    /// then the column and the step's `updated_at`.
+    /// the step's trees (none), then the column and the step's `updated_at`.
     fn set_isolation_path(
         &mut self,
         fence: StepFence,
@@ -9578,6 +9590,12 @@ impl State {
     ) -> Result<()> {
         let row = self.require_step(step)?;
         Self::fence_holds(&self.lease_owners, row, fence)?;
+        // MOD-145 F1 S-L4: a step with trees has its path from `upsert_step_tree`.
+        if self.step_trees.keys().any(|(of, _)| *of == step) {
+            return Err(StoreError::Constraint(
+                crate::store::traits::step_has_trees(step),
+            ));
+        }
         let row = self
             .steps
             .get_mut(&step)
@@ -9588,7 +9606,7 @@ impl State {
     }
 
     /// [`WriteStore::record_folder_sync`] (MOD-145 P8): the fence, the count's sign, then the
-    /// step's `copy` row of `repo`; the step's `updated_at` moves with it.
+    /// step's `copy` row of `repo`, a folder; the step's `updated_at` moves with it.
     fn record_folder_sync(
         &mut self,
         fence: StepFence,
@@ -9606,8 +9624,10 @@ impl State {
                 files_changed,
             )));
         }
+        // MOD-145 F1 S-L4: only a folder's copy has a copy-back to count.
+        let folder = self.repos.get(&repo).is_some_and(|row| !row.vcs.is_git());
         match self.step_trees.get_mut(&(step, repo)) {
-            Some(tree) if tree.mode == crate::model::Isolation::Copy => {
+            Some(tree) if folder && tree.mode == crate::model::Isolation::Copy => {
                 tree.files_changed = Some(files_changed)
             }
             _ => return Err(StoreError::Constraint(no_folder_copy(step, repo))),

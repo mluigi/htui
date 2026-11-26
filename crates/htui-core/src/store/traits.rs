@@ -2292,6 +2292,10 @@ pub trait WriteStore: ReadStore {
     /// Written only while the step's run carries `fence`'s lease (MOD-41 plan D1, as
     /// [`set_step_usage`](WriteStore::set_step_usage) since MOD-40 plan D1).
     ///
+    /// A row's `files_changed` is never written here (MOD-145 F1 S-L3): a new row has none and a
+    /// replaced row keeps its own, whatever the caller's row carries; only
+    /// [`record_folder_sync`](WriteStore::record_folder_sync) writes it.
+    ///
     /// # Errors
     /// In this order: [`StoreError::NotFound`](crate::store::StoreError::NotFound)
     /// `{ entity: "run_step" }`; [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the
@@ -2311,11 +2315,14 @@ pub trait WriteStore: ReadStore {
     /// # Errors
     /// In this order: [`StoreError::NotFound`](crate::store::StoreError::NotFound)
     /// `{ entity: "run_step" }`; [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the
-    /// step's run has a `lease_owner` other than `fence`'s.
+    /// step's run has a `lease_owner` other than `fence`'s;
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with [`step_has_trees`]
+    /// when the step has a `run_step_tree` row (MOD-145 F1 S-L4): its path is then
+    /// `upsert_step_tree`'s.
     async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()>;
 
     /// MOD-145 P8: `run_step_tree.files_changed = files_changed` on the step's `copy` row of
-    /// `repo` (a folder's copy-back count), under `fence`. Touches `run_step.updated_at` as
+    /// `repo`, a folder (a folder's copy-back count), under `fence`. Touches `run_step.updated_at` as
     /// [`upsert_step_tree`](WriteStore::upsert_step_tree)'s `isolation_path` write does, so the
     /// mirror's cursor moves.
     ///
@@ -2324,7 +2331,7 @@ pub trait WriteStore: ReadStore {
     /// `{ entity: "run_step" }`; [`StoreError::Fenced`](crate::store::StoreError::Fenced);
     /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
     /// [`files_changed_negative`] for a negative count and [`no_folder_copy`] when the step has
-    /// no `copy` row of `repo`.
+    /// no `copy` row of `repo` or `repo` is not a folder (a git repo's copy, MOD-145 F1 S-L4).
     async fn record_folder_sync(
         &self,
         fence: StepFence,
@@ -4323,10 +4330,18 @@ pub fn files_changed_negative(files_changed: i32) -> String {
     format!("run_step_tree.files_changed {files_changed} is negative")
 }
 
-/// MOD-145 P8: [`WriteStore::record_folder_sync`] for a step with no `copy` row of the repo.
+/// MOD-145 P8: [`WriteStore::record_folder_sync`] for a step with no `copy` row of the repo, or
+/// a repo that is not a folder.
 #[must_use]
 pub fn no_folder_copy(step: StepId, repo: RepoId) -> String {
     format!("step `{step}` has no `copy` tree of repo `{repo}` to record a copy-back on")
+}
+
+/// MOD-145 F1 S-L4: [`WriteStore::set_isolation_path`] for a step with trees, whose path is
+/// [`upsert_step_tree`](WriteStore::upsert_step_tree)'s to choose.
+#[must_use]
+pub fn step_has_trees(step: StepId) -> String {
+    format!("step `{step}` has trees: its isolation_path is its primary tree's")
 }
 
 // ---- MOD-139: divided fan-out's records (plan D1, D4, D6) ----
