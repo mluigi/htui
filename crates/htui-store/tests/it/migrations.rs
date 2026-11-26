@@ -173,7 +173,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -201,8 +201,8 @@ async fn migrations_apply_on_a_clean_database() {
          0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql, MOD-44 M1's \
          0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
          0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql, MOD-131 M1's \
-         0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql and MOD-154's \
-         0059_status_requests.sql, in ordinal order"
+         0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql, MOD-154's 0059_status_requests.sql \
+         and MOD-145's 0060_repo_kinds.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -1388,6 +1388,35 @@ const MOD131_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
      until the first probe; never set without probed_at.",
 )];
 
+/// The `COMMENT ON COLUMN` texts `0060_repo_kinds.sql` adds (MOD-145 P1, P8, P9; MOD-106), verbatim,
+/// for [`ANA_COLUMN_COMMENTS`]'s reason.
+const MOD145_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
+    (
+        "repo",
+        "vcs",
+        "MOD-145 (P1): git or folder. A folder has no remote and no branch and integrates locally \
+         only (chk_repo_git_fields). Never changes: a kind change is archive and register again.",
+    ),
+    (
+        "repo",
+        "archived_at",
+        "MOD-106 (P1): when the repo was archived; NULL is live. An archived repo is never primary \
+         (chk_repo_archived_not_primary), frees its name (uq_repo_live_name) and keeps its history.",
+    ),
+    (
+        "step_graph_phase",
+        "needs_repo",
+        "MOD-145 (P9): the phase refuses to resolve in a project with no live repo. 0060 set it on \
+         reproduce, implement, fix and review of software projects' own graphs.",
+    ),
+    (
+        "run_step_tree",
+        "files_changed",
+        "MOD-145 (P8): the paths a folder copy wrote back to its source; NULL until the copy-back, \
+         and on every other row.",
+    ),
+];
+
 /// The `COMMENT ON COLUMN` texts `0052_subgraph_nodes.sql` adds (MOD-143 S4, S6), verbatim, for
 /// [`ANA_COLUMN_COMMENTS`]'s reason.
 const MOD143_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
@@ -1808,6 +1837,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD143_COLUMN_COMMENTS)
         .chain(MOD44_COLUMN_COMMENTS)
         .chain(MOD131_COLUMN_COMMENTS)
+        .chain(MOD145_COLUMN_COMMENTS)
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.col_description(c.oid, a.attnum) \
@@ -1901,6 +1931,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD143_COLUMN_COMMENTS)
             .chain(MOD44_COLUMN_COMMENTS)
             .chain(MOD131_COLUMN_COMMENTS)
+            .chain(MOD145_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -1935,6 +1966,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD143_COLUMN_COMMENTS)
         .chain(MOD44_COLUMN_COMMENTS)
         .chain(MOD131_COLUMN_COMMENTS)
+        .chain(MOD145_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
         .collect();
     expected.sort();
@@ -4840,8 +4872,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(59),
-        "fifty-nine embedded migrations, none applied (through MOD-154's 0059_status_requests.sql)"
+        MigrationState::Pending(60),
+        "sixty embedded migrations, none applied (through MOD-145's 0060_repo_kinds.sql)"
     );
 
     db.drop_db().await;
@@ -4941,8 +4973,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(59),
-        "fifty-nine embedded migrations, through MOD-154's 0059_status_requests.sql"
+        MigrationState::Pending(60),
+        "sixty embedded migrations, through MOD-145's 0060_repo_kinds.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4950,8 +4982,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(59),
-        "every one of the fifty-nine, through MOD-154's 0059_status_requests.sql, is pending"
+        HeadlessError::MigrationsPending(60),
+        "every one of the sixty, through MOD-145's 0060_repo_kinds.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4973,8 +5005,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(59),
-        "every one of the fifty-nine, through MOD-154's 0059_status_requests.sql, is pending"
+        HeadlessError::MigrationsPending(60),
+        "every one of the sixty, through MOD-145's 0060_repo_kinds.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5125,8 +5157,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        59,
-        "the later applies migrate nothing: the fifty-nine embedded migrations (through MOD-154's 0059_status_requests.sql) are applied once"
+        60,
+        "the later applies migrate nothing: the sixty embedded migrations (through MOD-145's 0060_repo_kinds.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -10941,8 +10973,10 @@ async fn the_0046_memory_freshness_checks_refuse_what_they_name() {
     let box_id = insert_box(pool, user).await;
     let repo = async || -> uuid::Uuid {
         sqlx::query_scalar(
-            "INSERT INTO repo (project_id, name, remote_url) \
-             VALUES ($1, $2, 'git@example.invalid:core.git') RETURNING id",
+            "INSERT INTO repo (project_id, name, remote_url, is_primary) \
+             VALUES ($1, $2, 'git@example.invalid:core.git', \
+                     NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) \
+             RETURNING id",
         )
         .bind(project)
         .bind(format!("core-{}", uuid::Uuid::now_v7().simple()))
@@ -14278,6 +14312,552 @@ async fn migration_0059_creates_status_request() {
         .await
         .expect("delete item");
     assert_eq!(common::count(pool, "status_request").await, 0);
+
+    db.drop_db().await;
+}
+
+/// A UTC instant from its RFC 3339 text.
+fn at(text: &str) -> chrono::DateTime<chrono::Utc> {
+    text.parse().expect("an RFC 3339 instant")
+}
+
+/// Plants a repo raw through the columns a v59 table has, with its id and `created_at` given so
+/// the primary backfill's `(created_at, id)` order can be staged.
+async fn plant_repo(
+    pool: &sqlx::PgPool,
+    (id, project): (uuid::Uuid, uuid::Uuid),
+    name: &str,
+    is_primary: bool,
+    created_at: chrono::DateTime<chrono::Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO repo (id, project_id, name, is_primary, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(id)
+    .bind(project)
+    .bind(name)
+    .bind(is_primary)
+    .bind(created_at)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|err| panic!("plant repo `{name}`: {err}"));
+}
+
+/// The `(name, needs_repo)` of every phase of `graph`, in position order.
+async fn needs_repo_of(pool: &sqlx::PgPool, graph: uuid::Uuid) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT name, needs_repo FROM step_graph_phase WHERE graph_id = $1 ORDER BY position",
+    )
+    .bind(graph)
+    .fetch_all(pool)
+    .await
+    .expect("read needs_repo")
+}
+
+/// MOD-145 P1 / MOD-106: `0060_repo_kinds.sql` over a populated v59 schema. A project with live
+/// repos and no primary gets its oldest `(created_at, id)` promoted; one with a primary keeps its
+/// rows byte for byte (`updated_at` included); every existing repo is a live `git` repo. The
+/// `needs_repo` backfill marks `reproduce`, `implement`, `fix` and `review` of a software
+/// project's own graph and nothing in a `docs` project's graph, a workspace-owned graph or a
+/// scope row's graph (P9).
+#[tokio::test]
+async fn migration_0060_backfills_the_primary_and_needs_repo() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(59, &db.pool)
+        .await
+        .expect("apply 0001 through 0059");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod145").await;
+
+    let unled = insert_project(pool, user, "unled").await;
+    let led = insert_project(pool, user, "led").await;
+    let bare = insert_project(pool, user, "bare").await;
+    let late = uuid::Uuid::from_u128(0x10);
+    let tied_low = uuid::Uuid::from_u128(0x20);
+    let tied_high = uuid::Uuid::from_u128(0x30);
+    let led_old = uuid::Uuid::from_u128(0x40);
+    let led_new = uuid::Uuid::from_u128(0x50);
+    plant_repo(
+        pool,
+        (late, unled),
+        "late",
+        false,
+        at("2026-01-01T00:00:00Z"),
+    )
+    .await;
+    plant_repo(
+        pool,
+        (tied_high, unled),
+        "tied-high",
+        false,
+        at("2025-12-31T00:00:00Z"),
+    )
+    .await;
+    plant_repo(
+        pool,
+        (tied_low, unled),
+        "tied-low",
+        false,
+        at("2025-12-31T00:00:00Z"),
+    )
+    .await;
+    plant_repo(
+        pool,
+        (led_old, led),
+        "old",
+        false,
+        at("2025-01-01T00:00:00Z"),
+    )
+    .await;
+    plant_repo(
+        pool,
+        (led_new, led),
+        "new",
+        true,
+        at("2026-01-01T00:00:00Z"),
+    )
+    .await;
+    let led_before: Vec<(uuid::Uuid, bool, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT id, is_primary, updated_at FROM repo WHERE project_id = $1 ORDER BY id",
+    )
+    .bind(led)
+    .fetch_all(pool)
+    .await
+    .expect("read the led project's repos");
+
+    let phases = ["implement", "review", "reproduce", "fix", "plan"];
+    let software = insert_project(pool, user, "soft").await;
+    let docs = insert_project(pool, user, "docs").await;
+    sqlx::query("UPDATE project SET type = 'docs' WHERE id = $1")
+        .bind(docs)
+        .execute(pool)
+        .await
+        .expect("type the docs project");
+    let workspace = insert_workspace(pool, user, "ws").await;
+    let scope = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO project (id, slug, name, created_by, type, owner_workspace_id) \
+         VALUES ($1, '@ws', '@ws', $2, 'workspace', $3)",
+    )
+    .bind(scope)
+    .bind(user)
+    .bind(workspace)
+    .execute(pool)
+    .await
+    .expect("plant the workspace's scope row");
+    let software_graph = insert_graph(pool, software, "flow").await;
+    let docs_graph = insert_graph(pool, docs, "flow").await;
+    let scope_graph = insert_graph(pool, scope, "flow").await;
+    let workspace_graph = try_scoped_graph(pool, None, Some(workspace), "flow", false)
+        .await
+        .expect("plant a workspace-owned graph");
+    for graph in [software_graph, docs_graph, scope_graph, workspace_graph] {
+        for (position, name) in (0..).zip(phases) {
+            insert_phase(pool, graph, position, name, 1, 0).await;
+        }
+    }
+
+    MIGRATOR.run_to(60, pool).await.expect("apply 0060");
+
+    let primaries: Vec<(uuid::Uuid, bool)> =
+        sqlx::query_as("SELECT id, is_primary FROM repo WHERE project_id = $1 ORDER BY id")
+            .bind(unled)
+            .fetch_all(pool)
+            .await
+            .expect("read the unled project's repos");
+    assert_eq!(
+        primaries,
+        vec![(late, false), (tied_low, true), (tied_high, false)],
+        "the oldest live repo by (created_at, id) becomes primary"
+    );
+    let led_after: Vec<(uuid::Uuid, bool, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT id, is_primary, updated_at FROM repo WHERE project_id = $1 ORDER BY id",
+    )
+    .bind(led)
+    .fetch_all(pool)
+    .await
+    .expect("read the led project's repos again");
+    assert_eq!(
+        led_after, led_before,
+        "a project with a primary is untouched"
+    );
+    let bare_repos: i64 = sqlx::query_scalar("SELECT count(*) FROM repo WHERE project_id = $1")
+        .bind(bare)
+        .fetch_one(pool)
+        .await
+        .expect("count the bare project's repos");
+    assert_eq!(bare_repos, 0, "a project with no repos gains none");
+    let kinds: Vec<(
+        String,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )> = sqlx::query_as("SELECT DISTINCT vcs, default_branch, archived_at FROM repo")
+        .fetch_all(pool)
+        .await
+        .expect("read the repo kinds");
+    assert_eq!(
+        kinds,
+        vec![("git".to_owned(), Some("main".to_owned()), None)],
+        "every existing repo is a live git repo on its branch"
+    );
+
+    let marked = |names: &[&str]| -> Vec<(String, bool)> {
+        phases
+            .iter()
+            .map(|name| ((*name).to_owned(), names.contains(name)))
+            .collect()
+    };
+    assert_eq!(
+        needs_repo_of(pool, software_graph).await,
+        marked(&["implement", "review", "reproduce", "fix"]),
+        "a software project's own graph needs a repo in its four repo phases"
+    );
+    for (graph, what) in [
+        (docs_graph, "a docs project's graph"),
+        (scope_graph, "a scope row's graph"),
+        (workspace_graph, "a workspace-owned graph"),
+    ] {
+        assert_eq!(
+            needs_repo_of(pool, graph).await,
+            marked(&[]),
+            "{what} is left alone"
+        );
+    }
+
+    db.drop_db().await;
+}
+
+/// MOD-145 P1 / MOD-106: the rules `0060_repo_kinds.sql` adds, on a v60 schema. A second live
+/// primary is refused at once (`uq_repo_primary`); a transaction that leaves live repos and no
+/// primary is refused at `COMMIT` (`trg_repo_one_primary`, deferred), so a demote then promote and
+/// an archive then promote commit; an archived row is never primary; the last live repo archives;
+/// a folder carries no branch, no remote and no integrate other than `local`; an unknown kind is
+/// refused; a name is unique among live repos only; `files_changed` is never negative; and a
+/// project delete takes its repos with the trigger quiet.
+#[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one block per rule")]
+async fn migration_0060_holds_one_live_primary_and_the_repo_kinds() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(60, &db.pool)
+        .await
+        .expect("apply 0001 through 0060");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod145").await;
+    let project = insert_project(pool, user, "kinds").await;
+    let insert = async |name: &str, is_primary: bool| -> Result<uuid::Uuid, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO repo (project_id, name, is_primary) VALUES ($1, $2, $3) RETURNING id",
+        )
+        .bind(project)
+        .bind(name)
+        .bind(is_primary)
+        .fetch_one(pool)
+        .await
+    };
+    let refused = |err: &sqlx::Error, code: &str, constraint: &str, what: &str| {
+        assert_eq!(
+            refusal_of(err),
+            (code.to_owned(), constraint.to_owned()),
+            "{what}"
+        );
+    };
+
+    let columns: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT table_name::text, column_name::text, data_type::text, is_nullable::text, \
+                column_default::text \
+           FROM information_schema.columns \
+          WHERE table_schema = 'public' \
+            AND (table_name, column_name) IN (('repo', 'vcs'), ('repo', 'default_branch'), \
+                 ('repo', 'archived_at'), ('step_graph_phase', 'needs_repo'), \
+                 ('run_step_tree', 'files_changed')) \
+          ORDER BY 1, 2",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the 0060 columns");
+    let column = |table: &str, name: &str, kind: &str, nullable: &str, default: Option<&str>| {
+        (
+            table.to_owned(),
+            name.to_owned(),
+            kind.to_owned(),
+            nullable.to_owned(),
+            default.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        columns,
+        vec![
+            column(
+                "repo",
+                "archived_at",
+                "timestamp with time zone",
+                "YES",
+                None
+            ),
+            column(
+                "repo",
+                "default_branch",
+                "text",
+                "YES",
+                Some("'main'::text")
+            ),
+            column("repo", "vcs", "text", "NO", Some("'git'::text")),
+            column("run_step_tree", "files_changed", "integer", "YES", None),
+            column(
+                "step_graph_phase",
+                "needs_repo",
+                "boolean",
+                "NO",
+                Some("false")
+            ),
+        ],
+        "the columns are as P1 writes them"
+    );
+    let old_key: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_constraint WHERE conname = 'repo_project_id_name_key'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("look for the old name key");
+    assert_eq!(old_key, 0, "repo_project_id_name_key is dropped");
+    let live_name: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' \
+            AND indexname = 'uq_repo_live_name'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read uq_repo_live_name");
+    assert_eq!(
+        live_name,
+        "CREATE UNIQUE INDEX uq_repo_live_name ON public.repo USING btree (project_id, name) \
+         WHERE (archived_at IS NULL)"
+    );
+    let deferral: (bool, bool) = sqlx::query_as(
+        "SELECT tgdeferrable, tginitdeferred FROM pg_trigger \
+          WHERE tgname = 'trg_repo_one_primary' AND tgrelid = 'repo'::regclass",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read trg_repo_one_primary");
+    assert_eq!(deferral, (true, true), "the trigger waits for COMMIT");
+
+    let first = insert("first", true).await.expect("a first, primary repo");
+    let second = insert("second", false).await.expect("a second, live repo");
+    let err = insert("third", true)
+        .await
+        .expect_err("a second live primary is refused");
+    refused(&err, "23505", "uq_repo_primary", "a second live primary");
+
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE repo SET is_primary = false WHERE id = $1")
+        .bind(first)
+        .execute(&mut *tx)
+        .await
+        .expect("the demote alone passes: the trigger is deferred");
+    let err = tx
+        .commit()
+        .await
+        .expect_err("two live repos and no primary are refused at COMMIT");
+    refused(
+        &err,
+        "23514",
+        "trg_repo_one_primary",
+        "a commit that leaves no primary",
+    );
+    assert_eq!(
+        err.as_database_error().map(|db| db.message().to_owned()),
+        Some(format!(
+            "project {project} has 2 live repos and 0 primaries"
+        )),
+        "the trigger names the project and its counts"
+    );
+    let primary: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM repo WHERE project_id = $1 AND is_primary")
+            .bind(project)
+            .fetch_one(pool)
+            .await
+            .expect("read the primary");
+    assert_eq!(primary, first, "the refused commit changed nothing");
+
+    let mut tx = pool.begin().await.expect("begin");
+    for (id, is_primary) in [(first, false), (second, true)] {
+        sqlx::query("UPDATE repo SET is_primary = $2 WHERE id = $1")
+            .bind(id)
+            .bind(is_primary)
+            .execute(&mut *tx)
+            .await
+            .expect("demote, then promote");
+    }
+    tx.commit().await.expect("a demote then promote commits");
+
+    let err = sqlx::query("UPDATE repo SET archived_at = now() WHERE id = $1")
+        .bind(second)
+        .execute(pool)
+        .await
+        .expect_err("archiving the primary in place is refused");
+    refused(
+        &err,
+        "23514",
+        "chk_repo_archived_not_primary",
+        "an archived primary",
+    );
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("UPDATE repo SET is_primary = false, archived_at = now() WHERE id = $1")
+        .bind(second)
+        .execute(&mut *tx)
+        .await
+        .expect("archive the primary");
+    sqlx::query("UPDATE repo SET is_primary = true WHERE id = $1")
+        .bind(first)
+        .execute(&mut *tx)
+        .await
+        .expect("promote its successor");
+    tx.commit().await.expect("an archive then promote commits");
+
+    let again = insert("second", false)
+        .await
+        .expect("an archived repo's name registers again");
+    assert_ne!(again, second, "a new row");
+    let err = insert("second", false)
+        .await
+        .expect_err("a second live repo of a name is refused");
+    refused(&err, "23505", "uq_repo_live_name", "a second live name");
+
+    let solo_project = insert_project(pool, user, "solo").await;
+    let solo: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO repo (project_id, name, is_primary) VALUES ($1, 'solo', true) RETURNING id",
+    )
+    .bind(solo_project)
+    .fetch_one(pool)
+    .await
+    .expect("a lone primary");
+    sqlx::query("UPDATE repo SET is_primary = false, archived_at = now() WHERE id = $1")
+        .bind(solo)
+        .execute(pool)
+        .await
+        .expect("archiving the last live repo leaves the project repo-less");
+
+    let try_repo =
+        async |name: &str,
+               vcs: &str,
+               (branch, remote, integrate): (Option<&str>, Option<&str>, Option<&str>)|
+               -> Result<uuid::Uuid, sqlx::Error> {
+            sqlx::query_scalar(
+                "INSERT INTO repo (project_id, name, vcs, default_branch, remote_url, integrate) \
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            )
+            .bind(project)
+            .bind(name)
+            .bind(vcs)
+            .bind(branch)
+            .bind(remote)
+            .bind(integrate)
+            .fetch_one(pool)
+            .await
+        };
+    for (vcs, fields, constraint, what) in [
+        (
+            "folder",
+            (Some("main"), None, None),
+            "chk_repo_git_fields",
+            "a folder with a branch",
+        ),
+        (
+            "folder",
+            (None, Some("git@example.invalid:f.git"), None),
+            "chk_repo_git_fields",
+            "a folder with a remote",
+        ),
+        (
+            "folder",
+            (None, None, Some("push")),
+            "chk_repo_git_fields",
+            "a folder that pushes",
+        ),
+        (
+            "folder",
+            (None, None, Some("pull_request")),
+            "chk_repo_git_fields",
+            "a folder that opens pull requests",
+        ),
+        (
+            "git",
+            (None, None, None),
+            "chk_repo_git_fields",
+            "a git repo without a branch",
+        ),
+        (
+            "svn",
+            (Some("main"), None, None),
+            "chk_repo_vcs",
+            "an unknown kind",
+        ),
+    ] {
+        let err = try_repo("refused", vcs, fields).await.expect_err(what);
+        refused(&err, "23514", constraint, what);
+    }
+    let folder = try_repo("notes", "folder", (None, None, Some("local")))
+        .await
+        .expect("a folder that integrates locally");
+    try_repo("drafts", "folder", (None, None, None))
+        .await
+        .expect("a folder on the project's default");
+
+    let box_id = insert_box(pool, user).await;
+    let run = insert_run(pool, project, "graph", "done", box_id, user).await;
+    let step = insert_role_step(pool, run, 0, "step", None, None)
+        .await
+        .expect("plant a step");
+    let tree = async |files_changed: Option<i32>| -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO run_step_tree (run_step_id, repo_id, mode, path, base_ref, \
+                                        files_changed) \
+             VALUES ($1, $2, 'copy', '/tmp/htui-0060', 'folder:local', $3) \
+             ON CONFLICT (run_step_id, repo_id) DO UPDATE SET files_changed = $3",
+        )
+        .bind(step)
+        .bind(folder)
+        .bind(files_changed)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    };
+    let err = tree(Some(-1))
+        .await
+        .expect_err("a negative count is refused");
+    refused(
+        &err,
+        "23514",
+        "chk_run_step_tree_files_changed",
+        "files_changed = -1",
+    );
+    tree(None).await.expect("no count yet");
+    tree(Some(0)).await.expect("nothing written back");
+    tree(Some(3)).await.expect("three paths written back");
+
+    // run_step_tree's repo key has no cascade (0003), so the run goes first.
+    sqlx::query("DELETE FROM run WHERE id = $1")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("delete the run and its trees");
+    sqlx::query("DELETE FROM project WHERE id = $1")
+        .bind(project)
+        .execute(pool)
+        .await
+        .expect("a project delete takes its repos with the trigger quiet");
+    assert_eq!(
+        common::count(pool, "repo").await,
+        1,
+        "only the solo project's archived repo is left"
+    );
 
     db.drop_db().await;
 }
