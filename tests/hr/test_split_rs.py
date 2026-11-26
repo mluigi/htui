@@ -1,0 +1,1162 @@
+"""scripts/split-rs.py: the Rust module splitter (CLEAN-13 M1 T1).
+
+Run: python3 -I -B -m unittest discover -s tests/hr -p 'test_split_rs.py'
+"""
+
+import contextlib
+import importlib.util
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "..", "..", "scripts", "split-rs.py")
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("split_rs", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(mod)
+    return mod
+
+
+S = load()
+
+HAVE_RUSTFMT = shutil.which("rustfmt") is not None
+HAVE_GIT = shutil.which("git") is not None
+HAVE_CARGO = shutil.which("cargo") is not None
+
+
+def run(*argv):
+    """Run the CLI in process: (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = S.main(list(argv))
+        except SystemExit as e:
+            code = e.code
+    return code, out.getvalue(), err.getvalue()
+
+
+# A module with everything the splitter has to keep apart: a use block, a macro, a pub(crate) item, a
+# helper, a section comment, a raw string and a plain string that span lines, a doc comment, cfg and tokio
+# attributes, strings and comments that mention `super::`, an un-rustfmt'd `vec!`, and a nested module.
+ENGINE = '''//! Engine.
+
+use std::fmt;
+
+pub fn production() -> u32 {
+    1
+}
+
+/// The tests.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    macro_rules! twice {
+        ($e:expr) => {
+            $e + $e
+        };
+    }
+
+    const LIMIT: u32 = 3;
+
+    pub(crate) fn shared() -> u32 {
+        4
+    }
+
+    fn helper() -> u32 {
+        super::production() + 1
+    }
+
+    // ---- topic a ----
+
+    #[test]
+    fn a_one() {
+        assert_eq!(helper(), 2);
+        let v = vec![
+            1,
+            2,
+        ];
+        assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn a_two() {
+        let s = r#"first { "q" }
+  stays"#;
+        assert!(s.contains('{'));
+        let t = "plain
+    string }";
+        assert!(!t.is_empty());
+    }
+
+    /// Doc of b.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn b_one() {
+        assert_eq!(twice!(2), 4);
+        let p = "super::production"; // super::production in a comment
+        let _ = p;
+    }
+
+    #[test]
+    fn b_two() {
+        assert_eq!(super::super::outer(), 7);
+        let _ = inner::go();
+    }
+
+    mod nested {
+        use super::*;
+
+        #[test]
+        fn n_one() {
+            assert_eq!(super::LIMIT, 3);
+        }
+    }
+}
+'''
+
+# The same without pub items, nested modules or anything after the moved items.
+SIMPLE = '''use std::fmt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper() -> u32 {
+        super::base() + 1
+    }
+
+    // ---- topic ----
+
+    #[test]
+    fn one() {
+        assert_eq!(helper(), 2);
+    }
+
+    #[test]
+    fn two() {
+        assert_eq!(super::super::base(), 1);
+    }
+}
+'''
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = os.path.realpath(self._tmp.name)
+
+    def p(self, rel):
+        return os.path.join(self.root, rel)
+
+    def write(self, rel, text):
+        path = self.p(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        return path
+
+    def read(self, rel):
+        with open(self.p(rel), encoding="utf-8", newline="") as f:
+            return f.read()
+
+    def exists(self, rel):
+        return os.path.exists(self.p(rel))
+
+    def tree(self):
+        snap = {}
+        for d, _dirs, files in os.walk(self.root):
+            if ".git" in d.split(os.sep):
+                continue
+            for name in files:
+                full = os.path.join(d, name)
+                with open(full, encoding="utf-8", newline="") as f:
+                    snap[os.path.relpath(full, self.root)] = f.read()
+        return snap
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", self.root, *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit_all(self):
+        if not os.path.isdir(self.p(".git")):
+            self.git("init", "-q", "-b", "main")
+            self.git("config", "user.email", "t@example.invalid")
+            self.git("config", "user.name", "t")
+            self.git("config", "commit.gpgsign", "false")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        return self.git("rev-parse", "HEAD")
+
+    def items(self, text):
+        return S.top_items(text)
+
+    def item(self, text, name):
+        for it in self.items(text):
+            if it.name == name:
+                return it
+        raise AssertionError("no item %r in %r" % (name, [i.name for i in self.items(text)]))
+
+
+class LexerTest(unittest.TestCase):
+    def kinds(self, text):
+        return [(t.kind, text[t.start : t.end]) for t in S.lex(text) if t.kind != "ws"]
+
+    def assertRoundTrip(self, text):
+        self.assertEqual("".join(text[t.start : t.end] for t in S.lex(text)), text)
+
+    def test_raw_string_is_one_token(self):
+        src = 'let a = r#"{ "a" }"#; let b = 1;'
+        self.assertIn(("str", 'r#"{ "a" }"#'), self.kinds(src))
+        self.assertIn(("ident", "b"), self.kinds(src))
+        self.assertRoundTrip(src)
+
+    def test_raw_string_any_hash_count(self):
+        src = 'x = r###"a "## } "# b"###; y = r"plain \\";'
+        kinds = self.kinds(src)
+        self.assertIn(("str", 'r###"a "## } "# b"###'), kinds)
+        self.assertIn(("str", 'r"plain \\"'), kinds)
+
+    def test_string_with_brace_and_indented_second_line(self):
+        src = 'let s = "a }\n    b"; let c = 2;'
+        self.assertIn(("str", '"a }\n    b"'), self.kinds(src))
+        self.assertRoundTrip(src)
+
+    def test_string_escapes(self):
+        src = r'let s = "q\"}\\"; let n = 3;'
+        self.assertIn(("str", r'"q\"}\\"'), self.kinds(src))
+        self.assertIn(("ident", "n"), self.kinds(src))
+
+    def test_prefixed_strings(self):
+        src = 'a = b"x}"; b = br#"y}"#; c = c"z}"; d = cr"w}"; e = b\'}\';'
+        kinds = self.kinds(src)
+        for text in ('b"x}"', 'br#"y}"#', 'c"z}"', 'cr"w}"'):
+            self.assertIn(("str", text), kinds)
+        self.assertIn(("char", "b'}'"), kinds)
+
+    def test_nested_block_comment(self):
+        src = "a /* x /* y } */ z } */ b"
+        kinds = self.kinds(src)
+        self.assertEqual(kinds, [("ident", "a"), ("block", "/* x /* y } */ z } */"), ("ident", "b")])
+
+    def test_line_comments(self):
+        src = "a // c }\n/// d {\n//! e\nb"
+        kinds = self.kinds(src)
+        self.assertEqual(
+            kinds,
+            [("ident", "a"), ("line", "// c }"), ("line", "/// d {"), ("line", "//! e"), ("ident", "b")],
+        )
+
+    def test_chars_lifetimes_and_labels(self):
+        src = "fn f<'a>(x: &'a str) { let c = '{'; let q = '\\''; let b = b'}'; let u = '\\u{7f}'; 'outer: loop { break 'outer; } }"
+        kinds = self.kinds(src)
+        for text in ("'{'", "'\\''", "'\\u{7f}'"):
+            self.assertIn(("char", text), kinds)
+        self.assertIn(("char", "b'}'"), kinds)
+        self.assertEqual([t for k, t in kinds if k == "life"], ["'a", "'a", "'outer", "'outer"])
+        self.assertRoundTrip(src)
+
+    def test_static_lifetime_and_underscore_char(self):
+        src = "let s: &'static str = ''; let c = '_'; let d = 'x';".replace("''", '""')
+        kinds = self.kinds(src)
+        self.assertIn(("life", "'static"), kinds)
+        self.assertIn(("char", "'_'"), kinds)
+        self.assertIn(("char", "'x'"), kinds)
+
+    def test_raw_identifier(self):
+        src = "let r#type = 1; let r = 2;"
+        kinds = self.kinds(src)
+        self.assertIn(("ident", "r#type"), kinds)
+        self.assertIn(("ident", "r"), kinds)
+
+    def test_punctuation_and_paths(self):
+        src = "a::b::<C>()"
+        self.assertEqual(
+            [t for _, t in self.kinds(src)], ["a", "::", "b", "::", "<", "C", ">", "(", ")"]
+        )
+
+    def test_numbers_do_not_eat_ranges(self):
+        src = "for i in 0..10 { let x = 1.5e-3 + 2.0f32 + 0xFF_u8 as f32 + 1_000; v.0.max(1); }"
+        kinds = self.kinds(src)
+        self.assertIn(("num", "0"), kinds)
+        self.assertIn(("num", "10"), kinds)
+        self.assertIn(("num", "1.5e-3"), kinds)
+        self.assertIn(("num", "2.0f32"), kinds)
+        self.assertIn(("num", "0xFF_u8"), kinds)
+        self.assertRoundTrip(src)
+
+    def test_round_trip_crlf_and_unicode(self):
+        src = 'fn é() {\r\n    let s = "ü\r\n  x";\r\n}\r\n'
+        self.assertRoundTrip(src)
+
+    def test_unterminated_string_names_the_line(self):
+        with self.assertRaises(S.SplitError) as cm:
+            S.lex('fn a() {}\nlet s = "open\nrest')
+        self.assertEqual(cm.exception.line, 2)
+
+    def test_unterminated_block_comment(self):
+        with self.assertRaises(S.SplitError):
+            S.lex("a /* never closed")
+
+
+class ItemsTest(Tmp):
+    SRC = '''//! Header.
+#![allow(dead_code)]
+
+use std::fmt;
+
+/// A thing.
+#[derive(Debug)]
+pub struct Thing {
+    a: u32,
+}
+
+impl Thing {
+    fn one(&self) -> u32 {
+        1
+    }
+}
+
+impl Thing {
+    fn two(&self) -> u32 {
+        2
+    }
+}
+
+impl fmt::Display for Thing {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{{}}")
+    }
+}
+
+// ---- section ----
+// second line
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn t_async() {}
+
+#[test]
+fn t_plain() {}
+
+pub(crate) const K: [u8; 3] = [1, 2, 3];
+const BRACED: Thing = Thing { a: 1 };
+static mut COUNTER: u32 = 0;
+type Alias = Vec<u8>;
+pub(super) fn visible() {}
+struct Unit;
+struct Tuple(u32);
+enum E {
+    A,
+    B,
+}
+trait T {
+    fn m(&self);
+}
+macro_rules! m {
+    () => {};
+}
+thread_local! {
+    static X: u32 = 1;
+}
+mod inline_mod {
+    pub fn f() {}
+}
+mod file_mod;
+extern crate alloc;
+const fn cf() -> u32 {
+    1
+}
+unsafe impl Send for Thing {}
+
+// trailing one
+// trailing two
+'''
+
+    def test_kinds_names_and_flags(self):
+        items = self.items(self.SRC)
+        got = [(i.kind, i.name) for i in items]
+        self.assertEqual(
+            got,
+            [
+                ("inner_doc", "//!"),
+                ("inner_attr", "#![allow(dead_code)]"),
+                ("use", "use std::fmt"),
+                ("struct", "Thing"),
+                ("impl", "impl Thing"),
+                ("impl", "impl Thing#2"),
+                ("impl", "impl fmt::Display for Thing"),
+                ("fn", "t_async"),
+                ("fn", "t_plain"),
+                ("const", "K"),
+                ("const", "BRACED"),
+                ("static", "COUNTER"),
+                ("type", "Alias"),
+                ("fn", "visible"),
+                ("struct", "Unit"),
+                ("struct", "Tuple"),
+                ("enum", "E"),
+                ("trait", "T"),
+                ("macro_rules", "m"),
+                ("macro_call", "thread_local!"),
+                ("mod", "inline_mod"),
+                ("modfile", "file_mod"),
+                ("extern_crate", "alloc"),
+                ("fn", "cf"),
+                ("impl", "impl Send for Thing"),
+                ("trailing", "<trailing>"),
+            ],
+        )
+
+    def test_leading_lines_attach_to_the_next_item(self):
+        thing = self.item(self.SRC, "Thing")
+        lines = self.SRC.split("\n")
+        self.assertEqual(lines[thing.first - 1], "/// A thing.")
+        self.assertEqual(lines[thing.last - 1], "}")
+        self.assertEqual(thing.last - thing.first, 4)
+        t_async = self.item(self.SRC, "t_async")
+        # the blank-line-separated section comment, then the attributes, then the item
+        self.assertEqual(lines[t_async.first - 1], "// ---- section ----")
+        self.assertEqual(lines[t_async.last - 1], "async fn t_async() {}")
+        self.assertEqual(t_async.last - t_async.first, 5)
+
+    def test_visibility_cfg_and_test_flags(self):
+        by = {i.name: i for i in self.items(self.SRC)}
+        self.assertTrue(by["t_async"].is_test)
+        self.assertEqual(by["t_async"].cfgs, ["cfg(unix)"])
+        self.assertTrue(by["t_plain"].is_test)
+        self.assertFalse(by["t_plain"].cfgs)
+        self.assertEqual(by["K"].vis, "pub(crate)")
+        self.assertEqual(by["visible"].vis, "pub(super)")
+        self.assertEqual(by["Thing"].vis, "pub")
+        self.assertEqual(by["BRACED"].vis, "")
+        self.assertFalse(by["Thing"].is_test)
+
+    def test_items_end_at_brace_or_semicolon(self):
+        by = {i.name: i for i in self.items(self.SRC)}
+        lines = self.SRC.split("\n")
+        for name in ("K", "BRACED", "COUNTER", "Alias", "Unit", "Tuple"):
+            self.assertEqual(by[name].first, by[name].last, name)
+        self.assertEqual(lines[by["E"].last - 1], "}")
+        self.assertEqual(lines[by["thread_local!"].last - 1], "}")
+        self.assertEqual(lines[by["cf"].last - 1], "}")
+
+    def test_trailing_comments_are_a_pseudo_item(self):
+        last = self.items(self.SRC)[-1]
+        self.assertEqual(last.kind, "trailing")
+        lines = self.SRC.split("\n")
+        self.assertEqual(lines[last.first - 1], "// trailing one")
+        self.assertEqual(lines[last.last - 1], "// trailing two")
+
+    def test_trailing_comment_on_an_items_last_line_stays_with_it(self):
+        src = "fn a() {\n} // end of a\n\nfn b() {}\n"
+        a, b = self.items(src)
+        self.assertEqual((a.first, a.last), (1, 2))
+        self.assertEqual((b.first, b.last), (4, 4))
+
+    def test_extern_blocks_unions_and_qualified_fns(self):
+        src = (
+            'unsafe extern "C" {\n    fn c_fn();\n}\n\n'
+            "union U {\n    a: u32,\n    b: f32,\n}\n\n"
+            "pub(in crate::x) async unsafe fn q() {}\n\n"
+            "impl<T: Fn() -> u32> Holder<T> where T: Clone {\n    fn f(&self) {}\n}\n\n"
+            "pub static GLOBAL: [u8; 2] = [0; 2];\n"
+        )
+        got = [(i.kind, i.name, i.vis) for i in self.items(src)]
+        self.assertEqual(
+            got,
+            [
+                ("extern_block", 'extern "C"', ""),
+                ("union", "U", ""),
+                ("fn", "q", "pub(in crate::x)"),
+                ("impl", "impl<T: Fn() -> u32> Holder<T>", ""),
+                ("static", "GLOBAL", "pub"),
+            ],
+        )
+
+    def test_malformed_sources_are_refused_with_a_line(self):
+        for src, line in (
+            ("fn a() {}\n\n#[test]\n", 3),
+            ("struct S\n", 1),
+            ("fn a() {}\nlet x = 1;\n", 2),
+        ):
+            with self.assertRaises(S.SplitError, msg=src) as cm:
+                S.top_items(src, "m.rs")
+            self.assertEqual(cm.exception.line, line, src)
+
+    def test_inline_module_body_items(self):
+        src = self.SRC
+        it = self.item(src, "inline_mod")
+        self.assertTrue(it.inline)
+        self.assertFalse(self.item(src, "file_mod").inline)
+
+    def test_outline_cli(self):
+        path = self.write("engine.rs", ENGINE)
+        code, out, err = run("outline", path, "--module", "tests")
+        self.assertEqual(code, 0, err)
+        self.assertIn("fn a_one [test]", out)
+        self.assertIn("fn b_one [test] [cfg(unix)]", out)
+        self.assertIn("fn shared [pub(crate)]", out)
+        self.assertIn("macro_rules twice", out)
+        self.assertIn("mod nested", out)
+        self.assertIn("5 tests", out)  # a_one, a_two, b_one, b_two and nested::n_one
+        code, out, err = run("outline", path, "--module", "tests::nested")
+        self.assertEqual(code, 0, err)
+        self.assertIn("fn n_one [test]", out)
+        self.assertIn("1 tests", out)
+
+    def test_outline_whole_file(self):
+        path = self.write("engine.rs", ENGINE)
+        code, out, err = run("outline", path)
+        self.assertEqual(code, 0, err)
+        self.assertIn("mod tests", out)
+        self.assertIn("fn production [pub]", out)
+
+    def test_outline_unknown_module_is_refused(self):
+        path = self.write("engine.rs", ENGINE)
+        code, out, err = run("outline", path, "--module", "tests::nope")
+        self.assertEqual(code, 1)
+        self.assertIn("nope", err)
+
+
+class ExtractTest(Tmp):
+    def extract(self, *extra, text=ENGINE):
+        path = self.write("engine.rs", text)
+        return run("extract", path, "--module", "tests", *extra)
+
+    def test_body_deindented_except_string_interiors(self):
+        code, out, err = self.extract("--doc", "Tests of the engine.")
+        self.assertEqual(code, 0, err)
+        child = self.read("engine/tests.rs")
+        self.assertTrue(child.startswith("//! Tests of the engine.\n\nuse super::*;\nuse std::sync::mpsc;\n"))
+        # the raw string's second line (two spaces) and the plain string's second line (four spaces)
+        self.assertIn('    let s = r#"first { "q" }\n  stays"#;\n', child)
+        self.assertIn('    let t = "plain\n    string }";\n', child)
+        self.assertIn("\nfn helper() -> u32 {\n    super::production() + 1\n}\n", child)
+        self.assertIn("\nmod nested {\n    use super::*;\n", child)
+        self.assertTrue(child.endswith("}\n"))
+        self.assertNotIn("\n    macro_rules", child)
+
+    def test_declaration_keeps_attributes_and_docs(self):
+        code, out, err = self.extract("--doc", "x")
+        self.assertEqual(code, 0, err)
+        engine = self.read("engine.rs")
+        self.assertIn("/// The tests.\n#[cfg(test)]\nmod tests;\n", engine)
+        self.assertNotIn("fn helper", engine)
+        self.assertTrue(engine.startswith("//! Engine.\n\nuse std::fmt;\n"))
+
+    def test_mod_rs_path(self):
+        code, out, err = self.extract("--mod-rs", "--doc", "x")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.exists("engine/tests/mod.rs"))
+        self.assertFalse(self.exists("engine/tests.rs"))
+
+    def test_inner_cfg(self):
+        code, out, err = self.extract("--inner-cfg", "--doc", "Tests of the engine.")
+        self.assertEqual(code, 0, err)
+        child = self.read("engine/tests.rs")
+        self.assertTrue(child.startswith("//! Tests of the engine.\n#![cfg(test)]\n\nuse super::*;"))
+
+    def test_default_doc_line(self):
+        code, out, err = self.extract()
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.read("engine/tests.rs").startswith("//! "))
+
+    def test_inner_cfg_needs_a_cfg(self):
+        src = "mod plain {\n    pub fn f() {}\n}\n"
+        path = self.write("a.rs", src)
+        before = self.tree()
+        code, out, err = run("extract", path, "--module", "plain", "--inner-cfg")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.tree(), before)
+
+    def test_lib_rs_mod_rs_and_main_rs_use_their_own_directory(self):
+        src = "#[cfg(test)]\nmod tests {\n    fn a() {}\n}\n"
+        path = self.write("src/lib.rs", src)
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.exists("src/tests.rs"))
+        path = self.write("src/store/mod.rs", src)
+        code, out, err = run("extract", path, "--module", "tests", "--mod-rs", "--doc", "x")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.exists("src/store/tests/mod.rs"))
+
+    def test_module_after_macro_rules_keeps_its_place(self):
+        src = "macro_rules! m {\n    () => {};\n}\n\n#[cfg(test)]\nmod tests {\n    fn a() {}\n}\n\nfn after() {}\n"
+        path = self.write("a.rs", src)
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            self.read("a.rs"),
+            "macro_rules! m {\n    () => {};\n}\n\n#[cfg(test)]\nmod tests;\n\nfn after() {}\n",
+        )
+        self.assertEqual(self.read("a/tests.rs"), "//! x\n\nfn a() {}\n")
+
+    def test_pub_crate_declaration_and_trailing_comment(self):
+        src = "pub(crate) mod tests { // the tests\n    fn a() {}\n} // end\n"
+        path = self.write("a.rs", src)
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x")
+        self.assertEqual(code, 1, "a comment after the opening brace is not line-aligned")
+        src = "pub(crate) mod tests {\n    fn a() {}\n} // end\n"
+        path = self.write("a.rs", src)
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.read("a.rs"), "pub(crate) mod tests; // end\n")
+
+    def test_crlf_files_keep_their_line_endings(self):
+        src = ENGINE.replace("\n", "\r\n")
+        path = self.write("engine.rs", src)
+        code, out, err = run("extract", path, "--module", "tests", "--inner-cfg", "--doc", "Tests.")
+        self.assertEqual(code, 0, err)
+        for rel in ("engine.rs", "engine/tests.rs"):
+            text = self.read(rel)
+            self.assertNotIn("\n", text.replace("\r\n", ""), rel)
+        self.assertIn('  stays"#;\r\n', self.read("engine/tests.rs"))
+        self.assertEqual(run("selfcheck", path, self.p("engine/tests.rs"))[0], 0)
+
+    def test_refuses_an_existing_target(self):
+        path = self.write("engine.rs", ENGINE)
+        self.write("engine/tests.rs", "// mine\n")
+        before = self.tree()
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("engine/tests.rs", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_refuses_a_path_attribute(self):
+        src = '#[path = "elsewhere.rs"]\nmod tests {\n    fn a() {}\n}\n'
+        path = self.write("a.rs", src)
+        before = self.tree()
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("path", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_refuses_an_unknown_or_file_module(self):
+        path = self.write("a.rs", "mod there;\nfn f() {}\n")
+        for name in ("missing", "there"):
+            code, out, err = run("extract", path, "--module", name, "--doc", "x")
+            self.assertEqual(code, 1, name)
+            self.assertIn(name, err)
+
+    def test_refuses_a_line_less_indented_than_the_body(self):
+        src = "mod tests {\n    fn a() {}\n  fn b() {}\n}\n"
+        path = self.write("a.rs", src)
+        before = self.tree()
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("a.rs:3", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_dry_run_writes_nothing(self):
+        path = self.write("engine.rs", ENGINE)
+        before = self.tree()
+        code, out, err = run("extract", path, "--module", "tests", "--doc", "x", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.tree(), before)
+        self.assertIn("engine/tests.rs", out)
+
+    def test_selfcheck_round_trips_every_inline_module(self):
+        path = self.write("engine.rs", ENGINE)
+        code, out, err = run("selfcheck", path)
+        self.assertEqual(code, 0, err + out)
+        self.assertIn("2 inline modules", out)
+
+    def test_selfcheck_names_unbalanced_braces(self):
+        path = self.write("bad.rs", "fn a() {\n    let x = 1;\n\nfn b() {}\n")
+        code, out, err = run("selfcheck", path)
+        self.assertEqual(code, 1)
+        self.assertIn("bad.rs:1", err)
+
+
+class SplitTest(Tmp):
+    def prepare(self, text=ENGINE):
+        path = self.write("engine.rs", text)
+        code, out, err = run("extract", path, "--module", "tests", "--mod-rs", "--inner-cfg", "--doc", "T.")
+        self.assertEqual(code, 0, err)
+        return self.p("engine/tests/mod.rs")
+
+    def split(self, *args, text=ENGINE):
+        mod = self.prepare(text)
+        return mod, run("split", mod, *args)
+
+    def test_span_by_names(self):
+        mod, (code, out, err) = self.split("--into", "topic_a", "--span", "a_one..a_two", "--doc", "Topic A.")
+        self.assertEqual(code, 0, err)
+        topic = self.read("engine/tests/topic_a.rs")
+        self.assertTrue(topic.startswith("//! Topic A.\n\nuse super::*;\n\n// ---- topic a ----\n\n#[test]\nfn a_one() {"))
+        self.assertIn("\n}\n\n#[test]\nfn a_two() {\n", topic)
+        self.assertIn('    let s = r#"first { "q" }\n  stays"#;\n', topic)
+        self.assertTrue(topic.endswith("}\n"))
+        parent = self.read("engine/tests/mod.rs")
+        self.assertNotIn("fn a_one", parent)
+        self.assertNotIn("fn a_two", parent)
+        self.assertNotIn("topic a", parent)
+        self.assertIn("fn helper", parent)
+        self.assertIn("fn b_one", parent)
+        # mod line last, after the nested module's closing brace, one blank line between
+        self.assertTrue(parent.endswith("    }\n}\n\nmod topic_a;\n"), parent[-80:])
+        self.assertNotIn("\n\n\n", parent)
+
+    def test_span_by_lines(self):
+        mod = self.prepare()
+        items = {i.name: i for i in S.top_items(self.read("engine/tests/mod.rs"))}
+        first = "L%d-%d" % (items["b_one"].first, items["b_one"].last)
+        code, out, err = run("split", mod, "--into", "topic_b", "--span", first + "..b_two", "--doc", "B.")
+        self.assertEqual(code, 0, err)
+        topic = self.read("engine/tests/topic_b.rs")
+        self.assertIn("/// Doc of b.\n#[cfg(unix)]\n#[tokio::test(flavor = \"current_thread\")]\nasync fn b_one() {", topic)
+        self.assertIn("fn b_two()", topic)
+        self.assertNotIn("fn b_one", self.read("engine/tests/mod.rs"))
+
+    def test_item_flags_move_single_items(self):
+        mod = self.prepare()
+        code, out, err = run("split", mod, "--into", "pair", "--item", "a_two", "--item", "b_two", "--doc", "P.")
+        self.assertEqual(code, 0, err)
+        topic = self.read("engine/tests/pair.rs")
+        self.assertLess(topic.index("fn a_two"), topic.index("fn b_two"))
+        self.assertIn("fn a_one", self.read("engine/tests/mod.rs"))
+
+    def test_use_macro_and_pub_items_in_a_span_are_kept_and_reported(self):
+        mod = self.prepare()
+        items = {i.name: i for i in S.top_items(self.read("engine/tests/mod.rs"))}
+        use_ref = "L%d-%d" % (items["use super::*"].first, items["use super::*"].last)
+        code, out, err = run("split", mod, "--into", "all", "--span", use_ref + "..a_two", "--doc", "All.")
+        self.assertEqual(code, 0, err)
+        parent = self.read("engine/tests/mod.rs")
+        self.assertIn("use super::*;\nuse std::sync::mpsc;\n", parent)
+        self.assertIn("macro_rules! twice {", parent)
+        self.assertIn("pub(crate) fn shared()", parent)
+        self.assertNotIn("const LIMIT", parent)
+        topic = self.read("engine/tests/all.rs")
+        self.assertIn("const LIMIT: u32 = 3;", topic)
+        self.assertNotIn("macro_rules", topic)
+        self.assertNotIn("fn shared", topic)
+        for name in ("use super::*", "use std::sync::mpsc", "twice", "shared"):
+            self.assertIn(name, out.split("kept", 1)[1], name)
+        # the macro stays before the mod lines
+        self.assertLess(parent.index("macro_rules! twice"), parent.index("mod all;"))
+
+    def test_super_paths_are_rewritten_in_code_tokens_only(self):
+        mod, (code, out, err) = self.split(
+            "--into", "ab", "--span", "helper..b_two", "--doc", "AB."
+        )
+        self.assertEqual(code, 0, err)
+        topic = self.read("engine/tests/ab.rs")
+        self.assertIn("super::super::production() + 1", topic)
+        self.assertIn("super::super::super::outer()", topic)
+        self.assertIn('let p = "super::production"; // super::production in a comment', topic)
+
+    def test_rewrite_down_and_up_directly(self):
+        src = (
+            "fn f() {\n"
+            "    let _ = super::X;\n"
+            "    let _ = super::super::Y;\n"
+            '    let s = "super::X"; // super::X\n'
+            "    /* super::X */\n"
+            "    pub(super) struct Z;\n"
+            "    use super::*;\n"
+            "    let _ = a::super::Q;\n"
+            "}\n"
+        )
+        down = S.rewrite_down(src)
+        self.assertEqual(
+            down,
+            "fn f() {\n"
+            "    let _ = super::super::X;\n"
+            "    let _ = super::super::super::Y;\n"
+            '    let s = "super::X"; // super::X\n'
+            "    /* super::X */\n"
+            "    pub(super) struct Z;\n"
+            "    use super::super::*;\n"
+            "    let _ = a::super::Q;\n"
+            "}\n",
+        )
+        self.assertEqual(S.rewrite_up(down), src)
+        self.assertEqual(S.rewrite_up("let _ = super::X;"), "let _ = self::X;")
+
+    def test_doc_comment_text_stays(self):
+        src = "/// See [`super::dispatch_fake`].\nfn f() {\n    super::g();\n}\n"
+        self.assertEqual(
+            S.rewrite_down(src), "/// See [`super::dispatch_fake`].\nfn f() {\n    super::super::g();\n}\n"
+        )
+
+    def test_dry_run_prints_and_writes_nothing(self):
+        mod = self.prepare()
+        before = self.tree()
+        code, out, err = run("split", mod, "--into", "topic_a", "--span", "a_one..a_two", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.tree(), before)
+        self.assertIn("topic_a.rs", out)
+
+    def test_append_adds_to_an_existing_topic(self):
+        mod = self.prepare()
+        code, out, err = run("split", mod, "--into", "topic", "--item", "a_one", "--doc", "T.")
+        self.assertEqual(code, 0, err)
+        before = self.tree()
+        code, out, err = run("split", mod, "--into", "topic", "--item", "a_two")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.tree(), before)
+        code, out, err = run("split", mod, "--into", "topic", "--item", "a_two", "--append")
+        self.assertEqual(code, 0, err)
+        topic = self.read("engine/tests/topic.rs")
+        self.assertLess(topic.index("fn a_one"), topic.index("fn a_two"))
+        self.assertEqual(topic.count("use super::*;"), 1)
+        self.assertEqual(self.read("engine/tests/mod.rs").count("mod topic;"), 1)
+
+    def test_refuses_a_topic_named_like_an_item(self):
+        mod = self.prepare()
+        before = self.tree()
+        code, out, err = run("split", mod, "--into", "helper", "--item", "a_one")
+        self.assertEqual(code, 1)
+        self.assertIn("helper", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_refuses_a_topic_a_use_imports(self):
+        mod = self.prepare()
+        before = self.tree()
+        code, out, err = run("split", mod, "--into", "mpsc", "--item", "a_one")
+        self.assertEqual(code, 1)
+        self.assertIn("mpsc", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_refuses_a_topic_that_is_a_path_head(self):
+        mod = self.prepare()
+        before = self.tree()
+        code, out, err = run("split", mod, "--into", "inner", "--item", "a_one")
+        self.assertEqual(code, 1)
+        self.assertIn("inner", err)
+        self.assertEqual(self.tree(), before)
+
+    def test_refuses_unknown_and_reversed_spans(self):
+        mod = self.prepare()
+        before = self.tree()
+        code, out, err = run("split", mod, "--into", "t", "--span", "a_one..nope")
+        self.assertEqual(code, 1)
+        self.assertIn("nope", err)
+        code, out, err = run("split", mod, "--into", "t", "--span", "b_two..a_one")
+        self.assertEqual(code, 1)
+        self.assertIn("reversed", err)
+        code, out, err = run("split", mod, "--into", "t", "--item", "nope")
+        self.assertEqual(code, 1)
+        code, out, err = run("split", mod, "--into", "t", "--item", "twice")
+        self.assertEqual(code, 1, "a macro_rules! cannot be named as an item to move")
+        self.assertEqual(self.tree(), before)
+
+    def test_a_span_of_kept_items_only_is_refused(self):
+        mod = self.prepare()
+        before = self.tree()
+        code, out, err = run("split", mod, "--into", "t", "--span", "twice..twice")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.tree(), before)
+
+    def test_blank_runs_collapse_at_the_seam(self):
+        mod = self.prepare()
+        code, out, err = run("split", mod, "--into", "t", "--item", "helper", "--item", "a_two")
+        self.assertEqual(code, 0, err)
+        parent = self.read("engine/tests/mod.rs")
+        self.assertNotIn("\n\n\n", parent)
+        self.assertIn("}\n\n// ---- topic a ----\n\n#[test]\nfn a_one", parent)
+
+    def test_mod_line_joins_an_existing_mod_group(self):
+        mod = self.prepare(SIMPLE)
+        self.assertEqual(run("split", mod, "--into", "x", "--item", "one", "--doc", "X.")[0], 0)
+        self.assertEqual(run("split", mod, "--into", "y", "--item", "two", "--doc", "Y.")[0], 0)
+        self.assertTrue(self.read("engine/tests/mod.rs").endswith("}\n\nmod x;\nmod y;\n"))
+
+
+class HoistTest(Tmp):
+    def test_hoist_undoes_split_byte_for_byte(self):
+        path = self.write("engine.rs", SIMPLE)
+        self.assertEqual(run("extract", path, "--module", "tests", "--mod-rs", "--doc", "T.")[0], 0)
+        mod = self.p("engine/tests/mod.rs")
+        before = self.read("engine/tests/mod.rs")
+        code, out, err = run("split", mod, "--into", "topic", "--span", "one..two", "--doc", "X.")
+        self.assertEqual(code, 0, err)
+        self.assertIn("super::super::super::base()", self.read("engine/tests/topic.rs"))
+        topic = self.p("engine/tests/topic.rs")
+        code, out, err = run("hoist", topic, "--item", "one", "--item", "two")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.read("engine/tests/mod.rs"), before + "\nmod topic;\n")
+        self.assertEqual(self.read("engine/tests/topic.rs"), "//! X.\n\nuse super::*;\n")
+
+    def test_hoist_into_a_sibling_parent_file(self):
+        self.write("engine.rs", "fn a() {}\n\nmod walk;\n")
+        self.write("engine/walk.rs", "//! Walk.\n\nuse super::*;\n\nfn b() {\n    super::a();\n}\n")
+        code, out, err = run("hoist", self.p("engine/walk.rs"), "--item", "b")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.read("engine.rs"), "fn a() {}\n\nfn b() {\n    self::a();\n}\n\nmod walk;\n")
+
+    def test_hoist_refuses_unknown_and_unmovable_items(self):
+        self.write("engine.rs", "mod walk;\n")
+        walk = self.write("engine/walk.rs", "use super::*;\n\nfn b() {}\n")
+        before = self.tree()
+        self.assertEqual(run("hoist", walk, "--item", "nope")[0], 1)
+        self.assertEqual(run("hoist", walk, "--item", "use super::*")[0], 1)
+        self.assertEqual(self.tree(), before)
+
+    def test_hoist_needs_a_parent_file(self):
+        walk = self.write("orphan/walk.rs", "fn b() {}\n")
+        code, out, err = run("hoist", walk, "--item", "b")
+        self.assertEqual(code, 1)
+        self.assertIn("parent", err)
+
+
+@unittest.skipUnless(HAVE_GIT and HAVE_RUSTFMT, "needs git and rustfmt")
+class VerifyTest(Tmp):
+    def pipeline(self, extra=None):
+        """Commit ENGINE, then extract, split twice (and whatever extra does): return the base commit."""
+        path = self.write("engine.rs", ENGINE)
+        base = self.commit_all()
+        self.assertEqual(
+            run("extract", path, "--module", "tests", "--mod-rs", "--inner-cfg", "--doc", "T.")[0], 0
+        )
+        mod = self.p("engine/tests/mod.rs")
+        self.assertEqual(run("split", mod, "--into", "topic_a", "--span", "a_one..a_two", "--doc", "A.")[0], 0)
+        self.assertEqual(run("split", mod, "--into", "topic_b", "--span", "b_one..b_two", "--doc", "B.")[0], 0)
+        self.assertEqual(run("extract", mod, "--module", "nested", "--doc", "N.")[0], 0)
+        if extra:
+            extra()
+        return base
+
+    def verify(self, base, *more):
+        return run("verify", "--base", base, "--no-cargo", *more, self.p("engine.rs"))
+
+    def test_passes_on_extract_split_and_hoist(self):
+        def hoist():
+            self.assertEqual(
+                run("hoist", self.p("engine/tests/topic_b.rs"), "--item", "b_two")[0], 0
+            )
+
+        base = self.pipeline(hoist)
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("engine/tests/topic_a.rs", out)
+        self.assertIn("5/5", out)
+        self.assertIn("verify ok", out)
+
+    def test_passes_after_rustfmt_rewrapped_the_moved_files(self):
+        base = self.pipeline()
+        self.assertEqual(
+            subprocess.run(
+                ["rustfmt", "--edition", "2024", self.p("engine/tests/mod.rs")], capture_output=True
+            ).returncode,
+            0,
+        )
+        self.assertNotIn("vec![\n", self.read("engine/tests/topic_a.rs"))
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+
+    def fails_after(self, base, rel, old, new):
+        text = self.read(rel)
+        self.assertEqual(text.count(old), 1, (rel, old))
+        self.write(rel, text.replace(old, new))
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 1, out + err)
+        return out + err
+
+    def test_fails_on_one_changed_token(self):
+        base = self.pipeline()
+        report = self.fails_after(base, "engine/tests/topic_a.rs", "assert_eq!(helper(), 2);", "assert_eq!(helper(), 3);")
+        self.assertIn("-    assert_eq!(helper(), 2);", report)
+        self.assertIn("+    assert_eq!(helper(), 3);", report)
+
+    def test_fails_on_one_changed_byte_in_a_multi_line_string(self):
+        base = self.pipeline()
+        self.fails_after(base, "engine/tests/topic_a.rs", '{ "q" }\n  stays', '{ "q" }\n   stays')
+
+    def test_fails_when_a_string_was_de_indented_with_the_code(self):
+        base = self.pipeline()
+        self.fails_after(base, "engine/tests/topic_a.rs", 'let t = "plain\n    string }";', 'let t = "plain\nstring }";')
+
+    def test_fails_on_a_dropped_test(self):
+        base = self.pipeline()
+        text = self.read("engine/tests/topic_a.rs")
+        start = text.index("#[test]\nfn a_two()")
+        self.write("engine/tests/topic_a.rs", text[:start].rstrip("\n") + "\n")
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("a_two", out + err)
+
+    def test_fails_on_a_changed_cfg_of_a_moved_item(self):
+        base = self.pipeline()
+        self.fails_after(base, "engine/tests/topic_b.rs", "#[cfg(unix)]", "#[cfg(windows)]")
+
+    def test_fails_on_a_changed_module_header(self):
+        base = self.pipeline()
+        self.fails_after(base, "engine.rs", "#[cfg(test)]\nmod tests;", "#[cfg(any(test))]\nmod tests;")
+
+    def test_fails_when_a_super_chain_was_not_rewritten(self):
+        base = self.pipeline()
+        self.fails_after(
+            base, "engine/tests/topic_b.rs", "super::super::super::outer()", "super::super::outer()"
+        )
+
+    def test_fails_on_a_changed_nested_module_header(self):
+        base = self.pipeline()
+        self.fails_after(base, "engine/tests/mod.rs", "mod nested;", "pub mod nested;")
+
+    def test_fails_when_a_new_module_has_no_old_parent(self):
+        base = self.pipeline()
+        text = self.read("engine/tests/topic_a.rs")
+        self.write("engine/tests/topic_a.rs", text + "\nmod deeper {\n    #[test]\n    fn d() {}\n}\n")
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 1, out + err)
+
+    def test_a_missing_child_file_is_reported(self):
+        base = self.pipeline()
+        os.remove(self.p("engine/tests/topic_b.rs"))
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 1)
+        self.assertIn("topic_b", out + err)
+
+    def test_a_path_module_that_exists_at_the_base_is_opaque(self):
+        text = ENGINE.replace("use std::fmt;\n", 'use std::fmt;\n\n#[path = "other/xx.rs"]\nmod xx;\n')
+        self.write("engine.rs", text)
+        self.write("other/xx.rs", "#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() {}\n}\n")
+        base = self.commit_all()
+        path = self.p("engine.rs")
+        self.assertEqual(run("extract", path, "--module", "tests", "--mod-rs", "--doc", "T.")[0], 0)
+        code, out, err = run("verify", "--base", base, "--no-cargo", path)
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_path_module_new_since_the_base_is_refused(self):
+        self.write("engine.rs", ENGINE)
+        base = self.commit_all()
+        path = self.write("engine.rs", ENGINE.replace("use std::fmt;\n", 'use std::fmt;\n\n#[path = "x.rs"]\nmod xx;\n'))
+        self.write("x.rs", "fn x() {}\n")
+        code, out, err = run("verify", "--base", base, "--no-cargo", path)
+        self.assertEqual(code, 1)
+        self.assertIn("path", out + err)
+
+    def test_use_lines_compare_without_rustfmt_wrapping(self):
+        self.assertEqual(S.norm_use("use a::{\n    B,\n    C,\n};\n"), "use a::{B, C};")
+        self.assertEqual(S.norm_use("use a::{ B, C };"), "use a::{B, C};")
+
+    def test_default_base_is_the_merge_base_with_main(self):
+        self.write("engine.rs", ENGINE)
+        self.commit_all()
+        code, out, err = run("verify", "--no-cargo", self.p("engine.rs"))
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("base", out)
+
+    def test_selfcheck_finds_nothing_wrong_in_the_pipeline_result(self):
+        self.pipeline()
+        code, out, err = run("selfcheck", self.p("engine.rs"), self.p("engine/tests/mod.rs"), self.p("engine/tests/topic_a.rs"))
+        self.assertEqual(code, 0, out + err)
+
+
+CRATE_LIB = '''//! Demo.
+
+mod helpers;
+
+pub fn base() -> u32 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! twice {
+        ($e:expr) => {
+            $e + $e
+        };
+    }
+
+    fn helper() -> u32 {
+        base() + 1
+    }
+
+    #[test]
+    fn one() {
+        assert_eq!(helper(), 2);
+    }
+
+    #[test]
+    fn two() {
+        assert_eq!(twice!(helper()), 4);
+    }
+
+    // ---- three ----
+
+    #[test]
+    fn three() {
+        assert_eq!(twice!(1), 2);
+        let s = r#"keep
+  this"#;
+        assert_eq!(s.len(), 11);
+    }
+
+    mod nested {
+        use super::*;
+
+        #[test]
+        fn four() {
+            assert_eq!(super::helper(), 2);
+        }
+    }
+}
+'''
+
+
+@unittest.skipUnless(HAVE_GIT and HAVE_RUSTFMT and HAVE_CARGO, "needs git, rustfmt and cargo")
+class EndToEndTest(Tmp):
+    def test_extract_split_fmt_verify_against_cargo(self):
+        self.write(
+            "Cargo.toml",
+            '[package]\nname = "splitdemo"\nversion = "0.0.0"\nedition = "2024"\n\n[lib]\npath = "src/lib.rs"\n',
+        )
+        self.write(".gitignore", "target/\nCargo.lock\n")
+        lib = self.write("src/lib.rs", CRATE_LIB)
+        # a child module file that is no part of the split: its tests are cargo's, not the static list's
+        self.write("src/helpers.rs", "#[cfg(test)]\nmod tests {\n    #[test]\n    fn untouched() {}\n}\n")
+        base = self.commit_all()
+        steps = [
+            ("extract", lib, "--module", "tests", "--mod-rs", "--inner-cfg", "--doc", "Tests."),
+            ("split", self.p("src/tests/mod.rs"), "--into", "pair", "--span", "one..two", "--doc", "One and two."),
+            ("split", self.p("src/tests/mod.rs"), "--into", "last", "--item", "three", "--doc", "Three."),
+            ("extract", self.p("src/tests/mod.rs"), "--module", "nested", "--doc", "Nested."),
+        ]
+        for step in steps:
+            code, out, err = run(*step)
+            self.assertEqual(code, 0, (step, err))
+        fmt = subprocess.run(
+            ["cargo", "fmt", "--manifest-path", self.p("Cargo.toml")], capture_output=True, text=True
+        )
+        self.assertEqual(fmt.returncode, 0, fmt.stderr)
+        code, out, err = run("verify", "--base", base, "--crate", "splitdemo", lib)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("cargo 4/4", out)
+        self.assertIn("verify ok", out)
+
+
+class UsageTest(Tmp):
+    def test_no_subcommand_is_a_usage_error(self):
+        code, out, err = run()
+        self.assertNotEqual(code, 0)
+
+    def test_missing_file_names_it(self):
+        code, out, err = run("outline", self.p("nope.rs"))
+        self.assertEqual(code, 1)
+        self.assertIn("nope.rs", err)
+
+    def test_script_is_executable_python3_stdlib(self):
+        self.assertTrue(os.access(SCRIPT, os.X_OK))
+        with open(SCRIPT, encoding="utf-8") as f:
+            self.assertEqual(f.readline().strip(), "#!/usr/bin/env python3")
+
+
+if __name__ == "__main__":
+    unittest.main()
