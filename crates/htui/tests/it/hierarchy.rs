@@ -2468,6 +2468,7 @@ async fn p_is_not_followed_by_an_inference() {
 
 /// An inference reply is a tree plus a notice built from its report (D117). Rendered from a
 /// synthetic reply with fixed paths, so the frame does not move with a tempdir (H-10, D138).
+/// `core` is the project's first repo, so it is the primary (MOD-106) and the frame says so.
 #[tokio::test]
 async fn an_inference_reply_renders_the_tree_and_the_report() {
     let backend = demo();

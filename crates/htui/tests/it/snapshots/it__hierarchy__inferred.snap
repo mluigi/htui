@@ -4,7 +4,7 @@ expression: frame
 ---
 ▌Graphics (graphics) — folder on this box: /srv/graphics
    vulkan-tutorials  Vulkan Tutorials
-     core  main  https://example.com/o/core.git  /srv/graphics/core
+     core · primary  main  https://example.com/o/core.git  /srv/graphics/core
      docs  main  —  unset
 
 
