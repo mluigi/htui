@@ -32,9 +32,10 @@ pub struct BoxesSnapshot {
     pub boxes: Vec<BoxRecord>,
     /// The spec the next probe would run under.
     pub spec: SpecView,
-    /// Each remote box (MOD-131 P12: a machine box an ssh target is bound to, where no htui runs)
-    /// with that target's name, `(retired)` after a retired one's, by target name.
-    pub remote: Vec<(BoxId, String)>,
+    /// Each remote box (MOD-131 P12: a machine box an ssh target is bound to, where no htui runs;
+    /// M3 P46: or the machine an ssh_docker target's container runs on) with that target's kind
+    /// and name, `(retired)` after a retired one's, by target name.
+    pub remote: Vec<(BoxId, TargetKind, String)>,
 }
 
 /// The effective probe spec as the section shows it (D45, D51); computed here, never on the
@@ -68,8 +69,9 @@ pub fn spec_view(stored: Option<StoredSetting>) -> SpecView {
 }
 
 /// One read (D45): `backend.box_info()` for this box, `writer.boxes()`, and
-/// `writer.box_probe_spec()`: the view and its token from one read (MOD-51 D5); and the ssh
-/// targets, which name the remote boxes (MOD-131 P12).
+/// `writer.box_probe_spec()`: the view and its token from one read (MOD-51 D5); and the ssh and
+/// ssh_docker targets, which name the remote boxes (MOD-131 P12, M3 P46): an ssh target's bound
+/// box, and the parent of an ssh_docker target's bound container.
 ///
 /// # Errors
 /// Whatever the store reports.
@@ -80,14 +82,25 @@ pub async fn snapshot(backend: &Backend, writer: &Writer) -> Result<BoxesSnapsho
     let remote = ReadStore::targets(writer)
         .await?
         .into_iter()
-        .filter(|target| target.kind == TargetKind::Ssh)
         .filter_map(|target| {
+            let bound = target.box_id?;
+            let machine = match target.kind {
+                TargetKind::Ssh => bound,
+                TargetKind::SshDocker => {
+                    boxes
+                        .iter()
+                        .find(|record| record.row.id == bound)?
+                        .row
+                        .parent_box_id?
+                }
+                _ => return None,
+            };
             let name = if target.retired_at.is_some() {
                 format!("{} (retired)", target.name)
             } else {
                 target.name
             };
-            Some((target.box_id?, name))
+            Some((machine, target.kind, name))
         })
         .collect();
     Ok(BoxesSnapshot {

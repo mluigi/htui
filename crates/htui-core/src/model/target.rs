@@ -50,10 +50,17 @@ str_enum!(
 );
 
 /// The kinds this build can run (MOD-130 M1, D1): `local`, and on Linux `docker` (MOD-44 P34,
-/// whose containers are Linux ones run through a Unix-socket relay) and `ssh` (MOD-131 M2 P30,
-/// whose sessions reach this box's relay through a Unix-socket forward). MOD-47 extends it.
+/// whose containers are Linux ones run through a Unix-socket relay), `ssh` (MOD-131 M2 P30,
+/// whose sessions reach this box's relay through a Unix-socket forward) and `ssh_docker`
+/// (MOD-131 M3 P45, a per-run container on a remote machine's docker, reached by `ssh` with the
+/// same forward). MOD-47 extends it.
 pub const RUNNABLE_KINDS: &[TargetKind] = if cfg!(target_os = "linux") {
-    &[TargetKind::Local, TargetKind::Docker, TargetKind::Ssh]
+    &[
+        TargetKind::Local,
+        TargetKind::Docker,
+        TargetKind::Ssh,
+        TargetKind::SshDocker,
+    ]
 } else {
     &[TargetKind::Local]
 };
@@ -399,8 +406,8 @@ impl TargetKind {
     ///
     /// `docker` runs on Linux (MOD-44), so its owner is read only where it does not: MOD-184, the
     /// Windows follow-up (MOD-44 M3 P45). macOS shares it until an item of its own is filed.
-    /// `ssh` runs on Linux too (MOD-131 M2 P30); its owner, read only off Linux, stays MOD-131
-    /// until that item files its D3 follow-up.
+    /// `ssh` (MOD-131 M2 P30) and `ssh_docker` (MOD-131 M3 P45) run on Linux too; their owner,
+    /// read only off Linux, stays MOD-131 until that item files its D3 follow-up.
     #[must_use]
     pub const fn owner(self) -> Option<&'static str> {
         match self {
@@ -614,9 +621,11 @@ impl Target {
 }
 
 /// A target to create (MOD-130 M1, P4): never `local`, and never bound to a box here, since only
-/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) (a `docker` or `ssh_docker`
-/// target's container) and [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) (an
-/// `ssh` target's remote machine, MOD-131 M1) bind one. A machine's
+/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) (a `docker` target's
+/// container), [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) (an `ssh` target's
+/// remote machine, MOD-131 M1) and
+/// [`bind_remote_container`](crate::store::WriteStore::bind_remote_container) (an `ssh_docker`
+/// target's container on its remote machine, MOD-131 M3) bind one. A machine's
 /// bound `local` row comes from [`box_target`](crate::store::WriteStore::box_target) alone
 /// (MOD-43 M1, P2).
 #[derive(Debug, Clone, PartialEq)]
@@ -641,8 +650,8 @@ pub struct TargetEdit {
     pub locator: Option<Value>,
 }
 
-/// A container box to register under a machine and bind to a `docker` or `ssh_docker` target
-/// (MOD-130 M1, P4, P5, blueprint B10).
+/// A container box to register under a machine and bind to a `docker` target (MOD-130 M1, P4,
+/// P5, blueprint B10); an `ssh_docker` target's is a [`NewRemoteContainer`] (MOD-131 M3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewChildBox {
     /// The child's `box.id`, minted by the caller.
@@ -672,12 +681,39 @@ pub struct NewRemoteBox {
     pub target: TargetId,
 }
 
-/// What [`attach_child_box`](crate::store::WriteStore::attach_child_box) and
-/// [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) answer (MOD-130 M1): the box
-/// as stored and the target as bound.
+/// A remote machine and the container an `ssh_docker` target runs in there, both registered as
+/// new boxes, the container bound to the target (MOD-131 M3, P37):
+/// [`bind_remote_container`](crate::store::WriteStore::bind_remote_container). The machine is
+/// a remote box as [`NewRemoteBox`]'s is; neither id is ever a stored box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewRemoteContainer {
+    /// The remote machine's `box.id`, minted by the caller.
+    pub machine: BoxId,
+    /// The container's `box.id`, minted by the caller; its `parent_box_id` is `machine`.
+    pub container: BoxId,
+    /// The box whose user both boxes are registered under: the one that binds them.
+    pub owner: BoxId,
+    /// The machine's `box.hostname`, as `uname -n` answers it.
+    pub hostname: String,
+    /// The machine's `box.os_family`.
+    pub os_family: OsFamily,
+    /// The machine's `box.arch`, as `uname -m` answers it (MOD-131 M3 F3): the target's probe
+    /// writes the container's, never the machine's.
+    pub arch: String,
+    /// The container's `box.hostname`.
+    pub container_hostname: String,
+    /// The `ssh_docker` target the container is bound to.
+    pub target: TargetId,
+}
+
+/// What [`attach_child_box`](crate::store::WriteStore::attach_child_box),
+/// [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) and
+/// [`bind_remote_container`](crate::store::WriteStore::bind_remote_container) answer (MOD-130
+/// M1): the box as stored and the target as bound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachedBox {
-    /// The bound `box` row: the container, or the remote machine of an `ssh` target.
+    /// The bound `box` row: the container (an `ssh_docker` target's names its remote machine as
+    /// its parent), or the remote machine of an `ssh` target.
     pub child: BoxRow,
     /// The `target` row, its `box_id` the child's.
     pub target: Target,
@@ -836,17 +872,22 @@ mod tests {
         }
     }
 
-    /// D1, MOD-44 P34, MOD-131 M2 P30: in this build `local` runs, and `docker` and `ssh` on
-    /// Linux; every other kind reads `planned` whatever its box. A runnable `docker` or `ssh`
-    /// reads by D4: `unprepared` with no bound box, `ready` once bound and probed (a `docker` on
-    /// a box with docker).
+    /// D1, MOD-44 P34, MOD-131 M2 P30 and M3 P45: in this build `local` runs, and `docker`, `ssh`
+    /// and `ssh_docker` on Linux; every other kind reads `planned` whatever its box. A runnable
+    /// non-local kind reads by D4: `unprepared` with no bound box, `ready` once bound and probed
+    /// (a `docker` or `ssh_docker` on a host with docker).
     #[test]
-    fn every_kind_but_local_and_linux_docker_and_ssh_is_planned_in_this_build() {
+    fn every_kind_but_local_and_linux_docker_ssh_and_ssh_docker_is_planned_in_this_build() {
         let linux = cfg!(target_os = "linux");
         if linux {
             assert_eq!(
                 RUNNABLE_KINDS,
-                &[TargetKind::Local, TargetKind::Docker, TargetKind::Ssh]
+                &[
+                    TargetKind::Local,
+                    TargetKind::Docker,
+                    TargetKind::Ssh,
+                    TargetKind::SshDocker
+                ]
             );
         } else {
             assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local]);
@@ -856,7 +897,10 @@ mod tests {
             let mut row = target(kind);
             row.probed_at = Some(at());
             let runs = kind == TargetKind::Local
-                || (matches!(kind, TargetKind::Docker | TargetKind::Ssh) && linux);
+                || (matches!(
+                    kind,
+                    TargetKind::Docker | TargetKind::Ssh | TargetKind::SshDocker
+                ) && linux);
             let (unbound, bound) = match kind {
                 TargetKind::Local => (TargetStatus::Ready, TargetStatus::Ready),
                 _ if runs => (TargetStatus::Unprepared, TargetStatus::Ready),
@@ -869,6 +913,7 @@ mod tests {
         assert_eq!(TargetKind::Local.owner(), None);
         // MOD-44 M3 P45: read only where `docker` is not runnable, so the Windows follow-up.
         assert_eq!(TargetKind::Docker.owner(), Some("MOD-184"));
+        // MOD-131 M2 P30, M3 P45: read only off Linux, so the item until its D3 follow-up.
         assert_eq!(TargetKind::Ssh.owner(), Some("MOD-131"));
         assert_eq!(TargetKind::SshDocker.owner(), Some("MOD-131"));
         assert_eq!(TargetKind::Enrolled.owner(), Some("MOD-47"));
@@ -1253,13 +1298,10 @@ mod tests {
             })
         );
 
-        // Not runnable names the item that brings the kind; `docker` (MOD-44 P34) and `ssh`
-        // (MOD-131 M2 P30) run on Linux.
+        // Not runnable names the item that brings the kind; `docker` (MOD-44 P34), `ssh`
+        // (MOD-131 M2 P30) and `ssh_docker` (MOD-131 M3 P45) run on Linux.
         let planned: &[(TargetKind, &str)] = if cfg!(target_os = "linux") {
-            &[
-                (TargetKind::SshDocker, "MOD-131"),
-                (TargetKind::Enrolled, "MOD-47"),
-            ]
+            &[(TargetKind::Enrolled, "MOD-47")]
         } else {
             &[
                 (TargetKind::Docker, "MOD-184"),

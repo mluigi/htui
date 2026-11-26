@@ -9,6 +9,11 @@
 //! socket at [`RELAY_SOCKET`] and the run's own private directory at [`RUN_DIR`], and
 //! [`DockerHost::session`] answers what the run's sessions need: the [`DockerLauncher`], that
 //! directory, and how the relay is reached.
+//!
+//! With [`RemoteRuns`] (MOD-131 M3 P39) the docker CLI is a remote machine's, reached over ssh: a
+//! run's container binds the run's session directory on that machine at [`REMOTE_SESSION_DIR`]
+//! and is labelled [`LABEL_HELPER`] with the uploaded helper it binds; nothing is made or removed
+//! on this box, and any box of the server finds the run.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -22,14 +27,15 @@ use super::channel::DockerChannel;
 use super::cli::{DockerCli, classify};
 use super::launch::DockerLauncher;
 use super::{
-    HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_RELAY, LABEL_ROLE, LABEL_RUN, LABEL_SERVER,
-    LABEL_TARGET, ROLE_HOME, ROLE_RUN, RUN_ROOT, docker_failed, escape_controls, home_volume,
-    image_gone, never_probed, no_helper, no_image, run_name,
+    HELPER_PATH, HOME_DIR, LABEL_BOX, LABEL_HELPER, LABEL_RELAY, LABEL_ROLE, LABEL_RUN,
+    LABEL_SERVER, LABEL_TARGET, ROLE_HOME, ROLE_RUN, RUN_ROOT, docker_failed, escape_controls,
+    home_volume, image_gone, never_probed, no_helper, no_image, run_name,
 };
 use crate::placement::{MountedDir, RelayView, TargetSession};
 use crate::probe::ProbeEnv;
 use crate::shell::quote;
-use crate::target_channel::{ExecOutput, ExecSpec, StdinFrom, StdoutTo};
+use crate::ssh::host::{RUNS_DIR, SESSION_DIR};
+use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo};
 
 /// How long one docker call of [`DockerHost`] may take. Nothing it runs pulls (`--pull never`),
 /// so a call past this is a daemon that hangs.
@@ -49,6 +55,34 @@ const _: () = assert!(RELAY_SOCKET.len() < 108);
 /// Where a run's own directory on this box is bound in its container (MOD-44 P24): a CLI
 /// session's MCP config file is written there on this box and named there in the container.
 pub const RUN_DIR: &str = "/opt/htui/run";
+
+/// Where a remote run's session directory, `<home>/htui-runs/<run>/.htui` on the remote machine,
+/// is bound read-write in its container (MOD-131 M3 P39, A1): the relay address, the relay socket
+/// and the staged files of the run's sessions are under it. It ends in [`SESSION_DIR`], the only
+/// directory `htui target-session` takes them from.
+pub const REMOTE_SESSION_DIR: &str = "/opt/htui/.htui";
+
+const _: () = assert!(ends_in_dir(REMOTE_SESSION_DIR, SESSION_DIR));
+
+/// Whether `path` ends in `/` and then `dir`.
+const fn ends_in_dir(path: &str, dir: &str) -> bool {
+    let (path, dir) = (path.as_bytes(), dir.as_bytes());
+    if dir.len() >= path.len() {
+        return false;
+    }
+    let start = path.len() - dir.len();
+    if path[start - 1] != b'/' {
+        return false;
+    }
+    let mut at = 0;
+    while at < dir.len() {
+        if path[start + at] != dir[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
 
 /// This box's relay socket, bound on first use: `Ok(None)` when this box has no relay.
 pub type RelaySource = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
@@ -70,6 +104,35 @@ impl fmt::Debug for SessionMounts {
             .field("run_dirs", &self.run_dirs)
             .finish()
     }
+}
+
+/// What a [`DockerHost`] over a remote machine's docker binds into a run's container (MOD-131 M3
+/// P39).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRuns {
+    /// The remote login's `$HOME`, an absolute path on the remote machine: a run's session
+    /// directory there, `<home>/htui-runs/<run>/.htui`, is bound at [`REMOTE_SESSION_DIR`].
+    pub home: String,
+}
+
+impl RemoteRuns {
+    /// `run`'s session directory on the remote machine: `<home>/htui-runs/<run>/.htui`.
+    #[must_use]
+    pub fn session_dir(&self, run: RunId) -> PathBuf {
+        PathBuf::from(format!("{}/{RUNS_DIR}/{run}/{SESSION_DIR}", self.home))
+    }
+}
+
+/// What a [`DockerHost`] binds beside the helper: nothing, this box's session mounts, or a remote
+/// run's session directory. The two are exclusive.
+#[derive(Debug, Clone)]
+enum Mounts {
+    /// The helper only (MOD-44 M1).
+    Plain,
+    /// [`DockerHost::with_sessions`].
+    Sessions(SessionMounts),
+    /// [`DockerHost::with_remote_runs`].
+    Remote(RemoteRuns),
 }
 
 /// The user a container runs as: this box's own UID and GID (plan P8).
@@ -203,7 +266,9 @@ pub struct DockerHost {
     server_id: String,
     user: HostUser,
     helper: PathBuf,
-    sessions: Option<SessionMounts>,
+    mounts: Mounts,
+    /// The box a client over ssh calls from, naming its transport failures (D1).
+    unreachable_from: Option<String>,
 }
 
 impl DockerHost {
@@ -223,7 +288,8 @@ impl DockerHost {
             server_id: server_id.into(),
             user,
             helper,
-            sessions: None,
+            mounts: Mounts::Plain,
+            unreachable_from: None,
         }
     }
 
@@ -262,19 +328,60 @@ impl DockerHost {
 
     /// This host, mounting `mounts` into every run container it makes (MOD-44 P24): the relay
     /// socket at [`RELAY_SOCKET`] and the run's directory at [`RUN_DIR`], with the
-    /// [`LABEL_RELAY`] label. Without it, every argv and call sequence is M1's.
+    /// [`LABEL_RELAY`] label. Without it, every argv and call sequence is M1's. It replaces
+    /// [`with_remote_runs`](Self::with_remote_runs).
     #[must_use]
     pub fn with_sessions(mut self, mounts: SessionMounts) -> Self {
-        self.sessions = Some(mounts);
+        self.mounts = Mounts::Sessions(mounts);
         self
+    }
+
+    /// This host over a remote machine's docker (MOD-131 M3 P39): every run container binds the
+    /// run's session directory there ([`RemoteRuns::session_dir`]) read-write at
+    /// [`REMOTE_SESSION_DIR`] and is labelled [`LABEL_HELPER`]; no directory on this box is made
+    /// or removed, [`session`](Self::session) answers `None`, and
+    /// [`held_runs`](Self::held_runs) finds the runs of every box of this server. It replaces
+    /// [`with_sessions`](Self::with_sessions).
+    #[must_use]
+    pub fn with_remote_runs(mut self, runs: RemoteRuns) -> Self {
+        self.mounts = Mounts::Remote(runs);
+        self
+    }
+
+    /// This host, its CLI one over ssh ([`DockerCli::over_ssh`]), naming each transport failure
+    /// of a docker call as the target unreachable from `driver`, this box
+    /// ([`target_unreachable_from`](crate::ssh::target_unreachable_from), D1; MOD-131 M3 review
+    /// A-L1). Over ssh a call's [`ChannelError::Unreachable`] is only ever the transport's (ssh
+    /// itself, or the remote's docker CLI or daemon out of the login's reach): docker's own
+    /// answers come back as exits, which each verb reads itself.
+    #[must_use]
+    pub fn with_unreachable_from(mut self, driver: impl Into<String>) -> Self {
+        self.unreachable_from = Some(driver.into());
+        self
+    }
+
+    /// The session mounts, with [`with_sessions`](Self::with_sessions).
+    fn sessions(&self) -> Option<&SessionMounts> {
+        match &self.mounts {
+            Mounts::Sessions(mounts) => Some(mounts),
+            Mounts::Plain | Mounts::Remote(_) => None,
+        }
+    }
+
+    /// The remote runs, with [`with_remote_runs`](Self::with_remote_runs).
+    fn remote_runs(&self) -> Option<&RemoteRuns> {
+        match &self.mounts {
+            Mounts::Remote(runs) => Some(runs),
+            Mounts::Plain | Mounts::Sessions(_) => None,
+        }
     }
 
     /// What `run`'s sessions are given (MOD-44 P24): the [`DockerLauncher`] into its container,
     /// its directory, and the relay view when this box has a relay. `None` without
-    /// [`with_sessions`](Self::with_sessions).
+    /// [`with_sessions`](Self::with_sessions), and in remote mode.
     #[must_use]
     pub fn session(&self, run: RunId) -> Option<TargetSession> {
-        let sessions = self.sessions.as_ref()?;
+        let sessions = self.sessions()?;
         let here = sessions.run_dirs.join(run_name(run));
         let relay = match self.relay_socket() {
             Ok(Some(_)) => Some(RelayView {
@@ -307,7 +414,7 @@ impl DockerHost {
 
     /// The relay socket on this box, from [`SessionMounts::relay`]; `None` without one.
     fn relay_socket(&self) -> Result<Option<String>, String> {
-        match self.sessions.as_ref().and_then(|s| s.relay.as_ref()) {
+        match self.sessions().and_then(|s| s.relay.as_ref()) {
             Some(source) => source(),
             None => Ok(None),
         }
@@ -315,8 +422,7 @@ impl DockerHost {
 
     /// `run`'s directory on this box, with [`with_sessions`](Self::with_sessions).
     fn run_dir(&self, run: RunId) -> Option<PathBuf> {
-        self.sessions
-            .as_ref()
+        self.sessions()
             .map(|sessions| sessions.run_dirs.join(run_name(run)))
     }
 
@@ -360,6 +466,8 @@ impl DockerHost {
     /// target's home volume at [`HOME_DIR`], the helper, from the probed digest. With
     /// [`SessionMounts`] (MOD-44 P24) also the relay socket at [`RELAY_SOCKET`] (labelled
     /// [`LABEL_RELAY`]) when this box has one, and the run's directory at [`RUN_DIR`], read-only.
+    /// With [`RemoteRuns`] (MOD-131 M3 P39) instead the run's session directory on the remote at
+    /// [`REMOTE_SESSION_DIR`], read-write, and the helper's path in [`LABEL_HELPER`].
     ///
     /// # Errors
     /// [`no_image`] when the locator names no image; [`never_probed`] when the target has no
@@ -392,6 +500,14 @@ impl DockerHost {
                 target: RUN_DIR.to_owned(),
                 read_only: true,
             });
+        }
+        if let Some(remote) = self.remote_runs() {
+            binds.push(Bind {
+                source: remote.session_dir(run),
+                target: REMOTE_SESSION_DIR.to_owned(),
+                read_only: false,
+            });
+            labels.push((LABEL_HELPER.to_owned(), self.helper.display().to_string()));
         }
         Ok(ContainerSpec {
             labels,
@@ -478,7 +594,9 @@ impl DockerHost {
     /// With [`SessionMounts`] (MOD-44 P24) the run's directory is made first (mode `0700`), and
     /// with a relay source an existing container is inspected once more: one whose
     /// [`LABEL_RELAY`] is not this box's socket is removed (the container only; its volume keeps
-    /// the clone) and made again.
+    /// the clone) and made again. With [`RemoteRuns`] (MOD-131 M3 A5) nothing is made on this box
+    /// and the existing container's [`LABEL_HELPER`] is compared the same way: a container made
+    /// with another upload of the helper is made again.
     ///
     /// # Errors
     /// What [`run_spec`](Self::run_spec) refuses;
@@ -491,7 +609,11 @@ impl DockerHost {
             make_private_dir(&dir)?;
         }
         if let Some(status) = self.status(&spec.name).await? {
-            if self.relay_matches(&spec).await? {
+            let matches = match self.checked_label() {
+                Some(key) => self.label_matches(&spec, key).await?,
+                None => true,
+            };
+            if matches {
                 return self.use_existing(&spec.name, &status).await;
             }
             self.remove_container(&spec.name).await?;
@@ -510,7 +632,8 @@ impl DockerHost {
     }
 
     /// Removes `run`'s container (`rm -f`), then its volume, then (with [`SessionMounts`]) its
-    /// directory on this box. Any already gone counts as done.
+    /// directory on this box; with [`RemoteRuns`] nothing on this box. Any already gone counts as
+    /// done.
     ///
     /// # Errors
     /// Docker's failure, as a sentence; the directory's removal failure.
@@ -555,23 +678,26 @@ impl DockerHost {
         Ok(())
     }
 
-    /// Whether the existing container `spec.name` mounts the relay `spec` would (MOD-44 P24): its
-    /// [`LABEL_RELAY`] is `spec`'s, both absent counting as equal. Without a relay source nothing
-    /// is inspected and it matches. A container gone meanwhile does not match.
-    async fn relay_matches(&self, spec: &ContainerSpec) -> Result<bool, String> {
-        if self
-            .sessions
-            .as_ref()
-            .is_none_or(|sessions| sessions.relay.is_none())
-        {
-            return Ok(true);
+    /// The label an existing run container must carry as `run_spec` would make it, if any:
+    /// [`LABEL_RELAY`] with a relay source (MOD-44 P24), [`LABEL_HELPER`] in remote mode (MOD-131
+    /// M3 A5), else none and nothing is inspected.
+    fn checked_label(&self) -> Option<&'static str> {
+        match &self.mounts {
+            Mounts::Sessions(sessions) if sessions.relay.is_some() => Some(LABEL_RELAY),
+            Mounts::Remote(_) => Some(LABEL_HELPER),
+            Mounts::Plain | Mounts::Sessions(_) => None,
         }
+    }
+
+    /// Whether the existing container `spec.name` carries `spec`'s label `key`, both absent
+    /// counting as equal. A container gone meanwhile does not match.
+    async fn label_matches(&self, spec: &ContainerSpec, key: &str) -> Result<bool, String> {
         let want = spec
             .labels
             .iter()
-            .find(|(key, _)| key == LABEL_RELAY)
+            .find(|(label, _)| label == key)
             .map_or("", |(_, value)| value.as_str());
-        let format = format!("{{{{index .Config.Labels \"{LABEL_RELAY}\"}}}}");
+        let format = format!("{{{{index .Config.Labels \"{key}\"}}}}");
         let argv = ["container", "inspect", "-f", &format, &spec.name].map(str::to_owned);
         let out = self.call("inspect", argv.into()).await?;
         if out.ok() {
@@ -587,21 +713,28 @@ impl DockerHost {
 
     /// The runs this box and server hold a run container or run volume for, sorted: the union of
     /// the [`LABEL_RUN`] labels on `ps -a` and `volume ls` filtered on this box, this server and
-    /// the run role. A label that is no run id is skipped with a warning.
+    /// the run role. With [`RemoteRuns`] (MOD-131 M3 P39, D1) not on this box: any box of the
+    /// server may release a run once the store says it ended. A label that is no run id is
+    /// skipped with a warning.
     ///
     /// # Errors
     /// Docker's failure, as a sentence.
     pub async fn held_runs(&self) -> Result<Vec<RunId>, String> {
-        let filters = [
-            "--filter".to_owned(),
-            format!("label={LABEL_BOX}={}", self.box_id),
+        let mut filters = Vec::new();
+        if self.remote_runs().is_none() {
+            filters.extend([
+                "--filter".to_owned(),
+                format!("label={LABEL_BOX}={}", self.box_id),
+            ]);
+        }
+        filters.extend([
             "--filter".to_owned(),
             format!("label={LABEL_SERVER}={}", self.server_id),
             "--filter".to_owned(),
             format!("label={LABEL_ROLE}={ROLE_RUN}"),
             "--format".to_owned(),
             format!("{{{{.Label \"{LABEL_RUN}\"}}}}"),
-        ];
+        ]);
         let mut held = BTreeSet::new();
         for (verb, head) in [("ps", &["ps", "-a"]), ("volume ls", &["volume", "ls"])] {
             let mut argv: Vec<String> = head.map(str::to_owned).into();
@@ -738,7 +871,9 @@ impl DockerHost {
         }
     }
 
-    /// `docker <argv…>` under [`DOCKER_TIMEOUT`], unclassified.
+    /// `docker <argv…>` under [`DOCKER_TIMEOUT`], unclassified; with
+    /// [`with_unreachable_from`](Self::with_unreachable_from) a transport failure names the
+    /// target unreachable from that box.
     async fn call(&self, verb: &'static str, argv: Vec<String>) -> Result<ExecOutput, String> {
         let spec = ExecSpec {
             verb,
@@ -750,7 +885,12 @@ impl DockerHost {
         self.cli
             .run_spec(&spec)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| match (err, &self.unreachable_from) {
+                (ChannelError::Unreachable(why), Some(driver)) => {
+                    crate::ssh::target_unreachable_from(driver, &why)
+                }
+                (err, _) => err.to_string(),
+            })
     }
 }
 
@@ -884,6 +1024,14 @@ mod tests {
     fn the_relay_socket_fits_a_unix_socket_path() {
         assert!(RELAY_SOCKET.len() < 108);
         assert!(RELAY_SOCKET.starts_with('/') && RUN_DIR.starts_with('/'));
+    }
+
+    #[test]
+    fn a_dir_ending_is_a_whole_component() {
+        assert!(ends_in_dir("/opt/htui/.htui", ".htui"));
+        assert!(!ends_in_dir("/opt/htui/x.htui", ".htui"));
+        assert!(!ends_in_dir(".htui", ".htui"));
+        assert!(!ends_in_dir("/opt/htui/.htuix", ".htui"));
     }
 
     #[cfg(unix)]

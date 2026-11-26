@@ -3675,7 +3675,9 @@ pub trait WriteStore: ReadStore {
     /// 0. a blank hostname is [`box_hostname_is_blank`], a NUL in it [`has_nul`]`("box.hostname")`;
     /// 1. an unknown target is `NotFound { entity: "target" }`;
     /// 2. a retired target is [`target_retired`];
-    /// 3. a kind other than `docker` and `ssh_docker` is [`target_takes_no_container`];
+    /// 3. a kind other than `docker` is [`target_takes_no_container`]: an `ssh_docker` target's
+    ///    container is bound with its remote machine, by
+    ///    [`bind_remote_container`](Self::bind_remote_container), never under a machine here;
     /// 4. an unknown parent is [`references_no_row`]`("box.parent_box_id", parent, "box")`;
     /// 5. a container parent is [`child_box_needs_a_machine`];
     /// 6. a stored `id` that is not a container of `parent` is [`box_not_a_child_of`];
@@ -3717,6 +3719,40 @@ pub trait WriteStore: ReadStore {
     async fn bind_remote_box(
         &self,
         new: crate::model::NewRemoteBox,
+    ) -> Result<crate::model::AttachedBox>;
+
+    /// Registers a remote machine and the container an `ssh_docker` target runs in there, and
+    /// binds the target to the container (MOD-131 M3, P37), in one transaction,
+    /// [`bind_remote_box`](Self::bind_remote_box)'s twin. The machine is inserted as
+    /// `bind_remote_box` inserts one (no parent, the owner's user, `new.hostname`,
+    /// `new.os_family`), with `new.arch` (F3: the target's probe writes the container's arch,
+    /// never the machine's); the container as [`attach_child_box`](Self::attach_child_box) inserts
+    /// one (parent `new.machine`, the same user, `new.container_hostname`, no `os_family`); the
+    /// target's `box_id` is set to the container. The answer is the container and the target. A
+    /// repeat on the target's own container answers the same pair and writes nothing. Decided in
+    /// this order:
+    ///
+    /// 1. a blank `hostname` or `container_hostname` is [`box_hostname_is_blank`], a NUL in
+    ///    either [`has_nul`]`("box.hostname")`, a NUL in `arch` [`has_nul`]`("box.arch")`;
+    /// 2. an unknown target is `NotFound { entity: "target" }`; a retired one is
+    ///    [`target_retired`];
+    /// 3. a kind other than `ssh_docker` is [`target_takes_no_remote_container`];
+    /// 4. an unknown owner is [`references_no_row`]`("owner", owner, "box")`; a known one's
+    ///    `user_id` is both boxes';
+    /// 5. a target already bound to `new.container` is answered as it is; one bound to another
+    ///    box is [`target_bound_elsewhere`];
+    /// 6. a stored `new.machine`, then a stored `new.container`, is [`box_not_a_remote`]: no
+    ///    box is reused (M1 P9); one new id for both is [`box_not_a_remote`]`(new.container)`.
+    ///
+    /// The machine is remote while the target is bound to its container: out of
+    /// [`box_choices`](Self::box_choices), refused by [`box_target`](Self::box_target). Postgres
+    /// locks the target row `FOR UPDATE` before step 2.
+    ///
+    /// # Errors
+    /// The refusals above, and the backend's own failures.
+    async fn bind_remote_container(
+        &self,
+        new: crate::model::NewRemoteContainer,
     ) -> Result<crate::model::AttachedBox>;
 
     /// Writes one probe of a target's bound box (MOD-44 M1, P12), in one transaction, and
@@ -3849,10 +3885,12 @@ pub trait WriteStore: ReadStore {
     /// 2. the local target is [`target_built_in`] (D2);
     /// 3. a target a level or the Settings default names is [`target_in_use`];
     /// 4. a target a run references is [`target_has_runs`];
-    /// 5. an `ssh` target bound to its remote box is [`target_has_remote_box`] (MOD-131 M1): the
-    ///    box is remote only while the target names it, so deleting the row would hand the box
-    ///    back to `box_choices` and `box_target`. An unbound `ssh` target deletes as before; a
-    ///    `docker` or `ssh_docker` target's container box stays out of both by its kind.
+    /// 5. an `ssh` target bound to its remote box, or an `ssh_docker` target bound to its
+    ///    container, is [`target_has_remote_box`] (MOD-131 M1, M3 P37): the machine is remote
+    ///    only while the target names it (or its container), so deleting the row would hand the
+    ///    machine back to `box_choices` and `box_target`. An unbound `ssh` or `ssh_docker` target
+    ///    deletes as before; a `docker` target's container box stays out of both by its kind,
+    ///    and its machine is this box's own.
     ///
     /// Postgres locks the target row `FOR UPDATE` before step 3 (blueprint B7).
     ///
@@ -3867,7 +3905,9 @@ pub trait WriteStore: ReadStore {
     ///
     /// 1. a box that does not exist or is not this user's is `NotFound { entity: "box" }`;
     /// 2. a container is [`box_target_refused`]; a remote box, the machine an `ssh` target is
-    ///    bound to, is [`box_target_is_remote`] naming that target (MOD-131 M1, P9);
+    ///    bound to or whose container an `ssh_docker` target is bound to, is
+    ///    [`box_target_is_remote`] naming that target, the first by name bytes (MOD-131 M1, P9;
+    ///    M3, P37);
     /// 3. a stored `local` row bound to the box is answered as it is: a later ask, even after the
     ///    hostname changed, never rewrites its name.
     ///
@@ -3884,8 +3924,9 @@ pub trait WriteStore: ReadStore {
     async fn box_target(&self, box_id: BoxId) -> Result<crate::model::Target>;
 
     /// The machines a run of `item` can be sent to (MOD-43 M1, P4): this user's machine boxes,
-    /// containers and remote boxes (an `ssh` target's machine, where no htui claims work;
-    /// MOD-131 M1, P9) left out, by hostname bytes then id, each with its
+    /// containers and remote boxes (an `ssh` target's machine, or the machine an `ssh_docker`
+    /// target's container runs on, where no htui claims work; MOD-131 M1, P9; M3, P37) left
+    /// out, by hostname bytes then id, each with its
     /// [`Executor::of`](crate::model::Executor::of), `last_seen_at` and the item's
     /// `required_tags` it has neither probed nor declared (`missing_tags`' rule). `at` is the
     /// database clock (`MemStore`'s own), so an age never reads this box's clock.
@@ -5852,11 +5893,18 @@ pub fn target_retired(name: &str) -> String {
     format!("target {name} is retired")
 }
 
-/// MOD-130 M1 P9 (blueprint B10): only a `docker` or `ssh_docker` target runs in a container,
-/// so only one of them takes a child box.
+/// MOD-130 M1 P9 (blueprint B10): only a `docker` target runs in a container under a machine of
+/// this user, so only one takes a child box there. An `ssh_docker` target's container is bound
+/// with its remote machine instead (MOD-131 M3 F3), and its sentence says so.
 #[must_use]
 pub fn target_takes_no_container(name: &str, kind: crate::model::TargetKind) -> String {
-    format!("only a docker or ssh_docker target takes a container box; {name} is {kind}")
+    if kind == crate::model::TargetKind::SshDocker {
+        return format!(
+            "only a docker target takes a container box under a machine; {name} is ssh_docker, \
+             whose container is bound with its remote machine when it is probed"
+        );
+    }
+    format!("only a docker target takes a container box; {name} is {kind}")
 }
 
 /// MOD-131 M1 P9: only an `ssh` target reaches a machine of its own, so only one takes a remote
@@ -5864,6 +5912,13 @@ pub fn target_takes_no_container(name: &str, kind: crate::model::TargetKind) -> 
 #[must_use]
 pub fn target_takes_no_machine(name: &str, kind: crate::model::TargetKind) -> String {
     format!("only an ssh target takes a remote machine box; {name} is {kind}")
+}
+
+/// MOD-131 M3 P37: only an `ssh_docker` target runs in a container on a remote machine, so only
+/// one takes a remote machine and its container.
+#[must_use]
+pub fn target_takes_no_remote_container(name: &str, kind: crate::model::TargetKind) -> String {
+    format!("only an ssh_docker target takes a remote machine and its container; {name} is {kind}")
 }
 
 /// MOD-131 M1 P9: a remote box is always a new one. A stored box (a registered machine, this

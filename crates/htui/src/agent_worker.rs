@@ -214,13 +214,13 @@ pub const PROBE_TARGET: &str = "probe_target";
 pub const TARGET_PROBE_RUNNING: &str =
     "a target probe is running on this box; try again once it has finished";
 
-/// P39, MOD-131 P12: only a docker or an ssh target is probed through
+/// P39, MOD-131 P12, M3 P43: only a docker, an ssh or an ssh_docker target is probed through
 /// [`StoreRequest::ProbeTarget`]; a machine's own (`local`) target is probed with its box.
 #[must_use]
 pub fn probe_kind_refused(name: &str) -> String {
     format!(
-        "target {name}: only a docker or ssh target is probed here; a machine's own target is \
-         probed in Settings \u{203a} Boxes"
+        "target {name}: only a docker, ssh or ssh_docker target is probed here; a machine's own \
+         target is probed in Settings \u{203a} Boxes"
     )
 }
 
@@ -2310,10 +2310,10 @@ impl AgentRuntime {
     /// Every refusal is here, **before anything is spawned**, in this order: no writer (offline,
     /// `REGISTRY_ON_SERVER_ONLY`), an unregistered box, another target probe running
     /// ([`TARGET_PROBE_RUNNING`]), an unknown or retired target (the store's sentence), a kind
-    /// other than docker or ssh ([`probe_kind_refused`]), a docker target whose machine is
-    /// another box ([`target_elsewhere`](crate::target_settings::target_elsewhere)). An ssh
-    /// target is probed from any box (MOD-131 D1). From the spawn on, the task answers once with
-    /// [`StoreReply::TargetProbed`].
+    /// other than docker, ssh or ssh_docker ([`probe_kind_refused`]), a docker target whose
+    /// machine is another box ([`target_elsewhere`](crate::target_settings::target_elsewhere)).
+    /// An ssh or ssh_docker target is probed from any box (MOD-131 D1). From the spawn on, the
+    /// task answers once with [`StoreReply::TargetProbed`].
     async fn probe_target(
         &mut self,
         backend: &Backend,
@@ -2354,15 +2354,21 @@ impl AgentRuntime {
                     None => DockerProgram::OnPath(self.probe_env()?.0),
                 })
             }
-            // MOD-131 D1: any box drives an ssh target, so its binding is not asked.
-            TargetKind::Ssh => TargetProgram::Ssh {
-                program: match &self.ssh_cli {
+            // MOD-131 D1: any box drives an ssh or ssh_docker target, so its binding is not
+            // asked.
+            TargetKind::Ssh | TargetKind::SshDocker => {
+                let program = match &self.ssh_cli {
                     Some(cli) => SshProgram::At(cli.clone()),
                     None => SshProgram::OnPath(self.probe_env()?.0),
-                },
-                helper: self.ssh_helper.clone(),
-            },
-            TargetKind::Local | TargetKind::SshDocker | TargetKind::Enrolled => {
+                };
+                let helper = self.ssh_helper.clone();
+                if target.kind == TargetKind::Ssh {
+                    TargetProgram::Ssh { program, helper }
+                } else {
+                    TargetProgram::SshDocker { program, helper }
+                }
+            }
+            TargetKind::Local | TargetKind::Enrolled => {
                 return Err(StoreError::Constraint(probe_kind_refused(&target.name)));
             }
         };
@@ -4307,6 +4313,12 @@ enum TargetProgram {
         program: htui_agent::ssh::host::SshProgram,
         helper: Option<std::path::PathBuf>,
     },
+    /// An ssh_docker target's (MOD-131 M3 P43): an ssh target's, since every docker call goes
+    /// through the ssh client to the remote's docker CLI.
+    SshDocker {
+        program: htui_agent::ssh::host::SshProgram,
+        helper: Option<std::path::PathBuf>,
+    },
 }
 
 /// Every `box` row of this user.
@@ -4352,6 +4364,16 @@ async fn run_target_probe(args: TargetProbeArgs) {
         }
         TargetProgram::Ssh { program, helper } => {
             probe_one_ssh_target(
+                &args,
+                program,
+                helper.as_deref(),
+                &mut report.name,
+                &mut report.login,
+            )
+            .await
+        }
+        TargetProgram::SshDocker { program, helper } => {
+            probe_one_ssh_docker_target(
                 &args,
                 program,
                 helper.as_deref(),
@@ -4511,7 +4533,7 @@ async fn probe_one_ssh_target(
     name: &mut String,
     login: &mut Vec<htui_agent::docker::probe::LoginHint>,
 ) -> Result<ProbedTarget, String> {
-    use htui_agent::docker::probe::{ProbeRequest, record_probe};
+    use htui_agent::docker::probe::record_probe;
     use htui_agent::ssh::SshLocator;
     use htui_agent::ssh::host::SshHost;
     use htui_agent::ssh::probe::{login_hints_for, platform, probe_target};
@@ -4596,30 +4618,12 @@ async fn probe_one_ssh_target(
         bound,
         host: host_row,
     };
-    let settings = backend.app_settings().await.map_err(text)?;
-    let agents: Vec<Agent> = backend
-        .agents()
-        .await
-        .map_err(text)?
-        .into_iter()
-        .map(|summary| summary.agent)
-        .filter(|agent| agent.enabled)
-        .collect();
-    let existing = backend.agent_boxes(remote).await.map_err(text)?;
-    let scratch = tempfile::tempdir()
-        .map_err(|err| format!("the probe's scratch directory could not be made: {err}"))?;
-    let request = ProbeRequest {
-        binding: &binding,
-        spec_overlay: settings.get(box_probe::spec::SETTING_KEY).cloned(),
-        agents: agents.clone(),
-        existing,
-        scratch: scratch.path().to_path_buf(),
-        now: Utc::now(),
-    };
+    let inputs = ProbeInputs::read(backend, remote).await?;
+    let request = inputs.request(&binding);
     let outcome = probe_target(&host, &request).await;
     let (written, agents_written) =
         record_probe(writer, *here, &binding, &outcome, Utc::now(), |rows| {
-            login_hints_for(std::path::Path::new("ssh"), &locator, rows, &agents)
+            login_hints_for(std::path::Path::new("ssh"), &locator, rows, &inputs.agents)
         })
         .await
         .map(|summary| {
@@ -4634,6 +4638,235 @@ async fn probe_one_ssh_target(
         status: written.status(bound.as_ref(), host_row.as_ref()),
         agents_written,
     })
+}
+
+/// What a probe of an ssh or ssh_docker target reads before it runs (MOD-131 P12, M3 P43): the
+/// stored spec overlay, the enabled registry rows, the bound box's rows, and a scratch directory
+/// that lives as long as this does.
+struct ProbeInputs {
+    spec_overlay: Option<Value>,
+    agents: Vec<Agent>,
+    existing: Vec<AgentBox>,
+    scratch: tempfile::TempDir,
+}
+
+impl ProbeInputs {
+    /// The inputs of a probe of `bound`, the box the probe's rows name.
+    async fn read(backend: &Backend, bound: BoxId) -> Result<Self, String> {
+        let text = |err: StoreError| err.to_string();
+        let settings = backend.app_settings().await.map_err(text)?;
+        let agents = backend
+            .agents()
+            .await
+            .map_err(text)?
+            .into_iter()
+            .map(|summary| summary.agent)
+            .filter(|agent| agent.enabled)
+            .collect();
+        let existing = backend.agent_boxes(bound).await.map_err(text)?;
+        let scratch = tempfile::tempdir()
+            .map_err(|err| format!("the probe's scratch directory could not be made: {err}"))?;
+        Ok(Self {
+            spec_overlay: settings.get(box_probe::spec::SETTING_KEY).cloned(),
+            agents,
+            existing,
+            scratch,
+        })
+    }
+
+    /// The request of a probe of `binding`'s target, stamped now.
+    fn request<'a>(
+        &self,
+        binding: &'a htui_core::model::TargetBinding,
+    ) -> htui_agent::docker::probe::ProbeRequest<'a> {
+        htui_agent::docker::probe::ProbeRequest {
+            binding,
+            spec_overlay: self.spec_overlay.clone(),
+            agents: self.agents.clone(),
+            existing: self.existing.clone(),
+            scratch: self.scratch.path().to_path_buf(),
+            now: Utc::now(),
+        }
+    }
+}
+
+/// The probe of an ssh_docker target from this box (MOD-131 M3 P43, D1): one probe answers once,
+/// whichever box bound the target.
+///
+/// 1. The host: this box's ssh client and helper ([`SshHost::on_this_box`]). Its failure is this
+///    box's, so it is answered and **never** written (M1 P12).
+/// 2. An unbound target's remote is asked what it is ([`platform`]), then bound to a new machine
+///    box named by its `uname -n` and a container box under it named by the target
+///    ([`child_hostname`](crate::target_settings::child_hostname)), both owned by this box's
+///    user (`bind_remote_container`). A refused locator or platform is answered and **not**
+///    written while the target is unbound; on a bound target it is recorded as the probe's
+///    failure, by this box. A bind refused because another box bound the target meanwhile goes
+///    on against that box ([`bound_meanwhile`]).
+/// 3. The probe ([`probe_target`]) of the container's image, with the machine under it.
+/// 4. The record: the machine step's box probe first (`record_box_probe`: its tags, `docker`
+///    among them, and tools), then the image step's with [`record_probe`] by this box, its login
+///    hints the command a person types ([`login_hints_for`]). A failed probe is recorded as the
+///    target's `Failed`, and the machine is not written.
+///
+/// [`SshHost::on_this_box`]: htui_agent::ssh::host::SshHost::on_this_box
+/// [`platform`]: htui_agent::ssh::probe::platform
+/// [`probe_target`]: htui_agent::ssh::docker_probe::probe_target
+/// [`record_probe`]: htui_agent::docker::probe::record_probe
+/// [`login_hints_for`]: htui_agent::ssh::docker_probe::login_hints_for
+async fn probe_one_ssh_docker_target(
+    args: &TargetProbeArgs,
+    program: &htui_agent::ssh::host::SshProgram,
+    helper: Option<&std::path::Path>,
+    name: &mut String,
+    login: &mut Vec<htui_agent::docker::probe::LoginHint>,
+) -> Result<ProbedTarget, String> {
+    use htui_agent::docker::probe::{ChildProbe, record_probe};
+    use htui_agent::ssh::docker::SshDockerLocator;
+    use htui_agent::ssh::docker_probe::{login_hints_for, probe_target};
+    use htui_agent::ssh::host::SshHost;
+    use htui_agent::ssh::probe::platform;
+    use htui_core::model::{
+        NewRemoteContainer, OsFamily, TargetBinding, TargetProbe, TargetProbeOutcome,
+    };
+
+    let TargetProbeArgs {
+        backend,
+        writer,
+        here,
+        target: id,
+        ..
+    } = args;
+    let text = |err: StoreError| err.to_string();
+    let mut target = writer.target(*id).await.map_err(text)?;
+    name.clone_from(&target.name);
+    // A failure reaching the remote before the probe ran: recorded on a bound target, only
+    // answered on an unbound one.
+    let failed = |target: htui_core::model::Target, why: String| async move {
+        if target.box_id.is_none() {
+            return Err(why);
+        }
+        writer
+            .record_target_probe(&TargetProbe {
+                target: target.id,
+                at: Utc::now(),
+                by: *here,
+                outcome: TargetProbeOutcome::Failed { error: why.clone() },
+            })
+            .await
+            .map_err(|err| unrecorded(Some(&why), &text(err)))?;
+        Err(why)
+    };
+    // 1. The host: its failure is this box's, never recorded on the shared target.
+    let host = SshHost::on_this_box(
+        *here,
+        writer.server_id(),
+        program.clone(),
+        helper.map(std::path::Path::to_path_buf),
+    )
+    .await?;
+    let locator = match SshDockerLocator::of(&target) {
+        Ok(locator) => locator,
+        Err(why) => return failed(target, why).await,
+    };
+    // 2. Bind an unbound target to a new machine, named by the remote, and its container.
+    let mut boxes = box_rows(writer).await.map_err(text)?;
+    if target.box_id.is_none() {
+        let unbound = TargetBinding {
+            target: target.clone(),
+            bound: None,
+            host: None,
+        };
+        let remote = platform(&host, &unbound).await?;
+        let attached = writer
+            .bind_remote_container(NewRemoteContainer {
+                machine: BoxId::new(),
+                container: BoxId::new(),
+                owner: *here,
+                container_hostname: crate::target_settings::child_hostname(
+                    &target.name,
+                    &remote.hostname,
+                ),
+                hostname: remote.hostname,
+                os_family: OsFamily::Linux,
+                arch: remote.arch,
+                target: *id,
+            })
+            .await;
+        target = match attached {
+            Ok(attached) => attached.target,
+            Err(refused) => match writer.target(*id).await {
+                Ok(reread) => bound_meanwhile(refused, reread).map_err(text)?,
+                Err(_) => return Err(text(refused)),
+            },
+        };
+        boxes = box_rows(writer).await.map_err(text)?;
+    }
+    // 3. The binding: the container, and the machine it runs on.
+    let (bound, host_row) = target_place(&target, &boxes);
+    let container = bound
+        .as_ref()
+        .map(|row| row.id)
+        .ok_or_else(|| htui_core::model::target_not_bound(&target.name))?;
+    let Some(machine) = bound.as_ref().and_then(|row| row.parent_box_id) else {
+        let why = container_has_no_machine(&target.name);
+        return failed(target, why).await;
+    };
+    let binding = TargetBinding {
+        target,
+        bound,
+        host: host_row,
+    };
+    let inputs = ProbeInputs::read(backend, container).await?;
+    let request = inputs.request(&binding);
+    let outcome = probe_target(&host, &request, machine).await;
+    // 4. The machine's box probe, then the image's record.
+    if let Ok(probe) = &outcome {
+        let probed = &probe.machine.report.probe;
+        if probed.box_id == machine {
+            writer
+                .record_box_probe(probed)
+                .await
+                .map_err(|err| unrecorded(None, &text(err)))?;
+        } else {
+            tracing::warn!(
+                target = %binding.target.name,
+                box_id = %probed.box_id,
+                "the machine step reported another box; its probe is not written"
+            );
+        }
+    }
+    let image: Result<ChildProbe, String> = outcome.map(|probe| probe.container);
+    let (written, agents_written) =
+        record_probe(writer, *here, &binding, &image, Utc::now(), |rows| {
+            login_hints_for(
+                std::path::Path::new("ssh"),
+                &locator,
+                binding.target.id,
+                rows,
+                &inputs.agents,
+            )
+        })
+        .await
+        .map(|summary| {
+            *login = summary.login;
+            (summary.target, summary.agents_written)
+        })
+        .map_err(|err| unrecorded(image.as_ref().err(), &text(err)))?;
+    image?;
+    let boxes = box_rows(writer).await.map_err(text)?;
+    let (bound, host_row) = target_place(&written, &boxes);
+    Ok(ProbedTarget {
+        status: written.status(bound.as_ref(), host_row.as_ref()),
+        agents_written,
+    })
+}
+
+/// MOD-131 M3 P43: an ssh_docker target bound to a box that names no machine as its parent (a
+/// row no `bind_remote_container` wrote).
+fn container_has_no_machine(name: &str) -> String {
+    format!(
+        "target {name}: its container box names no machine it runs on; retire it and add it again"
+    )
 }
 
 /// MOD-131 R1 (F3): a bind of an unbound ssh target was `refused`, and `reread` is the target
@@ -22177,7 +22410,7 @@ done
         fn the_kind_refusal_names_the_target() {
             assert!(
                 probe_kind_refused("local")
-                    .starts_with("target local: only a docker or ssh target")
+                    .starts_with("target local: only a docker, ssh or ssh_docker target")
             );
         }
 

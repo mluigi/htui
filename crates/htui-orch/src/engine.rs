@@ -636,9 +636,10 @@ where
     /// MOD-138 M3 D3 (blueprint A5): the walks [`Engine::run_to_rest`] has open, by run.
     walks: WalkScopes,
     /// MOD-130 M3 P7: the target kinds `enqueue` lets a run start on,
-    /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production (`local`, and `docker`
-    /// and `ssh` on Linux, MOD-44 P34 and MOD-131 M2 P30). Engine tests widen it through
-    /// `with_runnable_kinds` to start a run on a target of a kind this build does not run yet.
+    /// [`RUNNABLE_KINDS`](htui_core::model::RUNNABLE_KINDS) in production (`local`, and `docker`,
+    /// `ssh` and `ssh_docker` on Linux, MOD-44 P34 and MOD-131 M2 P30 and M3 P45). Engine tests
+    /// widen it through `with_runnable_kinds` to start a run on a target of a kind this build
+    /// does not run yet.
     runnable: &'static [htui_core::model::TargetKind],
     /// MOD-44 P28: each run's place as [`Engine::place_of`] read it, `None` for a run worked on
     /// this box; dropped when the run's place is released. A `std` lock, never held across an

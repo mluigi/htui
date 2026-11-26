@@ -9,8 +9,8 @@
 //! cargo nextest run --workspace --all-features --run-ignored only -E 'test(/^docker_live::/)'
 //! ```
 //!
-//! Under nextest they share the single-thread `live-docker` group (`.config/nextest.toml`); under
-//! `cargo test` the module's `ONE_AT_A_TIME` lock serialises them.
+//! Under nextest they share the single-thread `live-docker-ssh` group (`.config/nextest.toml`);
+//! under `cargo test` the module's `ONE_AT_A_TIME` lock serialises them.
 //!
 //! The image is `HTUI_TEST_DOCKER_IMAGE` (a glibc image with `git`, by default
 //! [`DEFAULT_IMAGE`]), read and never set. The target's probe is recorded with the image's real

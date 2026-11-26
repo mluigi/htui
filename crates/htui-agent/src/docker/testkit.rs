@@ -13,21 +13,29 @@
 //! - `calls.log`: every call's arguments, `\x1f` between them and `\x1e` after the last;
 //! - `<name>/`: a container's filesystem. `exec -w <dir>` runs in `<root>/<name><dir>`, with
 //!   `HOME` at `<root>/<name>/home/htui` and `TMPDIR` at `<root>/<name>/tmp`; the wrappers' pid
-//!   files (`/tmp/htui-exec-…`, written in any argument) are `<root>/<name>/tmp/htui-exec-…`, so
-//!   each container keeps its own whatever `TMPDIR` an exec is given. Its volumes'
+//!   files (`/tmp/htui-exec-…`, written in any argument at a word's start: its start, or after
+//!   `=`, a space or a quote) are `<root>/<name>/tmp/htui-exec-…`, so each container keeps its
+//!   own whatever `TMPDIR` an exec is given. A path the fake ssh already moved into its host's
+//!   `tmp` (`<host>/tmp/htui-exec-…`, MOD-131 plan P47) is left there, so a wrapper and its kill
+//!   exec over ssh meet in it. An argument starting `/opt/htui/.htui` (a remote run's session
+//!   directory) is `<root>/<name>/opt/htui/.htui…`, where `run -d` put its bind. Its volumes'
 //!   contents live there too. `rm` removes the directory with the container, after moving out
 //!   each volume no other container mounts to `vdata/<volume>`; `run -d` moves it back in and
 //!   `volume rm` deletes it, so a container made again over a kept volume finds its contents
 //!   (MOD-44 P24), and a removed run leaves nothing behind.
 //! - `run -d --mount type=bind,src=S,dst=D` makes `<root>/<name>D` a symlink to `S`.
+//! - `userns`: an optional `rootless` or `userns` ([`FakeDocker::user_namespace`]), which
+//!   `info --format …` adds as `name=<it>` to the daemon's security options,
+//!   `["name=seccomp,profile=builtin"]` (a JSON array when the format says `json`, else
+//!   `[name=seccomp,profile=builtin]` as a Go template prints it).
 //! - `exec -e NAME` (MOD-44 P35): an exec given any `-e` runs under `env -i` with `HOME`,
 //!   `TMPDIR`, `PATH` and the named variables read from the fake's own environment (a name `sh`
 //!   cannot read is not passed; a named `HOME` or `TMPDIR` is the client's, as docker's is);
 //!   `-e NAME=VALUE` sets the value. Without `-e` the exec inherits the fake's environment.
 //!
 //! It implements `run -d`, `start`, `rm`, `container inspect`, `image inspect`, `pull`,
-//! `volume create|rm|ls`, `ps` and `exec`, answering docker's own messages for a missing or
-//! stopped container, a missing image and a name conflict. `exec` answers `chown` with 0 and runs
+//! `volume create|rm|ls`, `ps`, `info` and `exec`, answering docker's own messages for a missing
+//! or stopped container, a missing image and a name conflict. `exec` answers `chown` with 0 and runs
 //! anything else under `setsid -w` (util-linux), as runc gives the command a session and group of
 //! its own; stdin reaches the command only with `-i`.
 
@@ -47,6 +55,8 @@ NL='
 '
 # The wrappers' fixed pid directory and name prefix inside a container (see `exec`).
 PIDS=/tmp/htui-exec-
+# A remote run's session directory inside a container (MOD-131 plan A1).
+SESSION=/opt/htui/.htui
 
 rec=
 first=1
@@ -341,6 +351,29 @@ cmd_ps() {
   list containers "$all"
 }
 
+cmd_info() {
+  format=
+  while [ $# -gt 0 ]; do
+    case $1 in -f|--format) format=$2; shift 2 ;; *) shift ;; esac
+  done
+  ns=
+  [ -f "$root/userns" ] && ns=$(cat "$root/userns")
+  case $format in
+    *json*)
+      if [ -n "$ns" ]; then
+        printf '["name=seccomp,profile=builtin","name=%s"]\n' "$ns"
+      else
+        printf '["name=seccomp,profile=builtin"]\n'
+      fi ;;
+    *)
+      if [ -n "$ns" ]; then
+        printf '[name=seccomp,profile=builtin name=%s]\n' "$ns"
+      else
+        printf '[name=seccomp,profile=builtin]\n'
+      fi ;;
+  esac
+}
+
 cmd_exec() {
   stdin=; dir=; envs=
   while [ $# -gt 0 ]; do
@@ -375,7 +408,11 @@ cmd_exec() {
     shift
     [ "$a" = /opt/htui/bin/htui ] && a=$root/helper
     case $a in
-      *"$PIDS"*) a=$(printf '%s\n' "$a" | sed "s|$PIDS|$base$PIDS|g") ;;
+      "$SESSION"|"$SESSION"/*) a=$base$a ;;
+    esac
+    # Only at a word's start: a path the fake ssh moved into its host's tmp stays there.
+    case $a in
+      *"$PIDS"*) a=$(printf '%s\n' "$a" | sed -E "s#(^|[= '\"])$PIDS#\\1$base$PIDS#g") ;;
     esac
     set -- "$@" "$a"
   done
@@ -427,6 +464,7 @@ case $sub in
   pull) cmd_pull "$@" ;;
   volume) cmd_volume "$@" ;;
   ps) cmd_ps "$@" ;;
+  info) cmd_info "$@" ;;
   exec) cmd_exec "$@" ;;
   *) printf 'docker: unknown command: docker %s\n' "$sub" >&2; exit 1 ;;
 esac
@@ -575,6 +613,12 @@ impl FakeDocker {
             &self.root.join("fail").join(sub),
             &format!("{code}\n{stderr}"),
         );
+    }
+
+    /// The daemon maps container users to other ids: `kind` (`rootless` or `userns`) joins what
+    /// `info` says of its security options as `name=<kind>`.
+    pub fn user_namespace(&self, kind: &str) {
+        self.write(&self.root.join("userns"), kind);
     }
 
     /// The executable an exec of [`HELPER_PATH`](super::HELPER_PATH) runs instead.

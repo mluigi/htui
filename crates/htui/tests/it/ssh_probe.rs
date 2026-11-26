@@ -398,7 +398,10 @@ async fn a_probe_of_an_unbound_ssh_target_binds_a_remote_box() {
     let StoreReply::Boxes(boxes) = serve(&backend, &StoreRequest::Boxes).await else {
         panic!("the boxes read answers");
     };
-    assert_eq!(boxes.remote, [(remote, "devbox".to_owned())]);
+    assert_eq!(
+        boxes.remote,
+        [(remote, TargetKind::Ssh, "devbox".to_owned())]
+    );
 
     let frame = flat(&detail(&snapshot).await);
     assert!(frame.contains(&format!("probed from {HERE}")), "{frame}");
@@ -489,34 +492,28 @@ async fn a_refused_platform_is_recorded_on_a_bound_target() {
     assert_eq!(after.probed_by, Some(ids::BOX));
 }
 
-/// P12: `ssh_docker` and `enrolled` targets are still refused before anything is spawned, and
-/// ssh is never called.
+/// P12: an `enrolled` target is still refused before anything is spawned, and ssh is never
+/// called (an `ssh_docker` one is probed since MOD-131 M3: `ssh_docker_probe`).
 #[tokio::test]
-async fn ssh_docker_and_enrolled_probes_are_still_refused() {
+async fn enrolled_probes_are_still_refused() {
     let rig = Rig::new();
     let store = MemStore::demo();
     let backend = Backend::memory(store.clone());
     let mut runtime = rig.runtime();
-    for (name, kind, locator) in [
-        (
-            "remote-docker",
-            TargetKind::SshDocker,
-            json!({ "host": DEST, "image": "img:1" }),
-        ),
-        ("enrolled", TargetKind::Enrolled, json!({})),
-    ] {
-        let target = store
-            .create_target(NewTarget {
-                id: TargetId::new(),
-                name: name.to_owned(),
-                kind,
-                locator,
-            })
-            .await
-            .expect("a target of a kind no probe takes");
-        let message = refused(&mut runtime, &backend, target.id).await;
-        assert!(message.contains(&probe_kind_refused(name)), "{message}");
-    }
+    let target = store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: "enrolled".to_owned(),
+            kind: TargetKind::Enrolled,
+            locator: json!({}),
+        })
+        .await
+        .expect("a target of a kind no probe takes");
+    let message = refused(&mut runtime, &backend, target.id).await;
+    assert!(
+        message.contains(&probe_kind_refused("enrolled")),
+        "{message}"
+    );
     assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());
 }
 

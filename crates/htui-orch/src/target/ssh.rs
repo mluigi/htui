@@ -16,6 +16,11 @@
 //! [`SshProductionHost`] is a worker's ssh side built this way, kept across its repo-map rebuilds
 //! and reading its helper only at the first open of an ssh run, or [`UnreachableTargets`] when
 //! this box cannot run them.
+//!
+//! MOD-131 M3 (plan P44): [`SshProductionHost`] also holds the worker's ssh_docker side
+//! ([`SshProductionHost::docker_targets`]), a second lazy host over the same client and
+//! [`SshSessions`], made at the first open of an ssh_docker run
+//! ([`ssh_docker`](super::ssh_docker)).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -33,6 +38,7 @@ use htui_core::model::{BoxId, RepoId, RunId, TargetBinding};
 
 use super::docker::{SESSIONS_DIR, UnreachableTargets, relay_source};
 use super::ops::{ChannelTargets, OpsFuture, RunHost, TargetOps};
+use super::ssh_docker::{LazySshDockerHost, lazy_docker_targets};
 use crate::isolate::git::Cli;
 use crate::tools::ToolHost;
 
@@ -141,22 +147,33 @@ pub async fn production_ssh_targets(
 /// once and keeps across its repo-map rebuilds: each [`targets`](Self::targets) is
 /// [`ssh_targets`]' wrapper over the same [`SshHost`], so the runs it opened or found on a
 /// remote, and each target's login directory and helper, outlive a rebuild, and a release after
-/// one still reaches the run's remote.
+/// one still reaches the run's remote. MOD-131 M3 (plan P44): each
+/// [`docker_targets`](Self::docker_targets) is
+/// [`ssh_docker_targets`](super::ssh_docker::ssh_docker_targets)' wrapper over the same
+/// [`SshDockerHost`](htui_agent::ssh::docker::SshDockerHost), whose own [`SshHost`] has the same
+/// client and [`SshSessions`].
 ///
-/// The host has [`SshSessions`] (the relay over `parts.tools`, the run directories under
-/// `<scratch>/`[`SESSIONS_DIR`], `parts.driver` as this box's name) and is made at the first
-/// open of a run on an ssh target: only then is its helper (`parts.helper`, or this process's
-/// own executable, [`HelperBinary::this_binary`]) read and hashed, once, so a box that never
-/// opens an ssh run never reads it. A helper that cannot be read is every open's refusal
-/// ([`no_helper`](htui_agent::docker::no_helper)). A box that cannot run ssh targets at all gets
-/// [`UnreachableTargets`] saying why: not Linux ([`ssh_not_linux`]), no ssh client
-/// ([`no_ssh_cli`](htui_agent::ssh::no_ssh_cli)), or no usable `git`.
+/// The hosts have [`SshSessions`] (the relay over `parts.tools`, the run directories under
+/// `<scratch>/`[`SESSIONS_DIR`], `parts.driver` as this box's name) and each is made at the first
+/// open of a run of its kind: only then is its helper (`parts.helper`, or this process's own
+/// executable, [`HelperBinary::this_binary`]) read and hashed, once per host, so a box that never
+/// opens an ssh or ssh_docker run never reads it. A helper that cannot be read is every open's
+/// refusal ([`no_helper`](htui_agent::docker::no_helper)). A box that cannot run ssh targets at
+/// all gets [`UnreachableTargets`] on both sides saying why: not Linux ([`ssh_not_linux`]), no ssh
+/// client ([`no_ssh_cli`](htui_agent::ssh::no_ssh_cli)), or no usable `git`.
 #[derive(Debug, Clone)]
 pub struct SshProductionHost {
-    /// The lazy host, or why this box cannot run ssh targets.
-    side: Result<Arc<LazySshHost>, String>,
+    /// The lazy hosts, or why this box cannot run ssh targets.
+    side: Result<LazySides, String>,
     /// [`SshProductionTargets::scratch`].
     scratch: PathBuf,
+}
+
+/// The two lazy hosts of an [`SshProductionHost`].
+#[derive(Debug, Clone)]
+struct LazySides {
+    ssh: Arc<LazySshHost>,
+    ssh_docker: Arc<LazySshDockerHost>,
 }
 
 impl SshProductionHost {
@@ -171,7 +188,7 @@ impl SshProductionHost {
     }
 
     /// [`on_this_box`](Self::on_this_box)'s steps, in order; `Err` is the sentence.
-    async fn side(parts: SshProductionTargets) -> Result<Arc<LazySshHost>, String> {
+    async fn side(parts: SshProductionTargets) -> Result<LazySides, String> {
         if !cfg!(target_os = "linux") {
             return Err(ssh_not_linux());
         }
@@ -183,7 +200,7 @@ impl SshProductionHost {
             .await
             .map_err(|err| format!("git could not be looked for: {err}"))?
             .map_err(|err| err.to_string())?;
-        let host = LazySshHost {
+        let parts = Arc::new(SshParts {
             cli,
             box_id: parts.box_id,
             server_id: parts.server_id,
@@ -194,10 +211,15 @@ impl SshProductionHost {
             },
             helper: parts.helper,
             git,
-            host: tokio::sync::OnceCell::new(),
-            hashes: AtomicUsize::new(0),
-        };
-        Ok(Arc::new(host))
+        });
+        Ok(LazySides {
+            ssh: Arc::new(LazySshHost {
+                parts: Arc::clone(&parts),
+                host: tokio::sync::OnceCell::new(),
+                hashes: AtomicUsize::new(0),
+            }),
+            ssh_docker: Arc::new(LazySshDockerHost::new(parts)),
+        })
     }
 
     /// The ssh targets over `checkouts` on this side's host: [`ssh_targets`]' wrapper, or
@@ -205,8 +227,8 @@ impl SshProductionHost {
     #[must_use]
     pub fn targets(&self, checkouts: BTreeMap<RepoId, PathBuf>) -> Arc<dyn TargetOps> {
         match &self.side {
-            Ok(host) => Arc::new(lazy_targets(
-                Arc::clone(host),
+            Ok(sides) => Arc::new(lazy_targets(
+                Arc::clone(&sides.ssh),
                 checkouts,
                 self.scratch.clone(),
             )),
@@ -214,13 +236,30 @@ impl SshProductionHost {
         }
     }
 
-    /// How many times this side read and hashed its helper (review O-M1's test hook): 0 until
-    /// the first open of an ssh run, then 1.
+    /// MOD-131 M3 (plan P44): the ssh_docker targets over `checkouts` on this side's
+    /// ssh_docker host: [`ssh_docker_targets`](super::ssh_docker::ssh_docker_targets)' wrapper,
+    /// or [`UnreachableTargets`] with the same sentence as [`targets`](Self::targets)' when this
+    /// box cannot run ssh targets.
+    #[must_use]
+    pub fn docker_targets(&self, checkouts: BTreeMap<RepoId, PathBuf>) -> Arc<dyn TargetOps> {
+        match &self.side {
+            Ok(sides) => Arc::new(lazy_docker_targets(
+                Arc::clone(&sides.ssh_docker),
+                checkouts,
+                self.scratch.clone(),
+            )),
+            Err(why) => Arc::new(UnreachableTargets { why: why.clone() }),
+        }
+    }
+
+    /// How many times this side read and hashed its helper (review O-M1's test hook), both hosts
+    /// counted: 0 until the first open of an ssh or ssh_docker run, then 1 per host that opened
+    /// one.
     #[must_use]
     pub fn helper_hashes(&self) -> usize {
-        self.side
-            .as_ref()
-            .map_or(0, |host| host.hashes.load(Ordering::SeqCst))
+        self.side.as_ref().map_or(0, |sides| {
+            sides.ssh.hashes.load(Ordering::SeqCst) + sides.ssh_docker.hashes.load(Ordering::SeqCst)
+        })
     }
 }
 
@@ -232,7 +271,7 @@ fn lazy_targets(
     checkouts: BTreeMap<RepoId, PathBuf>,
     scratch: PathBuf,
 ) -> ChannelTargets {
-    let cli = host.git.clone();
+    let cli = host.parts.git.clone();
     let channels = Arc::clone(&host);
     let roots = Arc::clone(&host);
     ChannelTargets::new(
@@ -254,17 +293,71 @@ fn lazy_targets(
     .with_host(host)
 }
 
-/// An [`SshHost`] with [`SshSessions`] made at its first open, when its helper is read and hashed
-/// (review O-M1); before that it holds no run.
-struct LazySshHost {
-    cli: SshCli,
+/// What a worker's lazy ssh and ssh_docker hosts are made of: one client, one [`SshSessions`],
+/// one helper path, one `git`.
+pub(super) struct SshParts {
+    pub(super) cli: SshCli,
     box_id: BoxId,
     server_id: String,
     sessions: SshSessions,
     /// The helper's path; `None` is this process's own executable.
     helper: Option<PathBuf>,
     /// `git` on this box, located once.
-    git: Cli,
+    pub(super) git: Cli,
+}
+
+impl fmt::Debug for SshParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshParts")
+            .field("cli", &self.cli)
+            .field("box_id", &self.box_id)
+            .field("server_id", &self.server_id)
+            .field("helper", &self.helper)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SshParts {
+    /// An [`SshHost`] with these [`SshSessions`], its helper read and hashed (on the blocking
+    /// pool) now.
+    pub(super) async fn ssh_host(&self) -> Result<SshHost, String> {
+        let helper = match &self.helper {
+            None => HelperBinary::this_binary().await?,
+            Some(path) => HelperBinary::at(path.clone()).await?,
+        };
+        Ok(SshHost::new(
+            self.cli.clone(),
+            self.box_id,
+            self.server_id.clone(),
+            helper,
+        )
+        .with_sessions(self.sessions.clone()))
+    }
+
+    /// Removes `run`'s own directory on this box, which a process before this one may have left
+    /// (as [`SshHost::release`] removes it for a run it never opened); a failure is only warned
+    /// about.
+    pub(super) async fn remove_local_dir(&self, run: RunId) {
+        let here = self.sessions.run_dirs.join(format!("{LOCAL_PREFIX}{run}"));
+        let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(here))
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+        if let Err(error) = removed
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                %run,
+                %error,
+                "a released run's directory on this box could not be removed"
+            );
+        }
+    }
+}
+
+/// An [`SshHost`] with [`SshSessions`] made at its first open, when its helper is read and hashed
+/// (review O-M1); before that it holds no run.
+struct LazySshHost {
+    parts: Arc<SshParts>,
     /// The host, or the helper's refusal: made once.
     host: tokio::sync::OnceCell<Result<SshHost, String>>,
     /// How many times the helper was read and hashed.
@@ -274,10 +367,7 @@ struct LazySshHost {
 impl fmt::Debug for LazySshHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LazySshHost")
-            .field("cli", &self.cli)
-            .field("box_id", &self.box_id)
-            .field("server_id", &self.server_id)
-            .field("helper", &self.helper)
+            .field("parts", &self.parts)
             .field("host", &self.host)
             .finish_non_exhaustive()
     }
@@ -290,17 +380,7 @@ impl LazySshHost {
         self.host
             .get_or_init(|| async {
                 self.hashes.fetch_add(1, Ordering::SeqCst);
-                let helper = match &self.helper {
-                    None => HelperBinary::this_binary().await?,
-                    Some(path) => HelperBinary::at(path.clone()).await?,
-                };
-                Ok(SshHost::new(
-                    self.cli.clone(),
-                    self.box_id,
-                    self.server_id.clone(),
-                    helper,
-                )
-                .with_sessions(self.sessions.clone()))
+                self.parts.ssh_host().await
             })
             .await
             .as_ref()
@@ -317,7 +397,7 @@ impl LazySshHost {
     fn channel_for(&self, binding: &TargetBinding) -> Result<SshChannel, ChannelError> {
         let locator = SshLocator::of(&binding.target).map_err(ChannelError::Unreachable)?;
         Ok(SshChannel::new(
-            self.cli.clone(),
+            self.parts.cli.clone(),
             SshDest::from(locator),
             ".".to_owned(),
         ))
@@ -342,19 +422,7 @@ impl RunHost for LazySshHost {
             if let Some(host) = self.built() {
                 return host.release(run).await;
             }
-            let here = self.sessions.run_dirs.join(format!("{LOCAL_PREFIX}{run}"));
-            let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(here))
-                .await
-                .unwrap_or_else(|error| Err(std::io::Error::other(error)));
-            if let Err(error) = removed
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    %run,
-                    %error,
-                    "a released run's directory on this box could not be removed"
-                );
-            }
+            self.parts.remove_local_dir(run).await;
             Ok(())
         })
     }

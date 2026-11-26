@@ -74,7 +74,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        465,
+        468,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -169,7 +169,8 @@ async fn demo_store_loads_the_fixture() {
          probe writer (P12), and MOD-44 R1's one for clearing probe state on locator edit (C-M1), \
          and MOD-118 M3 T1's three for the batch requirement mint (D1), \
          and MOD-131 M1 T1's four for remote boxes, the prober and the optional digest (P9), \
-         and MOD-131 M1 F1's one for deleting a bound ssh target"
+         and MOD-131 M1 F1's one for deleting a bound ssh target, \
+         and MOD-131 M3 T3's three for a remote machine and its container (P37)"
     );
     assert_eq!(
         conformance::READ_CASES.len(),

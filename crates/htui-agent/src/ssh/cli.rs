@@ -236,7 +236,7 @@ impl SshCli {
 
     /// The client's command: `args`, `htui_core::secret::HTUI_OWN_ENV` removed; stdout and
     /// stderr piped, stdin piped when `stdin_piped`, else null.
-    fn command(&self, args: &[String], stdin_piped: bool) -> tokio::process::Command {
+    pub(crate) fn command(&self, args: &[String], stdin_piped: bool) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.program);
         command.args(args);
         for key in htui_core::secret::HTUI_OWN_ENV {
@@ -351,7 +351,7 @@ fn exit_line(line: &str) -> Option<(&str, &str)> {
 }
 
 /// The status the last [`EXITED`] line of `stderr` says, if it holds one.
-fn exit_said(stderr: &str) -> Option<&str> {
+pub(crate) fn exit_said(stderr: &str) -> Option<&str> {
     stderr
         .lines()
         .rev()

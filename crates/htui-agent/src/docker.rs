@@ -84,6 +84,9 @@ pub const LABEL_TARGET: &str = "htui.target";
 /// The label naming the socket on this box a run container's MCP relay mount is bound to
 /// (MOD-44 P24): a container whose label differs is made again.
 pub const LABEL_RELAY: &str = "htui.relay";
+/// The label naming the helper a remote run container binds at [`HELPER_PATH`] (MOD-131 M3 A5):
+/// a container whose label differs, made with another upload, is made again.
+pub const LABEL_HELPER: &str = "htui.helper";
 
 /// [`LABEL_ROLE`] of a run container and its volume.
 pub const ROLE_RUN: &str = "run";

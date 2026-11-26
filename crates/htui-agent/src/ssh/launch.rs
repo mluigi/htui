@@ -21,6 +21,11 @@
 //!   token is live while the [`Spawned`](crate::launch::Spawned) holding its remote lives
 //!   ([`LiveTokens`]); every open of the run sweeps the groups of the tokens that are not
 //!   ([`RUN_SWEEP_SCRIPT`]).
+//! - **A run of an ssh_docker target hops into its container** (MOD-131 M3 P40, a
+//!   [`ContainerHop`]): the command string runs `docker exec` there through the remote's docker
+//!   CLI ([`REMOTE_DOCKER_WRAPPER`](super::remote_docker::REMOTE_DOCKER_WRAPPER)), the session wrapper inside it. The forward stays the
+//!   host's, `<dir>/<token>.sock`, which the container sees under its session directory; the
+//!   groups are recorded in the container's own pid directory, and stopped there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -29,12 +34,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use htui_core::model::RunId;
 
 use super::channel::{ssh_wrapper_dirs, ssh_wrapper_tail};
-use super::cli::{Forward, SshCli, classify_exec};
+use super::cli::{Forward, SshCli, classify_exec, strip_exited};
+use super::remote_docker::{docker_said, remote_docker_command, transport_failure};
 use super::{
     SshDest, ssh_env_name_refused, ssh_env_needs_stdin, ssh_env_value_refused, ssh_relay_not_open,
     ssh_staged_file_refused,
 };
-use crate::docker::escape_controls;
+use crate::docker::container::REMOTE_SESSION_DIR;
+use crate::docker::{HELPER_PATH, RUN_ROOT, escape_controls, run_name};
 use crate::driver::DriverFuture;
 use crate::error::{DriverError, Result};
 use crate::launch::{RemoteStop, ResolvedLaunch, StopSignal};
@@ -122,14 +129,16 @@ case $2 in INT | TERM) ;; *) printf 'htui-signal: %s is not a stop signal\n' "$2
     r#"kill -s "$2" -- "-$g""#
 );
 
-/// The `sh -c` script of a run's sweep (plan P27, MOD-131 M2 F1 A-M1): `$0` is `htui-sweep`, `$1`
-/// [`SSH_KILL_SCRIPT`]'s text, `$2` the run's `.htui` directory, `$3` `keep` or `remove`; in
-/// `keep` mode `$4` the sweep's mark, the rest the run's live tokens (arguments, never spliced
-/// into the script's text). [`sweep_command`] builds the call.
+/// The `sh -c` script of a run's sweep (plan P27, MOD-131 M2 F1 A-M1, M3 P41): `$0` is
+/// `htui-sweep`, `$1` [`SSH_KILL_SCRIPT`]'s text, `$2` the directory of the run's pid files (its
+/// `.htui` directory, or a container's pid directory), `$3` the directory of its sockets, `$4`
+/// `keep` or `remove`; in `keep` mode `$5` the sweep's mark, the rest the run's live tokens
+/// (arguments, never spliced into the script's text). [`sweep_command`] and
+/// [`sweep_command_in`] build the call.
 ///
 /// A directory that is not there is nothing to sweep (0). Else, for each
 /// `htui-exec-<token>.pid` there, it runs [`SSH_KILL_SCRIPT`] on the token and removes
-/// `<dir>/<token>.sock`:
+/// `<sockets>/<token>.sock`:
 ///
 /// - in `keep` mode (every open of a run), only for a pid file strictly older than the mark
 ///   `<dir>/.sweep-<mark>` (`find <mark> -newer <pid file>`) whose token is not among the
@@ -143,7 +152,7 @@ case $2 in INT | TERM) ;; *) printf 'htui-signal: %s is not a stop signal\n' "$2
 ///
 /// A pid file [`SSH_KILL_SCRIPT`] refuses (a symlink, another user's, no group in it) kills
 /// nothing, and its line passes through on stderr; the sweep goes on and answers 0.
-pub const RUN_SWEEP_SCRIPT: &str = r#"k=$1; d=$2; m=$3; shift 3
+pub const RUN_SWEEP_SCRIPT: &str = r#"k=$1; d=$2; o=$3; m=$4; shift 4
 [ -d "$d" ] || exit 0
 r=; if [ "$m" != remove ]; then r=$d/.sweep-$1; shift; [ -f "$r" ] && [ ! -L "$r" ] || { printf 'htui-sweep: %s is not there\n' "$r" >&2; exit 1; }; fi
 for f in "$d"/htui-exec-*.pid; do
@@ -155,7 +164,7 @@ for f in "$d"/htui-exec-*.pid; do
     [ -z "$l" ] || continue
   fi
   sh -c "$k" htui-kill "$t" "$d" >/dev/null
-  rm -f -- "$d/$t.sock"
+  rm -f -- "$o/$t.sock"
 done
 [ -z "$r" ] || rm -f -- "$r"
 exit 0"#;
@@ -182,11 +191,20 @@ pub fn sweep_mark_command(dir: &str, mark: &str) -> String {
     )
 }
 
-/// The command string of a sweep of `dir` (a run's `.htui` directory): `sh -c
-/// <RUN_SWEEP_SCRIPT> htui-sweep <SSH_KILL_SCRIPT> <dir> keep <mark> <live…>` or `… <dir>
-/// remove`, every word quoted.
+/// The command string of a sweep of `dir` (a run's `.htui` directory, which holds both its pid
+/// files and its sockets): [`sweep_command_in`] with `dir` twice.
 #[must_use]
 pub fn sweep_command(dir: &str, mode: SweepMode<'_>, live: &[String]) -> String {
+    sweep_command_in(dir, dir, mode, live)
+}
+
+/// The command string of a sweep of the pid files in `dir` whose sockets are in `sockets`
+/// (MOD-131 M3 P41: inside a run's container, its pid directory and
+/// [`REMOTE_SESSION_DIR`]): `sh -c <RUN_SWEEP_SCRIPT> htui-sweep <SSH_KILL_SCRIPT> <dir>
+/// <sockets> keep <mark> <live…>` or `… <dir> <sockets> remove`, every word quoted. The mark is
+/// `<dir>/.sweep-<mark>`.
+#[must_use]
+pub fn sweep_command_in(dir: &str, sockets: &str, mode: SweepMode<'_>, live: &[String]) -> String {
     let mut words = vec![
         "sh".to_owned(),
         "-c".to_owned(),
@@ -194,6 +212,7 @@ pub fn sweep_command(dir: &str, mode: SweepMode<'_>, live: &[String]) -> String 
         "htui-sweep".to_owned(),
         quote(SSH_KILL_SCRIPT),
         quote(dir),
+        quote(sockets),
     ];
     match mode {
         SweepMode::Keep(mark) => {
@@ -250,6 +269,50 @@ impl LiveTokens {
     }
 }
 
+/// The container a launch hops into on the remote (MOD-131 M3 P40): an ssh_docker run's
+/// container, reached by `docker exec` through the remote's docker CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerHop {
+    /// The run's container, [`run_name`].
+    pub container: String,
+    /// The directory of the sessions' pid files inside the container,
+    /// `/tmp/pids-<container>`. It is never visible on the host: a host-side sweep would read
+    /// the container's PIDs as the host's.
+    pub pid_dir: String,
+    /// The directory inside the container that the host's `.htui` is bound at
+    /// ([`REMOTE_SESSION_DIR`]): the sessions' sockets, relay addresses and staged files are
+    /// named under it.
+    pub sock_dir: String,
+}
+
+impl ContainerHop {
+    /// The hop of `run`: its container, `/tmp/pids-<container>`, [`REMOTE_SESSION_DIR`].
+    #[must_use]
+    pub fn of(run: RunId) -> Self {
+        let container = run_name(run);
+        Self {
+            pid_dir: format!("/tmp/pids-{container}"),
+            container,
+            sock_dir: REMOTE_SESSION_DIR.to_owned(),
+        }
+    }
+
+    /// The command string of `docker exec <container> sh -c <script> <name> <args…>` through
+    /// [`REMOTE_DOCKER_WRAPPER`](super::remote_docker::REMOTE_DOCKER_WRAPPER): a stop's exec in the container.
+    fn exec_script(&self, script: &str, name: &str, args: &[&str]) -> String {
+        let mut words = vec![
+            "exec".to_owned(),
+            self.container.clone(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+            name.to_owned(),
+        ];
+        words.extend(args.iter().map(|arg| (*arg).to_owned()));
+        remote_docker_command(&words)
+    }
+}
+
 /// The [`LaunchDecorator`] of one run on an ssh target: every launch is one `ssh` call to it.
 #[derive(Debug)]
 pub struct SshLauncher {
@@ -269,6 +332,8 @@ pub struct SshLauncher {
     tokens: Arc<LiveTokens>,
     /// Every token this launcher minted that may still have a group on the remote.
     minted: Mutex<Vec<String>>,
+    /// The container every launch runs in, for a run of an ssh_docker target.
+    hop: Option<ContainerHop>,
 }
 
 impl SshLauncher {
@@ -298,7 +363,21 @@ impl SshLauncher {
             local_dir,
             tokens,
             minted: Mutex::new(Vec::new()),
+            hop: None,
         }
+    }
+
+    /// This launcher with every launch run in `hop`'s container (MOD-131 M3 P40); `None` is
+    /// M2's launch, byte for byte.
+    ///
+    /// `dir` stays the host's `.htui` (the forward's remote path, `<dir>/<token>.sock`, and its
+    /// removal), bound in the container at the hop's `sock_dir`: the preamble's link names
+    /// `<sock_dir>/<token>.sock`, and the address and CLI directory the `with_` methods give are
+    /// the container's paths.
+    #[must_use]
+    pub fn with_hop(mut self, hop: Option<ContainerHop>) -> Self {
+        self.hop = hop;
+        self
     }
 
     /// This launcher with each session's forward reaching `relay`, this box's relay listener.
@@ -327,6 +406,15 @@ impl SshLauncher {
     /// `<dir>/<token>.sock`: a process's forward on the remote.
     fn socket(&self, token: &str) -> String {
         format!("{}/{token}.sock", self.dir)
+    }
+
+    /// Where the process sees its forward: [`socket`](Self::socket), or with a hop
+    /// `<sock_dir>/<token>.sock` in the container.
+    fn linked_socket(&self, token: &str) -> String {
+        match &self.hop {
+            Some(hop) => format!("{}/{token}.sock", hop.sock_dir),
+            None => self.socket(token),
+        }
     }
 
     /// The files under the CLI config directory that `args` name (`<there>/…`, or `…=<there>/…`),
@@ -414,7 +502,10 @@ fn passable(name: &str) -> bool {
 
 impl LaunchDecorator for SshLauncher {
     fn describe(&self) -> String {
-        format!("{} over ssh", self.dest)
+        match &self.hop {
+            Some(hop) => format!("container {} on {} over ssh", hop.container, self.dest),
+            None => format!("{} over ssh", self.dest),
+        }
     }
 
     /// `launch` as one `ssh` call to the remote (plan P22).
@@ -427,6 +518,14 @@ impl LaunchDecorator for SshLauncher {
     ///
     /// Each launch mints a token; before it, the command string kills the groups of this
     /// launcher's earlier tokens that are no longer live (a turn whose client died).
+    ///
+    /// With a [`ContainerHop`] (MOD-131 M3 P40) the command string is `sh -c
+    /// <REMOTE_DOCKER_WRAPPER> htui-docker exec [-i] -w <RUN_ROOT/cwd> <container> sh -c
+    /// <SSH_SESSION_WRAPPER> htui-session <token> <pid_dir> . [<HELPER_PATH> target-session --]
+    /// <command> <args…>`: docker's `-w` is the working directory, the wrapper's `.`; `-i`, the
+    /// helper and `target-session` only for a session. An earlier dead token's group is killed
+    /// in the container and its host socket removed first. The preamble's link names the
+    /// container's socket.
     ///
     /// # Errors
     /// [`DriverError::Spawn`], before anything is minted or spawned: [`ssh_env_name_refused`] or
@@ -468,35 +567,91 @@ impl LaunchDecorator for SshLauncher {
             Vec::new()
         };
 
+        let hop_workdir = match &self.hop {
+            Some(_) => Some(
+                Path::new(RUN_ROOT)
+                    .join(workdir)
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        DriverError::Spawn(format!(
+                            "the working directory {} in {} is not a UTF-8 path",
+                            escape_controls(workdir),
+                            self.describe()
+                        ))
+                    })?,
+            ),
+            None => None,
+        };
+
         let (token, dead) = self.mint();
         let mut command = String::new();
         for old in &dead {
-            command.push_str(&format!(
-                "sh -c {} htui-kill {} {} >/dev/null 2>&1; ",
-                quote(SSH_KILL_SCRIPT),
-                quote(old),
-                quote(&self.dir)
-            ));
+            match &self.hop {
+                Some(hop) => command.push_str(&format!(
+                    "{} >/dev/null 2>&1; rm -f -- {}; ",
+                    hop.exec_script(SSH_KILL_SCRIPT, "htui-kill", &[old, &hop.pid_dir]),
+                    quote(&self.socket(old))
+                )),
+                None => command.push_str(&format!(
+                    "sh -c {} htui-kill {} {} >/dev/null 2>&1; ",
+                    quote(SSH_KILL_SCRIPT),
+                    quote(old),
+                    quote(&self.dir)
+                )),
+            }
         }
-        let mut words = vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            quote(SSH_SESSION_WRAPPER),
-            "htui-session".to_owned(),
-            quote(&token),
-            quote(&self.dir),
-            quote(workdir),
-        ];
-        if stdin {
-            words.extend([
-                quote(&self.helper),
-                "target-session".to_owned(),
-                "--".to_owned(),
-            ]);
+        match (&self.hop, hop_workdir) {
+            (Some(hop), Some(workdir)) => {
+                let mut words = vec!["exec".to_owned()];
+                if stdin {
+                    words.push("-i".to_owned());
+                }
+                words.extend([
+                    "-w".to_owned(),
+                    workdir,
+                    hop.container.clone(),
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    SSH_SESSION_WRAPPER.to_owned(),
+                    "htui-session".to_owned(),
+                    token.clone(),
+                    hop.pid_dir.clone(),
+                    ".".to_owned(),
+                ]);
+                if stdin {
+                    words.extend([
+                        HELPER_PATH.to_owned(),
+                        "target-session".to_owned(),
+                        "--".to_owned(),
+                    ]);
+                }
+                words.push(launch.command.clone());
+                words.extend(launch.args.iter().cloned());
+                command.push_str(&remote_docker_command(&words));
+            }
+            _ => {
+                let mut words = vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    quote(SSH_SESSION_WRAPPER),
+                    "htui-session".to_owned(),
+                    quote(&token),
+                    quote(&self.dir),
+                    quote(workdir),
+                ];
+                if stdin {
+                    words.extend([
+                        quote(&self.helper),
+                        "target-session".to_owned(),
+                        "--".to_owned(),
+                    ]);
+                }
+                words.push(quote(&launch.command));
+                words.extend(launch.args.iter().map(|arg| quote(arg)));
+                command.push_str(&words.join(" "));
+            }
         }
-        words.push(quote(&launch.command));
-        words.extend(launch.args.iter().map(|arg| quote(arg)));
-        command.push_str(&words.join(" "));
 
         let forwards: Vec<Forward> = match (&self.relay, stdin) {
             (Some(relay), true) => vec![Forward {
@@ -512,7 +667,7 @@ impl LaunchDecorator for SshLauncher {
             link: match (&self.relay, &self.address) {
                 (Some(_), Some(address)) => Some(RelayLink {
                     address: address.clone(),
-                    socket: self.socket(&token),
+                    socket: self.linked_socket(&token),
                 }),
                 _ => None,
             },
@@ -536,6 +691,7 @@ impl LaunchDecorator for SshLauncher {
                 token,
                 dir: self.dir.clone(),
                 tokens: Arc::clone(&self.tokens),
+                hop: self.hop.clone(),
             }),
             preamble,
         })
@@ -544,8 +700,26 @@ impl LaunchDecorator for SshLauncher {
     /// ssh's own failure (an unknown or changed host key, a refused login or forward, a host
     /// that cannot be reached, a lost link) or the wrapper's (a working directory or program not
     /// there), as [`classify_exec`] tells it.
+    ///
+    /// With a [`ContainerHop`] (MOD-131 M3 P40): first the transport's rows on the raw stderr
+    /// ([`transport_failure`]: ssh's own, the link lost once the session had started, no docker
+    /// CLI, a daemon down or out of the login's reach), then docker's own on what docker said
+    /// ([`docker_said`]) without the docker wrapper's exit line
+    /// ([`crate::docker::cli::classify_exec`]: the container gone or stopped, a program not in
+    /// it, any other exec that never started).
     fn classify(&self, code: Option<i32>, stderr: &str) -> Option<String> {
-        classify_exec(code, stderr, &self.dest).map(|err| err.to_string())
+        match &self.hop {
+            Some(hop) => transport_failure(code, stderr, &self.dest)
+                .or_else(|| {
+                    crate::docker::cli::classify_exec(
+                        code,
+                        &strip_exited(docker_said(stderr)),
+                        &hop.container,
+                    )
+                })
+                .map(|err| err.to_string()),
+            None => classify_exec(code, stderr, &self.dest).map(|err| err.to_string()),
+        }
     }
 
     fn relay_missing(&self) -> String {
@@ -555,7 +729,9 @@ impl LaunchDecorator for SshLauncher {
 
 /// How an [`SshLauncher`] launch is stopped on its remote (plan P27): an exec through the shared
 /// master of [`SSH_SIGNAL_SCRIPT`] or [`SSH_KILL_SCRIPT`] on the group its wrapper recorded under the
-/// token, under [`KILL_TIMEOUT`]. A failure is a warning, never an error, and nothing is
+/// token, under [`KILL_TIMEOUT`]. With a [`ContainerHop`] the script runs in the container,
+/// `docker exec <container> sh -c <script> … <pid_dir>` through [`REMOTE_DOCKER_WRAPPER`](super::remote_docker::REMOTE_DOCKER_WRAPPER), and the
+/// kill then removes the host's socket. A failure is a warning, never an error, and nothing is
 /// recorded: the run's next sweep kills what a failed kill left.
 ///
 /// Dropping it removes its token from the [`LiveTokens`].
@@ -569,6 +745,8 @@ pub struct SshRemote {
     /// The process's forward, removed by the kill.
     socket: Option<String>,
     tokens: Arc<LiveTokens>,
+    /// The container the process runs in.
+    hop: Option<ContainerHop>,
 }
 
 impl SshRemote {
@@ -613,12 +791,19 @@ impl RemoteStop for SshRemote {
                 StopSignal::Interrupt => "INT",
                 StopSignal::Terminate => "TERM",
             };
-            let command = format!(
-                "sh -c {} htui-signal {} {name} {}",
-                quote(SSH_SIGNAL_SCRIPT),
-                quote(&self.token),
-                quote(&self.dir)
-            );
+            let command = match &self.hop {
+                Some(hop) => hop.exec_script(
+                    SSH_SIGNAL_SCRIPT,
+                    "htui-signal",
+                    &[&self.token, name, &hop.pid_dir],
+                ),
+                None => format!(
+                    "sh -c {} htui-signal {} {name} {}",
+                    quote(SSH_SIGNAL_SCRIPT),
+                    quote(&self.token),
+                    quote(&self.dir)
+                ),
+            };
             self.stop("signal", &command).await;
             Ok(())
         })
@@ -626,12 +811,17 @@ impl RemoteStop for SshRemote {
 
     fn kill(&self) -> DriverFuture<'_, ()> {
         Box::pin(async move {
-            let mut command = format!(
-                "sh -c {} htui-kill {} {}",
-                quote(SSH_KILL_SCRIPT),
-                quote(&self.token),
-                quote(&self.dir)
-            );
+            let mut command = match &self.hop {
+                Some(hop) => {
+                    hop.exec_script(SSH_KILL_SCRIPT, "htui-kill", &[&self.token, &hop.pid_dir])
+                }
+                None => format!(
+                    "sh -c {} htui-kill {} {}",
+                    quote(SSH_KILL_SCRIPT),
+                    quote(&self.token),
+                    quote(&self.dir)
+                ),
+            };
             if let Some(socket) = &self.socket {
                 command.push_str(&format!("; s=$?; rm -f -- {}; exit $s", quote(socket)));
             }

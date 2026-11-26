@@ -1,0 +1,19 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+expression: frame
+---
+▌re…  ssh_docker  unprepared  kind            ssh_docker
+ this box  local  ready       host            dev.example
+                              user            ci
+                              port            2222
+                              image           example/dev:1
+                              digest          not probed
+                              status          unprepared
+                              why             no box yet · p probes it
+                              container       none yet
+                              machine         —
+                              last probe      never
+                              agents          —
+                              logins          —
+                              collect asks    per project: collect_confirm_paths in Settings ›
+                                              Prompt

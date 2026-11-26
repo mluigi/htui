@@ -629,6 +629,16 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn bind_remote_container(
+        &self,
+        new: htui_core::model::NewRemoteContainer,
+    ) -> Result<htui_core::model::AttachedBox> {
+        match self {
+            Self::Memory(store) => store.bind_remote_container(new).await,
+            Self::Online(pg) => pg.bind_remote_container(new).await,
+        }
+    }
+
     async fn record_target_probe(
         &self,
         probe: &htui_core::model::TargetProbe,

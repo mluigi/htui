@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT b.id AS \"box_id: BoxId\", b.hostname, b.settings, b.last_seen_at,\n                   ARRAY(SELECT DISTINCT t COLLATE \"C\"\n                           FROM UNNEST(i.required_tags) t\n                          WHERE t <> ALL (b.probed_tags || b.declared_tags)\n                          ORDER BY 1) AS \"missing!\"\n              FROM box b CROSS JOIN item i\n             WHERE i.id = $1 AND b.user_id = $2 AND b.kind = 'machine'\n               AND NOT EXISTS (SELECT 1 FROM target t WHERE t.box_id = b.id AND t.kind = 'ssh')\n             ORDER BY b.hostname COLLATE \"C\", b.id\n            ",
+  "query": "\n            SELECT b.id AS \"box_id: BoxId\", b.hostname, b.settings, b.last_seen_at,\n                   ARRAY(SELECT DISTINCT t COLLATE \"C\"\n                           FROM UNNEST(i.required_tags) t\n                          WHERE t <> ALL (b.probed_tags || b.declared_tags)\n                          ORDER BY 1) AS \"missing!\"\n              FROM box b CROSS JOIN item i\n             WHERE i.id = $1 AND b.user_id = $2 AND b.kind = 'machine'\n               AND NOT EXISTS (SELECT 1 FROM target t WHERE t.box_id = b.id AND t.kind = 'ssh')\n               AND NOT EXISTS (SELECT 1 FROM target t JOIN box c ON c.id = t.box_id\n                                WHERE c.parent_box_id = b.id AND t.kind = 'ssh_docker')\n             ORDER BY b.hostname COLLATE \"C\", b.id\n            ",
   "describe": {
     "columns": [
       {
@@ -68,5 +68,5 @@
       null
     ]
   },
-  "hash": "edd8330c4ee8c0f498eeec90434ee12f6497d9b3f59ffa0da527f6ed8b8d2ee7"
+  "hash": "13bb1dd7d8795c150de3a359e956d0cccd91a52de167cb9e61605d2c399902fd"
 }

@@ -25,13 +25,15 @@ use sha2::{Digest as _, Sha256};
 
 use super::channel::SshChannel;
 use super::cli::{SOCKET_PATH_MAX, SshCli};
-use super::launch::{LiveTokens, SshLauncher, SweepMode, sweep_command, sweep_mark_command};
+use super::launch::{
+    ContainerHop, LiveTokens, SshLauncher, SweepMode, sweep_command, sweep_mark_command,
+};
 use super::{
     SshDest, SshLocator, escape_controls, helper_upload_corrupt, ssh_failed, ssh_home_refused,
     ssh_not_linux, ssh_run_path_too_long, target_unreachable_from,
 };
 use crate::docker::container::{RelaySource, make_private_dir};
-use crate::docker::no_helper;
+use crate::docker::{HELPER_PATH, no_helper};
 use crate::placement::{MountedDir, RelayView, TargetSession};
 use crate::probe::ProbeEnv;
 use crate::shell::quote;
@@ -323,15 +325,30 @@ impl SshHost {
     /// `<dir>/<sid>.addr` (`<dir>` the run's [`SESSION_DIR`]). A relay source that fails is
     /// warned about, and the session has no relay. `None` without
     /// [`with_sessions`](Self::with_sessions), or for a run this host has not opened.
+    ///
+    /// It is [`session_in`](Self::session_in) without a hop.
     #[must_use]
     pub fn session(&self, run: RunId) -> Option<TargetSession> {
+        self.session_in(run, None)
+    }
+
+    /// [`session`](Self::session), each launch run in `hop`'s container when there is one
+    /// (MOD-131 M3 P42): the relay view is the helper at [`HELPER_PATH`] with the address
+    /// `<sock_dir>/<sid>.addr`, the CLI config directory is `<sock_dir>/cfg` there, and the
+    /// launcher hops ([`SshLauncher::with_hop`]). Every path a session's preamble names is then
+    /// a container path under the hop's `sock_dir`, the run's [`SESSION_DIR`] bound there. The
+    /// forward's socket stays the host's, `<dir>/<token>.sock`. Without a hop it is M2's
+    /// session, byte for byte.
+    #[must_use]
+    pub fn session_in(&self, run: RunId, hop: Option<&ContainerHop>) -> Option<TargetSession> {
         let sessions = self.sessions.as_ref()?;
         let (target, dest) = lock(&self.runs).get(&run).cloned()?;
         let home = self.home_of(target)?;
         let helper = lock(&self.helpers).get(&target).cloned()?;
         let dir = format!("{home}/{}", session_dir(run));
+        let inner = hop.map_or(dir.as_str(), |hop| hop.sock_dir.as_str());
         let sid = uuid::Uuid::new_v4().simple().to_string();
-        let address = format!("{dir}/{}.addr", &sid[..12]);
+        let address = format!("{inner}/{}.addr", &sid[..12]);
         let relay = match sessions.relay.as_ref().map(|source| source()) {
             Some(Ok(Some(path))) => Some(PathBuf::from(path)),
             None | Some(Ok(None)) => None,
@@ -346,10 +363,14 @@ impl SshHost {
         };
         let mcp_dir = MountedDir {
             here: sessions.run_dirs.join(local_name(run)),
-            there: PathBuf::from(format!("{dir}/cfg")),
+            there: PathBuf::from(format!("{inner}/cfg")),
         };
         let view = relay.as_ref().map(|_| RelayView {
-            binary: helper.clone(),
+            binary: if hop.is_some() {
+                HELPER_PATH.to_owned()
+            } else {
+                helper.clone()
+            },
             address: address.clone(),
         });
         let launcher = SshLauncher::new(
@@ -363,7 +384,8 @@ impl SshHost {
         )
         .with_relay(relay)
         .with_address(address)
-        .with_mcp_dir(Some(mcp_dir.clone()));
+        .with_mcp_dir(Some(mcp_dir.clone()))
+        .with_hop(hop.cloned());
         Some(TargetSession {
             decorator: Arc::new(launcher),
             mcp_dir: Some(mcp_dir),
@@ -403,6 +425,18 @@ impl SshHost {
     #[must_use]
     pub fn cli(&self) -> &SshCli {
         &self.cli
+    }
+
+    /// What [`with_sessions`](Self::with_sessions) gave, if anything.
+    pub(crate) fn sessions(&self) -> Option<&SshSessions> {
+        self.sessions.as_ref()
+    }
+
+    /// The helper on `target`'s remote, absolute, once a first open with
+    /// [`with_sessions`](Self::with_sessions) ensured it there (MOD-131 M3 P42).
+    #[must_use]
+    pub fn helper_of(&self, target: TargetId) -> Option<String> {
+        lock(&self.helpers).get(&target).cloned()
     }
 
     /// The box that drives these targets: the marker's `driver`.

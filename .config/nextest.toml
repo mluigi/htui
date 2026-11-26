@@ -17,23 +17,25 @@ nextest-version = { required = "0.9.151" }
 # under cargo test only, since nextest gives each test its own process. A new
 # such module joins the filter below.
 #
-# The `#[ignore]`d live docker cases (MOD-44) sit in a `docker_live` module in
-# the `it` binaries of htui-agent, htui-orch and htui, each module with its own
-# `ONE_AT_A_TIME` lock, and share `live-docker`: they make and remove real
-# containers and volumes on one daemon, and one reads a container's processes.
-# A new live docker case goes in one of those modules. Being ignored, they are
+# The `#[ignore]`d live docker, ssh and ssh_docker cases share one group,
+# `live-docker-ssh`, across the `it` binaries of htui-agent, htui-orch and htui.
+# Each sits in a `docker_live` (MOD-44), `ssh_live` (MOD-131) or
+# `ssh_docker_live` (MOD-131 M3) module with its own `ONE_AT_A_TIME` lock,
+# which serialises a module under cargo test only. The docker and ssh_docker
+# cases make and remove real containers and volumes on one daemon and read a
+# container's processes; the ssh and ssh_docker cases start a user-level sshd
+# whose remote is this user's home, where they upload the helper to
+# `~/.cache/htui/helper` and keep runs under `~/htui-runs`, and the kill cases
+# read this box's processes, which are the remote's. Two such cases at once
+# remove each other's helper or see each other's sockets and processes
+# (MOD-131 M3 review B-M2), so one group holds all three. A new live docker,
+# ssh or ssh_docker case goes in one of those modules. Being ignored, they are
 # listed only with `--run-ignored all` added to the show-config line above.
-#
-# The `#[ignore]`d live ssh cases (MOD-131) sit in an `ssh_live` module in the
-# same three `it` binaries, each with its own `ONE_AT_A_TIME` lock, and share
-# `live-ssh`: each starts a user-level sshd, and the kill cases read this box's
-# processes, which are the remote's.
 
 [test-groups]
 live-qdrant = { max-threads = 1 }
 live-agent = { max-threads = 1 }
-live-docker = { max-threads = 1 }
-live-ssh = { max-threads = 1 }
+live-docker-ssh = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'test(/^qdrant_live::|^qdrant_worker::|live_qdrant/)'
@@ -44,12 +46,8 @@ filter = 'package(htui-agent) and binary(it) and test(/^(agy|auth|cli|isolation)
 test-group = 'live-agent'
 
 [[profile.default.overrides]]
-filter = 'binary(it) and test(/^docker_live::/)'
-test-group = 'live-docker'
-
-[[profile.default.overrides]]
-filter = 'binary(it) and test(/^ssh_live::/)'
-test-group = 'live-ssh'
+filter = 'binary(it) and test(/^(docker|ssh|ssh_docker)_live::/)'
+test-group = 'live-docker-ssh'
 
 # The gate's profile: run everything, retry once (a pass on retry shows as
 # FLAKY in the summary), and write per-test times to

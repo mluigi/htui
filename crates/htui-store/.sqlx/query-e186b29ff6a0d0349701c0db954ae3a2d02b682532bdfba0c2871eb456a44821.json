@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT name FROM target\n         WHERE kind = 'ssh' AND box_id = $1\n         ORDER BY name COLLATE \"C\"\n         LIMIT 1\n        ",
+  "query": "\n        SELECT t.name FROM target t\n          LEFT JOIN box c ON c.id = t.box_id\n         WHERE (t.kind = 'ssh' AND t.box_id = $1)\n            OR (t.kind = 'ssh_docker' AND c.parent_box_id = $1)\n         ORDER BY t.name COLLATE \"C\"\n         LIMIT 1\n        ",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "8f1c4c3713feb0b71306a3335ad6a389b00927d01f5cbdce74914ee0a94519ad"
+  "hash": "e186b29ff6a0d0349701c0db954ae3a2d02b682532bdfba0c2871eb456a44821"
 }

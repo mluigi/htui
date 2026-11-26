@@ -14,6 +14,14 @@
 //! - [`launch::SshLauncher`] carries a session's launch (or a command's) to the remote as one
 //!   `ssh` call of its own, its environment on stdin, and stops it there.
 //! - [`probe`] checks the remote's platform and probes the target through the uploaded helper.
+//! - [`remote_docker`] runs an ssh_docker target's `docker` calls on the remote's CLI through
+//!   the ssh client ([`DockerCli::over_ssh`](crate::docker::cli::DockerCli::over_ssh)), and
+//!   tells ssh's failures and the remote daemon's from docker's answer.
+//! - [`docker_probe`] probes an ssh_docker target: its remote machine as [`probe`] does, then
+//!   its image on the docker there.
+//! - [`docker::SshDockerHost`] is the side of a box's ssh_docker targets: each run's place on
+//!   the remote machine ([`host::SshHost`]'s) and its container on the docker there, which every
+//!   session hops into; [`docker::SshDockerLocator`] is such a target's locator.
 //! - `testkit` (feature `test-support`, Unix) is a fake ssh CLI for tests without an sshd.
 
 use std::fmt;
@@ -25,9 +33,12 @@ use crate::docker::escape_controls;
 
 pub mod channel;
 pub mod cli;
+pub mod docker;
+pub mod docker_probe;
 pub mod host;
 pub mod launch;
 pub mod probe;
+pub mod remote_docker;
 #[cfg(all(feature = "test-support", unix))]
 pub mod testkit;
 
@@ -445,6 +456,60 @@ pub fn ssh_home_refused(dest: &SshDest, home: &str) -> String {
          name: htui needs a login directory without them there",
         escape_controls(home)
     )
+}
+
+/// The login on `dest` has no `docker` on its `PATH` (MOD-131 plan P38).
+#[must_use]
+pub fn ssh_docker_no_cli(dest: &SshDest) -> String {
+    format!(
+        "no `docker` on the PATH of {dest}'s login: an ssh_docker target runs its containers \
+         through the docker CLI there"
+    )
+}
+
+/// The docker daemon on `dest` did not answer its CLI there; `line` is docker's own (escaped)
+/// line.
+#[must_use]
+pub fn ssh_docker_daemon_unreachable(dest: &SshDest, line: &str) -> String {
+    format!("the docker daemon on {dest} cannot be reached by its login's docker CLI: {line}")
+}
+
+/// The login on `dest` may not use the docker daemon there (MOD-131 plan A3): it is not in the
+/// `docker` group.
+#[must_use]
+pub fn ssh_docker_permission_denied(dest: &SshDest) -> String {
+    format!(
+        "the login on {dest} may not use its docker daemon: add it to the `docker` group, or use \
+         a login that is in it"
+    )
+}
+
+/// `docker compose` is not run on `dest` over ssh (MOD-131 plan P38): a run with components
+/// does not run on an ssh_docker target.
+#[must_use]
+pub fn ssh_docker_compose_refused(dest: &SshDest) -> String {
+    format!(
+        "docker compose is not run on {dest} over ssh: a run's components start only on this \
+         box's own docker, so a run with components cannot use an ssh_docker target"
+    )
+}
+
+/// The docker daemon on `dest` maps container users to other ids (MOD-131 plan P43): rootless
+/// docker, or a daemon with `userns-remap`.
+#[must_use]
+pub fn ssh_docker_user_namespace(dest: &SshDest) -> String {
+    format!(
+        "the docker daemon on {dest} runs rootless or with userns-remap: an ssh_docker target \
+         runs its containers as the login's own user and group ids, which such a daemon maps to \
+         others, so the run's files there would not be the login's"
+    )
+}
+
+/// The user and group ids and the home of the login on `dest` could not be read (MOD-131 plan
+/// P42); `why` says how.
+#[must_use]
+pub fn ssh_docker_identity_unreadable(dest: &SshDest, why: &str) -> String {
+    format!("the user, group and home of the login on {dest} could not be read: {why}")
 }
 
 /// The target cannot be reached from the box `driver` (MOD-131 D1); `why` is the channel's

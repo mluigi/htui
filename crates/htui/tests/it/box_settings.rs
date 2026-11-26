@@ -213,7 +213,10 @@ async fn a_remote_box_is_named_by_its_ssh_target_retired_or_not() {
         .child
         .id;
     let snapshot = boxes(serve(&backend, &StoreRequest::Boxes).await);
-    assert_eq!(snapshot.remote, [(remote, "devbox".to_owned())]);
+    assert_eq!(
+        snapshot.remote,
+        [(remote, TargetKind::Ssh, "devbox".to_owned())]
+    );
 
     let bound = store.target(target.id).await.expect("the target");
     store
@@ -221,10 +224,91 @@ async fn a_remote_box_is_named_by_its_ssh_target_retired_or_not() {
         .await
         .expect("retired");
     let snapshot = boxes(serve(&backend, &StoreRequest::Boxes).await);
-    assert_eq!(snapshot.remote, [(remote, "devbox (retired)".to_owned())]);
+    assert_eq!(
+        snapshot.remote,
+        [(remote, TargetKind::Ssh, "devbox (retired)".to_owned())]
+    );
     assert!(
         snapshot.boxes.iter().any(|record| record.row.id == remote),
         "the remote box stays listed"
+    );
+}
+
+/// MOD-131 M3 P46: the machine under an ssh_docker target's container is a remote box named by
+/// that target (its container is not: it is a container, not a machine no htui runs on); the
+/// detail reads `machine · remote · ssh_docker target <name>`, and a run is never offered it.
+#[tokio::test]
+async fn an_ssh_docker_targets_machine_is_a_remote_box() {
+    use htui_core::model::{NewRemoteContainer, NewTarget, OsFamily, TargetId, TargetKind};
+    use htui_core::store::WriteStore as _;
+
+    let store = MemStore::demo();
+    let backend = Backend::memory(store.clone());
+    let target = store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: "remote-dev".to_owned(),
+            kind: TargetKind::SshDocker,
+            locator: json!({ "host": "devbox", "image": "img:1" }),
+        })
+        .await
+        .expect("an ssh_docker target");
+    let (machine, container) = (BoxId::new(), BoxId::new());
+    store
+        .bind_remote_container(NewRemoteContainer {
+            machine,
+            container,
+            owner: ids::BOX,
+            hostname: "dev-machine".to_owned(),
+            os_family: OsFamily::Linux,
+            arch: std::env::consts::ARCH.to_owned(),
+            container_hostname: "remote-dev".to_owned(),
+            target: target.id,
+        })
+        .await
+        .expect("bound");
+    let snapshot = boxes(serve(&backend, &StoreRequest::Boxes).await);
+    assert_eq!(
+        snapshot.remote,
+        [(machine, TargetKind::SshDocker, "remote-dev".to_owned())]
+    );
+
+    let reply = serve(
+        &backend,
+        &StoreRequest::RunOnChoices {
+            item: ids::HTUI_ANA_1,
+        },
+    )
+    .await;
+    let StoreReply::RunOnChoices { choices, .. } = reply else {
+        panic!("the choices answer: {reply:?}");
+    };
+    assert!(
+        choices
+            .boxes
+            .iter()
+            .all(|choice| choice.box_id != machine && choice.box_id != container),
+        "{choices:?}"
+    );
+
+    // The section's detail, the machine selected.
+    let (bench, mut section) = bench_with(&snapshot).await;
+    let at = snapshot
+        .boxes
+        .iter()
+        .position(|record| record.row.id == machine)
+        .expect("the machine is listed");
+    for _ in 0..snapshot.boxes.len() {
+        bench.key(&mut section, "k");
+    }
+    for _ in 0..at {
+        bench.key(&mut section, "j");
+    }
+    let frame = bench.render_section(&section, 100);
+    let flat = frame.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("machine \u{b7} remote \u{b7} ssh_docker target remote-dev"),
+        "{frame}"
     );
 }
 

@@ -381,6 +381,31 @@ items it follows are done.
   planned (M3). Review: 5 medium + 18 low fixed (F1-F3). Agent forwarding opt-in deferred (MOD-108). Owed on the host:
   the live ssh set against the system OpenSSH, a real `claude` CLI reading its config through the `/proc` link (else the
   file fallback becomes the default), a CLI and an ACP agent end to end from the TUI, the gate on the merged tree.
+  **Phase 3 landed (hr/MOD-131, 2026-11-26, `60345079..4d532893`):** M3 (`.claude/plans/mod-131-m3-remote-docker.plan.md`,
+  P35-P49, fact-check A1-A12): an `ssh_docker` target runs a per-run container on the remote's docker. The remote's own
+  docker CLI is driven over the ssh channel (`DockerCli::over_ssh`, `ssh::remote_docker`: `REMOTE_DOCKER_WRAPPER` with its
+  `htui-docker: run` marker so a login's stderr never reaches docker's classifiers; transport sentences
+  `ssh_docker_{no_cli,daemon_unreachable,permission_denied}`); `DockerHost` gains a remote mode (`RemoteRuns`, helper
+  mount, `LABEL_HELPER` recreates a container whose helper changed, session dir `/opt/htui/.htui`, pid dir
+  `/tmp/pids-<run>`); `SshLauncher` hops into the container (`ContainerHop`, the sweep runs inside it, a lost link kills
+  the exec's group there); `SshDockerHost` composes `SshHost` with it (a target whose docker fails is warned and skipped
+  in `held`). Store: `bind_remote_container` (`NewRemoteContainer` with the machine's arch, no migration; machine ==
+  container refused in both stores; `attach_child_box` now takes a docker target only). Orch: `KindTargets` gains the
+  ssh_docker side (`with_ssh_docker`; a run keeps its routed side apart from the sweep's holders, so `session` never
+  falls back to a stale copy), `SshProductionHost` a second lazy host; `RUNNABLE_KINDS` gains `ssh_docker` (Linux).
+  Settings › Targets adds and probes ssh_docker targets (`AddSshDockerTarget`; retiring a bound one names the kept
+  `htui-home-<id>` volume and the `ssh … docker volume rm` to drop it), Boxes shows `ssh_docker target <name>`;
+  `docs/htui-ssh.md` ssh_docker section. Live `ssh_docker_live` modules in htui-agent, htui-orch and htui; the live
+  docker, ssh and ssh_docker cases now share one serial nextest group, `live-docker-ssh`. Review (rust-reviewer): 1 high,
+  5 medium, 11 low fixed (F1-F3), two fix-round verifier lows in a follow-up; rejected: `LABEL_HELPER` by content (the helper path already names
+  version and hash), the fake container's pid dir under the fake's base (`/tmp/pids-*` is named by orch and worker
+  tests). Deferred: `SshHost::open` skipping the host-side sweep for a hop run (O1, ~2 execs per open); a per-host place
+  word for `image_gone` and the probe's "on this box" (O3, cosmetic); a `LABEL_VIA` so sides sharing one daemon never
+  list each other's run containers (O4, harmless: releases are idempotent); under `cargo test` the live modules of one
+  `it` binary hold separate `ONE_AT_A_TIME` locks (nextest serialises them). Owed on the host: `ssh_docker_live`
+  (`cargo nextest run --workspace --all-features --run-ignored only -E 'binary(it) and test(/^ssh_docker_live::/)'`)
+  against a real sshd and docker, a real CLI and an ACP agent on an ssh_docker target from the TUI, the gate on the
+  merged tree.
 - [ ] **MOD-134 - Forge adapter and push/forge credentials** (from ANA-34, `docs/ANA-34.md` §7.4,
   §7.5). `R-ORCH-14`, `R-BOX-4`, `R-STO-1`, `R-SEC-2`, `R-SEC-3`, `R-SEC-4`. A forge adapter with four
   verbs (push a branch, open or update a PR, set auto-merge, read PR state); OneDev REST first

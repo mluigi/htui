@@ -14,6 +14,7 @@
 use super::cli::{DockerCli, classify_exec};
 use super::escape_controls;
 use crate::launch::StopSignal;
+use crate::ssh::ssh_link_lost;
 use crate::target_channel::{
     ChannelError, ChannelFuture, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel,
     strip_started,
@@ -135,7 +136,8 @@ impl DockerExec<'_> {
 ///
 /// Every exec that does not come back with an answer (its deadline, the stdout cap, an I/O
 /// failure, or its future dropped by a cancel) kills its group inside the container: killing the
-/// local client alone would leave the command running there (MOD-44 R1 A-M1).
+/// local client alone would leave the command running there (MOD-44 R1 A-M1). Over ssh so does
+/// one whose link was lost once it had started ([`ssh_link_lost`], MOD-131 M3 review A-M3).
 #[derive(Debug, Clone)]
 pub struct DockerChannel {
     cli: DockerCli,
@@ -196,6 +198,16 @@ impl DockerChannel {
                     Err(err)
                 }
             },
+            // Over ssh the link went once the exec had started: the command may run on.
+            Err(ChannelError::Unreachable(why))
+                if self
+                    .cli
+                    .remote()
+                    .is_some_and(|dest| why == ssh_link_lost(dest)) =>
+            {
+                self.kill(spec.verb, &token).await;
+                Err(ChannelError::Unreachable(why))
+            }
             // The client could not start, or docker refused before any exec: nothing runs there.
             Err(err @ (ChannelError::Unreachable(_) | ChannelError::Spawn(_))) => Err(err),
             Err(err) => {

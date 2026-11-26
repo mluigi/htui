@@ -26,6 +26,10 @@
 //!
 //! MOD-131 M2 adds [`kinds`]: [`kinds::KindTargets`], a worker's docker and ssh targets behind one
 //! [`ops::TargetOps`] (P29).
+//!
+//! MOD-131 M3 adds [`ssh_docker`]: [`ops::ChannelTargets`] over an ssh_docker host, a container
+//! per run on a remote machine's docker reached by ssh, the third side of [`kinds::KindTargets`]
+//! (P44).
 
 pub mod bundle;
 pub mod collect;
@@ -37,5 +41,6 @@ pub mod resolve;
 pub mod seed;
 pub mod snapshot;
 pub mod ssh;
+pub mod ssh_docker;
 mod util;
 pub mod verify;
