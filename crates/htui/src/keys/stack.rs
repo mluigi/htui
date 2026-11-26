@@ -465,6 +465,9 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the status request review",
         views::STATUS_REQUEST_CONFIRM,
     ),
+    // MOD-131 M4 P60: Settings › Targets' agents list and its install question, appended likewise.
+    ("in a Targets agents list", views::TARGETS_AGENTS),
+    ("in the Targets install question", views::TARGETS_CONSENT),
 ];
 
 impl Keys {
@@ -577,7 +580,8 @@ mod tests {
         // MOD-118 M3 T5: the new-requirement modal's review, 134.
         // MOD-128 M1 D11: Skills › Tools' browse, 135.
         // MOD-154 D8: Backlog's status request review modal, 136.
-        assert_eq!(DECLARED.len(), 136);
+        // MOD-131 M4 P60: Settings › Targets' agents list and install question, 138.
+        assert_eq!(DECLARED.len(), 138);
         assert_eq!(
             DECLARED[54],
             (

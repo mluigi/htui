@@ -269,6 +269,9 @@ mod binary {
                         .to_owned(),
                     r#"13: [global] quit = "x": "x" is already backlog.runs.reject (default) in Backlog > Runs"#
                         .to_owned(),
+                    // MOD-131 M4 P60: Settings › Targets' install cancel.
+                    r#"13: [global] quit = "x": "x" is already settings.targets.cancel (default) in Settings > Targets"#
+                        .to_owned(),
                 ],
             ),
             (

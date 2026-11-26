@@ -1086,6 +1086,14 @@ pub enum Act {
     TargetsProbe,
     /// `settings.targets.retire`: ask to retire the selected target (MOD-44 M3 P41, P43).
     TargetsRetire,
+    /// `settings.targets.agents`: open the selected ssh or ssh_docker target's agents list
+    /// (MOD-131 M4 P60).
+    TargetsAgents,
+    /// `settings.targets.install`: plan an install of the highlighted agent on the target
+    /// (MOD-131 M4 P60).
+    TargetsInstall,
+    /// `settings.targets.cancel`: cancel the running target install (MOD-131 M4 P60).
+    TargetsCancel,
     /// `requirements.toggle_view`: the requirements sub-tab between its tree and its graph
     /// (MOD-118 M2 D8).
     RequirementsToggleView,
@@ -1747,6 +1755,29 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "retire",
         &["d"],
         "retire",
+    ),
+    // MOD-131 M4 P60: a bound ssh or ssh_docker target's agents list, its install, and the
+    // install's cancel (Settings › Boxes' code tools keys, `i` and `x`).
+    row(
+        Act::TargetsAgents,
+        SettingsTargets,
+        "agents",
+        &["a"],
+        "agents",
+    ),
+    row(
+        Act::TargetsInstall,
+        SettingsTargets,
+        "install",
+        &["i"],
+        "install",
+    ),
+    row(
+        Act::TargetsCancel,
+        SettingsTargets,
+        "cancel",
+        &["x"],
+        "cancel install",
     ),
     // [settings.memory]: the Hierarchy memory pane's own acts (MOD-163 D22); its new, edit,
     // retire, back, save and y/n are the common ones, as the Personas section's are.
@@ -3576,6 +3607,9 @@ mod tests {
         Act::SkillsToolsToggle,
         Act::SkillsToolsProject,
         Act::SkillsToolsProbe,
+        Act::TargetsAgents,
+        Act::TargetsInstall,
+        Act::TargetsCancel,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3878,6 +3912,9 @@ mod tests {
             Act::SkillsToolsToggle => 293,
             Act::SkillsToolsProject => 294,
             Act::SkillsToolsProbe => 295,
+            Act::TargetsAgents => 296,
+            Act::TargetsInstall => 297,
+            Act::TargetsCancel => 298,
         }
     }
 
@@ -3915,6 +3952,23 @@ mod tests {
         assert_eq!(retire.context, Context::SettingsTargets);
         assert_eq!(retire.name, "retire");
         assert_eq!(retire.defaults, ["d"]);
+    }
+
+    /// MOD-131 M4 P60: Settings › Targets' agents list is `a`, its install `i` and its cancel
+    /// `x`, in `[settings.targets]`.
+    #[test]
+    fn settings_targets_agents_is_a_install_is_i_and_cancel_is_x() {
+        for (act, name, key, label) in [
+            (Act::TargetsAgents, "agents", "a", "agents"),
+            (Act::TargetsInstall, "install", "i", "install"),
+            (Act::TargetsCancel, "cancel", "x", "cancel install"),
+        ] {
+            let spec = act.spec().expect("a row");
+            assert_eq!(spec.context, Context::SettingsTargets, "{act:?}");
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.defaults, [key]);
+            assert_eq!(spec.help, label);
+        }
     }
 
     /// MOD-117 M2 D15: the components sub-tab's `u` cycles a project's use, in `[workspaces]`.
@@ -4032,7 +4086,8 @@ mod tests {
         // MOD-118 M3 D16: the compose modal's fifteen, 292; `requirements.new`, 293.
         // MOD-128 M1 D11: `skills.tools_toggle` and `skills.tools_project`, 295.
         // MOD-128 M2 D10: `skills.tools_probe`, 296.
-        assert_eq!(CATALOGUE.len(), 296);
+        // MOD-131 M4 P60: `settings.targets.agents`, `install` and `cancel`, 299.
+        assert_eq!(CATALOGUE.len(), 299);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

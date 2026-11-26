@@ -1518,6 +1518,12 @@ mod tests {
                     r#"[global] quit = "x": "x" is already backlog.runs.reject (default) in Backlog > Runs"#
                         .to_owned()
                 ),
+                // MOD-131 M4 P60: and `x` cancels a target install in Settings › Targets.
+                (
+                    2,
+                    r#"[global] quit = "x": "x" is already settings.targets.cancel (default) in Settings > Targets"#
+                        .to_owned()
+                ),
             ]
         );
     }
@@ -1644,16 +1650,24 @@ mod tests {
     /// MOD-67 M5 R1 M1 (a): the Chat replay resolves its own acts before its swallow, so they may
     /// take `i`; only a global act there is shadowed. MOD-179 M2: the Boxes code tools list binds
     /// `back` beside `settings.boxes.install = i`, so `[common] back = ["i"]` clashes there, and
-    /// there only: the Chat replay still takes it.
+    /// there only: the Chat replay still takes it. MOD-131 M4 P60: so does a Targets agents list,
+    /// beside `settings.targets.install = i`.
     #[test]
     fn the_chat_replays_own_acts_may_take_its_swallowed_keys() {
         assert_eq!(
             errors("[common]\nback = [\"i\"]\n"),
-            [(
-                2,
-                r#"[common] back = "i": "i" is already settings.boxes.install (default) in the Boxes code tools list"#
-                    .to_owned()
-            )]
+            [
+                (
+                    2,
+                    r#"[common] back = "i": "i" is already settings.boxes.install (default) in the Boxes code tools list"#
+                        .to_owned()
+                ),
+                (
+                    2,
+                    r#"[common] back = "i": "i" is already settings.targets.install (default) in a Targets agents list"#
+                        .to_owned()
+                ),
+            ]
         );
         assert_eq!(errors("[chat]\nthoughts = [\"i\"]\n"), []);
     }

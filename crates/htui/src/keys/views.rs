@@ -780,7 +780,12 @@ pub const COMPONENT_CATALOGUE_DELETE: Stack<'static> =
 pub const TARGETS_BROWSE: Stack<'static> = Stack::new(&[
     Layer::view(
         Context::SettingsTargets,
-        &[Act::TargetsProbe, Act::TargetsRetire],
+        &[
+            Act::TargetsProbe,
+            Act::TargetsRetire,
+            Act::TargetsAgents,
+            Act::TargetsCancel,
+        ],
     ),
     SETTINGS,
     Layer::only(Context::Common, &[Act::New, Act::Reload, Act::Dismiss]),
@@ -802,6 +807,30 @@ pub const TARGETS_FORM: Stack<'static> = Stack::new(&[
 /// Settings › Targets, the retire question (MOD-44 M3 P41), asking and in flight.
 pub const TARGETS_CONFIRM: Stack<'static> =
     Stack::new(&[Layer::view(Context::SettingsTargets, &[]), CONFIRM, MODAL]);
+
+/// Settings › Targets, a target's agents list (MOD-131 M4 P60), with no question open:
+/// `BOXES_TOOLS`' shape, `i` installs and `x` cancels.
+pub const TARGETS_AGENTS: Stack<'static> = Stack::new(&[
+    Layer::view(
+        Context::SettingsTargets,
+        &[Act::TargetsInstall, Act::TargetsCancel],
+    ),
+    SETTINGS,
+    Layer::only(Context::Common, &[Act::Reload, Act::Back]),
+    LIST,
+    HISTORY,
+    GLOBAL,
+]);
+
+/// Settings › Targets, the target install question (MOD-131 M4 P60): `BOXES_CONSENT`'s shape, its
+/// own stack so a `[settings.targets]` override applies here.
+pub const TARGETS_CONSENT: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsTargets, &[]),
+    SETTINGS,
+    CONFIRM,
+    HISTORY,
+    GLOBAL,
+]);
 
 /// The concepts search overlay: its query field captures, so `?` is text and `F1` is help.
 pub const CONCEPTS_QUERY: Stack<'static> = Stack::new(&[
@@ -2059,6 +2088,8 @@ mod tests {
         TARGETS_BROWSE,
         TARGETS_FORM,
         TARGETS_CONFIRM,
+        TARGETS_AGENTS,
+        TARGETS_CONSENT,
         CONCEPTS_QUERY,
         MIGRATION,
         ABORT_CONFIRM,
@@ -2157,6 +2188,8 @@ mod tests {
         ("LOGGING_BROWSE", &[SETTINGS_TAB_RS]),
         ("COMPONENT_CATALOGUE_BROWSE", &[SETTINGS_TAB_RS]),
         ("TARGETS_BROWSE", &[SETTINGS_TAB_RS]),
+        ("TARGETS_AGENTS", &[SETTINGS_TAB_RS]),
+        ("TARGETS_CONSENT", &[SETTINGS_TAB_RS]),
         ("LIBRARY_BROWSE", &[SKILLS_TAB_RS]),
         ("LIBRARY_REPORT", &[SKILLS_TAB_RS]),
         ("MCP_BROWSE", &[SKILLS_TAB_RS]),
@@ -2360,6 +2393,40 @@ mod tests {
         );
         assert_eq!(rebound.actions(TARGETS_BROWSE, chord("p")), []);
         assert_eq!(rebound.actions(TARGETS_BROWSE, chord("d")), []);
+
+        // MOD-131 M4 P60: `a` opens a target's agents list; there `i` plans and `x` cancels,
+        // and `x` still cancels once the list is left. The question answers `y`/`n`/`Esc`.
+        assert_eq!(resolve(TARGETS_BROWSE, "a"), [Act::TargetsAgents]);
+        assert_eq!(resolve(TARGETS_BROWSE, "x"), [Act::TargetsCancel]);
+        assert_eq!(resolve(TARGETS_AGENTS, "i"), [Act::TargetsInstall]);
+        assert_eq!(resolve(TARGETS_AGENTS, "x"), [Act::TargetsCancel]);
+        assert_eq!(resolve(TARGETS_AGENTS, "esc"), [Act::Back]);
+        assert_eq!(resolve(TARGETS_AGENTS, "r"), [Act::Reload]);
+        assert_eq!(resolve(TARGETS_AGENTS, "j").first(), Some(&Act::ListDown));
+        assert_eq!(resolve(TARGETS_CONSENT, "y"), [Act::ConfirmYes]);
+        assert_eq!(resolve(TARGETS_CONSENT, "n"), [Act::ConfirmNo]);
+        assert_eq!(resolve(TARGETS_CONSENT, "esc"), [Act::ConfirmNo]);
+        assert_eq!(resolve(TARGETS_CONSENT, "i"), []);
+        let rebound = crate::keys::load_str(
+            "version = 2\n[settings.targets]\nagents = [\"A\"]\ninstall = [\"I\"]\ncancel = \
+             [\"C\"]\n",
+        )
+        .expect("the file loads");
+        assert_eq!(
+            rebound.actions(TARGETS_BROWSE, chord("A")),
+            [Act::TargetsAgents]
+        );
+        assert_eq!(
+            rebound.actions(TARGETS_AGENTS, chord("I")),
+            [Act::TargetsInstall]
+        );
+        assert_eq!(
+            rebound.actions(TARGETS_AGENTS, chord("C")),
+            [Act::TargetsCancel]
+        );
+        assert_eq!(rebound.actions(TARGETS_BROWSE, chord("a")), []);
+        assert_eq!(rebound.actions(TARGETS_AGENTS, chord("i")), []);
+        assert_eq!(rebound.actions(TARGETS_AGENTS, chord("x")), []);
     }
 
     /// MOD-112 M5 D12: the item form's reject is `ctrl-r` by default, and a `keys.toml`
@@ -3384,7 +3451,8 @@ mod tests {
         // MOD-118 M3 T5: the new-requirement modal's review, 127.
         // MOD-128 M1 D11: Skills › Tools' browse, 128.
         // MOD-154 D8: Backlog's status request review modal, 129.
-        assert_eq!(views.len(), 129);
+        // MOD-131 M4 P60: Settings › Targets' agents list and install question, 131.
+        assert_eq!(views.len(), 131);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

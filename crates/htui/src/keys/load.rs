@@ -1262,6 +1262,11 @@ quit = ["x", "shift-a"]
                 13,
                 r#"[global] quit = "x": "x" is already backlog.runs.reject (default) in Backlog > Runs"#,
             ),
+            // MOD-131 M4 P60: and `x` cancels a target install in Settings › Targets.
+            (
+                13,
+                r#"[global] quit = "x": "x" is already settings.targets.cancel (default) in Settings > Targets"#,
+            ),
         ]
         .into_iter()
         .map(|(line, message)| (line, message.to_owned()))

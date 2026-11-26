@@ -169,6 +169,9 @@ update = ["U"]  # update
 [settings.targets]
 probe      = ["p"]              # probe
 retire     = ["d"]              # retire
+agents     = ["a"]              # agents
+install    = ["i"]              # install
+cancel     = ["x"]              # cancel install
 next_field = ["tab", "down"]    # next field
 prev_field = ["backtab", "up"]  # previous field
 
