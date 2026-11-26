@@ -3963,7 +3963,8 @@ async fn every_cascade_table_loses_exactly_what_the_report_names() {
     .expect("the fixture gives the project a phase");
 
     let repo: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO repo (project_id, name) VALUES ($1, 'measured') RETURNING id",
+        "INSERT INTO repo (project_id, name, is_primary) \
+         VALUES ($1, 'measured', NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) RETURNING id",
     )
     .bind(project.as_uuid())
     .fetch_one(&db.pool)
@@ -3991,7 +3992,8 @@ async fn every_cascade_table_loses_exactly_what_the_report_names() {
     // and is reported rather than papered over here; this case is about the counting, and it takes
     // the one shape that isolates it.
     let sibling_repo: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO repo (project_id, name) VALUES ($1, 'sibling') RETURNING id",
+        "INSERT INTO repo (project_id, name, is_primary) \
+         VALUES ($1, 'sibling', NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) RETURNING id",
     )
     .bind(ids::PROJECT_AGY.as_uuid())
     .fetch_one(&db.pool)

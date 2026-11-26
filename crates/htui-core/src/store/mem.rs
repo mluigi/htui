@@ -4191,7 +4191,53 @@ impl State {
         }
     }
 
+    /// MOD-106 P4: `trg_repo_one_primary`'s rule for `project`, in its words: no live repos, or
+    /// exactly one live primary. Checked at the end of every repo write; a correct write path
+    /// never trips it.
+    fn check_one_primary(&self, project: ProjectId) -> Result<()> {
+        let live = self
+            .repos
+            .values()
+            .filter(|row| row.project_id == project && row.is_live());
+        let (count, primaries) = live.fold((0_u64, 0_u64), |(count, primaries), row| {
+            (count + 1, primaries + u64::from(row.is_primary))
+        });
+        if count > 0 && primaries != 1 {
+            return Err(StoreError::Constraint(format!(
+                "trg_repo_one_primary: project {project} has {count} live repos and {primaries} \
+                 primaries"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runs a repo write of `project` and then [`State::check_one_primary`], putting the repo
+    /// map back when the check refuses: `PgStore`'s deferred trigger rolls the transaction back.
+    fn checked_repo_write<T>(
+        &mut self,
+        project: ProjectId,
+        write: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T> {
+        let saved = self.repos.clone();
+        let out = write(self);
+        if let Err(refusal) = self.check_one_primary(project) {
+            self.repos = saved;
+            return Err(refusal);
+        }
+        Ok(out)
+    }
+
+    /// Whether `project` has a live repo named `name` other than `except`.
+    fn live_repo_name_taken(&self, project: ProjectId, name: &str, except: Option<RepoId>) -> bool {
+        self.repos.values().any(|row| {
+            Some(row.id) != except && row.project_id == project && row.is_live() && row.name == name
+        })
+    }
+
     fn create_repo(&mut self, new: NewRepo, now: DateTime<Utc>) -> Result<Repo> {
+        if let Some(refusal) = crate::store::traits::new_repo_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
         if !self.projects.contains_key(&new.project_id) {
             return Err(StoreError::Constraint(format!(
                 "repo.project_id `{}` references no project",
@@ -4204,35 +4250,40 @@ impl State {
                 new.id
             )));
         }
-        if self
-            .repos
-            .values()
-            .any(|row| row.project_id == new.project_id && row.name == new.name)
-        {
+        if self.live_repo_name_taken(new.project_id, &new.name, None) {
             return Err(StoreError::Constraint(format!(
                 "repo.name `{}` is taken in project `{}`",
                 new.name, new.project_id
             )));
         }
-        if new.is_primary {
-            self.demote_primary_repos(new.project_id, new.id, now);
-        }
-        let row = Repo {
-            id: new.id,
-            project_id: new.project_id,
-            name: new.name,
-            vcs: new.vcs,
-            remote_url: new.remote_url,
-            default_branch: new.default_branch,
-            is_primary: new.is_primary,
-            archived_at: None,
-            // MOD-133 D2: a repo is created on its project's default.
-            integrate: None,
-            created_at: now,
-            updated_at: now,
-        };
-        self.repos.insert(row.id, row.clone());
-        Ok(row)
+        // MOD-106 P4: the project's first live repo is primary whatever the flag says.
+        let first = !self
+            .repos
+            .values()
+            .any(|row| row.project_id == new.project_id && row.is_live());
+        let is_primary = new.is_primary || first;
+        let project = new.project_id;
+        self.checked_repo_write(project, |state| {
+            if is_primary {
+                state.demote_primary_repos(new.project_id, new.id, now);
+            }
+            let row = Repo {
+                id: new.id,
+                project_id: new.project_id,
+                name: new.name,
+                vcs: new.vcs,
+                remote_url: new.remote_url,
+                default_branch: new.default_branch,
+                is_primary,
+                archived_at: None,
+                // MOD-133 D2: a repo is created on its project's default.
+                integrate: None,
+                created_at: now,
+                updated_at: now,
+            };
+            state.repos.insert(row.id, row.clone());
+            row
+        })
     }
 
     /// Compare-and-set on `repo.updated_at`; promoting this row demotes the other primary in the
@@ -4255,51 +4306,155 @@ impl State {
         if current.updated_at != expected {
             return Ok(CasOutcome::Stale(current));
         }
+        if let Some(refusal) = crate::store::traits::repo_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
         if let Some(name) = &patch.name
-            && self.repos.values().any(|row| {
-                row.id != id && row.project_id == current.project_id && row.name == *name
-            })
+            && self.live_repo_name_taken(current.project_id, name, Some(id))
         {
             return Err(StoreError::Constraint(format!(
                 "repo.name `{name}` is taken in project `{}`",
                 current.project_id
             )));
         }
-        if patch.is_primary == Some(true) {
-            self.demote_primary_repos(current.project_id, id, now);
-        }
-        let row = self
-            .repos
-            .get_mut(&id)
-            .expect("the row was read a statement ago under the same lock");
-        if let Some(name) = patch.name {
-            row.name = name;
-        }
-        if let Some(remote_url) = patch.remote_url {
-            row.remote_url = remote_url;
-        }
-        if let Some(default_branch) = patch.default_branch {
-            row.default_branch = Some(default_branch);
-        }
-        if let Some(is_primary) = patch.is_primary {
-            row.is_primary = is_primary;
-        }
-        if let Some(integrate) = patch.integrate {
-            row.integrate = integrate;
-        }
-        row.updated_at = now;
-        Ok(CasOutcome::Applied(row.clone()))
+        self.checked_repo_write(current.project_id, |state| {
+            if patch.is_primary == Some(true) {
+                state.demote_primary_repos(current.project_id, id, now);
+            }
+            let row = state
+                .repos
+                .get_mut(&id)
+                .expect("the row was read a statement ago under the same lock");
+            if let Some(name) = patch.name {
+                row.name = name;
+            }
+            if let Some(remote_url) = patch.remote_url {
+                row.remote_url = remote_url;
+            }
+            if let Some(default_branch) = patch.default_branch {
+                row.default_branch = Some(default_branch);
+            }
+            if let Some(is_primary) = patch.is_primary {
+                row.is_primary = is_primary;
+            }
+            if let Some(integrate) = patch.integrate {
+                row.integrate = integrate;
+            }
+            row.updated_at = now;
+            CasOutcome::Applied(row.clone())
+        })
     }
 
-    /// A project's repos, ordered by `name` bytes.
+    /// [`WriteStore::archive_repo`] (MOD-106 P4): the checks in the contract's order, then the
+    /// archive and, for the primary, the successor's promotion, under one lock.
+    fn archive_repo(
+        &mut self,
+        id: RepoId,
+        expected: DateTime<Utc>,
+        successor: Option<RepoId>,
+        now: DateTime<Utc>,
+    ) -> Result<CasOutcome<Repo>> {
+        use crate::store::traits::{repo_archived, repo_in_use, successor_not_live};
+
+        let current = self
+            .repos
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "repo",
+                id: id.to_string(),
+            })?;
+        if current.updated_at != expected {
+            return Ok(CasOutcome::Stale(current));
+        }
+        if !current.is_live() {
+            return Err(StoreError::Constraint(repo_archived(&current.name)));
+        }
+        if let Some(next) = successor
+            && (next == id
+                || !self
+                    .repos
+                    .get(&next)
+                    .is_some_and(|row| row.project_id == current.project_id && row.is_live()))
+        {
+            return Err(StoreError::Constraint(successor_not_live(next)));
+        }
+        let holders = self
+            .runs
+            .values()
+            .filter(|run| {
+                run.project_id == current.project_id
+                    && run.status.is_active()
+                    && run.repo_scope.contains(&id)
+            })
+            .count();
+        if holders > 0 {
+            return Err(StoreError::Constraint(repo_in_use(
+                &current.name,
+                holders as u64,
+            )));
+        }
+        let heir = if current.is_primary {
+            successor.or_else(|| {
+                self.repos
+                    .values()
+                    .filter(|row| {
+                        row.id != id && row.project_id == current.project_id && row.is_live()
+                    })
+                    .min_by_key(|row| (row.created_at, row.id))
+                    .map(|row| row.id)
+            })
+        } else {
+            None
+        };
+        self.checked_repo_write(current.project_id, |state| {
+            let row = state
+                .repos
+                .get_mut(&id)
+                .expect("the row was read a statement ago under the same lock");
+            row.is_primary = false;
+            row.archived_at = Some(now);
+            row.updated_at = now;
+            let archived = row.clone();
+            if let Some(heir) = heir
+                && let Some(next) = state.repos.get_mut(&heir)
+            {
+                next.is_primary = true;
+                next.updated_at = now;
+            }
+            CasOutcome::Applied(archived)
+        })
+    }
+
+    /// A project's live repos (MOD-106), ordered by `name` bytes.
     fn repo_rows(&self, project: ProjectId) -> Vec<Repo> {
+        let mut rows: Vec<Repo> = self
+            .repos
+            .values()
+            .filter(|row| row.project_id == project && row.is_live())
+            .cloned()
+            .collect();
+        rows.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        rows
+    }
+
+    /// A project's repos, live and archived (MOD-106), ordered by `name` bytes, then
+    /// `archived_at` with the live row last (Postgres' `NULLS LAST`), then id.
+    fn repo_rows_with_archived(&self, project: ProjectId) -> Vec<Repo> {
         let mut rows: Vec<Repo> = self
             .repos
             .values()
             .filter(|row| row.project_id == project)
             .cloned()
             .collect();
-        rows.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+        rows.sort_by(|left, right| {
+            left.name
+                .as_bytes()
+                .cmp(right.name.as_bytes())
+                .then_with(|| left.archived_at.is_none().cmp(&right.archived_at.is_none()))
+                .then_with(|| left.archived_at.cmp(&right.archived_at))
+                .then_with(|| left.id.cmp(&right.id))
+        });
         rows
     }
 
@@ -7998,8 +8153,9 @@ impl State {
             return Err(StoreError::Constraint(workspace_gone()));
         }
         self.require_user(new.started_by, "run.started_by")?;
+        // MOD-106 P4: an archived repo is refused like an unknown one.
         for repo in &new.repo_scope {
-            if !self.repos.contains_key(repo) {
+            if !self.repos.get(repo).is_some_and(Repo::is_live) {
                 return Err(StoreError::Constraint(references_no_row(
                     "run.repo_scope",
                     repo,
@@ -9407,6 +9563,57 @@ impl State {
                 row.isolation_path = Some(path);
                 row.updated_at = now;
             }
+        }
+        Ok(())
+    }
+
+    /// [`WriteStore::set_isolation_path`] (MOD-145 P15): the fence of [`State::upsert_step_tree`],
+    /// then the column and the step's `updated_at`.
+    fn set_isolation_path(
+        &mut self,
+        fence: StepFence,
+        step: StepId,
+        path: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let row = self.require_step(step)?;
+        Self::fence_holds(&self.lease_owners, row, fence)?;
+        let row = self
+            .steps
+            .get_mut(&step)
+            .expect("require_step proved the row is here");
+        row.isolation_path = Some(path.to_owned());
+        row.updated_at = now;
+        Ok(())
+    }
+
+    /// [`WriteStore::record_folder_sync`] (MOD-145 P8): the fence, the count's sign, then the
+    /// step's `copy` row of `repo`; the step's `updated_at` moves with it.
+    fn record_folder_sync(
+        &mut self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        use crate::store::traits::{files_changed_negative, no_folder_copy};
+
+        let row = self.require_step(step)?;
+        Self::fence_holds(&self.lease_owners, row, fence)?;
+        if files_changed < 0 {
+            return Err(StoreError::Constraint(files_changed_negative(
+                files_changed,
+            )));
+        }
+        match self.step_trees.get_mut(&(step, repo)) {
+            Some(tree) if tree.mode == crate::model::Isolation::Copy => {
+                tree.files_changed = Some(files_changed)
+            }
+            _ => return Err(StoreError::Constraint(no_folder_copy(step, repo))),
+        }
+        if let Some(row) = self.steps.get_mut(&step) {
+            row.updated_at = now;
         }
         Ok(())
     }
@@ -14444,7 +14651,7 @@ impl State {
         let repos: Vec<ScopeRepo<'_>> = self
             .repos
             .values()
-            .filter(|repo| repo.project_id == head.project_id)
+            .filter(|repo| repo.project_id == head.project_id && repo.is_live())
             .map(|repo| (repo.id, repo.name.as_str(), repo.is_primary))
             .collect();
         let no_checkout = |box_id: BoxId| {
@@ -15004,6 +15211,20 @@ impl WriteStore for MemStore {
         #[cfg(feature = "test-support")]
         self.check_fault(MemFault::Repos)?;
         Ok(self.read(|state| state.repo_rows(project)))
+    }
+
+    async fn archive_repo(
+        &self,
+        id: RepoId,
+        expected: DateTime<Utc>,
+        successor: Option<RepoId>,
+    ) -> Result<CasOutcome<Repo>> {
+        let now = self.now();
+        self.write(|state| state.archive_repo(id, expected, successor, now))
+    }
+
+    async fn repos_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>> {
+        Ok(self.read(|state| state.repo_rows_with_archived(project)))
     }
 
     async fn upsert_repo_box_path(&self, path: &RepoBoxPath) -> Result<()> {
@@ -15627,6 +15848,22 @@ impl WriteStore for MemStore {
     ) -> Result<()> {
         let now = self.now();
         self.write(|state| state.upsert_step_tree(fence, step, trees, now))
+    }
+
+    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
+        let now = self.now();
+        self.write(|state| state.set_isolation_path(fence, step, path, now))
+    }
+
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+    ) -> Result<()> {
+        let now = self.now();
+        self.write(|state| state.record_folder_sync(fence, step, repo, files_changed, now))
     }
 
     async fn record_commits(
@@ -26570,6 +26807,84 @@ mod tests {
                 .expect("the read answers"),
             None,
             "another box has none"
+        );
+    }
+
+    // ---- MOD-106 P4: an archived repo leaves box choices -----------------------------------------
+
+    /// MOD-106 P4: an archived repo leaves `box_choices`' default scope, so another machine is no
+    /// longer asked for a checkout of it. The conformance suite cannot reach this: no `WriteStore`
+    /// verb creates a second machine, so it is planted (as the refusal-6 case below plants one).
+    #[tokio::test]
+    async fn an_archived_repo_leaves_box_choices() {
+        use crate::model::{ItemPatch, NewRepo, Vcs};
+        use crate::store::UpdateOutcome;
+
+        let store = MemStore::demo();
+        let second = BoxId::new();
+        let mut machine = store
+            .box_row(ids::BOX)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the fixture box");
+        machine.id = second;
+        machine.hostname = "second".to_owned();
+        store.write(|state| {
+            state.boxes.insert(second, machine);
+        });
+        let repo = |name: &str| NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: name.to_owned(),
+            vcs: Vcs::Git,
+            remote_url: None,
+            default_branch: Some("main".to_owned()),
+            is_primary: false,
+        };
+        store.create_repo(repo("core")).await.expect("core");
+        let old = store.create_repo(repo("old")).await.expect("old");
+        let head = store
+            .item(ids::HTUI_ANA_2)
+            .await
+            .expect("read")
+            .expect("the fixture item");
+        let patched = store
+            .update_item(
+                ids::HTUI_ANA_2,
+                head.version,
+                ItemPatch {
+                    touched_paths: Some(vec!["core:src/**".to_owned(), "old:src/**".to_owned()]),
+                    author_id: ids::USER,
+                    box_id: Some(ids::BOX),
+                    reason: "touches both".to_owned(),
+                    ..ItemPatch::default()
+                },
+            )
+            .await
+            .expect("update");
+        assert!(matches!(patched, UpdateOutcome::Updated(_)), "{patched:?}");
+        let asked = async || {
+            let mut names = store
+                .box_choices(ids::HTUI_ANA_2)
+                .await
+                .expect("box choices")
+                .boxes
+                .into_iter()
+                .find(|choice| choice.box_id == second)
+                .expect("the second machine is listed")
+                .no_checkout;
+            names.sort();
+            names
+        };
+        assert_eq!(asked().await, vec!["core".to_owned(), "old".to_owned()]);
+        store
+            .archive_repo(old.id, old.updated_at, None)
+            .await
+            .expect("archive");
+        assert_eq!(
+            asked().await,
+            vec!["core".to_owned()],
+            "the archived repo is left out"
         );
     }
 

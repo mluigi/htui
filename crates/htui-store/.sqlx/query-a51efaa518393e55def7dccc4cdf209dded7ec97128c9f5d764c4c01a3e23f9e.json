@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, project_id, name, remote_url, default_branch, is_primary, created_at, updated_at FROM repo WHERE project_id = $1 AND updated_at > $2 ORDER BY updated_at",
+  "query": "SELECT id, project_id, name, remote_url, default_branch, is_primary, vcs, archived_at, created_at, updated_at FROM repo WHERE project_id = $1 AND updated_at > $2 ORDER BY updated_at",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,28 @@
       },
       {
         "ordinal": 6,
+        "name": "vcs",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "vcs"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "archived_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "archived_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -106,8 +128,10 @@
       true,
       false,
       false,
+      true,
+      false,
       false
     ]
   },
-  "hash": "adc566fc9087ec7baebf48161cbde18e24ddcaad8086ee1bab1ed56432703b18"
+  "hash": "a51efaa518393e55def7dccc4cdf209dded7ec97128c9f5d764c4c01a3e23f9e"
 }

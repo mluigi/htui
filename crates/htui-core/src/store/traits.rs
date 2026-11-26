@@ -99,6 +99,7 @@ use crate::model::{
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
+use crate::model::{IntegrateMode, Vcs};
 use crate::model::{Integration, IntegrationState, LandOutcome};
 use crate::model::{PLAN_SUFFIX, STAGE_KEYS, StepRole};
 use crate::model::{PlanAdmission, PlanStatus, PlanToAdmit, RunPlanId};
@@ -982,19 +983,30 @@ pub trait WriteStore: ReadStore {
     // repo and repo box paths
 
     /// Inserts a repo. `is_primary: true` clears the project's current primary in the same
-    /// transaction so `uq_repo_primary` never trips (D10).
+    /// transaction so `uq_repo_primary` never trips (D10). MOD-106: the project's **first live
+    /// repo is primary whatever `is_primary` says**, so a project with live repos always has
+    /// exactly one live primary (`trg_repo_one_primary` is the backstop). Names are unique among
+    /// live repos: an archived repo's name is free again. Postgres locks the project row first, so
+    /// two first-repo creates serialise.
     ///
     /// # Errors
-    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) when `(project_id, name)`
-    /// is taken or `project_id` names no row.
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint), before any write, with
+    /// [`folder_has_no_git_fields`] for a folder with a remote or a branch and
+    /// [`git_needs_branch`] for a git repo without a branch; then when `(project_id, name)` is
+    /// taken by a live repo or `project_id` names no row.
     async fn create_repo(&self, new: NewRepo) -> Result<Repo>;
 
     /// Edits under CAS; `is_primary: Some(true)` demotes the other primary (its `updated_at`
-    /// advances too), `Some(false)` just unsets; `remote_url: Some(None)` clears the URL.
+    /// advances too); `remote_url: Some(None)` clears the URL. `vcs` never changes (MOD-145 P3).
     ///
     /// # Errors
-    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) for an unknown id;
-    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) on a `name` collision.
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) for an unknown id; a spent
+    /// token is [`CasOutcome::Stale`]; then, before any write,
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with [`repo_archived`]
+    /// on an archived row, [`primary_required`] for `is_primary: Some(false)` on the primary
+    /// (MOD-106: promote another repo instead), [`folder_has_no_git_fields`] for a branch or a
+    /// remote on a folder, [`folder_integrates_locally`] for a folder's `integrate` other than
+    /// `local`; and on a `name` collision among live repos.
     async fn update_repo(
         &self,
         id: RepoId,
@@ -1002,11 +1014,45 @@ pub trait WriteStore: ReadStore {
         patch: RepoPatch,
     ) -> Result<CasOutcome<Repo>>;
 
-    /// A project's repos ordered by `name` bytes (`COLLATE "C"`, as `prompt_templates`).
+    /// MOD-106: archives a repo under CAS on `updated_at`, in one transaction, in this order:
+    /// the row becomes `is_primary = false, archived_at = now`; then, when it was the primary,
+    /// `successor` (else the oldest live repo by `(created_at, id)`) becomes primary. Archiving
+    /// the last live repo leaves the project repo-less. `repo_box_path` rows and every history
+    /// row stay. Answers the archived row.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) for an unknown id; a spent
+    /// token is [`CasOutcome::Stale`] and writes nothing; then
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with [`repo_archived`]
+    /// for an archived row, [`successor_not_live`] when `successor` is not another live repo of
+    /// the same project, and [`repo_in_use`] while a live run
+    /// ([`RunStatus::is_active`](crate::model::RunStatus::is_active)) holds the repo in its
+    /// `repo_scope`.
+    async fn archive_repo(
+        &self,
+        id: RepoId,
+        expected: DateTime<Utc>,
+        successor: Option<RepoId>,
+    ) -> Result<CasOutcome<Repo>>;
+
+    /// A project's **live** repos ordered by `name` bytes (`COLLATE "C"`, as
+    /// `prompt_templates`). MOD-106: archived repos are out of scope, overlap and repo maps, so
+    /// every reader of this list sees live repos only; [`repos_with_archived`] is the history
+    /// read.
+    ///
+    /// [`repos_with_archived`]: WriteStore::repos_with_archived
     ///
     /// # Errors
     /// The backend's own failures only.
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>>;
+
+    /// MOD-106: a project's repos, live and archived, ordered by `name` bytes, then
+    /// `archived_at` (a live row after the archived ones of its name), then id. For the readers
+    /// that name repos out of history: Settings, close-out, run history, collect questions.
+    ///
+    /// # Errors
+    /// The backend's own failures only.
+    async fn repos_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>>;
 
     /// Inserts or replaces this box's checkout path for a repo (PK `(repo_id, box_id)`).
     ///
@@ -2257,6 +2303,34 @@ pub trait WriteStore: ReadStore {
         fence: StepFence,
         step: StepId,
         trees: &[RunStepTree],
+    ) -> Result<()>;
+
+    /// MOD-145 P15: `run_step.isolation_path = path`, the session folder of a step with no trees
+    /// (a repo-less run), under `fence` as [`upsert_step_tree`](WriteStore::upsert_step_tree).
+    ///
+    /// # Errors
+    /// In this order: [`StoreError::NotFound`](crate::store::StoreError::NotFound)
+    /// `{ entity: "run_step" }`; [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the
+    /// step's run has a `lease_owner` other than `fence`'s.
+    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()>;
+
+    /// MOD-145 P8: `run_step_tree.files_changed = files_changed` on the step's `copy` row of
+    /// `repo` (a folder's copy-back count), under `fence`. Touches `run_step.updated_at` as
+    /// [`upsert_step_tree`](WriteStore::upsert_step_tree)'s `isolation_path` write does, so the
+    /// mirror's cursor moves.
+    ///
+    /// # Errors
+    /// In this order: [`StoreError::NotFound`](crate::store::StoreError::NotFound)
+    /// `{ entity: "run_step" }`; [`StoreError::Fenced`](crate::store::StoreError::Fenced);
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`files_changed_negative`] for a negative count and [`no_folder_copy`] when the step has
+    /// no `copy` row of `repo`.
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
     ) -> Result<()>;
 
     /// `R-ORCH-11`'s two hashes, upserted on `(run_step_id, repo_id)`; same fence and refusals as
@@ -4159,6 +4233,100 @@ pub fn child_run_exists(step: StepId, item: ItemId) -> String {
 #[must_use]
 pub fn reserved_phase_name(name: &str) -> String {
     format!("`{name}` is a reserved template name, not a phase name")
+}
+
+// ---- MOD-106 / MOD-145: the repo law (plan P4) ----
+
+/// MOD-106: `is_primary: Some(false)` on the project's primary repo; a project with live repos
+/// keeps exactly one primary, so another repo is promoted instead.
+#[must_use]
+pub fn primary_required(repo: &str) -> String {
+    format!("`{repo}` is the primary repo: make another repo primary instead")
+}
+
+/// MOD-106: an edit or an archive of an archived repo.
+#[must_use]
+pub fn repo_archived(repo: &str) -> String {
+    format!("`{repo}` is archived: register it again to use it")
+}
+
+/// MOD-106: [`WriteStore::archive_repo`]'s successor is not another live repo of the project.
+#[must_use]
+pub fn successor_not_live(successor: RepoId) -> String {
+    format!("successor `{successor}` is not another live repo of this project")
+}
+
+/// MOD-106: [`WriteStore::archive_repo`] of a repo `runs` live runs hold in their scope.
+#[must_use]
+pub fn repo_in_use(repo: &str, runs: u64) -> String {
+    let noun = if runs == 1 { "run" } else { "runs" };
+    format!("`{repo}` is in the scope of {runs} live {noun}: let them finish or cancel them first")
+}
+
+/// MOD-145 P4: a folder written with a remote or a branch.
+#[must_use]
+pub fn folder_has_no_git_fields(repo: &str) -> String {
+    format!("`{repo}` is a plain folder: it has no remote and no branch")
+}
+
+/// MOD-145 P4: a git repo written without a default branch.
+#[must_use]
+pub fn git_needs_branch(repo: &str) -> String {
+    format!("`{repo}` is a git repo: it needs a default branch")
+}
+
+/// MOD-145 P4: a folder's `integrate` set to anything but `local`.
+#[must_use]
+pub fn folder_integrates_locally(repo: &str) -> String {
+    format!("`{repo}` is a plain folder: it integrates locally only")
+}
+
+/// MOD-145 P4: [`WriteStore::create_repo`]'s kind check, before any read: a folder carries no
+/// remote and no branch ([`folder_has_no_git_fields`]), a git repo a branch
+/// ([`git_needs_branch`]). Both stores call it, so their sentences cannot drift.
+#[must_use]
+pub fn new_repo_refusal(new: &NewRepo) -> Option<String> {
+    match new.vcs {
+        Vcs::Folder if new.remote_url.is_some() || new.default_branch.is_some() => {
+            Some(folder_has_no_git_fields(&new.name))
+        }
+        Vcs::Git if new.default_branch.is_none() => Some(git_needs_branch(&new.name)),
+        Vcs::Git | Vcs::Folder => None,
+    }
+}
+
+/// MOD-106 / MOD-145 P4: [`WriteStore::update_repo`]'s refusals of `patch` over `current`,
+/// after the token check and before any write, in the contract's order.
+#[must_use]
+pub fn repo_patch_refusal(current: &Repo, patch: &RepoPatch) -> Option<String> {
+    if !current.is_live() {
+        return Some(repo_archived(&current.name));
+    }
+    if patch.is_primary == Some(false) && current.is_primary {
+        return Some(primary_required(&current.name));
+    }
+    if current.vcs == Vcs::Folder {
+        if patch.default_branch.is_some() || matches!(patch.remote_url, Some(Some(_))) {
+            return Some(folder_has_no_git_fields(&current.name));
+        }
+        if matches!(patch.integrate, Some(Some(mode)) if mode != IntegrateMode::Local) {
+            return Some(folder_integrates_locally(&current.name));
+        }
+    }
+    None
+}
+
+/// MOD-145 P8: [`WriteStore::record_folder_sync`] with a negative count
+/// (`chk_run_step_tree_files_changed`).
+#[must_use]
+pub fn files_changed_negative(files_changed: i32) -> String {
+    format!("run_step_tree.files_changed {files_changed} is negative")
+}
+
+/// MOD-145 P8: [`WriteStore::record_folder_sync`] for a step with no `copy` row of the repo.
+#[must_use]
+pub fn no_folder_copy(step: StepId, repo: RepoId) -> String {
+    format!("step `{step}` has no `copy` tree of repo `{repo}` to record a copy-back on")
 }
 
 // ---- MOD-139: divided fan-out's records (plan D1, D4, D6) ----

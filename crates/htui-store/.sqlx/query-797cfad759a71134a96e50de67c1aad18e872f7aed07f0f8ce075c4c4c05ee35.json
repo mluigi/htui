@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id         AS \"id: RepoId\",\n                   project_id AS \"project_id: ProjectId\",\n                   name,\n                   remote_url,\n                   default_branch,\n                   is_primary,\n                   archived_at,\n                   vcs        AS \"vcs: htui_core::model::Vcs\",\n                   integrate  AS \"integrate: IntegrateMode\",\n                   created_at,\n                   updated_at\n              FROM repo\n             WHERE project_id = $1\n             ORDER BY name COLLATE \"C\"\n            ",
+  "query": "\n            UPDATE repo SET is_primary = false, archived_at = now()\n             WHERE id = $1\n            RETURNING id         AS \"id: RepoId\",\n                      project_id AS \"project_id: ProjectId\",\n                      name,\n                      remote_url,\n                      default_branch,\n                      is_primary,\n                      archived_at,\n                      vcs        AS \"vcs: htui_core::model::Vcs\",\n                      integrate  AS \"integrate: IntegrateMode\",\n                      created_at,\n                      updated_at\n            ",
   "describe": {
     "columns": [
       {
@@ -144,5 +144,5 @@
       false
     ]
   },
-  "hash": "fc4801669354831c25179e514ed3112c7d0a37fc7359fea24351ab752741fb26"
+  "hash": "797cfad759a71134a96e50de67c1aad18e872f7aed07f0f8ce075c4c4c05ee35"
 }

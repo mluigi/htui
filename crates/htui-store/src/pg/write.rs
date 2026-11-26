@@ -179,6 +179,10 @@ use htui_core::store::traits::{
     memory_pin_commit, memory_pin_is_well_formed, memory_stamp_unknown, run_memory_carried_stamps,
     run_memory_held_by_a_person, run_memory_stamps,
 };
+use htui_core::store::traits::{
+    files_changed_negative, new_repo_refusal, no_folder_copy, repo_archived, repo_in_use,
+    repo_patch_refusal, successor_not_live,
+};
 
 /// The refusal text for a kind that is unknown or belongs to another project.
 ///
@@ -191,6 +195,69 @@ fn kind_not_in_project(kind: impl core::fmt::Display, project: impl core::fmt::D
 // ------------------------------------------------------------------------------------------------
 // MOD-15 milestone 1 helpers (plan D3, D4, D8).
 // ------------------------------------------------------------------------------------------------
+
+/// MOD-106 P4: the project row every repo write locks first (`FOR NO KEY UPDATE`), so two
+/// first-repo creates, or a create racing an archive, serialise on the project instead of one
+/// dying on `uq_repo_primary` or `trg_repo_one_primary` at `COMMIT`. A missing project locks
+/// nothing; the insert's foreign key refuses it.
+async fn lock_repo_project(conn: &mut PgConnection, project: ProjectId) -> Result<()> {
+    sqlx::query_scalar!(
+        r#"SELECT 1 AS "one!" FROM project WHERE id = $1 FOR NO KEY UPDATE"#,
+        project.as_uuid(),
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
+/// MOD-106 P4: `id`'s project, then the project lock, then the row `FOR UPDATE`: the head of
+/// [`WriteStore::update_repo`] and [`WriteStore::archive_repo`]. `NotFound` for an unknown id.
+async fn locked_repo(conn: &mut PgConnection, id: RepoId) -> Result<Repo> {
+    let not_found = || StoreError::NotFound {
+        entity: "repo",
+        id: id.to_string(),
+    };
+    let project = sqlx::query_scalar!(
+        r#"SELECT project_id AS "project_id: ProjectId" FROM repo WHERE id = $1"#,
+        id.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .ok_or_else(not_found)?;
+    lock_repo_project(&mut *conn, project).await?;
+    sqlx::query_as!(
+        Repo,
+        r#"
+        SELECT id         AS "id: RepoId",
+               project_id AS "project_id: ProjectId",
+               name,
+               remote_url,
+               default_branch,
+               is_primary,
+               archived_at,
+               vcs        AS "vcs: htui_core::model::Vcs",
+               integrate  AS "integrate: IntegrateMode",
+               created_at,
+               updated_at
+          FROM repo
+         WHERE id = $1
+           FOR UPDATE
+        "#,
+        id.as_uuid(),
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx)?
+    .ok_or_else(not_found)
+}
+
+/// Whether the caller's CAS token is the row's, as the `WHERE updated_at = $n` it stands for
+/// compares: sqlx sends a timestamp truncated to the microsecond.
+fn token_holds(row: DateTime<Utc>, expected: DateTime<Utc>) -> bool {
+    row == expected.trunc_subsecs(TIMESTAMPTZ_DIGITS)
+}
 
 /// The other half of a compare-and-set that touched no row (D3).
 ///
@@ -5582,7 +5649,7 @@ impl WriteStore for PgStore {
                    ARRAY(SELECT p.box_id FROM repo_box_path p WHERE p.repo_id = r.id)
                        AS "checked_out!"
               FROM item i JOIN repo r ON r.project_id = i.project_id
-             WHERE i.id = $1
+             WHERE i.id = $1 AND r.archived_at IS NULL
             "#,
             item.as_uuid(),
         )
@@ -6810,9 +6877,23 @@ impl WriteStore for PgStore {
     /// [`StoreError::Constraint`] when `(project_id, name)` is taken (`23505`) or `project_id`
     /// names no row (`23503`).
     async fn create_repo(&self, new: NewRepo) -> Result<Repo> {
+        if let Some(refusal) = new_repo_refusal(&new) {
+            return Err(StoreError::Constraint(refusal));
+        }
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        lock_repo_project(&mut tx, new.project_id).await?;
 
-        if new.is_primary {
+        // MOD-106 P4: the project's first live repo is primary whatever the flag says.
+        let live = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "live!" FROM repo WHERE project_id = $1 AND archived_at IS NULL"#,
+            new.project_id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let is_primary = new.is_primary || live == 0;
+
+        if is_primary {
             sqlx::query!(
                 "UPDATE repo SET is_primary = false WHERE project_id = $1 AND is_primary",
                 new.project_id.as_uuid(),
@@ -6844,7 +6925,7 @@ impl WriteStore for PgStore {
             new.name,
             new.remote_url,
             new.default_branch,
-            new.is_primary,
+            is_primary,
             new.vcs.as_str(),
         )
         .fetch_one(&mut *tx)
@@ -6879,6 +6960,14 @@ impl WriteStore for PgStore {
         patch: RepoPatch,
     ) -> Result<CasOutcome<Repo>> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let current = locked_repo(&mut tx, id).await?;
+        if !token_holds(current.updated_at, expected) {
+            tx.rollback().await.map_err(map_sqlx)?;
+            return Ok(CasOutcome::Stale(current));
+        }
+        if let Some(refusal) = repo_patch_refusal(&current, &patch) {
+            return Err(StoreError::Constraint(refusal));
+        }
 
         if patch.is_primary == Some(true) {
             sqlx::query!(
@@ -6950,6 +7039,122 @@ impl WriteStore for PgStore {
     /// Whatever the driver reports, through [`map_sqlx`].
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         self.repo_rows(project).await
+    }
+
+    /// MOD-106 P4: one transaction, the project locked first and the row `FOR UPDATE`
+    /// ([`locked_repo`]); the token, the archived row, the successor and the live-run count are
+    /// read under those locks, then the row is archived and, when it was the primary, the
+    /// successor promoted, in that order (`uq_repo_primary` is immediate). `trg_repo_one_primary`
+    /// checks the result at `COMMIT`.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteStore::archive_repo`].
+    async fn archive_repo(
+        &self,
+        id: RepoId,
+        expected: DateTime<Utc>,
+        successor: Option<RepoId>,
+    ) -> Result<CasOutcome<Repo>> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let current = locked_repo(&mut tx, id).await?;
+        if !token_holds(current.updated_at, expected) {
+            tx.rollback().await.map_err(map_sqlx)?;
+            return Ok(CasOutcome::Stale(current));
+        }
+        if !current.is_live() {
+            return Err(StoreError::Constraint(repo_archived(&current.name)));
+        }
+        if let Some(next) = successor {
+            let live = next != id
+                && sqlx::query_scalar!(
+                    r#"SELECT EXISTS (SELECT 1 FROM repo
+                                       WHERE id = $1 AND project_id = $2
+                                         AND archived_at IS NULL) AS "live!""#,
+                    next.as_uuid(),
+                    current.project_id.as_uuid(),
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+            if !live {
+                return Err(StoreError::Constraint(successor_not_live(next)));
+            }
+        }
+        // C14, C15: the `RunStatus::is_active` set.
+        let holders = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "holders!" FROM run
+                WHERE project_id = $1 AND $2 = ANY(repo_scope)
+                  AND status IN ('queued','running','awaiting_approval','stopped','waiting')"#,
+            current.project_id.as_uuid(),
+            id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if holders > 0 {
+            return Err(StoreError::Constraint(repo_in_use(
+                &current.name,
+                holders.unsigned_abs(),
+            )));
+        }
+
+        let archived = sqlx::query_as!(
+            Repo,
+            r#"
+            UPDATE repo SET is_primary = false, archived_at = now()
+             WHERE id = $1
+            RETURNING id         AS "id: RepoId",
+                      project_id AS "project_id: ProjectId",
+                      name,
+                      remote_url,
+                      default_branch,
+                      is_primary,
+                      archived_at,
+                      vcs        AS "vcs: htui_core::model::Vcs",
+                      integrate  AS "integrate: IntegrateMode",
+                      created_at,
+                      updated_at
+            "#,
+            id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        if current.is_primary {
+            let heir = match successor {
+                Some(next) => Some(next.as_uuid()),
+                None => sqlx::query_scalar!(
+                    "SELECT id FROM repo \
+                      WHERE project_id = $1 AND archived_at IS NULL AND id <> $2 \
+                      ORDER BY created_at, id LIMIT 1",
+                    current.project_id.as_uuid(),
+                    id.as_uuid(),
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?,
+            };
+            if let Some(heir) = heir {
+                sqlx::query!("UPDATE repo SET is_primary = true WHERE id = $1", heir)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+            }
+        }
+
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(CasOutcome::Applied(archived))
+    }
+
+    /// MOD-106: every repo of the project, archived ones included.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    async fn repos_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>> {
+        self.repo_rows_with_archived(project).await
     }
 
     /// One row per `(repo_id, box_id)`, replaced in place (`R-BOX-4`), as
@@ -10341,11 +10546,23 @@ impl WriteStore for PgStore {
         // `claim_run`'s overlap test `repo_scope && $2::uuid[]` would otherwise compare against a
         // phantom id for the rest of the run's life. Inside the transaction and before the first
         // write, so a refusal leaves nothing behind.
+        //
+        // MOD-106 P4: an archived repo is refused like an unknown one. The scope's rows are read
+        // `FOR SHARE` first, so an `archive_repo` (which holds the row `FOR UPDATE` and counts
+        // the live runs scoping it) and this enqueue serialise: either the archive sees this run,
+        // or this check sees the archived row.
+        sqlx::query_scalar!(
+            "SELECT id FROM repo WHERE id = ANY($1) ORDER BY id FOR SHARE",
+            &scope,
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         let phantom = sqlx::query_scalar!(
             r#"SELECT scoped.id AS "id!: RepoId"
                  FROM unnest($1::uuid[]) AS scoped(id)
-                 LEFT JOIN repo ON repo.id = scoped.id
-                WHERE repo.id IS NULL
+                WHERE NOT EXISTS (SELECT 1 FROM repo
+                                   WHERE repo.id = scoped.id AND repo.archived_at IS NULL)
                 LIMIT 1"#,
             &scope,
         )
@@ -12560,6 +12777,72 @@ impl WriteStore for PgStore {
             }
         }
 
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    /// MOD-145 P15: the fence of [`upsert_step_tree`](WriteStore::upsert_step_tree) (the step's
+    /// update lock, then the run's share lock), then the column; `updated_at` is the trigger's.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteStore::set_isolation_path`].
+    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        step_fence(&mut tx, step, fence, StepLock::Update).await?;
+        sqlx::query!(
+            "UPDATE run_step SET isolation_path = $2 WHERE id = $1",
+            step.as_uuid(),
+            path,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    /// MOD-145 P8: under the fence (the step's update lock), the count's sign is judged in Rust
+    /// (`chk_run_step_tree_files_changed` is the backstop), the `copy` row is updated, and the
+    /// step row is touched so `trg_run_step_updated_at` moves the mirror's cursor, as
+    /// [`upsert_step_tree`](WriteStore::upsert_step_tree)'s `isolation_path` write does.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteStore::record_folder_sync`].
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        step_fence(&mut tx, step, fence, StepLock::Update).await?;
+        if files_changed < 0 {
+            return Err(StoreError::Constraint(files_changed_negative(
+                files_changed,
+            )));
+        }
+        let written = sqlx::query!(
+            "UPDATE run_step_tree SET files_changed = $3 \
+              WHERE run_step_id = $1 AND repo_id = $2 AND mode = 'copy'",
+            step.as_uuid(),
+            repo.as_uuid(),
+            files_changed,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if written == 0 {
+            return Err(StoreError::Constraint(no_folder_copy(step, repo)));
+        }
+        sqlx::query!(
+            "UPDATE run_step SET updated_at = updated_at WHERE id = $1",
+            step.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)
     }
 

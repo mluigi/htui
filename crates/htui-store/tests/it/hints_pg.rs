@@ -225,7 +225,10 @@ async fn each_row_table_hints_its_run() {
     .await;
     exec(
         pool,
-        "INSERT INTO repo (project_id, name) SELECT project_id, 'hinted' FROM run WHERE id = $1",
+        "INSERT INTO repo (project_id, name, is_primary) \
+         SELECT project_id, 'hinted', \
+                NOT EXISTS (SELECT 1 FROM repo r WHERE r.project_id = run.project_id AND r.is_primary) \
+           FROM run WHERE id = $1",
         run,
     )
     .await;

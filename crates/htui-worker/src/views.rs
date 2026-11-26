@@ -427,16 +427,19 @@ async fn collect_ask<S: htui_core::store::WorkerStore>(
     Ok(Ok(CollectAsk { questions }))
 }
 
-/// `project`'s repo names, by id.
+/// `project`'s repo names, by id, archived repos included (MOD-106).
 async fn repo_names<S: htui_core::store::WorkerStore>(
     store: &S,
     project: ProjectId,
 ) -> StoreResult<BTreeMap<RepoId, String>> {
-    Ok(htui_core::store::WorkerStore::repos(store, project)
-        .await?
-        .into_iter()
-        .map(|repo| (repo.id, repo.name))
-        .collect())
+    // MOD-106 (C13): history names repos that may since be archived, so the read keeps them.
+    Ok(
+        htui_core::store::WorkerStore::repos_with_archived(store, project)
+            .await?
+            .into_iter()
+            .map(|repo| (repo.id, repo.name))
+            .collect(),
+    )
 }
 
 /// `repo`'s name in `names`, or its id when the repo is gone.
@@ -1566,6 +1569,38 @@ mod tests {
         selectable_slots, unblock_case, verdicts, waiting,
     };
     use std::collections::BTreeSet;
+
+    /// MOD-106 (C13): a collect question over a repo archived since its run still names it: the
+    /// name map reads `repos_with_archived`, not the live `repos`.
+    #[tokio::test]
+    async fn an_archived_repos_name_still_renders() {
+        use htui_core::model::{NewRepo, Vcs};
+
+        let store = MemStore::demo();
+        let repo = |name: &str| NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: name.to_owned(),
+            vcs: Vcs::Git,
+            remote_url: None,
+            default_branch: Some("main".to_owned()),
+            is_primary: false,
+        };
+        store.create_repo(repo("core")).await.expect("core");
+        let old = store.create_repo(repo("old")).await.expect("old");
+        store
+            .archive_repo(old.id, old.updated_at, None)
+            .await
+            .expect("archive old");
+        let names = super::repo_names(&store, ids::PROJECT_HTUI)
+            .await
+            .expect("MemStore never fails a read");
+        assert_eq!(
+            super::repo_name(&names, old.id),
+            "old",
+            "the archived repo keeps its name"
+        );
+    }
 
     /// [`verdicts`]' `u` for `item`, over the rows [`super::actions`] reads.
     async fn unblock_verdict(store: &MemStore, item: ItemId) -> Enabled {

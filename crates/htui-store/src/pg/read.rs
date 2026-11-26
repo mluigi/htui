@@ -3994,7 +3994,7 @@ impl PgStore {
         .map_err(map_sqlx)
     }
 
-    /// A project's repos, ordered by `name` bytes.
+    /// A project's live repos (MOD-106), ordered by `name` bytes.
     ///
     /// # Errors
     ///
@@ -4015,8 +4015,40 @@ impl PgStore {
                    created_at,
                    updated_at
               FROM repo
-             WHERE project_id = $1
+             WHERE project_id = $1 AND archived_at IS NULL
              ORDER BY name COLLATE "C"
+            "#,
+            project.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// A project's repos, live and archived (MOD-106), ordered by `name` bytes, then
+    /// `archived_at` (the live row, `NULL`, last), then id.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the driver reports, through [`map_sqlx`].
+    pub(crate) async fn repo_rows_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>> {
+        sqlx::query_as!(
+            Repo,
+            r#"
+            SELECT id         AS "id: RepoId",
+                   project_id AS "project_id: ProjectId",
+                   name,
+                   remote_url,
+                   default_branch,
+                   is_primary,
+                   archived_at,
+                   vcs        AS "vcs: htui_core::model::Vcs",
+                   integrate  AS "integrate: IntegrateMode",
+                   created_at,
+                   updated_at
+              FROM repo
+             WHERE project_id = $1
+             ORDER BY name COLLATE "C", archived_at NULLS LAST, id
             "#,
             project.as_uuid(),
         )

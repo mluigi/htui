@@ -237,6 +237,9 @@ impl htui_core::store::WorkerStore for PgStore {
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
+    async fn repos_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>> {
+        WriteStore::repos_with_archived(self, project).await
+    }
     async fn repo_box_paths(&self, repo: RepoId) -> Result<Vec<RepoBoxPath>> {
         WriteStore::repo_box_paths(self, repo).await
     }
@@ -432,6 +435,18 @@ impl htui_core::store::WorkerStore for PgStore {
         trees: &[RunStepTree],
     ) -> Result<()> {
         WriteStore::upsert_step_tree(self, fence, step, trees).await
+    }
+    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
+        WriteStore::set_isolation_path(self, fence, step, path).await
+    }
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+    ) -> Result<()> {
+        WriteStore::record_folder_sync(self, fence, step, repo, files_changed).await
     }
     async fn record_commits(
         &self,
@@ -1049,6 +1064,9 @@ impl htui_core::store::WorkerStore for Writer {
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
+    async fn repos_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>> {
+        WriteStore::repos_with_archived(self, project).await
+    }
     async fn repo_box_paths(&self, repo: RepoId) -> Result<Vec<RepoBoxPath>> {
         WriteStore::repo_box_paths(self, repo).await
     }
@@ -1244,6 +1262,18 @@ impl htui_core::store::WorkerStore for Writer {
         trees: &[RunStepTree],
     ) -> Result<()> {
         WriteStore::upsert_step_tree(self, fence, step, trees).await
+    }
+    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
+        WriteStore::set_isolation_path(self, fence, step, path).await
+    }
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+    ) -> Result<()> {
+        WriteStore::record_folder_sync(self, fence, step, repo, files_changed).await
     }
     async fn record_commits(
         &self,

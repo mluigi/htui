@@ -108,15 +108,16 @@ use htui_store::testkit as common;
 /// and MOD-118 M3 T1's three batch-mint cases (D1) make it 460,
 /// and MOD-131 M1 T1's four remote-box, prober and optional-digest cases (P9) make it 464,
 /// and MOD-131 M1 F1's bound-ssh-target delete case makes it 465,
-/// and MOD-131 M3 T3's three remote-container cases (P37) make it 468.
-const EXPECTED_CASES: usize = 468;
+/// and MOD-131 M3 T3's three remote-container cases (P37) make it 468,
+/// and MOD-145 T3's twenty repo-law, archive and folder-write cases (P4) make it 488.
+const EXPECTED_CASES: usize = 488;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (488 since MOD-145 T3's twenty repo-law cases, 468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \
@@ -469,8 +470,9 @@ async fn pg_ready_items_and_queue_rows_wait_for_landed_integrations() {
         .await
         .expect("read agy ANA-1's key");
     let repo: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO repo (project_id, name, remote_url) \
-         VALUES ($1, 'landed', 'git@example.invalid:landed.git') RETURNING id",
+        "INSERT INTO repo (project_id, name, remote_url, is_primary) \
+         VALUES ($1, 'landed', 'git@example.invalid:landed.git', \
+                 NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) RETURNING id",
     )
     .bind(ids::PROJECT_AGY.as_uuid())
     .fetch_one(&db.pool)
@@ -581,8 +583,9 @@ async fn pg_queue_rows_and_upstream_carry_the_latest_runs_landing() {
     let mut repos = Vec::new();
     for name in ["landing-a", "landing-b"] {
         let repo: uuid::Uuid = sqlx::query_scalar(
-            "INSERT INTO repo (project_id, name, remote_url) \
-             VALUES ($1, $2, 'git@example.invalid:landing.git') RETURNING id",
+            "INSERT INTO repo (project_id, name, remote_url, is_primary) \
+             VALUES ($1, $2, 'git@example.invalid:landing.git', \
+                     NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) RETURNING id",
         )
         .bind(ids::PROJECT_AGY.as_uuid())
         .bind(name)
@@ -699,8 +702,9 @@ async fn pg_concurrent_integration_takes_lease_each_record_once() {
     let mut planted: Vec<(RunId, RepoId)> = Vec::new();
     for index in 0..RECORDS {
         let repo: Uuid = sqlx::query_scalar(
-            "INSERT INTO repo (project_id, name, remote_url) \
-             VALUES ($1, $2, 'git@example.invalid:raced.git') RETURNING id",
+            "INSERT INTO repo (project_id, name, remote_url, is_primary) \
+             VALUES ($1, $2, 'git@example.invalid:raced.git', \
+                     NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) RETURNING id",
         )
         .bind(ids::PROJECT_AGY.as_uuid())
         .bind(format!("raced-{index}"))
@@ -786,8 +790,9 @@ async fn plant_box_integrations(
     let mut planted = Vec::new();
     for index in 0..count {
         let repo: Uuid = sqlx::query_scalar(
-            "INSERT INTO repo (project_id, name, remote_url) \
-             VALUES ($1, $2, 'git@example.invalid:raced.git') RETURNING id",
+            "INSERT INTO repo (project_id, name, remote_url, is_primary) \
+             VALUES ($1, $2, 'git@example.invalid:raced.git', \
+                     NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) RETURNING id",
         )
         .bind(ids::PROJECT_AGY.as_uuid())
         .bind(format!("{tag}-{index}"))
@@ -1092,5 +1097,185 @@ async fn claim_run_holds_the_target_box_against_a_re_probe() {
         "the claim waited for the edit and read the child's committed `gpu`"
     );
 
+    db.drop_db().await;
+}
+
+/// MOD-106 P4, Postgres only: two first-repo creates of a repo-less project race. The project row
+/// lock (`FOR NO KEY UPDATE`) serialises them, so both commit and exactly one is primary; without
+/// it both read "no live repo" and the second dies on `uq_repo_primary`.
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_two_concurrent_first_repo_creates_commit_with_one_primary() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{NewProject, NewRepo, ProjectId, RepoId, Vcs};
+    use htui_core::store::WriteStore as _;
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return; // `common` printed the skip line already (plan D13).
+    };
+    let pg = &db.store;
+    let repo = |project: ProjectId, name: &str| NewRepo {
+        id: RepoId::new(),
+        project_id: project,
+        name: name.to_owned(),
+        vcs: Vcs::Git,
+        remote_url: None,
+        default_branch: Some("main".to_owned()),
+        is_primary: false,
+    };
+    for round in 0..8 {
+        let project = pg
+            .create_project(NewProject {
+                id: ProjectId::new(),
+                slug: format!("race-{round}"),
+                name: format!("Race {round}"),
+                description: String::new(),
+                created_by: ids::USER,
+            })
+            .await
+            .expect("a repo-less project")
+            .id;
+        let (left, right) = tokio::join!(
+            pg.create_repo(repo(project, "left")),
+            pg.create_repo(repo(project, "right")),
+        );
+        let (left, right) = (left.expect("left commits"), right.expect("right commits"));
+        assert!(
+            left.is_primary != right.is_primary,
+            "round {round}: exactly one of the two is primary: {left:?} {right:?}"
+        );
+        let primaries = pg
+            .repos(project)
+            .await
+            .expect("repos")
+            .iter()
+            .filter(|row| row.is_primary)
+            .count();
+        assert_eq!(primaries, 1, "round {round}: one live primary is stored");
+    }
+    db.drop_db().await;
+}
+
+/// MOD-106 P4, Postgres only: `trg_repo_one_primary` is the backstop. A raw `UPDATE` that
+/// unflags the primary passes as a statement (the trigger is deferred) and is refused at
+/// `COMMIT` with `23514` naming the trigger; the row stays primary.
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_a_raw_unflag_of_the_primary_is_refused_at_commit() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{NewRepo, RepoId, Vcs};
+    use htui_core::store::WriteStore as _;
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return; // `common` printed the skip line already (plan D13).
+    };
+    let pg = &db.store;
+    let core = pg
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "core".to_owned(),
+            vcs: Vcs::Git,
+            remote_url: None,
+            default_branch: Some("main".to_owned()),
+            is_primary: true,
+        })
+        .await
+        .expect("core");
+    let mut tx = db.pool.begin().await.expect("begin");
+    sqlx::query("UPDATE repo SET is_primary = false WHERE id = $1")
+        .bind(core.id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .expect("the statement passes: the trigger is deferred to COMMIT");
+    let err = tx
+        .commit()
+        .await
+        .expect_err("COMMIT refuses a project with no primary");
+    let db_err = err.as_database_error().expect("a database error");
+    assert_eq!(db_err.code().as_deref(), Some("23514"), "{err}");
+    assert_eq!(db_err.constraint(), Some("trg_repo_one_primary"), "{err}");
+    let stored = pg.repos(ids::PROJECT_HTUI).await.expect("repos");
+    assert_eq!(stored, vec![core], "the refused transaction wrote nothing");
+    db.drop_db().await;
+}
+
+/// MOD-106 P4, Postgres only: an archived repo leaves `box_choices`' default scope, so another
+/// machine is no longer asked for a checkout of it. A second machine is planted by raw SQL: no
+/// `WriteStore` verb creates one, which is why the conformance suite cannot pin this.
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_an_archived_repo_leaves_box_choices() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{BoxId, ItemPatch, NewRepo, RepoId, Vcs};
+    use htui_core::store::{ReadStore as _, UpdateOutcome, WriteStore as _};
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return; // `common` printed the skip line already (plan D13).
+    };
+    let pg = &db.store;
+    let second = BoxId::new();
+    sqlx::query(
+        "INSERT INTO box (id, user_id, hostname, os_family, os_version, arch, htui_version) \
+         VALUES ($1, $2, 'second-machine', 'linux', '', 'x86_64', '0.0.0')",
+    )
+    .bind(second.as_uuid())
+    .bind(pg.this_user().as_uuid())
+    .execute(&db.pool)
+    .await
+    .expect("plant a second machine");
+    let repo = |name: &str| NewRepo {
+        id: RepoId::new(),
+        project_id: ids::PROJECT_HTUI,
+        name: name.to_owned(),
+        vcs: Vcs::Git,
+        remote_url: None,
+        default_branch: Some("main".to_owned()),
+        is_primary: false,
+    };
+    pg.create_repo(repo("core")).await.expect("core");
+    let old = pg.create_repo(repo("old")).await.expect("old");
+    let head = pg
+        .item(ids::HTUI_ANA_2)
+        .await
+        .expect("read")
+        .expect("the fixture item");
+    let patched = pg
+        .update_item(
+            ids::HTUI_ANA_2,
+            head.version,
+            ItemPatch {
+                touched_paths: Some(vec!["core:src/**".to_owned(), "old:src/**".to_owned()]),
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "touches both".to_owned(),
+                ..ItemPatch::default()
+            },
+        )
+        .await
+        .expect("update");
+    assert!(matches!(patched, UpdateOutcome::Updated(_)), "{patched:?}");
+    let asked = async || {
+        let mut names = pg
+            .box_choices(ids::HTUI_ANA_2)
+            .await
+            .expect("box choices")
+            .boxes
+            .into_iter()
+            .find(|choice| choice.box_id == second)
+            .expect("the second machine is listed")
+            .no_checkout;
+        names.sort();
+        names
+    };
+    assert_eq!(asked().await, vec!["core".to_owned(), "old".to_owned()]);
+    pg.archive_repo(old.id, old.updated_at, None)
+        .await
+        .expect("archive");
+    assert_eq!(
+        asked().await,
+        vec!["core".to_owned()],
+        "the archived repo is left out"
+    );
     db.drop_db().await;
 }
