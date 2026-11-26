@@ -1989,3 +1989,42 @@ async fn a_compose_read_answered_under_a_status_request_modal_opens_nothing() {
         "DocumentForm must be dropped while status request modal is open"
     );
 }
+
+/// MOD-154 R1 L2: while the status request modal is open over the Backlog, both panes' hints and
+/// focus borders stay inactive behind its backdrop.
+#[tokio::test]
+async fn status_request_modal_hides_list_hint_and_unfocuses_panes() {
+    use crate::ui::kit::pane::Focus;
+    use htui_core::model::Status;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let req = feat_1_status_request(&store, Status::Blocked, None, "waiting").await;
+    let mut tab = bench.tab();
+
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    assert_eq!(tab.list_hint(Keys::compiled()), None);
+    let focuses = tab.focuses(&bench.ctx(), false);
+    assert_eq!(
+        (focuses.list, focuses.filter, focuses.detail),
+        (Focus::Unfocused, Focus::Unfocused, Focus::Unfocused)
+    );
+    let detail_focuses = tab.focuses(&bench.ctx().with_focus(PaneId::Detail), false);
+    assert_eq!(
+        (
+            detail_focuses.list,
+            detail_focuses.filter,
+            detail_focuses.detail
+        ),
+        (Focus::Unfocused, Focus::Unfocused, Focus::Unfocused)
+    );
+    let frame = drawn(&tab, &bench);
+    assert!(!frame.contains(DEFAULT_LIST_HINT), "{frame}");
+
+    press(&mut tab, &bench, KeyCode::Esc);
+    assert!(tab.status_request.is_none());
+    assert_eq!(
+        tab.list_hint(Keys::compiled()).as_deref(),
+        Some(DEFAULT_LIST_HINT)
+    );
+    assert_eq!(tab.focuses(&bench.ctx(), false).list, Focus::Focused);
+}

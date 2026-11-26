@@ -40,11 +40,15 @@ pub(super) fn styled_spans(line: Line<'static>) -> Vec<Span<'static>> {
 
 impl BacklogTab {
     /// The list's own keys (MOD-67 M5 Q1 a, the shell's hint row since M6 T2), read through the
-    /// active pane's stack; `None` while the filter form, the item form or a sub-tab captures,
-    /// since a hint for keys a field is typing would lie, and when no key of [`LIST_HINT`] is
-    /// bound.
+    /// active pane's stack; `None` while the filter form, the item form, the status request modal
+    /// or a sub-tab captures, since a hint for keys a modal or field is taking would lie, and
+    /// when no key of [`LIST_HINT`] is bound.
     pub(super) fn list_hint(&self, keys: &Keys) -> Option<String> {
-        if self.form.is_some() || self.item_form.is_some() || self.detail.captures_input() {
+        if self.form.is_some()
+            || self.item_form.is_some()
+            || self.status_request.is_some()
+            || self.detail.captures_input()
+        {
             return None;
         }
         Some(keys.hint(self.detail.key_stack(), LIST_HINT)).filter(|hint| !hint.is_empty())
@@ -64,12 +68,20 @@ impl BacklogTab {
         }
     }
 
-    /// How the list, the Filter pane and the detail are drawn this frame (C4): the pane holding
-    /// the keyboard is the focused one and the others are not; browsing, the shell's focused
-    /// pane. `activity` is whether the shell's activity pane is on screen beside them.
+    /// How the list, the Filter pane and the detail are drawn this frame (C4): unfocused across
+    /// every pane while the status request modal covers them; otherwise the pane holding the
+    /// keyboard is the focused one and the others are not; browsing, the shell's focused pane.
+    /// `activity` is whether the shell's activity pane is on screen beside them.
     pub(super) fn focuses(&self, ctx: &Ctx<'_>, activity: bool) -> Focuses {
-        let held = holder(ctx, activity);
         let none = Focus::Unfocused;
+        if self.status_request.is_some() {
+            return Focuses {
+                list: none,
+                filter: none,
+                detail: none,
+            };
+        }
+        let held = holder(ctx, activity);
         match self.keyboard_pane() {
             Some(Holder::Filter) => Focuses {
                 list: none,
