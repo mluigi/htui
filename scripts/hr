@@ -190,7 +190,7 @@ confirm() {
 # rest: every ${X} compose.hr.yaml reads, the three `compose exec -e NAME` forwards (the value rides
 # the environment, never a command line) and the terminal. A bats case pins the compose part to the
 # file, so a new variable cannot be left out unnoticed.
-SUDO_KEEP_ENV=HR_AGY_DIR,HR_CARGO_EMPTY,HR_CLAUDE_JSON,HR_CLAUDE_MASK,HR_CLAUDE_PROJECT,HR_CPUS,HR_GID,HR_GIT_EMAIL,HR_GIT_NAME,HR_GORTEX_CONFIG,HR_GORTEX_INSTRUCTIONS,HR_HOME,HR_HOST_REPO,HR_IMAGE,HR_ITEM,HR_MISE_PATH,HR_SRC,HR_STATE_HOST,HR_TMP,HR_UID,TERM,COLORTERM,ANTHROPIC_API_KEY,HR_MODELS,HR_GORTEX_WAIT
+SUDO_KEEP_ENV=HR_AGY_DIR,HR_CARGO_EMPTY,HR_CLAUDE_JSON,HR_CLAUDE_MASK,HR_CLAUDE_PROJECT,HR_CPUS,HR_GID,HR_GIT_EMAIL,HR_GIT_NAME,HR_GORTEX_CONFIG,HR_GORTEX_INSTRUCTIONS,HR_GORTEX_INSTRUCTIONS_AT,HR_HOME,HR_HOST_REPO,HR_IMAGE,HR_ITEM,HR_MISE_PATH,HR_SRC,HR_STATE_HOST,HR_TMP,HR_UID,TERM,COLORTERM,ANTHROPIC_API_KEY,HR_MODELS,HR_GORTEX_WAIT
 
 # resolve_docker — sets DOCKER, the argv of every docker call (COMPOSE starts with it). HR_DOCKER
 # wins: one executable as given (its path may hold blanks), else split on blanks. Unset: plain
@@ -564,6 +564,14 @@ if [[ -z "${HR_GORTEX_CONFIG:-}" && ! -e "$GORTEX_CONFIG" && -e "${XDG_CONFIG_HO
     GORTEX_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/gortex/config.yaml"
 fi
 GORTEX_INSTRUCTIONS="${XDG_DATA_HOME:-$HOME/.local/share}/gortex/instructions"
+GORTEX_INSTRUCTIONS_AT="$HOME/.local/share/gortex/instructions"
+# A host whose Gortex never moved to XDG (the same 0.64.11 build, installed before the split) keeps them in
+# ~/.gortex/instructions, and its global CLAUDE.md imports them from there. Only when the XDG directory is
+# not there: the container then gets them at that path too, since the CLAUDE.md it shares names it.
+if [[ ! -e "$GORTEX_INSTRUCTIONS" && -e "$HOME/.gortex/instructions" ]]; then
+    GORTEX_INSTRUCTIONS="$HOME/.gortex/instructions"
+    GORTEX_INSTRUCTIONS_AT="$HOME/.gortex/instructions"
+fi
 
 # What of ~/.claude a run does not see (re-review M-C; compose.hr.yaml masks them): directories
 # get an empty tmpfs, files a per-run empty file from RUN_DIR/claude-mask. Everything else in
@@ -793,6 +801,7 @@ host_env() {
     export HR_HOST_REPO="$HOST"
     export HR_HOME="$HOME"
     export HR_GORTEX_CONFIG="$GORTEX_CONFIG" HR_GORTEX_INSTRUCTIONS="$GORTEX_INSTRUCTIONS"
+    export HR_GORTEX_INSTRUCTIONS_AT="$GORTEX_INSTRUCTIONS_AT"
     export HR_UID HR_GID
     HR_UID="$(id -u)"
     HR_GID="$(id -g)"

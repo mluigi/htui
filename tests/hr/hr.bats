@@ -2212,6 +2212,7 @@ GUM
     [[ $status -eq 0 ]]
     grep -qxF "HR_GORTEX_CONFIG=$cfg" "$HR_TEST_DOCKER_LOG.env"
     grep -qxF "HR_GORTEX_INSTRUCTIONS=$ins" "$HR_TEST_DOCKER_LOG.env"
+    grep -qxF "HR_GORTEX_INSTRUCTIONS_AT=$ins" "$HR_TEST_DOCKER_LOG.env"
     # HR_GORTEX_CONFIG names another file.
     printf 'custom: yes\n' >"$BATS_TEST_TMPDIR/custom.yaml"
     HR_GORTEX_CONFIG="$BATS_TEST_TMPDIR/custom.yaml" run --separate-stderr "$HR" up MOD-4
@@ -2235,9 +2236,33 @@ GUM
     [[ $status -eq 0 ]]
     grep -qxF "HR_GORTEX_CONFIG=$BATS_TEST_TMPDIR/xc/gortex/config.yaml" "$HR_TEST_DOCKER_LOG.env"
     grep -qxF "HR_GORTEX_INSTRUCTIONS=$BATS_TEST_TMPDIR/xd/gortex/instructions" "$HR_TEST_DOCKER_LOG.env"
+    grep -qxF "HR_GORTEX_INSTRUCTIONS_AT=$ins" "$HR_TEST_DOCKER_LOG.env"
 }
 
-@test "67c. compose: Gortex's store and config are in ~/.gortex, its instructions under ~/.local/share/gortex, nothing in ~/.config/gortex" {
+@test "67d. Gortex's instructions: a host that keeps them in ~/.gortex/instructions is the source and the mount target, XDG wins when both exist" {
+    local ins="$HOME/.local/share/gortex/instructions" legacy="$HOME/.gortex/instructions"
+    # A host whose Gortex never moved to XDG: no XDG directory, the instructions in ~/.gortex.
+    mv "$ins" "$legacy"
+    run --separate-stderr "$HR" up MOD-5
+    [[ $status -eq 0 ]]
+    grep -qxF "HR_GORTEX_INSTRUCTIONS=$legacy" "$HR_TEST_DOCKER_LOG.env"
+    grep -qxF "HR_GORTEX_INSTRUCTIONS_AT=$legacy" "$HR_TEST_DOCKER_LOG.env"
+    # Neither directory: refused by the XDG path, which is the one a fresh Gortex writes.
+    mv "$legacy" "$legacy.off"
+    run --separate-stderr "$HR" up MOD-4
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *"missing $ins"* ]]
+    [[ ! -e "$HR_ROOT/MOD-4" && ! -e "$HR_RUNS/MOD-4" ]]
+    # Both: the XDG one, as before.
+    mv "$legacy.off" "$legacy"
+    mkdir -p "$ins"
+    run --separate-stderr "$HR" up MOD-4
+    [[ $status -eq 0 ]]
+    grep -qxF "HR_GORTEX_INSTRUCTIONS=$ins" "$HR_TEST_DOCKER_LOG.env"
+    grep -qxF "HR_GORTEX_INSTRUCTIONS_AT=$ins" "$HR_TEST_DOCKER_LOG.env"
+}
+
+@test "67c. compose: Gortex's store and config are in ~/.gortex, its instructions at HR_GORTEX_INSTRUCTIONS_AT, nothing in ~/.config/gortex" {
     local cfgj
     cfgj="$(compose_config)"
     # The per-run volume is ~/.gortex (the init service chowns that root) with the config read-only inside.
@@ -2248,10 +2273,12 @@ GUM
     [[ "$(jq -c '.services.init.command | index("/HR_HOME/.gortex")' <<<"$cfgj")" == 2 ]]
     [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_HOME/.gortex/config.yaml") | [.type, .source, .read_only]' <<<"$cfgj")" \
         == '["bind","/HR_GORTEX_CONFIG",true]' ]]
-    # The instructions the global CLAUDE.md imports: read-only, and the only mount under XDG data.
-    [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_HOME/.local/share/gortex/instructions") | [.type, .source, .read_only]' <<<"$cfgj")" \
+    # The instructions the global CLAUDE.md imports: read-only, at the path scripts/hr names (XDG data on a
+    # fresh Gortex, ~/.gortex/instructions on an older host), and the only bind of that source.
+    [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_GORTEX_INSTRUCTIONS_AT") | [.type, .source, .read_only]' <<<"$cfgj")" \
         == '["bind","/HR_GORTEX_INSTRUCTIONS",true]' ]]
-    [[ "$(jq -r '[.services.dev.volumes[] | select(.target | test("/[.]local/share/gortex"))] | length' <<<"$cfgj")" == 1 ]]
+    [[ "$(jq -r '[.services.dev.volumes[] | select(.source == "/HR_GORTEX_INSTRUCTIONS")] | length' <<<"$cfgj")" == 1 ]]
+    [[ "$(jq -r '[.services.dev.volumes[] | select(.target | test("/[.]local/share/gortex"))] | length' <<<"$cfgj")" == 0 ]]
     # Gortex moves a config it finds in ~/.config/gortex into ~/.gortex, which fails across a mount: none there.
     [[ "$(jq -r '[.services.dev.volumes[] | select(.target | test("/[.]config/gortex"))] | length' <<<"$cfgj")" == 0 ]]
     [[ "$(jq -r '[.services.init.volumes[] | select(.target | test("/[.]config/gortex|/[.]local/share/gortex"))] | length' <<<"$cfgj")" == 0 ]]

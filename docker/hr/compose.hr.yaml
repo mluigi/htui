@@ -202,10 +202,13 @@ services:
       # config it finds there INTO ~/.gortex, which fails across a mount ("invalid cross-device link"),
       # and the daemon then starts without its repos. Only the instructions the global CLAUDE.md imports
       # live under XDG data: bound read-only at ~/.local/share/gortex/instructions (the image, as built by
-      # `hr build`, pre-creates that parent user-owned; on an older image Docker makes it root-owned).
+      # `hr build`, pre-creates that parent user-owned; on an older image Docker makes it root-owned). A host
+      # whose Gortex predates the XDG split keeps them in ~/.gortex/instructions: scripts/hr then names that
+      # path in HR_GORTEX_INSTRUCTIONS_AT (inside the ~/.gortex volume, like the config), because the
+      # CLAUDE.md the sandbox shares with the host imports them from where the host has them.
       - {type: volume, source: gortex,                       target: "${HR_HOME:?}/.gortex"}
       - {type: bind, source: "${HR_GORTEX_CONFIG:?}",         target: "${HR_HOME:?}/.gortex/config.yaml",             read_only: true, bind: {create_host_path: false}}
-      - {type: bind, source: "${HR_GORTEX_INSTRUCTIONS:?}",   target: "${HR_HOME:?}/.local/share/gortex/instructions", read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${HR_GORTEX_INSTRUCTIONS:?}",   target: "${HR_GORTEX_INSTRUCTIONS_AT:?}",              read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.headroom",       target: "${HR_HOME:?}/.headroom",              bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.serena",         target: "${HR_HOME:?}/.serena",                bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.cache/uv",       target: "${HR_HOME:?}/.cache/uv",              bind: {create_host_path: false}}
