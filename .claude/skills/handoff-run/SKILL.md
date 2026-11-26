@@ -63,6 +63,8 @@ model only after the maintainer agrees: a silent fallback would spoil the compar
 - `references/engine-agy.md` and `scripts/task_lane.py` — agy only (see Engines): the agy mechanics per step, and the
   `run_workflow` twin of `task-lane.js` (same `args`, prompts and control flow; models are agy tiers)
 - `scripts/token-usage.py` — token usage per item, stage, task and model from the session transcripts (on demand; not part of close-out)
+- `scripts/run-profile.py` — why a run cost what it did, per stage: what agents read and through which tool, turns
+  before the first edit, cargo calls, hook refusals (on demand; its header holds the 2026-11-26 baseline)
 - `scripts/validate-workflow-docs.sh` / `.ps1` — structural validator, run at close-out
 - Law: `.claude/rules/workflow-docs.md` (auto-loads when workflow docs are touched)
 
