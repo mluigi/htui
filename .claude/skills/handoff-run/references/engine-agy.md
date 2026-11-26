@@ -24,8 +24,9 @@ here too: agy does not see the environment otherwise, and a bare `/handoff-run` 
 
 ## Stage models
 
-Same stages and the same resolution order (`--model`, then `HR_MODELS`, then `.claude/workflow-config.json`
-`models`). Values are agy tiers: `inherit`, `pro`, `flash`, `flash_lite`. A Claude name (`sonnet`, `opus`,
+Same stages and the same resolution order (`--model`, then `HR_MODELS`, then `.claude/workflow-config.json`),
+except that the repo default is read from the key `models_agy`; the key `models` holds Claude names and is not read
+under agy (absent `models_agy` = every stage inherits). Values are agy tiers: `inherit`, `pro`, `flash`, `flash_lite`. A Claude name (`sonnet`, `opus`,
 `haiku`) from any of the three sources is a usage error under agy: stop and say so, as for an unknown name.
 The `Models:` line of the verdict prints tiers (`Models: implementer=flash (HR_MODELS), others inherit`).
 Apply a tier as the model of that stage's `invoke_subagent` call and as `args.models` to `task_lane.py`

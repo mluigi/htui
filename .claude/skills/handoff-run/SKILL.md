@@ -21,8 +21,8 @@ waits for a plain confirm of the selection, the route or the plan.
 
 ## Stage models
 
-Each stage runs on the session model unless a model is set for it. Stages: `plan` (plan drafting and its
-fact-check), `architect`, `implementer` (implementers and repairs), `verifier`, `reviewer`. Values: `sonnet`,
+Each stage runs on the session model unless a model is set for it. Stages: `plan` (plan drafting),
+`factcheck` (the plan fact-check of step 3.5), `architect`, `implementer` (implementers and repairs), `verifier`, `reviewer`. Values: `sonnet`,
 `opus`, `haiku`, or `inherit`. Resolution, first hit wins:
 
 1. `--model <stage>=<model>` on the command (repeatable) — this run only.
@@ -30,7 +30,7 @@ fact-check), `architect`, `implementer` (implementers and repairs), `verifier`, 
    `scripts/hr attach` forwards it into a sandbox, so `HR_MODELS=implementer=sonnet scripts/hr up MOD-4` sets a
    run's models from the host.
 3. `.claude/workflow-config.json`, key `models` (`{"implementer": "sonnet"}`; `null` or absent = inherit) — the
-   repo default.
+   repo default under Claude Code. Under agy the repo default is the key `models_agy` (tiers), and `models` is not read.
 
 An unknown stage or model name is a usage error: stop and say so, never guess. Print the resolved table in the
 routing verdict (step 2) on a line `Models: implementer=sonnet (--model), others inherit`, so the maintainer
@@ -52,6 +52,10 @@ model only after the maintainer agrees: a silent fallback would spoil the compar
 - `scripts/hr-mint` (repo root, Linux) — the leased mint; P0 mints through it whenever `scripts/hr-mint --leasing`
   exits 0 (always in a sandbox; on the host once `scripts/hr up` has been used). User guide: `docs/hr-sandbox.md`
 - `scripts/task-lane.js` — the Workflow-tool script for the implementation phase (step 4); its header documents `args`
+- `scripts/brief-pack.py` — prints a brief plus the current source of the symbols its `context` blocks name (an
+  implementer's first command); `--check` lists entries that do not resolve (the main thread, after writing briefs)
+- `scripts/task-check.py` — one command for a task's tests, clippy (both feature sets) and rustfmt on its crates,
+  printing only failures; `--brief` reads the commands from the brief's **Check** bullet
 - `references/engine-agy.md` and `scripts/task_lane.py` — agy only (see Engines): the agy mechanics per step, and the
   `run_workflow` twin of `task-lane.js` (same `args`, prompts and control flow; models are agy tiers)
 - `scripts/token-usage.py` — token usage per item, stage, task and model from the session transcripts (on demand; not part of close-out)
@@ -153,13 +157,15 @@ Apply `references/routing.md`. Print the verdict block (path, criteria fired, re
 | **PRD**  | `plan-prd` (open questions surfaced to maintainer) → `plan` on the PRD → plan fact-check → implementation phase below.                                                                                                                                                |
 | **plan** | `plan` with the HANDOFF item text as input → plan fact-check → implementation phase below.                                                                                                                                                                                |
 
-The `plan` skill's own "WAIT for CONFIRM" is waived when it runs from here: say so in its prompt. A plan that raises
+The `plan` skill's own "WAIT for CONFIRM" is waived when it runs from here: say so in its prompt, and ask it for the
+`context` block of step 4.1 in every task section (the planner is the one agent that has already found the code). A plan that raises
 open questions of its own is the one reason for it to stop and ask the maintainer (as `plan-prd` already does).
 
 ### 3.5 Plan fact-check (PRD/plan paths, before implementation)
 
 A plan asserts facts about the world; implementation must start from checked facts, not prose. Before it,
-extract every verifiable claim the plan makes and verify each against the tree:
+extract every verifiable claim the plan makes and verify each against the tree (fact-check agents run on the
+`factcheck` stage model; it is rule-driven reading, so the repo default is a cheaper model than the planner's):
 
 - **Tree facts** (compile flags present, call-site counts, existing guards/attributes) — grep/read; seconds each.
 - **Toolchain / standard-library behavior** (an attribute adds a diagnostic, a construct compiles, a default is
@@ -180,7 +186,12 @@ catches the defect. Review authority sits in one place, the review gate.
 
 1. **Plan carries the design.** The fact-checked plan's task sections must each stand alone: files owned, the types and
    signatures to add or change, the tests to write, and the task's own check command (crate-scoped, never the
-   workspace gate). Shared decisions sit in one short section. A plan that lacks this is amended before sub-step 2, not
+   workspace gate; written as backticked `cargo …` commands in a `- **Check**:` bullet, which `scripts/task-check.py`
+   reads). Each task section also carries a fenced block with the info string `context` naming the code the task starts
+   from, one `path :: symbol, symbol` line per file (`Type::method`, `impl Type`, a window `L120-190`, or a bare path
+   for a short file or an outline): `scripts/brief-pack.py` prints those bodies under the brief, so the implementer does
+   not spend its first turns finding them. Name what the task reads and changes, not the whole neighbourhood: about
+   1,500 lines are printed per brief and the rest is listed by line range. Shared decisions sit in one short section. A plan that lacks this is amended before sub-step 2, not
    patched by an architect.
    **`code-architect` runs only when C2 fired** (new public API, module seam or engine-structure decision) or the
    maintainer asks for it. Its blueprint then holds the design decisions and the deltas to the plan, not a second
@@ -192,16 +203,21 @@ catches the defect. Review authority sits in one place, the review gate.
 3. **Task briefs** (agents and workflow shapes; inline writes none). For each task write
    `.claude/plans/<name>.briefs/<KEY>.md`: the shared-decisions section plus that task's section, cut out of the
    plan (and blueprint) mechanically, not re-written. The brief is the only planning text an implementer or
-   verifier reads. A task whose brief exceeds ~300 lines is split.
+   verifier reads. A task whose brief exceeds ~300 lines is split. Once the briefs are written, run
+   `python3 .claude/skills/handoff-run/scripts/brief-pack.py --check .claude/plans/<name>.briefs/*.md` and fix every
+   `NOT FOUND` (a wrong name or path) in the brief and the plan; a brief with no `context` block gets one.
 4. **Implement.** TDD per repo convention (tests first). Independence is decided by the fact-checked file sets from
    step 3.5, never by plan prose: a non-empty intersection strips the parallel marking, and the affected tasks run
    serial (or in isolated worktrees when the split is worth it).
    - **Inline shape**: the main thread implements the tasks itself, in order, from the plan it already holds:
-     tests first, the task's check, clippy and rustfmt on the touched crates, and a commit per task. No briefs,
+     tests first, the task's check, clippy and rustfmt on the touched crates (one `scripts/task-check.py` call), and a
+     commit per task. No briefs,
      no implementer and no verifier agent. Read only the code the plan names; an inline task that grows past
      the inline limits mid-way (files keep appearing, a snapshot sweep surfaces) stops at its last commit and
      the rest goes out as agents or workflow, from briefs, with the switch and its reason printed.
-   - **Agents shape**: one implementer per task as a plain `Agent` call from its brief. No workflow.
+   - **Agents shape**: one implementer per task as a plain `Agent` call from its brief. No workflow. Its prompt starts
+     the agent the way `task-lane.js` does: `brief-pack.py <brief>` as the first command, symbol reads through Gortex,
+     no re-read after an edit, `task-check.py --brief <brief>` for the checks.
    - **Workflow shape** (and whenever the accepted verdict recommends ultracode for **implement**):
      run `scripts/task-lane.js` through the Workflow tool with `scriptPath` and `args` (the header of the script
      documents them). One run takes one lane of serial tasks on one checkout; parallel lanes are concurrent runs in
@@ -214,7 +230,7 @@ catches the defect. Review authority sits in one place, the review gate.
      go to the lane's checks and the review unverified by design.
    - **Small tasks of the same kind are batched** into one brief and one implementer.
    - **Agents never run the workspace gate.** An implementer runs its task's check, clippy and rustfmt on the crates
-     it touched. A workflow agent's prompt cache lasts five minutes, so a long build inside an agent reloads its
+     it touched, through `scripts/task-check.py` (one turn, failures only). A workflow agent's prompt cache lasts five minutes, so a long build inside an agent reloads its
      whole context at full price.
 5. **Targeted checks, once per lane — never the full gate.** An item run never runs `bash scripts/gate.sh`, on the
    host or in a sandbox: it takes 15 to 50 minutes of a loaded box, dies with the session, and shows load flakes

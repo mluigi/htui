@@ -2,6 +2,7 @@
   "reviewer": "rust-reviewer",
   "models": {
     "plan": null,
+    "factcheck": "sonnet",
     "architect": null,
     "implementer": "sonnet",
     "verifier": "sonnet",

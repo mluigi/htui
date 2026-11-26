@@ -34,16 +34,25 @@ const M = A.models || {}
 // Spread into agent() options: no `model` key at all when the stage inherits.
 const on = stage => (M[stage] && M[stage] !== 'inherit' ? { model: M[stage] } : {})
 
-const common = t => `
+// pack: implementers and repairs start from brief-pack.py (the brief plus the source it names); a verifier reads the
+// brief alone, its code is the diff.
+const common = (t, pack = true) => `
 Repo: htui (Rust workspace). ${A.env || ''} Work ONLY in \`${A.dir}\` (cd there first; branch \`${A.branch}\`).
-Your task is **${t.key}: ${t.title}**. Its brief is \`${t.brief}\`: read it once, in full. It is the complete
-specification for this task; do not open the plan, the PRD or any blueprint unless the brief names a section to read.
+Your task is **${t.key}: ${t.title}**. ${pack
+  ? 'Start with ONE command, \`python3 .claude/skills/handoff-run/scripts/brief-pack.py ' + t.brief + '\`: it prints the brief and, under it, the current source of the symbols the brief names. Do not read again anything that output printed.'
+  : 'Its brief is \`' + t.brief + '\`: read it once, in full.'}
+The brief is the complete specification for this task; do not open the plan, the PRD or any blueprint unless the brief
+names a section to read.
 Files this task owns (touch nothing else; if you must, say so in the report): ${t.files}.
-Reading code: Gortex MCP tools when working in the primary checkout (ToolSearch
-"select:mcp__gortex__read,mcp__gortex__search,mcp__gortex__relations"); read one symbol or a line window, never a whole
-large file. A Gortex hook may block Read/Grep on indexed source there; then use \`git grep -n\` and
-\`git show HEAD:<path> | sed -n 'A,Bp'\`, and edit with an anchored scripted replace that asserts one match. A worktree
-is not indexed: use native Read/Grep/Edit there, and never a Gortex edit tool.
+Reading more code: ask for a symbol, never a file. Gortex MCP first (ToolSearch
+"select:mcp__gortex__read,mcp__gortex__search,mcp__gortex__relations"): search(operation:"symbols", query:"<name>"),
+then read(operation:"source", target:{symbol:"<id>"}), or read(operation:"symbols", target:{symbols:[...]}) for
+several bodies in one call; relations(operation:"usages") for callers. Fall back ONLY when a Gortex call fails or
+answers that the checkout is not tracked (a worktree; a sandbox whose daemon tracks no repo): \`git grep -n\` for the
+line, then one window of at most ~150 lines (\`sed -n 'A,Bp' <path>\`); never a whole large file, and not
+\`git show HEAD:<path>\` for a file that is on disk. Where a Gortex hook blocks native Edit, edit with an anchored
+scripted replace that asserts one match; in a worktree use native Read/Grep/Edit and never a Gortex edit tool.
+After an edit, do not read the file again: the edit's result and \`git diff\` are the record.
 ${A.notes || ''}`
 
 const git = t => `
@@ -52,9 +61,13 @@ Git: commit incrementally, staging explicit paths only. Subjects use the convent
 FORBIDDEN: git add -A / git add . (repo-wide), git stash, commit --amend, rebase, reset --hard, other branches,
 WORKFLOW_SKIP_HOOK, --no-verify, pushing. Never kill cargo processes you did not start; never wait with a
 \`until ! pgrep ...\` loop.
-Tests: run ONLY this task's check, never the workspace gate (the main thread runs targeted checks once for the lane):
-  ${t.test}
-plus clippy and rustfmt on the crates you touched. \`--no-fail-fast\` goes BEFORE the \`--\`.
+Checks: ONE command runs this task's tests, clippy (with and without --all-features) and rustfmt on its crates, and
+prints only what failed:
+  python3 .claude/skills/handoff-run/scripts/task-check.py --brief ${t.brief}
+(add \`-p <crate>\` for a crate you touched that the checks do not name; should it report no check command, give
+it this one with --test: ${t.test}). While you work on one failing test, run that test alone; run task-check before
+the commit you report, and never the workspace gate (the main thread runs targeted checks once for the lane).
+\`--no-fail-fast\` goes BEFORE the \`--\`.
 Live Qdrant tests (qdrant_live, qdrant_worker, live_qdrant_*) run in an hr sandbox too. Only if one fails with
 "create collection: ... Timeout expired" (a run whose Qdrant predates its tmpfs): stop running them, prefix every
 cargo command with \`env -u HTUI_TEST_QDRANT_URL\`, and report the live cases as owed on the host.
@@ -99,7 +112,7 @@ const FINDINGS = {
 }
 
 const verify = (t, range, round) => agent(
-  `${common(t)}
+  `${common(t, false)}
 You are the VERIFIER for ${t.key}. STRICTLY no edits, no commits, no file writes inside the repo (scratch only under
 /tmp). Review exactly this range and nothing else: \`git -C ${A.dir} diff ${range}\` (write it to a /tmp file once and
 read that; do not re-run the diff).
