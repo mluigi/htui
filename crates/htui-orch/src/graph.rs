@@ -450,6 +450,23 @@ pub fn integrate_default_unreadable(value: &str) -> String {
     format!("project setting `integrate` is {value}, not one of local, push, pull_request")
 }
 
+/// F2 O-L2: a git repo row with no `default_branch` (`chk_repo_git_fields` forbids it).
+#[must_use]
+pub fn integrate_without_default_branch(repo: &str) -> String {
+    format!("`{repo}` is a git repo with no default branch: set one in Settings › Hierarchy")
+}
+
+/// F2 O-L2: the branch a git repo's work lands on, its `default_branch`; a row without one (which
+/// `chk_repo_git_fields` forbids) refuses the resolve naming the repo.
+fn target_branch(repo: &Repo) -> std::result::Result<String, ResolveError> {
+    repo.default_branch
+        .clone()
+        .ok_or_else(|| ResolveError::IntegrateRefused {
+            repo: repo.name.clone(),
+            reason: integrate_without_default_branch(&repo.name),
+        })
+}
+
 /// MOD-133 D3: a non-`local` repo with no `remote_url` has nowhere to land.
 #[must_use]
 pub fn integrate_without_remote(repo: &str, mode: IntegrateMode) -> String {
@@ -1182,10 +1199,7 @@ async fn frozen_integrate<S: htui_core::store::WorkerStore>(
             IntegrateSnapshot {
                 mode,
                 remote: remote.to_owned(),
-                target_branch: repo
-                    .default_branch
-                    .clone()
-                    .expect("a git repo has a default branch (chk_repo_git_fields)"),
+                target_branch: target_branch(repo)?,
                 run_branch,
             },
         );
@@ -4016,6 +4030,40 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 },
             )])
         );
+    }
+
+    /// F2 O-L2: a git repo row with no `default_branch` (which `chk_repo_git_fields` forbids)
+    /// refuses naming the repo instead of panicking the resolve.
+    #[test]
+    fn a_git_repo_without_a_default_branch_refuses_naming_it() {
+        let now = chrono::Utc::now();
+        let mut repo = super::Repo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "core".to_owned(),
+            vcs: super::Vcs::Git,
+            remote_url: Some("https://forge.example/o/core.git".to_owned()),
+            default_branch: None,
+            is_primary: true,
+            archived_at: None,
+            integrate: Some(IntegrateMode::Push),
+            created_at: now,
+            updated_at: now,
+        };
+        let error = super::target_branch(&repo).expect_err("no branch to land on");
+        assert_eq!(
+            error,
+            ResolveError::IntegrateRefused {
+                repo: "core".to_owned(),
+                reason: super::integrate_without_default_branch("core"),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "`core` is a git repo with no default branch: set one in Settings › Hierarchy"
+        );
+        repo.default_branch = Some("main".to_owned());
+        assert_eq!(super::target_branch(&repo), Ok("main".to_owned()));
     }
 
     /// MOD-133 M3 D4: a `pull_request` repo refuses a phase that runs in place, naming the first
