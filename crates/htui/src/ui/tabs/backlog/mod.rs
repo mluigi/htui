@@ -724,9 +724,7 @@ impl Tab for BacklogTab {
         if matches!(
             reply,
             StoreReply::NoteForm { .. } | StoreReply::DocumentForm(_)
-        ) && (self.form.is_some()
-            || self.item_form.is_some()
-            || self.status_request.is_some())
+        ) && (self.form.is_some() || self.item_form.is_some() || self.status_request.is_some())
         {
             return;
         }

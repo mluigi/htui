@@ -501,7 +501,11 @@ fn accepted_status_request_reply(
 ) -> StoreReply {
     let item_key = before
         .map(|prior| prior.key.clone())
-        .or_else(|| after.and_then(|res| res.ok().flatten()).map(|item| item.key))
+        .or_else(|| {
+            after
+                .and_then(|res| res.ok().flatten())
+                .map(|item| item.key)
+        })
         .unwrap_or_else(|| "item".to_owned());
     let moved = before.is_some_and(|prior| prior.status != accepted.requested_status);
     StoreReply::StatusRequestAccepted {
