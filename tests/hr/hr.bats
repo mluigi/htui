@@ -2185,15 +2185,20 @@ GUM
     [[ "$stderr" == *"export HR_STATE=$HR_STATE in your shell profile"* ]]
 }
 
-@test "67. Gortex's XDG files: up refuses without them, names the path, and hands compose the host sources" {
-    local cfg="$HOME/.config/gortex/config.yaml" ins="$HOME/.local/share/gortex/instructions"
-    # A pre-0.64 ~/.gortex is not looked at: with the XDG config gone, up stops before it clones.
+@test "67. Gortex's files: up refuses without the config or the instructions, names the path, and hands compose the host sources" {
+    local cfg="$HOME/.gortex/config.yaml" xcfg="$HOME/.config/gortex/config.yaml" ins="$HOME/.local/share/gortex/instructions"
+    # The installed Gortex keeps its config in ~/.gortex: without it up stops before it clones.
     mv "$cfg" "$cfg.off"
-    mkdir -p "$HOME/.gortex/instructions"
-    printf 'old: layout\n' >"$HOME/.gortex/config.yaml"
     run --separate-stderr "$HR" up MOD-5
     [[ $status -eq 2 ]]
     [[ "$stderr" == *"missing $cfg"* ]]
+    [[ ! -e "$HR_ROOT/MOD-5" && ! -e "$HR_RUNS/MOD-5" ]]
+    # An HR_GORTEX_CONFIG that is not there is refused by name, whatever else is on the host.
+    mkdir -p "$HOME/.config/gortex"
+    cp "$cfg.off" "$xcfg"
+    HR_GORTEX_CONFIG="$BATS_TEST_TMPDIR/nope.yaml" run --separate-stderr "$HR" up MOD-5
+    [[ $status -eq 2 ]]
+    [[ "$stderr" == *"missing $BATS_TEST_TMPDIR/nope.yaml"* ]]
     [[ ! -e "$HR_ROOT/MOD-5" && ! -e "$HR_RUNS/MOD-5" ]]
     # The same for the instructions, which the global CLAUDE.md imports by path.
     mv "$cfg.off" "$cfg"
@@ -2202,29 +2207,56 @@ GUM
     [[ $status -eq 2 ]]
     [[ "$stderr" == *"missing $ins"* ]]
     mv "$ins.off" "$ins"
-    # Both there: compose gets them by name, the default XDG paths.
+    # Both there, an XDG config too: compose gets the ~/.gortex one and the instructions by name.
     run --separate-stderr "$HR" up MOD-5
     [[ $status -eq 0 ]]
     grep -qxF "HR_GORTEX_CONFIG=$cfg" "$HR_TEST_DOCKER_LOG.env"
     grep -qxF "HR_GORTEX_INSTRUCTIONS=$ins" "$HR_TEST_DOCKER_LOG.env"
-    # XDG_CONFIG_HOME and XDG_DATA_HOME move the host sources, not the container's targets.
+    # HR_GORTEX_CONFIG names another file.
+    printf 'custom: yes\n' >"$BATS_TEST_TMPDIR/custom.yaml"
+    HR_GORTEX_CONFIG="$BATS_TEST_TMPDIR/custom.yaml" run --separate-stderr "$HR" up MOD-4
+    [[ $status -eq 0 ]]
+    grep -qxF "HR_GORTEX_CONFIG=$BATS_TEST_TMPDIR/custom.yaml" "$HR_TEST_DOCKER_LOG.env"
+}
+
+@test "67b. Gortex's config: ~/.config/gortex is the source only when ~/.gortex has none; XDG_CONFIG_HOME and XDG_DATA_HOME move the host sources" {
+    local cfg="$HOME/.gortex/config.yaml" xcfg="$HOME/.config/gortex/config.yaml" ins="$HOME/.local/share/gortex/instructions"
+    # A host Gortex migrates an XDG config into ~/.gortex on its first run: until then it is the source.
+    mkdir -p "$HOME/.config/gortex"
+    mv "$cfg" "$xcfg"
+    run --separate-stderr "$HR" up MOD-5
+    [[ $status -eq 0 ]]
+    grep -qxF "HR_GORTEX_CONFIG=$xcfg" "$HR_TEST_DOCKER_LOG.env"
+    grep -qxF "HR_GORTEX_INSTRUCTIONS=$ins" "$HR_TEST_DOCKER_LOG.env"
+    # The XDG variables move the host sources, not the container's targets.
     mkdir -p "$BATS_TEST_TMPDIR/xc/gortex" "$BATS_TEST_TMPDIR/xd/gortex/instructions"
     printf 'moved: yes\n' >"$BATS_TEST_TMPDIR/xc/gortex/config.yaml"
     XDG_CONFIG_HOME="$BATS_TEST_TMPDIR/xc" XDG_DATA_HOME="$BATS_TEST_TMPDIR/xd" run --separate-stderr "$HR" up MOD-4
     [[ $status -eq 0 ]]
     grep -qxF "HR_GORTEX_CONFIG=$BATS_TEST_TMPDIR/xc/gortex/config.yaml" "$HR_TEST_DOCKER_LOG.env"
     grep -qxF "HR_GORTEX_INSTRUCTIONS=$BATS_TEST_TMPDIR/xd/gortex/instructions" "$HR_TEST_DOCKER_LOG.env"
-    # The compose side, resolved by docker's own parser: sources by variable, targets at the defaults
-    # under the container's home, the files read-only, nothing left at the pre-0.64 ~/.gortex.
+}
+
+@test "67c. compose: Gortex's store and config are in ~/.gortex, its instructions under ~/.local/share/gortex, nothing in ~/.config/gortex" {
     local cfgj
     cfgj="$(compose_config)"
-    [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_HOME/.config/gortex/config.yaml") | [.type, .source, .read_only]' <<<"$cfgj")" \
+    # The per-run volume is ~/.gortex (the init service chowns that root) with the config read-only inside.
+    [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_HOME/.gortex") | [.type, .source]' <<<"$cfgj")" \
+        == '["volume","gortex"]' ]]
+    [[ "$(jq -c '.services.init.volumes[] | select(.target == "/HR_HOME/.gortex") | [.type, .source]' <<<"$cfgj")" \
+        == '["volume","gortex"]' ]]
+    [[ "$(jq -c '.services.init.command | index("/HR_HOME/.gortex")' <<<"$cfgj")" == 2 ]]
+    [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_HOME/.gortex/config.yaml") | [.type, .source, .read_only]' <<<"$cfgj")" \
         == '["bind","/HR_GORTEX_CONFIG",true]' ]]
+    # The instructions the global CLAUDE.md imports: read-only, and the only mount under XDG data.
     [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_HOME/.local/share/gortex/instructions") | [.type, .source, .read_only]' <<<"$cfgj")" \
         == '["bind","/HR_GORTEX_INSTRUCTIONS",true]' ]]
-    [[ "$(jq -c '.services.dev.volumes[] | select(.target == "/HR_HOME/.local/share/gortex") | [.type, .source]' <<<"$cfgj")" \
-        == '["volume","gortex"]' ]]
-    [[ "$(jq -r '[.services.dev.volumes[] | select(.target | test("/[.]gortex"))] | length' <<<"$cfgj")" == 0 ]]
+    [[ "$(jq -r '[.services.dev.volumes[] | select(.target | test("/[.]local/share/gortex"))] | length' <<<"$cfgj")" == 1 ]]
+    # Gortex moves a config it finds in ~/.config/gortex into ~/.gortex, which fails across a mount: none there.
+    [[ "$(jq -r '[.services.dev.volumes[] | select(.target | test("/[.]config/gortex"))] | length' <<<"$cfgj")" == 0 ]]
+    [[ "$(jq -r '[.services.init.volumes[] | select(.target | test("/[.]config/gortex|/[.]local/share/gortex"))] | length' <<<"$cfgj")" == 0 ]]
+    # The container start clears the daemon's stale runtime files in the volume's cache directory.
+    [[ "$(jq -r '.services.dev.command[2]' <<<"$cfgj")" == 'rm -f "$HOME"/.gortex/cache/daemon.pid '* ]]
 }
 
 @test "65b. the Docker cases' live_docker: plain when the user's daemon answers, sudo -n when only root's does" {

@@ -31,6 +31,8 @@
 #                 HR_DOCKER="sudo docker" forces it, HR_DOCKER=docker forbids it; the tests stub it)
 #   HR_INTERACTIVE  auto (default: stdin and stdout are terminals) | 1 | 0
 #   HR_NO_GUM=1   behave as if gum were not installed
+#   HR_GORTEX_CONFIG  the host Gortex config.yaml the sandbox mounts read-only at ~/.gortex/config.yaml
+#                 (default ~/.gortex/config.yaml, else ~/.config/gortex/config.yaml if only that exists)
 #   HR_MODELS     /handoff-run stage models for the session attach starts, e.g. implementer=sonnet (forwarded by name)
 #   HR_AGY_ORCHESTRATOR  `attach --agy`: the value of agy's `orchestrator` setting, a JSON object
 #                 (default {"planner":"gemini-4-neon-medium","executor":"gemini-4-hydrogen-high"})
@@ -549,11 +551,18 @@ LOCAL_MOUNTS=("$HOME/.local/bin" "$HOME/.local/share/mise/installs" "$HOME/.loca
     "$HOME/.local/share/uv/tools")
 
 # The host Gortex files a sandbox mounts read-only (compose.hr.yaml), each at its default path under the
-# same $HOME inside. Since 0.64 Gortex follows XDG: the config in ~/.config/gortex, the instructions
-# its CLAUDE.md imports beside its stores in ~/.local/share/gortex (before that all of it, models
-# included, sat in ~/.gortex). The host sources honour XDG_*_HOME; the targets are where the
-# container's own Gortex looks, which has no XDG variables set.
-GORTEX_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/gortex/config.yaml"
+# same $HOME inside. The Gortex 0.64.11 build in use keeps its config, cache, store and memories in
+# ~/.gortex (no models directory any more). Only the instructions its global CLAUDE.md imports follow
+# XDG: ~/.local/share/gortex/instructions (XDG_DATA_HOME moves the host source, the target stays put:
+# the container has no XDG variables). The config source is HR_GORTEX_CONFIG when set, else
+# ~/.gortex/config.yaml, else ~/.config/gortex/config.yaml (XDG_CONFIG_HOME honoured) when only that
+# exists: a host Gortex migrates that file into ~/.gortex on its first run. In the container nothing is
+# mounted at ~/.config/gortex: Gortex tries to move a config it finds there into ~/.gortex, which fails
+# across a bind or tmpfs ("invalid cross-device link") and leaves the daemon without its repos.
+GORTEX_CONFIG="${HR_GORTEX_CONFIG:-$HOME/.gortex/config.yaml}"
+if [[ -z "${HR_GORTEX_CONFIG:-}" && ! -e "$GORTEX_CONFIG" && -e "${XDG_CONFIG_HOME:-$HOME/.config}/gortex/config.yaml" ]]; then
+    GORTEX_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/gortex/config.yaml"
+fi
 GORTEX_INSTRUCTIONS="${XDG_DATA_HOME:-$HOME/.local/share}/gortex/instructions"
 
 # What of ~/.claude a run does not see (re-review M-C; compose.hr.yaml masks them): directories

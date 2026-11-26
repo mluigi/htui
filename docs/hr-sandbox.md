@@ -49,10 +49,15 @@ Linux only. The design, and why it is built this way, is in
   `~/.local/share/uv/tools` — so a sandbox always uses exactly the versions you have on the host.
   The rest of `~/.local` is never mounted: it holds credentials. `up` looks for `claude` and `uv`
   under `~/.local/share/mise/installs/<tool>/latest` (set `HR_MISE_PATH` to override). It also needs
-  those four directories, `~/.claude.json`, `~/.config/gortex/config.yaml` and
-  `~/.local/share/gortex/instructions/` (Gortex 0.64 and later; `XDG_CONFIG_HOME` and `XDG_DATA_HOME`
-  move the host sources, the sandbox mounts them at the default paths). Gortex before 0.64 kept
-  these in `~/.gortex`, which `up` no longer looks at.
+  those four directories, `~/.claude.json`, `~/.gortex/config.yaml` and
+  `~/.local/share/gortex/instructions/`. The Gortex build in use (0.64.11) keeps its config, cache,
+  store and memories in `~/.gortex`; only the instructions your global `CLAUDE.md` imports live
+  under XDG data (`XDG_DATA_HOME` moves that host source; the sandbox mounts it at the default
+  path). A host Gortex that has not run yet may have its config at `~/.config/gortex/config.yaml`
+  (`XDG_CONFIG_HOME` honoured) instead: `up` takes that file when `~/.gortex/config.yaml` is
+  missing, and `HR_GORTEX_CONFIG` names the file outright. The sandbox mounts the config at
+  `~/.gortex/config.yaml` and nothing at `~/.config/gortex`: Gortex moves a config it finds there
+  into `~/.gortex`, which fails across a mount and leaves its daemon without the repos.
 - **A git identity** (`git config user.name` and `user.email`) in this repo: the run commits as
   you.
 - **For `attach --agy` only:** `agy` installed through mise
@@ -611,7 +616,8 @@ runs rather than letting them pile up.
 | `~/.gemini/antigravity-cli/plugins` | same path | **read-only**: a plugin a run wrote would run in your next host agy session. `bin/` and `builtin/` are the run's own (in its home): agy writes `bin/agentapi` before every command and extracts `builtin/` itself, so read-only copies of the host's broke every `run_command` |
 | `~/.gemini/config` (plugins, hooks, `skills.json`, rules), `~/.gemini/claude-sync` | same paths | **read-only**, for the same reason; sync on the host ([agy in a run](#agy-in-a-run)) |
 | `~/.gemini/config/mcp_config.json` | `<run directory>/agy/mcp_config.json` | read-only, per run: the run's MCP set (below) |
-| `~/.config/gortex/config.yaml`, `~/.local/share/gortex/instructions` | same paths | read-only; the rest of `~/.config/gortex` is a per-run tmpfs and the rest of `~/.local/share/gortex` the run's Gortex volume |
+| `~/.gortex/config.yaml` (else `~/.config/gortex/config.yaml`; `HR_GORTEX_CONFIG`) | `~/.gortex/config.yaml` | read-only, inside the run's Gortex volume, which is the run's `~/.gortex` (store, cache, memories) |
+| `~/.local/share/gortex/instructions` (`XDG_DATA_HOME` honoured) | same path | read-only; the global `CLAUDE.md` imports it |
 | `~/.headroom`, `~/.serena`, `~/.cache/uv` | same path | read-write, shared. A run made with `--headroom` keeps its proxy's state and logs in `/tmp/headroom` instead, so a proxy never writes here |
 | this repo's `.remember/` | `.remember/` in the clone | read-write, shared |
 | state directory (ID leases) | `/hr-state` | read-write, shared |
@@ -910,7 +916,7 @@ save collide, an entry can land interleaved. This is a known, accepted limitatio
 ## Tests
 
 ```
-bats --filter-tags '!docker' tests/hr              # 122 cases (92 hr, 29 hr-mint, 1 task-lane); stub docker, fixture repos
+bats --filter-tags '!docker' tests/hr              # 125 cases (95 hr, 29 hr-mint, 1 task-lane); stub docker, fixture repos
 bats --filter-tags docker tests/hr/hr.bats         # D1–D5; real image and containers
 python3 -I -B -m unittest discover -s tests/hr -p 'test_task_lane.py'   # the task-lane case on its own
 ```

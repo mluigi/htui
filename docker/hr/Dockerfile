@@ -37,7 +37,7 @@ RUN (userdel -r ubuntu 2>/dev/null || true) \
       "$HR_HOME/.cache" "$HR_HOME/.config" "$HR_HOME/.gortex" "$HR_HOME/.cargo" "$HR_HOME/projects" \
       "$HR_HOME/.local" "$HR_HOME/.local/share" "$HR_HOME/.local/share/mise" "$HR_HOME/.local/share/uv" \
       "$HR_HOME/.local/bin" "$HR_HOME/.local/share/mise/installs" "$HR_HOME/.local/share/uv/python" \
-      "$HR_HOME/.local/share/uv/tools" "$HR_HOME/.local/state" \
+      "$HR_HOME/.local/share/uv/tools" "$HR_HOME/.local/share/gortex" "$HR_HOME/.local/state" \
  && install -d /host /hr-state /hr-seed
 
 FROM base AS dev

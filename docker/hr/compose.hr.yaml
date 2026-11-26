@@ -12,10 +12,10 @@ services:
     image: ${HR_IMAGE:-htui-hr-dev}
     user: "0:0"
     network_mode: none
-    command: ["chown", "${HR_UID:?}:${HR_GID:?}", "${HR_HOME:?}/.local/share/gortex", "${HR_HOME:?}/.cargo",
+    command: ["chown", "${HR_UID:?}:${HR_GID:?}", "${HR_HOME:?}/.gortex", "${HR_HOME:?}/.cargo",
               "${HR_HOME:?}/.cargo/registry", "${HR_HOME:?}/.cargo/registry/src"]
     volumes:
-      - {type: volume, source: gortex,    target: "${HR_HOME:?}/.local/share/gortex"}
+      - {type: volume, source: gortex,    target: "${HR_HOME:?}/.gortex"}
       - {type: volume, source: cargo,     target: "${HR_HOME:?}/.cargo"}
       - {type: volume, source: cargo-src, target: "${HR_HOME:?}/.cargo/registry/src"}
 
@@ -196,13 +196,16 @@ services:
       - {type: bind, source: "${HR_HOME:?}/.gemini/config",       target: "${HR_HOME:?}/.gemini/config",                 read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${HR_AGY_DIR:?}/mcp_config.json",   target: "${HR_HOME:?}/.gemini/config/mcp_config.json", read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.gemini/claude-sync",  target: "${HR_HOME:?}/.gemini/claude-sync",            read_only: true, bind: {create_host_path: false}}
-      # Gortex (XDG layout, 0.64+): the per-run store and memories in a volume under ~/.local/share/gortex,
-      # the host's instructions bound read-only inside it (the global CLAUDE.md imports them by path), and
-      # the config read-only in a writable tmpfs ~/.config/gortex so the daemon can still make its own files.
-      - {type: volume, source: gortex,                       target: "${HR_HOME:?}/.local/share/gortex"}
+      # Gortex (the 0.64.11 build in use): config, cache, store and memories stay in ~/.gortex, so the
+      # per-run volume is ~/.gortex (the daemon's store and memories persist per run) with the host's
+      # config bound read-only inside it. Nothing may be mounted at ~/.config/gortex: Gortex migrates a
+      # config it finds there INTO ~/.gortex, which fails across a mount ("invalid cross-device link"),
+      # and the daemon then starts without its repos. Only the instructions the global CLAUDE.md imports
+      # live under XDG data: bound read-only at ~/.local/share/gortex/instructions (the image, as built by
+      # `hr build`, pre-creates that parent user-owned; on an older image Docker makes it root-owned).
+      - {type: volume, source: gortex,                       target: "${HR_HOME:?}/.gortex"}
+      - {type: bind, source: "${HR_GORTEX_CONFIG:?}",         target: "${HR_HOME:?}/.gortex/config.yaml",             read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${HR_GORTEX_INSTRUCTIONS:?}",   target: "${HR_HOME:?}/.local/share/gortex/instructions", read_only: true, bind: {create_host_path: false}}
-      - {type: tmpfs, target: "${HR_HOME:?}/.config/gortex", tmpfs: {mode: 0o1777, size: 16m}}
-      - {type: bind, source: "${HR_GORTEX_CONFIG:?}",         target: "${HR_HOME:?}/.config/gortex/config.yaml",       read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.headroom",       target: "${HR_HOME:?}/.headroom",              bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.serena",         target: "${HR_HOME:?}/.serena",                bind: {create_host_path: false}}
       - {type: bind, source: "${HR_HOME:?}/.cache/uv",       target: "${HR_HOME:?}/.cache/uv",              bind: {create_host_path: false}}
