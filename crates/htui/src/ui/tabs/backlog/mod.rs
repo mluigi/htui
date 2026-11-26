@@ -645,7 +645,6 @@ impl Tab for BacklogTab {
                     item_key,
                     *item_status,
                     step_label.as_deref(),
-                    ctx,
                 );
             }
             StoreReply::StatusRequestAccepted {

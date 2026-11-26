@@ -180,9 +180,7 @@ impl BacklogTab {
         item_key: &str,
         item_status: Status,
         step_label: Option<&str>,
-        ctx: &Ctx<'_>,
     ) {
-        let _ = ctx;
         if self.opening != Some(Opening::StatusRequest(request.id)) {
             return;
         }
