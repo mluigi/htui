@@ -1634,7 +1634,21 @@ async fn search_projects(
             .workspaces()
             .await
             .map_err(|err| Failure::from_read(&err))?;
-        let project = state_cmd::cwd_project(pg, &workspaces, cwd, identity).await?;
+        let project = match state_cmd::cwd_target(pg, &workspaces, cwd, identity).await? {
+            state_cmd::CwdTarget::Project(project) => project,
+            // MOD-145 OQ-1: a workspace folder holding no checkout searches that workspace as a
+            // search with no scope does, its own items and documents included.
+            state_cmd::CwdTarget::Workspace(id) => {
+                let mut targets = Vec::new();
+                for ws in workspaces.iter().filter(|ws| ws.workspace_id == id) {
+                    targets.push(SearchTarget {
+                        slug: ws.slug.clone(),
+                        scope: workspace_search_scope(pg, &Scope::from_workspace(ws)).await,
+                    });
+                }
+                return Ok(targets);
+            }
+        };
         return Ok(workspaces
             .iter()
             .filter(|ws| ws.projects.iter().any(|p| p.project_id == project))
