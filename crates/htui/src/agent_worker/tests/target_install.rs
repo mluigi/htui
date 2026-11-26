@@ -1,4 +1,4 @@
-//! The `target_install` module of `tests`.
+//! An agent install onto a target: the order of its refusals and what a running one holds off.
 
 use super::*;
 use htui_agent::install::target::{TargetInstallPlan, target_install_kind_refused};

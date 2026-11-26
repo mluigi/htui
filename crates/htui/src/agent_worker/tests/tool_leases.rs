@@ -1,4 +1,4 @@
-//! The `tool_leases` module of `tests`.
+//! The tool lease of a chat: the tools it is offered, how its calls are answered, its end.
 
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;

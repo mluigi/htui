@@ -1,4 +1,4 @@
-//! The `auth` module of `tests`.
+//! The login flow: what refuses a start, the methods it offers, the choose and the end of a run.
 
 use super::*;
 use htui_agent::acp::Handshake;

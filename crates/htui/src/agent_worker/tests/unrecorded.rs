@@ -1,4 +1,4 @@
-//! The `unrecorded` module of `tests`.
+//! A failed probe whose record fails too still answers with its own reason.
 
 use super::super::unrecorded;
 

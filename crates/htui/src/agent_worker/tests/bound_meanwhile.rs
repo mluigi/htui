@@ -1,4 +1,4 @@
-//! The `bound_meanwhile` module of `tests`.
+//! A target another box bound between a probe's platform check and its own bind.
 
 use super::super::bound_meanwhile;
 use htui_core::fixtures::ids;

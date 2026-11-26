@@ -1,4 +1,4 @@
-//! The `chat_secrets` module of `tests`.
+//! A chat on a provider project: the resolved env, the refusals and the masking of echoes.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};

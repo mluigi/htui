@@ -1,4 +1,4 @@
-//! The `target_probe` module of `tests`.
+//! The target probe: its report line, its refusals and the one-probe-at-a-time slot.
 
 use super::*;
 use htui_agent::docker::probe::LoginHint;

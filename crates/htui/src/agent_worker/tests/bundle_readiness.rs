@@ -1,4 +1,4 @@
-//! The `bundle_readiness` module of `tests`.
+//! The bundle readiness read: its rows, its cache and TTL, and the requests joining a read.
 
 use super::*;
 use crate::agent_worker::write_executable::write_executable;
