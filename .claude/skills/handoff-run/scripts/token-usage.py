@@ -80,7 +80,9 @@ def scan(path):
             if d.get('type') != 'assistant':
                 continue
             u = m.get('usage')
-            if u:
+            # Code mode logs each tool call a script makes as an assistant line with model '<synthetic>' and an
+            # all-zero usage: not an API turn. Counting it inflates TURNS and makes '<synthetic>' the agent's model.
+            if u and m.get('model') != '<synthetic>':
                 k = m.get('id') or d.get('uuid')
                 if k not in seen:
                     order.append(k)

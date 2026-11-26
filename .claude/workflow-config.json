@@ -3,8 +3,8 @@
   "models": {
     "plan": null,
     "architect": null,
-    "implementer": null,
-    "verifier": null,
+    "implementer": "sonnet",
+    "verifier": "sonnet",
     "reviewer": null
   }
 }
