@@ -11,7 +11,8 @@
 //!
 //! `touched_paths` follows `overlap::resolve`'s rule (htui-orch), through
 //! [`split_qualifier`]: a qualified entry must name one of the project's repos, a bare one needs a
-//! primary repo, which `resolve` would otherwise drop silently.
+//! primary repo, which `resolve` would otherwise drop silently. A project with no repos refuses
+//! every entry (MOD-145 P19).
 
 use crate::model::skill_glob::{self, GlobError};
 use crate::model::{
@@ -359,6 +360,10 @@ fn path_refusal(entry: &str, repos: &[Repo]) -> Option<String> {
     if entry.contains('\0') {
         return Some("contains a NUL character".to_owned());
     }
+    // MOD-145 P19: a repo-less project has nothing a touched path could name, bare or qualified.
+    if repos.is_empty() {
+        return Some("this project has no repos, so it has no paths to touch".to_owned());
+    }
     let (repo, glob) = split_qualifier(entry);
     match repo {
         Some(repo) => {
@@ -654,10 +659,16 @@ mod tests {
             why("src/**", &[repo("web", false)]),
             "is bare and this project has no primary repo; write it as `<repo>:<glob>`"
         );
-        assert_eq!(
-            why("src/**", &[]),
-            "is bare and this project has no primary repo; write it as `<repo>:<glob>`"
-        );
+    }
+
+    /// MOD-145 P19: a project with no repos has no paths to touch, so every entry is refused,
+    /// bare or qualified, before any rule but the NUL one.
+    #[test]
+    fn with_no_repos_every_entry_is_refused() {
+        let sentence = "this project has no repos, so it has no paths to touch";
+        for entry in ["src/**", "web:app/**", "/abs", "web:"] {
+            assert_eq!(why(entry, &[]), sentence, "{entry}");
+        }
     }
 
     /// E5: a qualified entry resolves by name, primary or not.
