@@ -293,6 +293,7 @@ async fn bind(store: &MemStore, target: &Target, owner: BoxId) -> (BoxId, BoxId)
             owner,
             hostname: "dev-machine".to_owned(),
             os_family: OsFamily::Linux,
+            arch: std::env::consts::ARCH.to_owned(),
             container_hostname: NAME.to_owned(),
             target: target.id,
         })
@@ -421,6 +422,9 @@ async fn a_probe_of_an_unbound_ssh_docker_target_binds_a_machine_and_its_contain
     assert_eq!(machine_row.row.kind, BoxKind::Machine);
     assert_eq!(machine_row.row.parent_box_id, None);
     assert_eq!(machine_row.row.os_family, Some(OsFamily::Linux));
+    // F3 (L7): the machine's arch, as its `uname -m` answered; the container's is its probe's.
+    assert_eq!(machine_row.row.arch, ARCH);
+    assert_eq!(container_row.row.arch, ARCH);
     assert!(
         machine_row
             .row

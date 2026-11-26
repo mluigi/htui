@@ -621,9 +621,11 @@ impl Target {
 }
 
 /// A target to create (MOD-130 M1, P4): never `local`, and never bound to a box here, since only
-/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) (a `docker` or `ssh_docker`
-/// target's container) and [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) (an
-/// `ssh` target's remote machine, MOD-131 M1) bind one. A machine's
+/// [`attach_child_box`](crate::store::WriteStore::attach_child_box) (a `docker` target's
+/// container), [`bind_remote_box`](crate::store::WriteStore::bind_remote_box) (an `ssh` target's
+/// remote machine, MOD-131 M1) and
+/// [`bind_remote_container`](crate::store::WriteStore::bind_remote_container) (an `ssh_docker`
+/// target's container on its remote machine, MOD-131 M3) bind one. A machine's
 /// bound `local` row comes from [`box_target`](crate::store::WriteStore::box_target) alone
 /// (MOD-43 M1, P2).
 #[derive(Debug, Clone, PartialEq)]
@@ -648,8 +650,8 @@ pub struct TargetEdit {
     pub locator: Option<Value>,
 }
 
-/// A container box to register under a machine and bind to a `docker` or `ssh_docker` target
-/// (MOD-130 M1, P4, P5, blueprint B10).
+/// A container box to register under a machine and bind to a `docker` target (MOD-130 M1, P4,
+/// P5, blueprint B10); an `ssh_docker` target's is a [`NewRemoteContainer`] (MOD-131 M3).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewChildBox {
     /// The child's `box.id`, minted by the caller.
@@ -695,6 +697,9 @@ pub struct NewRemoteContainer {
     pub hostname: String,
     /// The machine's `box.os_family`.
     pub os_family: OsFamily,
+    /// The machine's `box.arch`, as `uname -m` answers it (MOD-131 M3 F3): the target's probe
+    /// writes the container's, never the machine's.
+    pub arch: String,
     /// The container's `box.hostname`.
     pub container_hostname: String,
     /// The `ssh_docker` target the container is bound to.

@@ -2168,6 +2168,7 @@ mod section {
                 owner: ids::BOX,
                 hostname: "dev-machine".to_owned(),
                 os_family: OsFamily::Linux,
+                arch: std::env::consts::ARCH.to_owned(),
                 container_hostname: "remote-dev".to_owned(),
                 target: remote.target.id,
             })

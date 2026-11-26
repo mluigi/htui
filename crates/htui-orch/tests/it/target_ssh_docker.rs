@@ -840,6 +840,7 @@ async fn bind_ssh_docker_target(orch: &FakeOrchestrator) -> (BoxId, BoxId, Targe
             owner: orch.box_id(),
             hostname: HOST.to_owned(),
             os_family: OsFamily::Linux,
+            arch: std::env::consts::ARCH.to_owned(),
             container_hostname: format!("{HOST}-container"),
             target: target.id,
         })

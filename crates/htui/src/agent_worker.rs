@@ -4788,6 +4788,7 @@ async fn probe_one_ssh_docker_target(
                 ),
                 hostname: remote.hostname,
                 os_family: OsFamily::Linux,
+                arch: remote.arch,
                 target: *id,
             })
             .await;

@@ -51599,25 +51599,7 @@ async fn record_target_probe_needs_a_digest_and_a_known_prober<S: WriteStore>(st
     );
 
     // An ssh_docker target's container needs its digest too.
-    let remote = store
-        .create_target(new_target(
-            "digest ssh docker",
-            TargetKind::SshDocker,
-            json!({}),
-        ))
-        .await
-        .expect(CASE);
-    let container = BoxId::new();
-    let remote = store
-        .attach_child_box(NewChildBox {
-            id: container,
-            parent: ids::BOX,
-            hostname: "digest ssh docker box".to_owned(),
-            target: remote.id,
-        })
-        .await
-        .expect(CASE)
-        .target;
+    let (remote, _, container) = bound_ssh_docker_target(store, CASE, "digest ssh docker").await;
     let remote_good = probed(remote.id, container, at, Vec::new(), "remote");
     constraint_exactly(
         CASE,
@@ -51764,6 +51746,7 @@ async fn bound_ssh_docker_target<S: WriteStore>(
             owner: ids::BOX,
             hostname: format!("{name} host"),
             os_family: OsFamily::Linux,
+            arch: "x86_64".to_owned(),
             container_hostname: format!("{name} container"),
             target: target.id,
         })
@@ -51773,11 +51756,13 @@ async fn bound_ssh_docker_target<S: WriteStore>(
 }
 
 /// MOD-131 M3 (P37): `bind_remote_container` registers a new machine (no parent, the owner's
-/// user, the given `os_family`, nothing probed) and a new container under it (no `os_family`),
-/// and binds the `ssh_docker` target to the container; a repeat answers the same pair and writes
-/// nothing. Each refusal fires in its order and writes nothing: a blank or NUL hostname (either
-/// one), an unknown or retired target, a kind other than `ssh_docker`, an unknown owner, a
-/// target bound to another box, and a stored machine or container id: no box is reused.
+/// user, the given `os_family` and `arch`, nothing probed) and a new container under it (no
+/// `os_family`, no `arch`), and binds the `ssh_docker` target to the container; a repeat answers
+/// the same pair and writes nothing. Each refusal fires in its order and writes nothing: a blank
+/// or NUL hostname (either one) or a NUL arch, an unknown or retired target (a retired one of
+/// another kind too), a kind other than `ssh_docker`, an unknown owner (of a bound target too), a
+/// target bound to another box, and a stored machine or container id, or one id for both: no box
+/// is reused.
 async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &S) {
     const CASE: &str = "bind_remote_container_creates_binds_and_refuses";
     let this = fixture_box_row(store, CASE).await;
@@ -51813,6 +51798,18 @@ async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &
         CasOutcome::Applied(row) => row,
         other => panic!("{CASE}: retiring an unused target applies, got {other:?}"),
     };
+    let retired_ssh = store
+        .create_target(new_target("old plain ssh", TargetKind::Ssh, json!({})))
+        .await
+        .expect(CASE);
+    let retired_ssh = match store
+        .retire_target(retired_ssh.id, retired_ssh.updated_at)
+        .await
+        .expect(CASE)
+    {
+        CasOutcome::Applied(row) => row,
+        other => panic!("{CASE}: retiring an unused ssh target applies, got {other:?}"),
+    };
     let ssh = store
         .create_target(new_target("plain ssh", TargetKind::Ssh, json!({})))
         .await
@@ -51827,6 +51824,7 @@ async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &
             owner,
             hostname: "far-docker-host".to_owned(),
             os_family: OsFamily::Linux,
+            arch: "x86_64".to_owned(),
             container_hostname: "far-docker-container".to_owned(),
             target,
         };
@@ -51872,14 +51870,18 @@ async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &
     assert_eq!(remote.user_id, this.user_id, "{CASE}: the owner's user");
     assert_eq!(remote.hostname, "far-docker-host", "{CASE}: uname -n");
     assert_eq!(remote.os_family, Some(OsFamily::Linux), "{CASE}");
+    assert_eq!(
+        remote.arch, "x86_64",
+        "{CASE}: the machine's arch, as the bind names it"
+    );
+    assert_eq!(
+        first.child.arch, "",
+        "{CASE}: the container's arch is its probe's"
+    );
     for row in [&remote, &first.child] {
         assert_eq!(
-            (
-                row.os_version.as_str(),
-                row.arch.as_str(),
-                row.htui_version.as_str()
-            ),
-            ("", "", ""),
+            (row.os_version.as_str(), row.htui_version.as_str()),
+            ("", ""),
             "{CASE}: nothing probed on {}",
             row.hostname
         );
@@ -51946,7 +51948,18 @@ async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &
             &format!("the hostnames {hostname:?} and {container_hostname:?}"),
         );
     }
-    // 2. An unknown target, then a retired one.
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_container(NewRemoteContainer {
+                arch: "x86\u{0}".to_owned(),
+                ..bind(BoxId::new(), BoxId::new(), ids::BOX, unknown_target)
+            })
+            .await,
+        &has_nul("box.arch"),
+        "a NUL in the arch",
+    );
+    // 2. An unknown target, then a retired one, of any kind (retired before the kind).
     match store
         .bind_remote_container(bind(
             BoxId::new(),
@@ -51972,6 +51985,19 @@ async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &
             .await,
         &target_retired(&retired.name),
         "a retired target",
+    );
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_container(bind(
+                BoxId::new(),
+                BoxId::new(),
+                BoxId::new(),
+                retired_ssh.id,
+            ))
+            .await,
+        &target_retired(&retired_ssh.name),
+        "a retired ssh target",
     );
     // 3. A kind other than ssh_docker, before the owner is read.
     for (target, name, kind) in [
@@ -52001,6 +52027,14 @@ async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &
             .await,
         &references_no_row("owner", nowhere, "box"),
         "an unknown owner",
+    );
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_container(bind(BoxId::new(), BoxId::new(), nowhere, wanted.id))
+            .await,
+        &references_no_row("owner", nowhere, "box"),
+        "an unknown owner of a bound target, before its binding",
     );
     // 5. A target bound to another box, even when the ids are stored too.
     for (machine_id, container_id) in [
@@ -52043,12 +52077,22 @@ async fn bind_remote_container_creates_binds_and_refuses<S: WriteStore>(store: &
             &format!("{what} as the container"),
         );
     }
+    //    One new id for both: the machine would be its own container's parent.
+    let both = BoxId::new();
+    constraint_exactly(
+        CASE,
+        store
+            .bind_remote_container(bind(both, both, ids::BOX, spare.id))
+            .await,
+        &box_not_a_remote(both),
+        "one id for the machine and the container",
+    );
     assert_eq!(
         store.boxes().await.expect(CASE),
         listed,
         "{CASE}: no refusal wrote a box"
     );
-    for row in [&first.target, &spare, &retired, &ssh] {
+    for row in [&first.target, &spare, &retired, &retired_ssh, &ssh] {
         assert_eq!(
             &store.target(row.id).await.expect(CASE),
             row,
@@ -52762,10 +52806,19 @@ async fn edit_target_locator_change_clears_probe<S: WriteStore>(store: &S) {
 /// MOD-130 M1 T2 (P4, P5, P9, blueprint B3, B4, B10): `attach_child_box` registers a container
 /// under the fixture machine with the parent's user and nothing probed, and binds the target; a
 /// repeat answers the same pair and writes nothing. Each refusal fires in its order and writes
-/// nothing; an `ssh_docker` target takes a container too. The retired refusal waits for retire.
+/// nothing; an `ssh_docker` target takes no container here (MOD-131 M3 F3: its container is
+/// bound with its remote machine, `bind_remote_container`). The retired refusal waits for retire.
 async fn attach_child_box_creates_reuses_and_refuses<S: WriteStore>(store: &S) {
     const CASE: &str = "attach_child_box_creates_reuses_and_refuses";
     let machine = fixture_box_row(store, CASE).await;
+    let remote = store
+        .create_target(new_target(
+            "remote docker",
+            TargetKind::SshDocker,
+            json!({"host": "build"}),
+        ))
+        .await
+        .expect(CASE);
     let docker = store
         .create_target(new_target("dev docker", TargetKind::Docker, json!({})))
         .await
@@ -52917,6 +52970,14 @@ async fn attach_child_box_creates_reuses_and_refuses<S: WriteStore>(store: &S) {
         &target_takes_no_container(seed::LOCAL_TARGET_NAME, TargetKind::Local),
         "the local target",
     );
+    constraint_exactly(
+        CASE,
+        store
+            .attach_child_box(attach(BoxId::new(), ids::BOX, remote.id))
+            .await,
+        &target_takes_no_container(&remote.name, TargetKind::SshDocker),
+        "an ssh_docker target, under a machine of this user",
+    );
     // 4. An unknown parent.
     let nowhere = BoxId::new();
     constraint_exactly(
@@ -52968,7 +53029,7 @@ async fn attach_child_box_creates_reuses_and_refuses<S: WriteStore>(store: &S) {
         listed,
         "{CASE}: no refusal wrote a box"
     );
-    for row in [&first.target, &spare, &ssh] {
+    for row in [&first.target, &spare, &ssh, &remote] {
         assert_eq!(
             &store.target(row.id).await.expect(CASE),
             row,
@@ -52976,34 +53037,6 @@ async fn attach_child_box_creates_reuses_and_refuses<S: WriteStore>(store: &S) {
             row.name
         );
     }
-
-    // An ssh_docker target takes a container on a machine too (blueprint B10).
-    let remote = store
-        .create_target(new_target(
-            "remote docker",
-            TargetKind::SshDocker,
-            json!({"host": "build"}),
-        ))
-        .await
-        .expect(CASE);
-    let remote_child = BoxId::new();
-    let bound = store
-        .attach_child_box(attach(remote_child, ids::BOX, remote.id))
-        .await
-        .expect(CASE);
-    assert_eq!(bound.child.kind, BoxKind::Container, "{CASE}");
-    assert_eq!(bound.target.box_id, Some(remote_child), "{CASE}");
-    let mut listed_ids: Vec<BoxId> = store
-        .boxes()
-        .await
-        .expect(CASE)
-        .into_iter()
-        .map(|record| record.row.id)
-        .collect();
-    listed_ids.sort_unstable();
-    let mut want = vec![ids::BOX, child, remote_child];
-    want.sort_unstable();
-    assert_eq!(listed_ids, want, "{CASE}: the machine and its two children");
 }
 
 /// MOD-130 M1 T3 (D11, blueprint B3): the item's target is a spec field under `version`. A mint

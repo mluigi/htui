@@ -261,6 +261,7 @@ async fn an_ssh_docker_targets_machine_is_a_remote_box() {
             owner: ids::BOX,
             hostname: "dev-machine".to_owned(),
             os_family: OsFamily::Linux,
+            arch: std::env::consts::ARCH.to_owned(),
             container_hostname: "remote-dev".to_owned(),
             target: target.id,
         })

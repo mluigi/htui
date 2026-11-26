@@ -5756,7 +5756,7 @@ impl WriteStore for PgStore {
         if target.retired_at.is_some() {
             return Err(StoreError::Constraint(target_retired(&target.name)));
         }
-        if !matches!(target.kind, TargetKind::Docker | TargetKind::SshDocker) {
+        if target.kind != TargetKind::Docker {
             return Err(StoreError::Constraint(target_takes_no_container(
                 &target.name,
                 target.kind,
@@ -5994,6 +5994,9 @@ impl WriteStore for PgStore {
                 return Err(StoreError::Constraint(has_nul("box.hostname")));
             }
         }
+        if new.arch.contains('\0') {
+            return Err(StoreError::Constraint(has_nul("box.arch")));
+        }
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let target = lock_target(&mut tx, new.target).await?;
         if target.retired_at.is_some() {
@@ -6042,17 +6045,22 @@ impl WriteStore for PgStore {
                 return Err(StoreError::Constraint(box_not_a_remote(id)));
             }
         }
+        if new.machine == new.container {
+            // Before the inserts, as `MemStore`: the second would meet `chk_box_parent_not_self`.
+            return Err(StoreError::Constraint(box_not_a_remote(new.container)));
+        }
         let inserted = sqlx::query!(
             r#"
             INSERT INTO box (id, user_id, hostname, os_family, os_version, arch, htui_version,
                              kind, parent_box_id)
-            VALUES ($1, $2, $3, $4, '', '', '', 'machine', NULL)
+            VALUES ($1, $2, $3, $4, '', $5, '', 'machine', NULL)
             ON CONFLICT (id) DO NOTHING
             "#,
             new.machine.as_uuid(),
             user_id.as_uuid(),
             new.hostname,
             new.os_family.as_str(),
+            new.arch,
         )
         .execute(&mut *tx)
         .await

@@ -3675,7 +3675,9 @@ pub trait WriteStore: ReadStore {
     /// 0. a blank hostname is [`box_hostname_is_blank`], a NUL in it [`has_nul`]`("box.hostname")`;
     /// 1. an unknown target is `NotFound { entity: "target" }`;
     /// 2. a retired target is [`target_retired`];
-    /// 3. a kind other than `docker` and `ssh_docker` is [`target_takes_no_container`];
+    /// 3. a kind other than `docker` is [`target_takes_no_container`]: an `ssh_docker` target's
+    ///    container is bound with its remote machine, by
+    ///    [`bind_remote_container`](Self::bind_remote_container), never under a machine here;
     /// 4. an unknown parent is [`references_no_row`]`("box.parent_box_id", parent, "box")`;
     /// 5. a container parent is [`child_box_needs_a_machine`];
     /// 6. a stored `id` that is not a container of `parent` is [`box_not_a_child_of`];
@@ -3723,14 +3725,15 @@ pub trait WriteStore: ReadStore {
     /// binds the target to the container (MOD-131 M3, P37), in one transaction,
     /// [`bind_remote_box`](Self::bind_remote_box)'s twin. The machine is inserted as
     /// `bind_remote_box` inserts one (no parent, the owner's user, `new.hostname`,
-    /// `new.os_family`); the container as [`attach_child_box`](Self::attach_child_box) inserts
+    /// `new.os_family`), with `new.arch` (F3: the target's probe writes the container's arch,
+    /// never the machine's); the container as [`attach_child_box`](Self::attach_child_box) inserts
     /// one (parent `new.machine`, the same user, `new.container_hostname`, no `os_family`); the
     /// target's `box_id` is set to the container. The answer is the container and the target. A
     /// repeat on the target's own container answers the same pair and writes nothing. Decided in
     /// this order:
     ///
     /// 1. a blank `hostname` or `container_hostname` is [`box_hostname_is_blank`], a NUL in
-    ///    either [`has_nul`]`("box.hostname")`;
+    ///    either [`has_nul`]`("box.hostname")`, a NUL in `arch` [`has_nul`]`("box.arch")`;
     /// 2. an unknown target is `NotFound { entity: "target" }`; a retired one is
     ///    [`target_retired`];
     /// 3. a kind other than `ssh_docker` is [`target_takes_no_remote_container`];
@@ -3739,7 +3742,7 @@ pub trait WriteStore: ReadStore {
     /// 5. a target already bound to `new.container` is answered as it is; one bound to another
     ///    box is [`target_bound_elsewhere`];
     /// 6. a stored `new.machine`, then a stored `new.container`, is [`box_not_a_remote`]: no
-    ///    box is reused (M1 P9).
+    ///    box is reused (M1 P9); one new id for both is [`box_not_a_remote`]`(new.container)`.
     ///
     /// The machine is remote while the target is bound to its container: out of
     /// [`box_choices`](Self::box_choices), refused by [`box_target`](Self::box_target). Postgres
@@ -5890,11 +5893,18 @@ pub fn target_retired(name: &str) -> String {
     format!("target {name} is retired")
 }
 
-/// MOD-130 M1 P9 (blueprint B10): only a `docker` or `ssh_docker` target runs in a container,
-/// so only one of them takes a child box.
+/// MOD-130 M1 P9 (blueprint B10): only a `docker` target runs in a container under a machine of
+/// this user, so only one takes a child box there. An `ssh_docker` target's container is bound
+/// with its remote machine instead (MOD-131 M3 F3), and its sentence says so.
 #[must_use]
 pub fn target_takes_no_container(name: &str, kind: crate::model::TargetKind) -> String {
-    format!("only a docker or ssh_docker target takes a container box; {name} is {kind}")
+    if kind == crate::model::TargetKind::SshDocker {
+        return format!(
+            "only a docker target takes a container box under a machine; {name} is ssh_docker, \
+             whose container is bound with its remote machine when it is probed"
+        );
+    }
+    format!("only a docker target takes a container box; {name} is {kind}")
 }
 
 /// MOD-131 M1 P9: only an `ssh` target reaches a machine of its own, so only one takes a remote

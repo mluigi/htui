@@ -13729,7 +13729,7 @@ impl State {
         if target.retired_at.is_some() {
             return Err(StoreError::Constraint(target_retired(&target.name)));
         }
-        if !matches!(target.kind, TargetKind::Docker | TargetKind::SshDocker) {
+        if target.kind != TargetKind::Docker {
             return Err(StoreError::Constraint(target_takes_no_container(
                 &target.name,
                 target.kind,
@@ -13910,6 +13910,9 @@ impl State {
                 return Err(StoreError::Constraint(has_nul("box.hostname")));
             }
         }
+        if new.arch.contains('\0') {
+            return Err(StoreError::Constraint(has_nul("box.arch")));
+        }
         let target = self.target_row(new.target)?;
         if target.retired_at.is_some() {
             return Err(StoreError::Constraint(target_retired(&target.name)));
@@ -13949,7 +13952,7 @@ impl State {
             }
         }
         if new.machine == new.container {
-            // `PgStore`'s second insert meets the first's row.
+            // One id for both: `PgStore` refuses it before its inserts, as here.
             return Err(StoreError::Constraint(box_not_a_remote(new.container)));
         }
         let row = |id, hostname, os_family, kind, parent_box_id| BoxRow {
@@ -13976,13 +13979,16 @@ impl State {
             kind,
             parent_box_id,
         };
-        let machine = row(
-            new.machine,
-            new.hostname,
-            Some(new.os_family),
-            BoxKind::Machine,
-            None,
-        );
+        let machine = BoxRow {
+            arch: new.arch,
+            ..row(
+                new.machine,
+                new.hostname,
+                Some(new.os_family),
+                BoxKind::Machine,
+                None,
+            )
+        };
         let child = row(
             new.container,
             new.container_hostname,
