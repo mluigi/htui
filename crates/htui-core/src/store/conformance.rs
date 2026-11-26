@@ -28544,14 +28544,14 @@ async fn archive_promotes_the_oldest_live_without_one<S: WriteStore>(store: &S) 
             (right, left)
         }
     };
-    // `zeta` is created first, with the lower id: oldest on both keys, and last by name, so a
+    // `omega` is created first, with the lower id: oldest on both keys, and last by name, so a
     // store that promoted by name would pick `alpha`.
     created_repo(
         CASE,
         store,
         NewRepo {
             id: low,
-            ..new_repo(ids::PROJECT_HTUI, "zeta", false)
+            ..new_repo(ids::PROJECT_HTUI, "omega", false)
         },
     )
     .await;
@@ -28573,7 +28573,7 @@ async fn archive_promotes_the_oldest_live_without_one<S: WriteStore>(store: &S) 
     );
     assert_eq!(
         repo_flags(CASE, store, ids::PROJECT_HTUI).await,
-        vec![("alpha".to_owned(), false), ("zeta".to_owned(), true)],
+        vec![("alpha".to_owned(), false), ("omega".to_owned(), true)],
         "{CASE}: the oldest live repo is primary"
     );
 }
