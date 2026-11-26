@@ -25308,14 +25308,17 @@ mod tests {
         assert!(prompt.trim.excerpts.files.is_empty());
     }
 
-    /// Plan D119 and the overlap rule (blueprint P-3, D133): with no primary repo a bare glob
-    /// names no repo, so nothing is selected **as touched**. Tier 5 may still pick the file.
+    /// Plan D119 and the overlap rule (blueprint P-3, D133): a bare glob names the primary repo
+    /// only, so a non-primary repo's file is never selected **as touched**. Tier 5 may still pick
+    /// the file. Since MOD-106 a project with live repos always has a primary, so the case plants
+    /// one (`docs`) outside the run's scope instead of leaving the project without one.
     #[tokio::test]
-    async fn a_bare_glob_without_a_primary_matches_no_repo() {
+    async fn a_bare_glob_matches_no_repo_but_the_primary() {
         use htui_core::prompt::excerpt::{ExcerptReason, RootSource};
 
         let harness = Harness::new().await;
         let dir = tempfile::tempdir().expect("a throwaway root");
+        harness.add_primary_repo_named("docs").await;
         let repo = RepoId::new();
         harness
             .orch
@@ -25330,7 +25333,7 @@ mod tests {
                 vcs: htui_core::model::Vcs::Git,
             })
             .await
-            .expect("the demo project has no repo yet");
+            .expect("a second, non-primary repo");
         write_tree(dir.path(), repo, "src/lib.rs", "pub fn marker() {}\n");
         harness.orch.isolator.root_trees_at(dir.path());
         touch_feat_3(&harness, &["src/lib.rs"]).await;
