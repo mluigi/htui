@@ -98,7 +98,7 @@ asks` (see [Paths a collect asks about](#paths-a-collect-asks-about)).
 | `r` (`common.reload`) | Read the list again |
 
 A `local` target, and a docker target whose machine is another box, are only shown. `p` on a
-`local` target says `target <name>: only a docker or ssh target is probed here; a machine's own
+`local` target says `target <name>: only a docker, ssh or ssh_docker target is probed here; a machine's own
 target is probed in Settings › Boxes`, and `d` says `target <name> is this machine's own target; it is not
 retired` (`target <name> is <host>'s own target; it is not retired` when it is another box's own
 target, whose detail reads `<host>'s own target; probe it on that machine`). On another box's
@@ -322,7 +322,7 @@ an option), or holds a space.
 **`a target probe is running on this box; try again once it has finished`.** Wait for the first
 probe; its row reads `probing…` until it answers.
 
-**`target <name>: only a docker or ssh target is probed here; a machine's own target is probed in
+**`target <name>: only a docker, ssh or ssh_docker target is probed here; a machine's own target is probed in
 Settings › Boxes`.** Probe this box in Settings › Boxes instead.
 
 **`target <name> belongs to box <host>; manage it there`.** The target's container runs on another
