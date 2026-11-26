@@ -14,7 +14,7 @@
 //! ```
 //!
 //! (`HTUI_TEST_SSHD` names the `sshd`, read and never set.) Under nextest they share the
-//! single-thread `live-docker` group (`.config/nextest.toml`); under `cargo test` the module's
+//! single-thread `live-docker-ssh` group (`.config/nextest.toml`); under `cargo test` the module's
 //! `ONE_AT_A_TIME` lock serialises them.
 //!
 //! The image is `HTUI_TEST_DOCKER_IMAGE`, a glibc image with `git` whose glibc is at least the one

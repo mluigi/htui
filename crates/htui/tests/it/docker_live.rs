@@ -10,7 +10,7 @@
 //! cargo nextest run --workspace --all-features --run-ignored only -E 'test(/^docker_live::/)'
 //! ```
 //!
-//! Under nextest they share the single-thread `live-docker` group (`.config/nextest.toml`); under
+//! Under nextest they share the single-thread `live-docker-ssh` group (`.config/nextest.toml`); under
 //! `cargo test` the module's `ONE_AT_A_TIME` lock serialises them.
 //!
 //! The images, read and never set:

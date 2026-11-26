@@ -18,7 +18,9 @@ use htui_agent::docker::container::{DockerHost, HostUser};
 use htui_agent::docker::testkit::FakeDocker;
 use htui_agent::docker::{RUN_ROOT, container_gone, run_name};
 use htui_agent::ssh::cli::SshCli;
-use htui_agent::ssh::remote_docker::{REMOTE_DOCKER_WRAPPER, remote_docker_command};
+use htui_agent::ssh::remote_docker::{
+    DOCKER_RUNS, REMOTE_DOCKER_WRAPPER, remote_docker_command, transport_failure,
+};
 use htui_agent::ssh::testkit::FakeSsh;
 use htui_agent::ssh::{
     SshDest, ssh_auth_refused, ssh_docker_compose_refused, ssh_docker_daemon_unreachable,
@@ -321,6 +323,24 @@ async fn ssh_failures_are_their_m1_sentences() {
         rig.docker.calls().is_empty(),
         "no call reached the remote docker"
     );
+}
+
+/// A link lost once the wrapper had reached `docker` but before anything ran in a container:
+/// ssh says nothing of its own, and the wrapper's [`DOCKER_RUNS`] line (and a login's line
+/// before it) is not ssh's line to quote.
+#[test]
+fn a_link_lost_after_the_wrapper_reached_docker_quotes_no_wrapper_line() {
+    for stderr in [
+        format!("{DOCKER_RUNS}\n"),
+        format!("stty: standard input: Inappropriate ioctl for device\n{DOCKER_RUNS}\n"),
+    ] {
+        match transport_failure(Some(255), &stderr, &dest()) {
+            Some(ChannelError::Unreachable(why)) => {
+                assert_eq!(why, ssh_unreachable(&dest(), ""), "{stderr:?}");
+            }
+            other => panic!("{stderr:?}: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

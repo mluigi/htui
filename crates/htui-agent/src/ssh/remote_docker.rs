@@ -86,7 +86,9 @@ pub fn classify_transport(mut out: ExecOutput, dest: &SshDest) -> Result<ExecOut
 ///
 /// - an exit 255 that the last [`EXITED`](super::cli::EXITED) line does not say is ssh's own:
 ///   what [`classify_exec`] names (host key, login, forwarding,
-///   unreachable, or the link lost when an exec inside had started);
+///   unreachable, or the link lost when an exec inside had started), on what came after the
+///   wrapper's [`DOCKER_RUNS`] line when it is there: ssh's own lines before the remote command
+///   carry none, and neither the marker nor a login's line is ssh's to quote;
 ///
 /// then, on a non-zero exit, on what docker said ([`docker_said`]: the login's lines before the
 /// wrapper's [`DOCKER_RUNS`] dropped) with its `EXITED` line stripped and nothing started inside
@@ -104,7 +106,7 @@ pub fn classify_transport(mut out: ExecOutput, dest: &SshDest) -> Result<ExecOut
 #[must_use]
 pub fn transport_failure(code: Option<i32>, stderr: &str, dest: &SshDest) -> Option<ChannelError> {
     if code == Some(255) && exit_said(stderr) != Some("255") {
-        return classify_exec(Some(255), stderr, dest);
+        return classify_exec(Some(255), docker_said(stderr), dest);
     }
     let code = code.filter(|code| *code != 0)?;
     let stderr = strip_exited(docker_said(stderr));
