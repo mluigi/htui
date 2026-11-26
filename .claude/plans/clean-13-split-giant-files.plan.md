@@ -19,7 +19,7 @@ same tests with at most one topic segment added to the path.
 
 | File | Lines | Inline test modules (span, lines) | Move |
 |---|---|---|---|
-| `crates/htui-orch/src/engine.rs` | 36008 | `tests` 13726–35287 (**21562**; 207 top-level tests + 6 nested modules with 120); `walk_scopes` 939–1095 (157); `queued_cancel` 35292–35559 (268); `settle_walk_writes` 35564–36008 (445) | M1 (T2) |
+| `crates/htui-orch/src/engine.rs` | 36008 | `tests` 13726–35287 (**21562**; 345 tests: 207 top-level + 6 nested modules with 138 — relay 43, tool_host 21, mcp_launch 9, toolbox_launch 7, run_secrets 35, subgraph_walk 23); `walk_scopes` 939–1095 (157); `queued_cancel` 35292–35559 (268); `settle_walk_writes` 35564–36008 (445) | M1 (T2) |
 | `crates/htui/src/agent_worker.rs` | 24316 | `pub(crate) mod tests` 8716–24316 (**15601**; 155 top-level tests + 8 nested modules with 80) | M1 (T3) |
 | `crates/htui-core/src/store/mem.rs` | 26979 | `tests` 17707–26979 (**9273**; 125 tests, flat), cfg `all(test, feature = "test-support")` | M1 (T4) |
 | `crates/htui/src/store_worker.rs` | 11641 | `tests` 5942–11641 (**5700**; 124 tests, flat) | M1 (T5) |
@@ -38,8 +38,10 @@ engine.rs ≈ 13.6K (the three small sibling test modules go too), agent_worker.
   `.snap` renames, and no reason for `#[path]`/`include!` tricks to keep module paths: test paths may change.
   `#[path]`/`include!` were weighed and rejected: they keep paths but make files that are not modules of their own
   (rustfmt, Gortex and rust-analyzer read them out of context) and buy nothing without snapshots.
-- **F2 — Consumers of test paths: none that break.** `.config/nextest.toml` filters name only `binary(it)` modules
-  (`*_live`, `qdrant_*`, `live_qdrant`), none in these lib tests (grep: no `live_qdrant`/`qdrant_live` in the four files).
+- **F2 — Consumers of test paths: none that break.** `.config/nextest.toml`'s first override is
+  `test(/^qdrant_live::|^qdrant_worker::|live_qdrant/)` with no binary scope; no test in the four files matches it (grep:
+  0 hits of `live_qdrant`/`qdrant_live`/`qdrant_worker`). `crates/htui-orch/src/graph.rs:8545` cites
+  `engine::tests::mcp_launch::…` in a doc comment: `mcp_launch` keeps its path, so it stays valid.
   `scripts/gate.sh` `SLOW_SWEEP_PATHS` is `crates/htui/src/keys/` only; no `slow_sweep` or `#[ignore]` in the four modules.
   `AGENTS.md` and `HANDOFF.md` name none of these test paths. Historical plans/briefs and `docs/decisions/**` cite
   `engine::tests::…`, `agent_worker::tests::…`, `store::mem::tests::…`, `store_worker::tests::…` as records of past runs:
@@ -57,23 +59,27 @@ engine.rs ≈ 13.6K (the three small sibling test modules go too), agent_worker.
     (4 × `to_value(self.parts.scrubber`, every `.to_value(` line passes it). All four sites are production code and stay
     in M1; M3 must widen the scanner to `engine/**`.
   - `htui-agent/tests/extensibility.rs`: vocabulary sweeps over every `.rs` under any `src/`, skipping the text after
-    `"\n#[cfg(test)]\nmod tests {"` (`production_half`). Moved test files are read in full. Checked: no hit of any of
+    `"\n#[cfg(test)]\nmod tests {"` (`production_half`); today the cut applies only to `engine.rs` and `store_worker.rs`
+    (`agent_worker.rs` and `mem.rs` are already read in full). Moved test files are read in full. Checked: no hit of any of
     their vocabularies (`antigravity`, `amp-acp`, `dl.google.com`, `agy_acp_server`, `ANTHROPIC_` (case-sensitive; only
-    `anthropic_api_key` occurs), the auth-flow strings; the tool-name sweeps only read `htui-agent/src/install` and the
-    bundle stems) and no `zeta` in the four files. The sweep stays in T2–T5's checks.
+    `anthropic_api_key` occurs), the auth-flow strings; the tool-name sweeps only read `htui-agent/src/install`,
+    `htui/src/ui/tabs/skills/tools.rs` and the stems `bundle`/`readiness`/`bundle_ready` or a `bundle/` directory, so
+    `bundle_readiness.rs` is not swept) and no `zeta` in the four files. The sweep stays in T2–T5's checks.
   - `htui/tests/it/{no_hardcoded_keys,kit_chrome}.rs` (`token_scan`): every file under `crates/htui/src`, skipping
     `#[cfg(test)]`/`#[test]`/`#[tokio::test]` items and files with an inner `#![cfg(test)]`. `agent_worker.rs` and
     `store_worker.rs` contain no `KeyCode::`, `Block::` or `Borders::` (grep: 0). `tests/mod.rs` gets `#![cfg(test)]`
     anyway (precedent, D4).
 - **F5 — Textual macros.** `macro_rules! harness_engine` is defined inside `engine::tests` (L16048) and used from L16133
-  to L34692, including inside the nested `relay`, `run_secrets`, `subgraph_walk` modules. Its body uses absolute
-  `crate::engine::` paths, so its expansion is the same in any module. It stays in `engine/tests/mod.rs`, above every
+  to L34692, including inside the nested `relay`, `toolbox_launch`, `run_secrets`, `subgraph_walk` modules. Its body is
+  absolute-pathed (`crate::engine::`) except the bare `SnapshotCandidate` and `SessionKey<'_>`, which resolve at the call
+  site from the tests use block (L13740, L13743), so a topic's `use super::*;` supplies them. It stays in `engine/tests/mod.rs`, above every
   `mod` declaration (D5). `macro_rules! with_engine` (L35698) lives in `settle_walk_writes` and moves with it.
   No other `macro_rules!`, no `#[macro_use]`, no `include!`/`include_str!`/`file!()`/`module_path!()`/`line!()` in the four
   modules. One `#[path = "../../../tests/rust/write_executable.rs"] mod write_executable;` sits in `agent_worker.rs`
   (L8712) *outside* the tests module: it stays where it is (its path is relative to `src/`).
 - **F6 — `super::` means something else one level down.** The engine tests call `super::Engine::new`,
-  `super::fake_parts`, `super::session_allowance`, … (≈130 sites in the top-level part). In a topic child,
+  `super::fake_parts`, `super::session_allowance`, … (121 occurrences on 114 lines at the top level, about 119 of which
+  move; two are `use super::…` lines; nested modules hold 23 more; agent_worker 1, mem 2, store_worker 1). In a topic child,
   `super::` is `tests`, so every path-leading `super::` in moved code gains one `super::` (D6). Whole nested modules
   (`relay`, `auth`, …) keep their path, so their `super::`/`super::super::` stay byte-identical. No `self::` paths in the
   engine tests.
@@ -81,14 +87,16 @@ engine.rs ≈ 13.6K (the three small sibling test modules go too), agent_worker.
   reaches `Harness`, its private fields and every helper left in `tests/mod.rs`, plus everything `tests` imports (its
   own `use` lines and, for agent_worker/store_worker, its `use super::*`). Items moved into topic A are private to A: a
   helper two topics need stays in (or is hoisted back to) `tests/mod.rs`. No `pub(super)` edits are expected in M1.
-- **F8 — `#[cfg]` on items.** `#[cfg(unix)]` (agent_worker ×27, store_worker ×2, `mod auth`, `mod bundle_readiness`),
+- **F8 — `#[cfg]` on items.** `#[cfg(unix)]` (agent_worker ×28: 26 items plus `mod auth` and `mod bundle_readiness`;
+  store_worker ×2), `#[cfg(not(target_os = "linux"))]` (agent_worker L17725),
   `#[cfg(feature = "test-support")]` (mem ×2), `#[cfg(target_os = "linux")]` (inside `auth`) sit on items and travel with
   them. A `use` line in the middle of mem's tests (L26222, `use crate::model::{LinkKind, QueueMove};`) is module-wide
   and stays in `mod.rs`.
 - **F9 — Stack headroom.** Engine walks and `pg_conformance` run near the 2 MiB debug stack (MOD-10 M3, MOD-137). A
   module move does not change any function body, so no frame size changes; at `opt-level = 0` nothing is inlined across
   the new module boundaries. A stack overflow seen during a check is compared against the base alone (memory: one
-  `htui-orch` shard overflows on main since 2026-11) before it is blamed on the move.
+  `htui-orch` shard overflows on main since 2026-11) before it is blamed on the move. (Checked: workspace crates build at
+  the default `opt-level = 0`; the stack history is from memory notes, not the tree.)
 - **F10 — Layout.** The repo mixes both styles (33 `mod.rs` under `src`, 15 `foo.rs` + `foo/` pairs; `engine.rs` already
   has `engine/{capture,components,revalidate,target}.rs`; `mem.rs` has `mem/{bundle,component,component_kind,draft}.rs`).
   The one prior test split, `b9ab3028` (MOD-115 M4 T1), is `ui/tabs/backlog/tests/mod.rs` + one child per concern.
@@ -99,6 +107,40 @@ engine.rs ≈ 13.6K (the three small sibling test modules go too), agent_worker.
   `git for-each-ref refs/heads/hr` there before merging CLEAN-13, since a branch that edits one of these files conflicts
   on every hunk that moved (the item's own warning). Rebasing such a branch means re-applying its test edits in the new
   file, not resolving hunks.
+
+## Verified claims (fact-check, 2026-11-26, against `c884824b` = `f63ebb04` code)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| Line counts of the seven files; test-module spans and sizes (Measurements) | TRUE | `wc -l`; declarations/closing braces checked by window |
+| engine nested modules hold 120 tests | FALSE → amended | 138 (relay 43, tool_host 21, mcp_launch 9, toolbox_launch 7, run_secrets 35, subgraph_walk 23) |
+| agent_worker 155 + 80; mem 125 flat; store_worker 124 flat | TRUE | counts per module |
+| F1 no insta in the seven files; no src snapshots for the four modules | TRUE | 0 hits; `crates/htui/src/snapshots` holds state_cmd/stop_cmd/testkit only |
+| F2 nextest filters name only `binary(it)` modules | PARTLY → amended | first override has no binary scope; still 0 matching tests in the four files; `graph.rs:8545` cites a path that survives |
+| F2 SLOW_SWEEP_PATHS, no slow_sweep/#[ignore], AGENTS/HANDOFF name no test path | TRUE | `gate.sh:57`, `gate.ps1:51`; 0 hits |
+| F3 store_worker's `agent_worker::tests::…` callers and their `pub(crate)` visibility; no other cross-module test paths but `run_worker::tests` | TRUE | `store_worker.rs:8751-10068`; defs listed in the fact-check |
+| F4a mem name scanner reads `include_str!("mem.rs")`; D9 suffices | TRUE | `conformance.rs:59534, 59588, 59624`; the new doc text must not put `.rs::name` in backticks (the test scans itself) |
+| F4a no other reader of the four files by path | TRUE | all 23 `include_str!` targets checked; only `prompt_digest.rs:1700` reads `engine.rs` |
+| F4b four scrubber sites are production | TRUE | `engine.rs:7026, 8448, 9253, 10270` |
+| F4c no forbidden vocabulary (incl. `zeta`) in the four files | TRUE | 0 hits; `production_half` cut applies only to engine/store_worker today (amended) |
+| F4d token_scan needles absent from agent_worker/store_worker | TRUE | 0 hits of `KeyCode`, `Block`, `Borders` |
+| F5 `harness_engine!` uses | PARTLY → amended | also used in `toolbox_launch`; body names bare `SnapshotCandidate`, `SessionKey` resolved at call site |
+| F5 no other macro_rules/include!/file!/module_path!/line!; one `#[path]` outside tests | TRUE | 0 hits; `agent_worker.rs:8711-8713` |
+| F6 ≈130 `super::` sites | PARTLY → amended | 121 on 114 lines at top level; no `self::` |
+| F7 descendants see private items; agent/store tests open with `use super::*` | TRUE | `store_worker.rs:5943`, `agent_worker.rs:8830` |
+| F8 `#[cfg(unix)]` ×27 | PARTLY → amended | ×28 (26 items + 2 modules); also `cfg(not(target_os = "linux"))` L17725 |
+| F9 opt-level 0 for workspace crates | TRUE (stack history unverifiable from the tree) | `Cargo.toml:23-50` |
+| F10 layout counts and existing `engine/`, `mem/` files; `b9ab3028` precedent | TRUE | `git ls-files` |
+| F11 MOD-131/MOD-154 0 ahead of main | TRUE | `git log main..origin/hr/…` |
+| Toolchain: rustfmt edition 2024 + config, nextest 0.9.151, python 3.13 | TRUE | ran the exact rustfmt command |
+| D8 clippy with/without --all-features lints the moved code | FALSE → amended | task-check/gate clippy has no `--tests`; added `cargo clippy … --lib --tests -- -D warnings` to T2–T5 checks |
+| T1 "48–71 raw-string lines per test module" | FALSE → amended | 7 raw strings in the four modules; 306 in `pg/write.rs` |
+| T3 `tool_install` is a topic | FALSE → amended | 0 tests in 15537–15750; folded into `tool_versions` |
+| T3 topic names obey D7 | FALSE → amended | `help`, `rewrite`, `promoted`, `component_requests` are fns; `box_probe` shadows a crate import; renamed |
+| T5 `waiting` first span L6710–6949 | PARTLY → amended | 6703–6947 |
+| Topic tables: first/last test names exist at stated lines; coverage complete | TRUE | engine 207/207, mem 125/125, store_worker 124/124, agent_worker 155 with `--item` |
+| M3: scanners of `write.rs` | PARTLY → amended | added `pg/read.rs:5306` `include_str!("write.rs")` |
+| Task independence: T2/T3/T4/T5 file sets pairwise disjoint; no task edits another's file | TRUE | Files bullets intersected; store_worker paths absolute |
 
 ## Shared decisions
 
@@ -133,7 +175,11 @@ engine.rs ≈ 13.6K (the three small sibling test modules go too), agent_worker.
 - **D8 — The proof (every split task).** `split-rs.py verify --crate <pkg> <file>` passes: same canonical items, same
   module headers, same test list modulo one inserted topic segment, and `cargo test -p <pkg> --all-features --lib --
   --list` lists exactly the statically found tests under the file's module path. Plus the crate's lib tests under that path
-  pass under nextest, clippy (with and without `--all-features`) and `cargo fmt --check` on the crate. The verify summary
+  pass under nextest, clippy (with and without `--all-features`) and `cargo fmt --check` on the crate. task-check's clippy
+  has no `--tests`, so it lints only the shrunk production file; the moved code gets
+  `cargo clippy -p <pkg> --all-features --lib --tests -- -D warnings` (the workspace warns on `unused_qualifications`,
+  `Cargo.toml:203`, and hoisting can leave unused imports). Should it fail on the base too, the bar is: no warning in a
+  file the task created or changed. The verify summary
   line goes in the commit body (as `b9ab3028` recorded its 2579/2579).
 - **D9 — mem's name scanner.** In `crates/htui-core/src/store/conformance.rs`
   `every_cross_referenced_test_name_exists`: `const MEM: &str = include_str!("mem.rs");` becomes a `String` read at run
@@ -243,9 +289,10 @@ simple default. Every check is crate-scoped; the workspace gate is the maintaine
   - end to end (skipped when `cargo` is absent): a temp crate (`[lib]`, no dependencies, offline) with an inline tests
     module of a few tests, a helper, a `macro_rules!` used by two topics and a nested module: extract, split into two
     topics, `cargo fmt`, then `verify --base <commit> --crate <it>` passes; same test count from `cargo test -- --list`.
-- **Check**: `python3 -I -B -m unittest discover -s tests/hr -p 'test_split_rs.py'`;
+- **Check** (not cargo: run these yourself; task-check runs only the backticked `cargo` spans): `python3 -I -B -m unittest discover -s tests/hr -p 'test_split_rs.py'`;
   `python3 -I scripts/split-rs.py selfcheck crates/htui-orch/src/engine.rs crates/htui-core/src/store/conformance.rs crates/htui-core/src/store/mem.rs crates/htui-orch/src/conformance.rs crates/htui/src/agent_worker.rs crates/htui-store/src/pg/write.rs crates/htui/src/store_worker.rs`
-  (the lexer meets every literal shape of the real files: 48–71 raw-string lines per test module);
+  (the four test modules hold 7 raw strings, one multi-line (`AGENT_SH`, agent_worker L17510–17532), and 12–38 lines that
+  start inside a plain string; `pg/write.rs` holds 306 raw strings, where `selfcheck` earns its keep);
   `python3 -I scripts/split-rs.py outline crates/htui-orch/src/engine.rs --module tests` (207 tests at top level and the six
   nested modules, matching the measurements above).
 - **Verifier**: yes (foundation: every later task trusts its proof).
@@ -306,6 +353,7 @@ crates/htui/tests/it/token_scan/mod.rs :: L1-20
 - **Snapshot renames**: none (F1).
 - **Check**: `python3 -I scripts/split-rs.py verify --crate htui-orch crates/htui-orch/src/engine.rs`;
   `cargo nextest run -p htui-orch --all-features --lib -E 'test(/^engine::/)'`;
+  `cargo clippy -p htui-orch --all-features --lib --tests -- -D warnings` (D8);
   `cargo nextest run -p htui-core --all-features -E 'binary(it) and test(/^prompt_digest::/)'` (F4);
   `cargo test -p htui-agent --all-features --test extensibility` (F4).
   (task-check adds clippy with and without `--all-features` and `cargo fmt --check` for every `-p` named.)
@@ -334,20 +382,28 @@ crates/htui-orch/src/engine.rs :: L35286-35296
 
   | Topic | Section / first .. last test | Lines |
   |---|---|---|
-  | `help` | MOD-55 help turn + H1 cancel: `a_help_turn_ends_itself_after_one_turn_and_closes_done` .. `a_cancel_queued_as_the_help_turn_ends_is_answered_once` | 9734–10726 |
-  | `rewrite` | MOD-118 M3 D4 rewrite turn | 10727–10997 |
+  | `help_turn` | MOD-55 help turn + H1 cancel: `a_help_turn_ends_itself_after_one_turn_and_closes_done` .. `a_cancel_queued_as_the_help_turn_ends_is_answered_once` | 9734–10726 |
+  | `rewrite_turn` | MOD-118 M3 D4 rewrite turn | 10727–10997 |
   | `chat_commands` | MOD-87: `a_cancel_mid_stream_with_nothing_parked_cancels_the_chat` .. `live_steps_keeps_a_chat_until_its_run_is_closed`, plus `--item a_scripted_chat_records_its_turn_and_closes_its_run` (L9667) | 10998–11609 |
   | `chat_scrub` | MOD-86 | 11610–11983 |
-  | `promoted` | promoted graph step: `attach_promoted_resumes_a_cli_step_with_its_banner` .. `live_steps_drops_an_ended_chat` | 11984–12903 |
+  | `promoted_steps` | promoted graph step: `attach_promoted_resumes_a_cli_step_with_its_banner` .. `live_steps_drops_an_ended_chat` | 11984–12903 |
   | `run_cap` | `the_projects_run_cap_reaches_the_transport_on_the_spec` .. `an_offline_backend_refuses_a_chat_with_the_unreachable_warning` | 13472–13915 |
   | `reprobe` | `needs_reprobe_is_absent_or_older_than_the_ttl` .. `a_probe_reply_keeps_a_switched_off_row_off` | 13916–14781 |
   | `install` | `a_plan_is_refused_before_any_request_on_an_offline_backend` .. `shutdown_aborts_a_running_install_and_leaves_nothing_resolvable` | 14782–15536 |
-  | `tool_install` | MOD-179 M1 T5 | 15537–15750 |
-  | `component_requests` | MOD-117 M1 T4 + M3 T5b | 15751–16078 |
-  | `tool_versions` | MOD-179 M2 T1: `tool_versions_reads_every_seed_key_and_answers_once` .. `a_policy_rule_answers_a_permission_request_and_records_it` | 16079–17448 |
-  | `box_probe` | MOD-7 | 19665–20540 |
+  | `component_catalogue` | MOD-117 M1 T4 + M3 T5b | 15751–16078 |
+  | `tool_versions` | MOD-179 M1 T5 fixtures (15537–15750, **no tests**) + MOD-179 M2 T1: `tool_versions_reads_every_seed_key_and_answers_once` .. `a_policy_rule_answers_a_permission_request_and_records_it` | 15537–15750, 16079–17448 |
+  | `box_probes` | MOD-7 | 19665–20540 |
   | `panics` | MOD-53 | 20541–21221 |
   | `tool_paths` | MOD-66 | 21222–22233 |
+
+  Names checked against D7 (fact-check): `help`, `rewrite`, `promoted`, `component_requests` are top-level fns of the
+  module and `box_probe` is a glob-visible crate import (`use htui_agent::box_probe;`, path head at 15634, 16570, 17047,
+  19715–20550, 23521): a `mod box_probe;` would shadow it. Hence the suffixed names above. The MOD-179 M1 T5 fixtures
+  (`test_tool_seed`, `tool_probe_overlay`, `tool_archive`, `sha256_hex`, `tool_release`, `tool_store`, `tool_root`,
+  `tool_runtime`, `demo_tool_plan` (pub(crate), stays in `mod.rs`), `next_reply`, `tool_plan_through`, `plan_task_ends`)
+  mostly serve `tool_versions`; `next_reply` (used from 15848, and by `auth`, `target_install`, `bundle_readiness`),
+  `parked_group` and `snapshot_of` are needed by nested modules and are hoisted to `mod.rs`. `tool_rows` is both a
+  production fn (L6545) and a test helper (L17007, callers 17057/17062 in the same span): keep helper and callers together.
 
   The "per-run token cap" section comment (L12904) sits above `mod tool_leases` and stays with it (D5); move it by hand
   to `run_cap.rs` only if it reads wrong (a comment move, shown by `verify` as an item difference to accept knowingly —
@@ -356,6 +412,7 @@ crates/htui-orch/src/engine.rs :: L35286-35296
 - **Check**: `python3 -I scripts/split-rs.py verify --crate htui crates/htui/src/agent_worker.rs`;
   `cargo nextest run -p htui --all-features --lib -E 'test(/^(agent_worker|store_worker)::/)'` (store_worker's tests call
   this module's helpers, F3);
+  `cargo clippy -p htui --all-features --lib --tests -- -D warnings` (D8);
   `cargo nextest run -p htui --all-features -E 'binary(it) and test(/^(no_hardcoded_keys|kit_chrome)::/)'` (F4);
   `cargo test -p htui-agent --all-features --test extensibility` (F4).
 
@@ -403,6 +460,7 @@ crates/htui/src/store_worker.rs :: L8748-8756
 - **Snapshot renames**: none (F1).
 - **Check**: `python3 -I scripts/split-rs.py verify --crate htui-core crates/htui-core/src/store/mem.rs`;
   `cargo nextest run -p htui-core --all-features --lib -E 'test(/^store::(mem|conformance)::/)'` (incl. the D9 scanner);
+  `cargo clippy -p htui-core --all-features --lib --tests -- -D warnings` (D8);
   `cargo test -p htui-agent --all-features --test extensibility` (F4).
 
 ```context
@@ -418,12 +476,12 @@ crates/htui-core/src/store/conformance.rs :: L59575-59600
 - **Approach**: as T2: `outline`; `extract crates/htui/src/store_worker.rs --module tests --mod-rs --inner-cfg`; `split`
   the flat module; compile, hoist, fmt, check. The `crate::agent_worker::tests::…` and `crate::run_worker::tests::…`
   paths in the moved tests are absolute and do not change.
-- **Topics** (proposal; `--span` may repeat to gather a topic, e.g. `waiting` from L6710–6949 and L10112–10604):
+- **Topics** (proposal; `--span` may repeat to gather a topic, e.g. `waiting` from L6703–6947 and L10112–10604):
 
   | Topic | First .. last test | Lines |
   |---|---|---|
   | `loop_basics` | `the_loop_serves_a_search_off_the_loop_and_never_as_failed` .. `the_loop_answers_a_listing_at_its_own_address` | 6001–6678 |
-  | `serve_reads` | `serve_workspaces_lists_the_demo_hierarchy` .. `serve_links_walks_one_hop` (less the `serve_waiting_*` span if it goes to `waiting`) | 6679–7483 |
+  | `serve_reads` | `serve_workspaces_lists_the_demo_hierarchy` .. `serve_links_walks_one_hop` (less the `serve_waiting_*` span 6703–6947, with the helper `park_a_workspace_gate` between them, if it goes to `waiting`) | 6679–7483 |
   | `step_reads` | `serve_documents_notes_and_runs_answer_their_variants` .. `a_failed_activity_read_names_the_request` | 7484–7958 |
   | `retention_and_state` | `sweep_retention_prunes_both_tables_by_the_retention_setting` .. `lost_the_server_ignores_a_pass_that_failed_for_another_reason` | 7959–8705 |
   | `runtime_requests` | `probe_agents_is_named_and_refused_without_a_runtime` .. `the_loop_answers_other_requests_while_an_install_is_in_flight` | 8706–9098 |
@@ -437,6 +495,7 @@ crates/htui-core/src/store/conformance.rs :: L59575-59600
 - **Snapshot renames**: none (F1).
 - **Check**: `python3 -I scripts/split-rs.py verify --crate htui crates/htui/src/store_worker.rs`;
   `cargo nextest run -p htui --all-features --lib -E 'test(/^store_worker::/)'`;
+  `cargo clippy -p htui --all-features --lib --tests -- -D warnings` (D8);
   `cargo nextest run -p htui --all-features -E 'binary(it) and test(/^(no_hardcoded_keys|kit_chrome)::/)'` (F4);
   `cargo test -p htui-agent --all-features --test extensibility` (F4).
 
@@ -476,7 +535,9 @@ crates/htui/src/store_worker.rs :: L5938-5950
   `opt-level = 0`) exactly where engine walks and `pg_conformance` sit at the 2 MiB limit: prefer a delegate that returns
   the inner future without awaiting (`fn m(&self, …) -> impl Future<…> { self.m_impl(…) }`, if the trait's shape allows),
   and measure the walk tests and `pg_conformance` against the base; `prompt_digest`'s engine scanner (F4) counts
-  `to_value(self.parts.scrubber` in `engine.rs` only and must read `engine/**`; the `.sqlx` offline cache keys on the
+  `to_value(self.parts.scrubber` in `engine.rs` only and must read `engine/**`; `crates/htui-store/src/pg/read.rs:5306`
+  `include_str!("write.rs")` (`delete_workspace_live_literal_matches_run_status`, searches for
+  `async fn delete_workspace_once(`) must read `pg/write/**`; the `.sqlx` offline cache keys on the
   literal query text, so a moved `query!` keeps its entry only if its SQL is byte-identical (it is, in a move).
 
 ## Validation (M1)
@@ -499,7 +560,7 @@ cargo test -p htui-agent --all-features --test extensibility
 | Risk | Likelihood | Mitigation |
 |---|---|---|
 | The de-indent touches the inside of a multi-line string (raw strings hold fixture scripts) | Medium without a lexer | T1's lexer; extract skips string/comment interior lines; `verify` compares string bytes exactly; `selfcheck` over all seven files |
-| A `super::` path resolves elsewhere after the move | Low | D6 rewrite on code tokens; a wrong path fails to compile rather than resolving silently (no `tests`-level item shadows an `engine` item: they were one namespace apart before) |
+| A `super::` path resolves elsewhere after the move | Low | D6 rewrite on code tokens; a wrong path fails to compile rather than resolving silently (in engine no `tests`-level item shadows an `engine` item; agent_worker's `tool_rows` exists in both, harmless while helper and callers stay together) |
 | A test silently drops (cfg, misplaced brace) | Low | `verify` step 4 (static list one to one) and step 5 (cargo's list equals the static one) |
 | A source scanner reads the new files (F4) | Known | D9 for mem; vocabulary greps clean; scanner tests in every check |
 | rustfmt re-wraps the de-indented code | Certain | `verify` canonicalises both sides with the same rustfmt |
