@@ -289,7 +289,10 @@ review gate included — is unchanged.
   write-up) or the Claude auto-memory under `~/.claude`, which is shared with the host.
 - **Step 5, report — never push, never open a PR** (`origin` is the read-only host repo). The
   done-report ends with exactly: `branch hr/<ITEM> ready — on host: scripts/hr collect <ITEM>`.
-  Merging back, and the full gate on the merged tree, happen on the host.
+  Merging back, and the full gate on the merged tree, happen on the host. That line is for the done-report only:
+  HANDOFF's status line and the write-up never carry `scripts/hr collect` as owed (`references/lifecycle.md` P2.5).
+- **On the host, an item whose status line names a branch or a collect is checked before it is repeated:**
+  `git log main --oneline --grep=<ITEM>` showing its commits means it is collected and merged; say nothing about collect.
 
 ## Hard rules
 

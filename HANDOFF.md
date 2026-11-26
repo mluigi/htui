@@ -15,8 +15,8 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
-**Current status (2026-11-26):** **MOD-131 is done** (`docs/decisions/mod/mod-131.md`; four milestones on
-`hr/MOD-131`, M1-M3 merged on main, M4 `cd6c9479..3ebe96cc` on the branch): a Linux box drives `ssh` and `ssh_docker`
+**Current status (2026-11-26):** **MOD-131 is done** (`docs/decisions/mod/mod-131.md`; four milestones, all
+merged on main, M4 `cd6c9479..3ebe96cc`): a Linux box drives `ssh` and `ssh_docker`
 targets on another Linux machine of the same arch. Settings › Targets adds and probes them from any box (system `ssh`,
 `BatchMode`, per-target ControlMaster; this box's `htui` uploaded as helper; OS/arch and stream-local forwarding
 refused at probe with the cause named; the remote box filled and `probed from <box>` recorded); a run prepares a clone on
@@ -26,12 +26,12 @@ collects the branch home; any box that reaches the target may drive it. A missin
 `i` install behind the consent pane, `x` cancel): downloaded and digest-checked here, uploaded, unpacked by
 `htui target-install` there, then the whole target is re-probed; only `agy` declares a source today. Logins stay printed.
 Follow-ups MOD-188 (off Linux, cross-arch) and MOD-189 (exec-stream relay, shared with MOD-184). Owed on the host:
-`scripts/hr collect MOD-131`, the full gate on the merged tree, the live `ssh_live`/`ssh_docker_live` sets in htui-agent,
+the full gate on the merged tree, the live `ssh_live`/`ssh_docker_live` sets in htui-agent,
 htui-orch and htui (with M4's install cases; OpenSSH >= 8.7) against a real sshd and docker, a real CLI and ACP agent on
 both kinds from the TUI, a real `claude` reading its config through the `/proc` link, a real in-app `agy` install on both
 kinds, and the Windows build.
 
-**Current status (2026-11-26):** **MOD-154 is done** (`docs/decisions/mod/mod-154.md`; built on `hr/MOD-154`):
+**Current status (2026-11-26):** **MOD-154 is done** (`docs/decisions/mod/mod-154.md`; merged on main, `a9180c1f`):
 the `item_status` MCP tool now records typed `status_request` proposals (`open` / `blocked` / `closed`, optional
 resolution, reason up to 2048 bytes, max 20/run, step ID) without writing notes or moving `item.status`; own-run
 `item_read` surfaces `status_requests`; pending requests appear in Waiting-on-you and `htui state waiting --json`;
@@ -40,16 +40,16 @@ reusing existing actions with zero new `Act`s); `Engine::close_out_preview` and 
 pending `closed` proposal (`(proposed)` when closable, `(not closable now)` otherwise) and close-out settles pending
 requests atomically in `item` -> `status_request` lock order. Migration `0059_status_requests.sql` (online-only). Review
 R1 (`rust-reviewer` Warning: 2M + 3L) fixed and verified (`verify:R1` PASS); post-R1 targeted checks, clippy, fmt, doc,
-and `extensibility` green. Owed on the host: `scripts/hr collect MOD-154`, merged-tree full gate (`bash scripts/gate.sh`),
-`0059` renumber if another branch lands first, Windows build, and a live agent `item_status` end-to-end check.
+and `extensibility` green. Owed on the host: merged-tree full gate (`bash scripts/gate.sh`),
+Windows build, and a live agent `item_status` end-to-end check.
 
-**Current status (2026-11-25):** **MOD-128 is done** (`docs/decisions/mod/mod-128.md`; M1 merged on main, M2 on
-`hr/MOD-128`): the Skills tab `Tools` view lists Gortex, Graphify, Headroom and Serena as bundle entries with linked
+**Current status (2026-11-25):** **MOD-128 is done** (`docs/decisions/mod/mod-128.md`; M1 and M2 merged
+on main): the Skills tab `Tools` view lists Gortex, Graphify, Headroom and Serena as bundle entries with linked
 parts, switched per project (Gortex on for coding projects, the rest off), and shows each entry's readiness on the local
 box (not installed, not running, warming, wrong surface, ready; installed vs latest; an LLM provider seen) from one
 read-only command that never starts a daemon; Settings › Boxes `code tools` gains a `ready` cell; `t` re-reads. Nothing
 reaches a run yet (MOD-177). Wrong surface is the version range only: `gortex mcp --proxy` starts a daemon, so a
-session's tool names are not compared. Migration `0056` (M1), none in M2. Post-fix gate at `acb44d91`: every step green but `test` (11,767/11,768): the one red is the known load flake `cache::the_spawned_refresher_passes_and_follows_the_scope` (no `cache/` change here; alone it passed, 11.6 s). Owed on the host: `scripts/hr collect MOD-128`,
+session's tool names are not compared. Migration `0056` (M1), none in M2. Post-fix gate at `acb44d91`: every step green but `test` (11,767/11,768): the one red is the known load flake `cache::the_spawned_refresher_passes_and_follows_the_scope` (no `cache/` change here; alone it passed, 11.6 s). Owed on the host:
 the merged-tree Postgres gate, the Windows build, one status read while a daemon loads (`warming`), a real readiness
 read of the four tools. Open for the maintainer: Serena's `--agent-interface tools` flag and the Graphify/Headroom
 version floors. MOD-129, MOD-177, MOD-178 and MOD-180 are no longer blocked.
@@ -58,8 +58,8 @@ version floors. MOD-129, MOD-177, MOD-178 and MOD-180 are no longer blocked.
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
-`ID: suggested implementer model`, as the value for `--model implementer=<model>` (`opus` is the inherited
-default; `sonnet` for the bounded, mostly-UI items, to measure its quality). A later wave starts once the
+`ID: suggested implementer model`, as the value for `--model implementer=<model>` (`sonnet` is the repo default for
+implementers and verifiers, `.claude/workflow-config.json`; `opus` here overrides it for that item). A later wave starts once the
 items it follows are done.
 
 **Wave 1 (together)**
