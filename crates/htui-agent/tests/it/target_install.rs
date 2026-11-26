@@ -22,21 +22,24 @@ use htui_agent::acp::{AcpIo, Handshake, handshake};
 use htui_agent::driver::DriverFuture;
 use htui_agent::install::layout::{Layout, nonce};
 use htui_agent::install::target::{
-    RemoteInstallOutcome, SiteRef, TARGET_INSTALL_PROTOCOL, TargetInstallAnswer, TargetInstallDone,
-    TargetInstallInput, TargetInstallJob, TargetInstallPlan, TargetInstallReport,
-    TargetInstallRequest, UPLOAD_ARCHIVE_SCRIPT, facts_through, install_through, serve_here,
-    target_install_kind_refused, target_install_output_unreadable, target_install_protocol_unknown,
+    FailureKind, RemoteInstallOutcome, SiteRef, TARGET_INSTALL_PROTOCOL, TargetInstallAnswer,
+    TargetInstallDone, TargetInstallFailure, TargetInstallInput, TargetInstallJob,
+    TargetInstallPlan, TargetInstallReport, TargetInstallRequest, UPLOAD_ARCHIVE_SCRIPT,
+    facts_through, install_through, serve_here, target_install_busy, target_install_kind_refused,
+    target_install_output_unreadable, target_install_protocol_unknown,
     target_install_root_not_kept, upload_corrupt,
 };
 use htui_agent::install::{
     ArchiveFormat, InstallConfig, InstallError, InstallPhase, InstallPlan, InstallRecord,
-    Installer, Manifest, RootFacts,
+    Installer, Manifest, PlanError, RootFacts,
 };
 use htui_agent::launch::{AcpSettings, ResolvedLaunch};
 use htui_agent::probe::{
     INSTALL_ROOT_VAR, ProbeEnv, ProbeStatus, Tier2, install_root, platform_key,
 };
-use htui_agent::target_channel::StandInChannel;
+use htui_agent::target_channel::{
+    Canned, ChannelError, ChannelFuture, ExecOutput, ExecSpec, StandInChannel, TargetChannel,
+};
 use htui_core::model::{Agent, AgentId, Billing, BoxId, TargetId, TargetKind, Transport};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -287,11 +290,32 @@ impl Tier2 for DuplexTier2 {
     }
 }
 
+/// [`DuplexTier2`] whose handshake waits for a permit of `gate`.
+struct GatedTier2 {
+    inner: DuplexTier2,
+    gate: tokio::sync::Semaphore,
+}
+
+impl Tier2 for GatedTier2 {
+    fn handshake<'a>(
+        &'a self,
+        launch: &'a ResolvedLaunch,
+        settings: &'a AcpSettings,
+        env: &'a ProbeEnv,
+    ) -> DriverFuture<'a, Handshake> {
+        Box::pin(async move {
+            let _permit = self.gate.acquire().await.expect("the gate is never closed");
+            self.inner.handshake(launch, settings, env).await
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // serve_here: the verb's body
 // ---------------------------------------------------------------------------------------------
 
-/// One `Install` request for `plan`, the archive having been uploaded under `nonce`.
+/// One `Install` request for `plan`, the archive having been uploaded under `nonce`, its roots
+/// compared as they are (an ssh site).
 fn install_input(
     plan: InstallPlan,
     agent: &Agent,
@@ -307,11 +331,20 @@ fn install_input(
             box_id: BoxId::new(),
             existing: None,
             home: home.to_path_buf(),
+            relative_root: false,
             nonce: nonce.to_owned(),
             sha256: sha256.to_owned(),
             now: Utc::now(),
         },
     }
+}
+
+/// `input` with its roots compared relative to the homes (an install container's site, A11).
+fn relative(mut input: TargetInstallInput) -> TargetInstallInput {
+    if let TargetInstallRequest::Install { relative_root, .. } = &mut input.request {
+        *relative_root = true;
+    }
+    input
 }
 
 /// Puts `bytes` where the upload script would have, under `root`.
@@ -394,7 +427,7 @@ async fn an_uploaded_zip_is_installed_with_the_probes_verdict() {
 }
 
 /// A11: a plan made in one container (another home) installs under this one's home, the root
-/// compared relative to each.
+/// compared relative to each, when the request says the site is a container (A12).
 #[tokio::test]
 async fn a_plan_made_under_another_home_installs_under_this_one() {
     let tmp = tempfile::tempdir().expect("a temporary directory");
@@ -413,7 +446,13 @@ async fn a_plan_made_under_another_home_installs_under_this_one() {
         "http://127.0.0.1:9/archive.zip",
         &body,
     );
-    let input = install_input(plan, &agent, &planning_home, &upload, &digest);
+    let input = relative(install_input(
+        plan,
+        &agent,
+        &planning_home,
+        &upload,
+        &digest,
+    ));
 
     let report = serve_here(
         &input,
@@ -435,6 +474,43 @@ async fn a_plan_made_under_another_home_installs_under_this_one() {
     );
 }
 
+/// A12: over ssh the roots are compared as they are, so a login whose `$HOME` moved between the
+/// plan and the confirm is `PlanChanged`, though each root sits at the same place in its home.
+#[tokio::test]
+async fn over_ssh_a_plan_made_under_another_home_is_plan_changed() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let planning_home = tmp.path().join("planning");
+    let home = tmp.path().join("remote");
+    let env = env_at(&home);
+    let root = install_root(&env).expect("the token names the root");
+    let agent = demo_row();
+    let body = zip_bytes();
+    let digest = hex_digest(&body);
+    let upload = nonce();
+    land(&root, &upload, &body);
+    let plan = plan_for(
+        &agent,
+        &agents_root(&planning_home),
+        "http://127.0.0.1:9/archive.zip",
+        &body,
+    );
+    let input = install_input(plan, &agent, &planning_home, &upload, &digest);
+
+    let report = serve_here(&input, &env, &DuplexTier2(Value::Null), offline_config())
+        .await
+        .expect("a refused install is still an answer");
+
+    let TargetInstallAnswer::Failed { kind, message } = report.answer else {
+        panic!("a moved home is refused over ssh: {:?}", report.answer);
+    };
+    assert_eq!(kind, FailureKind::PlanChanged);
+    assert!(
+        message.starts_with("the plan no longer matches this box"),
+        "{message}"
+    );
+    assert!(!root.join(ID).exists(), "nothing was promoted");
+}
+
 #[tokio::test]
 async fn a_plan_whose_root_differs_from_this_machines_is_plan_changed() {
     let tmp = tempfile::tempdir().expect("a temporary directory");
@@ -454,9 +530,10 @@ async fn a_plan_whose_root_differs_from_this_machines_is_plan_changed() {
         .await
         .expect("a refused install is still an answer");
 
-    let TargetInstallAnswer::Failed { message } = report.answer else {
+    let TargetInstallAnswer::Failed { kind, message } = report.answer else {
         panic!("a moved root is refused: {:?}", report.answer);
     };
+    assert_eq!(kind, FailureKind::PlanChanged);
     assert!(
         message.starts_with("the plan no longer matches this box"),
         "{message}"
@@ -532,9 +609,10 @@ async fn another_root_outside_the_home_is_plan_changed() {
         .await
         .expect("a refused install is still an answer");
 
-    let TargetInstallAnswer::Failed { message } = report.answer else {
+    let TargetInstallAnswer::Failed { kind, message } = report.answer else {
         panic!("a moved root is refused: {:?}", report.answer);
     };
+    assert_eq!(kind, FailureKind::PlanChanged);
     assert!(
         message.starts_with("the plan no longer matches this box"),
         "{message}"
@@ -564,14 +642,142 @@ async fn a_corrupt_upload_is_upload_corrupt_and_leaves_no_tree() {
         .await
         .expect("a refused install is still an answer");
 
+    let TargetInstallAnswer::Failed { kind, message } = report.answer else {
+        panic!("a corrupt upload is refused: {:?}", report.answer);
+    };
+    assert_eq!(kind, FailureKind::UploadCorrupt, "{message}");
+    let short = hex_digest(&body[..body.len() / 2]);
+    assert_eq!(
+        message,
+        InstallError::UploadCorrupt {
+            path: at.clone(),
+            sent: digest,
+            computed: short,
+        }
+        .to_string(),
+        "both hashes and the path"
+    );
+    assert!(!at.exists(), "the corrupt upload is removed");
+    assert!(
+        !root.join(ID).join(VERSION).exists(),
+        "nothing was promoted"
+    );
+}
+
+/// R7: an install holds `<root>/<id>/.install.lock` for its whole run, so a second install of the
+/// same id on the same root is refused while the first runs. The first install's probe waits
+/// until the second has answered, so the two overlap whatever the scheduling.
+#[tokio::test]
+async fn two_concurrent_installs_of_one_id_one_is_refused() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("remote");
+    let env = env_at(&home);
+    let root = install_root(&env).expect("the token names the root");
+    let agent = demo_row();
+    let body = zip_bytes();
+    let digest = hex_digest(&body);
+    let (one, two) = (nonce(), format!("{}-1", std::process::id()));
+    land(&root, &one, &body);
+    land(&root, &two, &body);
+    let plan = plan_for(&agent, &root, "http://127.0.0.1:9/archive.zip", &body);
+    let first = install_input(plan.clone(), &agent, &home, &one, &digest);
+    let second = install_input(plan, &agent, &home, &two, &digest);
+    let tier2 = GatedTier2 {
+        inner: DuplexTier2(fixture_initialize_result()),
+        gate: tokio::sync::Semaphore::new(0),
+    };
+    let answered = |report: Result<TargetInstallReport, String>| {
+        tier2.gate.add_permits(16);
+        report.expect("served").answer
+    };
+
+    let (a, b) = tokio::join!(
+        async { answered(serve_here(&first, &env, &tier2, offline_config()).await) },
+        async { answered(serve_here(&second, &env, &tier2, offline_config()).await) },
+    );
+
+    let (installed, refused) = match (&a, &b) {
+        (TargetInstallAnswer::Installed(_), TargetInstallAnswer::Failed { .. }) => (&a, &b),
+        (TargetInstallAnswer::Failed { .. }, TargetInstallAnswer::Installed(_)) => (&b, &a),
+        _ => panic!("one installs and one is refused: {a:?} / {b:?}"),
+    };
+    assert!(
+        matches!(
+            installed,
+            TargetInstallAnswer::Installed(RemoteInstallOutcome::Installed { .. })
+        ),
+        "{installed:?}"
+    );
+    let TargetInstallAnswer::Failed { kind, message } = refused else {
+        unreachable!("matched above");
+    };
+    assert_eq!(*kind, FailureKind::Busy);
+    assert!(
+        message.contains(&format!("another install of {ID} is running")),
+        "{message}"
+    );
+    assert!(
+        root.join(ID)
+            .join(VERSION)
+            .join("bin/demo-server")
+            .is_file(),
+        "the holder's tree is promoted"
+    );
+
+    // The lock is released on every path: a third install runs.
+    let three = format!("{}-2", std::process::id());
+    land(&root, &three, &body);
+    let third = install_input(
+        plan_for(&agent, &root, "http://127.0.0.1:9/archive.zip", &body),
+        &agent,
+        &home,
+        &three,
+        &digest,
+    );
+    let report = serve_here(
+        &third,
+        &env,
+        &DuplexTier2(fixture_initialize_result()),
+        offline_config(),
+    )
+    .await
+    .expect("served");
+    assert!(
+        matches!(report.answer, TargetInstallAnswer::Installed(_)),
+        "the lock was released: {:?}",
+        report.answer
+    );
+}
+
+/// R11: a machine with no home answers that, not that the install root is unset.
+#[tokio::test]
+async fn facts_without_a_home_say_so() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let mut env = env_at(&tmp.path().join("remote"));
+    env.home = None;
+    let input = TargetInstallInput {
+        protocol: TARGET_INSTALL_PROTOCOL,
+        request: TargetInstallRequest::Facts { id: ID.to_owned() },
+    };
+
+    let report = serve_here(&input, &env, &DuplexTier2(Value::Null), offline_config())
+        .await
+        .expect("served");
+
     assert_eq!(
         report.answer,
         TargetInstallAnswer::Failed {
-            message: upload_corrupt(&at.display().to_string()),
+            kind: FailureKind::Other,
+            message: PlanError::NoHome.to_string(),
         }
     );
-    assert!(!at.exists(), "the corrupt upload is removed");
-    assert!(!root.join(ID).exists(), "nothing was promoted");
+    assert_ne!(
+        PlanError::NoHome.to_string(),
+        PlanError::NoRoot {
+            var: INSTALL_ROOT_VAR
+        }
+        .to_string()
+    );
 }
 
 #[tokio::test]
@@ -683,11 +889,18 @@ impl Remote {
         self.tmp.path().join("scratch")
     }
 
+    /// An ssh site: roots compared as they are.
     fn site(&self) -> SiteRef<'_> {
+        self.site_over(&self.channel, false)
+    }
+
+    /// A site over `channel` at this remote's helper and place.
+    fn site_over<'a>(&'a self, channel: &'a dyn TargetChannel, relative_root: bool) -> SiteRef<'a> {
         SiteRef {
-            channel: &self.channel,
+            channel,
             helper: &self.helper,
             place: PLACE,
+            relative_root,
         }
     }
 
@@ -761,19 +974,31 @@ fn target_plan(remote: &Remote, agent: &Agent, url: &str, body: &[u8]) -> Target
     }
 }
 
-/// One `install_through` over `remote`, every frame recorded.
+/// One `install_through` over `remote`'s ssh site, every frame recorded.
 async fn run_through(
     remote: &Remote,
     plan: &TargetInstallPlan,
     agent: &Agent,
     cancel: &CancellationToken,
     on_frame: &mut (dyn FnMut(InstallPhase) + Send),
-) -> Result<RemoteInstallOutcome, InstallError> {
+) -> Result<RemoteInstallOutcome, TargetInstallFailure> {
+    run_at(remote, remote.site(), plan, agent, cancel, on_frame).await
+}
+
+/// One `install_through` over `site`, its scratch `remote`'s, every frame recorded.
+async fn run_at(
+    remote: &Remote,
+    site: SiteRef<'_>,
+    plan: &TargetInstallPlan,
+    agent: &Agent,
+    cancel: &CancellationToken,
+    on_frame: &mut (dyn FnMut(InstallPhase) + Send),
+) -> Result<RemoteInstallOutcome, TargetInstallFailure> {
     let mut config = InstallConfig::new("http://127.0.0.1:9", None);
     config.progress_every = Duration::from_millis(1);
     let installer = Installer::new(config).expect("a client builds");
     install_through(
-        remote.site(),
+        site,
         &installer,
         TargetInstallJob {
             plan,
@@ -885,6 +1110,13 @@ async fn an_install_downloads_verifies_uploads_and_returns_the_verbs_report() {
     };
     assert_eq!(sha256, digest, "the digest computed on this box");
     assert_eq!(home, remote.home(), "the planning home (A11)");
+    let TargetInstallRequest::Install { relative_root, .. } = remote.input(1).request else {
+        panic!("the second verb call is the install");
+    };
+    assert!(
+        !relative_root,
+        "an ssh site compares roots as they are (A12)"
+    );
     assert_eq!(sent, plan.plan, "the plan as consented");
     let at = Layout::new(remote.root()).staging_archive(ID, VERSION, &upload);
     assert_eq!(
@@ -979,9 +1211,10 @@ async fn a_published_digest_mismatch_uploads_nothing() {
     .expect_err("the download does not match");
 
     assert!(
-        matches!(error, InstallError::DigestMismatch { .. }),
+        matches!(error.error, InstallError::DigestMismatch { .. }),
         "{error:?}"
     );
+    assert!(!error.verb_started, "nothing reached the target");
     assert!(
         remote.execs().is_empty(),
         "nothing was sent: {:?}",
@@ -1011,7 +1244,8 @@ async fn a_cancel_during_the_download_sends_nothing() {
     .await
     .expect_err("the install is cancelled");
 
-    assert_eq!(error, InstallError::Cancelled);
+    assert_eq!(error.error, InstallError::Cancelled);
+    assert!(!error.verb_started);
     assert!(
         remote.execs().is_empty(),
         "nothing was sent: {:?}",
@@ -1042,7 +1276,11 @@ async fn an_unparsable_report_is_target_install_output_unreadable() {
     .await
     .expect_err("an unreadable report fails");
 
-    let InstallError::Transport { message } = &error else {
+    assert!(
+        error.verb_started,
+        "the verb ran: the target may have changed"
+    );
+    let InstallError::Transport { message } = &error.error else {
         panic!("a transport failure: {error:?}");
     };
     assert!(
@@ -1062,6 +1300,7 @@ async fn a_failed_answer_is_the_remotes_sentence() {
         &serde_json::to_vec(&TargetInstallReport {
             protocol: TARGET_INSTALL_PROTOCOL,
             answer: TargetInstallAnswer::Failed {
+                kind: FailureKind::Archive,
                 message: "the archive is refused: \u{1b}[2J".to_owned(),
             },
         })
@@ -1080,11 +1319,302 @@ async fn a_failed_answer_is_the_remotes_sentence() {
 
     assert_eq!(
         error,
-        InstallError::Transport {
-            message: "the archive is refused: \\u{1b}[2J".to_owned(),
+        TargetInstallFailure {
+            verb_started: true,
+            error: InstallError::Remote {
+                kind: FailureKind::Archive,
+                message: "the archive is refused: \\u{1b}[2J".to_owned(),
+            },
         },
-        "the remote's sentence, escaped"
+        "the remote's kind, and its sentence escaped"
     );
+}
+
+/// The canned report `kind`, `message`.
+fn failed_report(kind: FailureKind, message: &str) -> Vec<u8> {
+    serde_json::to_vec(&TargetInstallReport {
+        protocol: TARGET_INSTALL_PROTOCOL,
+        answer: TargetInstallAnswer::Failed {
+            kind,
+            message: message.to_owned(),
+        },
+    })
+    .expect("the report serialises")
+}
+
+/// R3: the remote's upload-hash mismatch names the place, not a path, and keeps both hashes.
+#[tokio::test]
+async fn a_remote_upload_corrupt_names_the_place_and_keeps_both_hashes() {
+    let remote = Remote::new();
+    let agent = demo_row();
+    let body = zip_bytes();
+    let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+    let plan = target_plan(&remote, &agent, &url, &body);
+    let detail = InstallError::UploadCorrupt {
+        path: remote.root().join(".staging/x.archive"),
+        sent: "a".repeat(64),
+        computed: "b".repeat(64),
+    }
+    .to_string();
+    remote.answer_install(&failed_report(FailureKind::UploadCorrupt, &detail));
+
+    let error = run_through(
+        &remote,
+        &plan,
+        &agent,
+        &CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await
+    .expect_err("the upload was corrupt");
+
+    assert!(error.verb_started);
+    let InstallError::Remote { kind, message } = &error.error else {
+        panic!("a remote failure: {error:?}");
+    };
+    assert_eq!(*kind, FailureKind::UploadCorrupt);
+    assert!(message.starts_with(&upload_corrupt(PLACE)), "{message}");
+    assert!(message.contains(&"a".repeat(64)), "{message}");
+    assert!(message.contains(&"b".repeat(64)), "{message}");
+}
+
+/// R7: a held lock on the target is said with the target's place.
+#[tokio::test]
+async fn a_remote_busy_answer_names_the_target() {
+    let remote = Remote::new();
+    let agent = demo_row();
+    let body = zip_bytes();
+    let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+    let plan = target_plan(&remote, &agent, &url, &body);
+    remote.answer_install(&failed_report(FailureKind::Busy, "held"));
+
+    let error = run_through(
+        &remote,
+        &plan,
+        &agent,
+        &CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await
+    .expect_err("another install runs");
+
+    assert!(error.verb_started);
+    assert_eq!(
+        error.error,
+        InstallError::Remote {
+            kind: FailureKind::Busy,
+            message: target_install_busy(ID, PLACE),
+        }
+    );
+}
+
+/// A channel that runs `inner`, except its `nth` (from 0) `target-install` exec, which fails with
+/// `fail()` as a timeout or a dropped connection would, after the verb started.
+#[derive(Debug)]
+struct VerbFails {
+    inner: StandInChannel,
+    nth: usize,
+    seen: std::sync::atomic::AtomicUsize,
+    fail: fn() -> ChannelError,
+}
+
+impl TargetChannel for VerbFails {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn exec<'a>(&'a self, spec: &'a ExecSpec) -> ChannelFuture<'a, ExecOutput> {
+        let verb = spec.argv.get(1).map(String::as_str) == Some("target-install");
+        if verb && self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == self.nth {
+            let error = (self.fail)();
+            return Box::pin(async move { Err(error) });
+        }
+        self.inner.exec(spec)
+    }
+}
+
+/// R1: a verb that times out or whose connection drops after it started has started.
+#[tokio::test]
+async fn a_verb_that_times_out_or_drops_has_started() {
+    let fails: [fn() -> ChannelError; 2] = [
+        || ChannelError::TimedOut {
+            verb: "htui target-install",
+            after: Duration::from_secs(1800),
+        },
+        || ChannelError::Unreachable("the connection to demo@remote was closed".to_owned()),
+    ];
+    for fail in fails {
+        let remote = Remote::new();
+        let agent = demo_row();
+        let body = zip_bytes();
+        let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+        let plan = target_plan(&remote, &agent, &url, &body);
+        let channel = VerbFails {
+            inner: remote.channel.clone(),
+            nth: 1,
+            seen: std::sync::atomic::AtomicUsize::new(0),
+            fail,
+        };
+
+        let error = run_at(
+            &remote,
+            remote.site_over(&channel, false),
+            &plan,
+            &agent,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .expect_err("the verb's exec failed");
+
+        assert!(error.verb_started, "{error:?}");
+        assert_eq!(
+            error.error,
+            InstallError::Transport {
+                message: fail().to_string()
+            }
+        );
+        assert!(
+            entries(&remote.scratch()).is_empty(),
+            "the scratch files are removed"
+        );
+    }
+}
+
+/// R1: a facts request that fails, or an upload that fails, has not started the verb.
+#[tokio::test]
+async fn a_failed_facts_or_upload_has_not_started_the_verb() {
+    // The facts.
+    let remote = Remote::new();
+    let agent = demo_row();
+    let body = zip_bytes();
+    let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+    let plan = target_plan(&remote, &agent, &url, &body);
+    std::fs::write(
+        remote.home().join("facts.json"),
+        failed_report(FailureKind::Other, "no root there"),
+    )
+    .expect("the canned facts");
+
+    let error = run_through(
+        &remote,
+        &plan,
+        &agent,
+        &CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await
+    .expect_err("the facts failed");
+
+    assert!(!error.verb_started, "{error:?}");
+    assert_eq!(remote.execs().len(), 1, "{:?}", remote.execs());
+
+    // The upload.
+    let remote = Remote::new();
+    let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+    let plan = target_plan(&remote, &agent, &url, &body);
+    let channel = remote.channel.clone().canned(|argv| {
+        (argv.first().map(String::as_str) == Some("sh")).then(|| Canned {
+            stdout: Vec::new(),
+            code: 1,
+        })
+    });
+
+    let error = run_at(
+        &remote,
+        remote.site_over(&channel, false),
+        &plan,
+        &agent,
+        &CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await
+    .expect_err("the upload failed");
+
+    assert!(!error.verb_started, "{error:?}");
+    let InstallError::Transport { message } = &error.error else {
+        panic!("a transport failure: {error:?}");
+    };
+    assert!(
+        message.starts_with(&format!("the upload of the archive to {PLACE} failed")),
+        "{message}"
+    );
+    assert_eq!(remote.execs().len(), 2, "facts and the upload, no verb");
+}
+
+/// `remote` answers facts whose home is `home` and whose root sits at the same place under it.
+fn facts_under(remote: &Remote, home: &Path) {
+    remote.answer_facts(&RootFacts {
+        root: agents_root(home),
+        home: home.to_path_buf(),
+        platform: platform_key(),
+        existing_versions: Vec::new(),
+        manifest: Manifest::default(),
+        available_bytes: None,
+    });
+}
+
+/// R2 (A12): over ssh a login whose home moved since the plan is `PlanChanged`, before anything
+/// is uploaded.
+#[tokio::test]
+async fn over_ssh_a_site_whose_home_moved_is_plan_changed() {
+    let remote = Remote::new();
+    let moved = remote.tmp.path().join("moved");
+    facts_under(&remote, &moved);
+    let agent = demo_row();
+    let body = zip_bytes();
+    let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+    let plan = target_plan(&remote, &agent, &url, &body);
+
+    let error = run_through(
+        &remote,
+        &plan,
+        &agent,
+        &CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await
+    .expect_err("the home moved");
+
+    assert!(!error.verb_started);
+    assert!(
+        matches!(error.error, InstallError::PlanChanged { .. }),
+        "{error:?}"
+    );
+    assert_eq!(remote.execs().len(), 1, "facts only: {:?}", remote.execs());
+}
+
+/// R2 (A11): an install container's home may differ from the planning one's; the roots are then
+/// compared relative to the homes, and the verb is told so.
+#[tokio::test]
+async fn in_a_container_a_site_whose_home_differs_installs_relative() {
+    let remote = Remote::new();
+    let other = remote.tmp.path().join("other-container");
+    facts_under(&remote, &other);
+    let agent = demo_row();
+    let body = zip_bytes();
+    let digest = hex_digest(&body);
+    let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+    let plan = target_plan(&remote, &agent, &url, &body);
+    let canned = canned_outcome(&remote, &digest);
+    remote.answer_install(&installed_report(&canned));
+
+    let outcome = run_at(
+        &remote,
+        remote.site_over(&remote.channel, true),
+        &plan,
+        &agent,
+        &CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await
+    .expect("installs relative to the homes");
+
+    assert_eq!(outcome, canned);
+    let TargetInstallRequest::Install { relative_root, .. } = remote.input(1).request else {
+        panic!("the second verb call is the install");
+    };
+    assert!(relative_root, "the verb compares relative to the homes too");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1208,6 +1738,11 @@ fn the_sentences_escape_what_they_name() {
         "{kept}"
     );
     assert!(upload_corrupt("x\u{1b}").contains("x\\u{1b}"));
+    let busy = target_install_busy("i\u{1b}", "p\u{7}");
+    assert!(
+        busy.contains("another install of i\\u{1b} is running on p\\u{7}"),
+        "{busy}"
+    );
     assert!(target_install_output_unreadable("p\u{1b}", "why").contains("p\\u{1b}"));
     assert!(target_install_protocol_unknown(7).contains('7'));
 }

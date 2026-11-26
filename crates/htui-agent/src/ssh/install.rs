@@ -8,8 +8,9 @@
 //!   login directory with its environment, so the verb resolves the same install root as
 //!   `child-probe` does there.
 //! - **ssh_docker**: the same on the remote machine, then the login's identity
-//!   ([`read_identity`]), a [`DockerHost`] over the remote's docker CLI running as the login's
-//!   ids with the uploaded helper bound, the image's ID, and an **install container**
+//!   ([`read_identity`]), M3's refusal of a daemon that maps container users to other ids
+//!   ([`ssh_docker_user_namespace`](super::ssh_docker_user_namespace)), a [`DockerHost`] over the remote's docker CLI running as
+//!   the login's ids with the uploaded helper bound, the image's ID, and an **install container**
 //!   `<install_name(target)>-<12 hex>` labelled [`ROLE_INSTALL`], made as the probe container is
 //!   (`docker::probe::start_helper_container`): the target's home volume at
 //!   [`HOME_DIR`](crate::docker::HOME_DIR), where every probe and run container finds the tree.
@@ -29,6 +30,7 @@ use std::path::{Path, PathBuf};
 use htui_core::model::{TargetBinding, TargetKind, target_not_bound};
 
 use super::docker::{SshDockerLocator, read_identity};
+use super::docker_probe::users_are_the_logins;
 use super::host::{SSH_TIMEOUT, SshHost};
 use super::probe::platform;
 use super::{SshDest, SshLocator, ssh_helper_cannot_run};
@@ -103,13 +105,16 @@ impl InstallSite {
         self.container.as_ref().map(Removal::name)
     }
 
-    /// The site as [`install_through`](crate::install::target::install_through) takes it.
+    /// The site as [`install_through`](crate::install::target::install_through) takes it: an
+    /// install container's roots are compared relative to the homes (A11), an ssh login's as
+    /// they are (A12).
     #[must_use]
     pub fn site(&self) -> SiteRef<'_> {
         SiteRef {
             channel: self.channel(),
             helper: &self.helper,
             place: &self.place,
+            relative_root: self.container.is_some(),
         }
     }
 
@@ -129,8 +134,8 @@ impl InstallSite {
 /// [`target_not_bound`] for an unbound target, the locator's refusal. Then the sentence of the
 /// step that failed: [`platform`]'s ([`remote_platform_mismatch`](super::remote_platform_mismatch)
 /// for another OS or architecture), [`SshHost::ensure_helper`]'s, [`ssh_helper_cannot_run`],
-/// [`read_identity`]'s, docker's, [`helper_cannot_run`] in the image, [`facts_through`]'s, and
-/// on ssh_docker [`target_install_root_not_kept`]. An install container made before a failure
+/// [`read_identity`]'s, [`ssh_docker_user_namespace`](super::ssh_docker_user_namespace), docker's, [`helper_cannot_run`] in the
+/// image, [`facts_through`]'s, and on ssh_docker [`target_install_root_not_kept`]. An install container made before a failure
 /// is removed.
 pub async fn open(
     host: &SshHost,
@@ -207,8 +212,10 @@ async fn container_site(
         format!("{}/{helper}", identity.home.trim_end_matches('/'))
     };
     let place = format!("image {image} on {dest}");
+    let cli = DockerCli::over_ssh(host.cli().clone(), dest.clone());
+    users_are_the_logins(&cli, &dest).await?;
     let docker = DockerHost::new(
-        DockerCli::over_ssh(host.cli().clone(), dest),
+        cli,
         host.box_id(),
         host.server_id(),
         identity.user,

@@ -146,17 +146,17 @@ impl RootFacts {
     ///
     /// # Errors
     ///
-    /// [`PlanError::NoRoot`] when the token is unset, or when `env` has no home.
+    /// [`PlanError::NoRoot`] when the token is unset and there is no data directory;
+    /// [`PlanError::NoHome`] when `env` has no home.
     pub async fn read(
         env: &ProbeEnv,
         id: &str,
         disk_override: Option<u64>,
     ) -> Result<Self, PlanError> {
-        let no_root = || PlanError::NoRoot {
+        let root = install_root(env).ok_or(PlanError::NoRoot {
             var: INSTALL_ROOT_VAR,
-        };
-        let root = install_root(env).ok_or_else(no_root)?;
-        let home = env.home.clone().ok_or_else(no_root)?;
+        })?;
+        let home = env.home.clone().ok_or(PlanError::NoHome)?;
         Ok(Self::at(root, home, env.platform.clone(), id, disk_override).await)
     }
 

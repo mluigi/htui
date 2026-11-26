@@ -15,10 +15,10 @@ use std::time::Duration;
 use chrono::Utc;
 use htui_agent::install::layout::{Layout, nonce};
 use htui_agent::install::target::{
-    RemoteInstallOutcome, TARGET_INSTALL_PROTOCOL, TargetInstallAnswer, TargetInstallInput,
-    TargetInstallReport, TargetInstallRequest, upload_corrupt,
+    FailureKind, RemoteInstallOutcome, TARGET_INSTALL_PROTOCOL, TargetInstallAnswer,
+    TargetInstallInput, TargetInstallReport, TargetInstallRequest,
 };
-use htui_agent::install::{ArchiveFormat, InstallPlan, RootFacts};
+use htui_agent::install::{ArchiveFormat, InstallError, InstallPlan, RootFacts};
 use htui_agent::probe::{INSTALL_ROOT_VAR, ProbeStatus, platform_key};
 use htui_core::model::{Agent, AgentId, Billing, BoxId, Transport};
 use serde_json::json;
@@ -142,6 +142,7 @@ impl Remote {
                 box_id: BoxId::new(),
                 existing: None,
                 home: self.home(),
+                relative_root: false,
                 nonce: upload.to_owned(),
                 sha256: sha256.to_owned(),
                 now: Utc::now(),
@@ -401,11 +402,20 @@ async fn a_corrupt_upload_answers_upload_corrupt_and_leaves_no_tree() {
     assert_eq!(
         report.answer,
         TargetInstallAnswer::Failed {
-            message: upload_corrupt(&at.display().to_string()),
+            kind: FailureKind::UploadCorrupt,
+            message: InstallError::UploadCorrupt {
+                path: at.clone(),
+                sent: digest,
+                computed: hex_digest(&body[..body.len() / 2]),
+            }
+            .to_string(),
         }
     );
     assert!(!at.exists(), "the corrupt upload is removed");
-    assert!(!remote.root().join(ID).exists(), "nothing was promoted");
+    assert!(
+        !remote.root().join(ID).join(VERSION).exists(),
+        "nothing was promoted"
+    );
 }
 
 #[tokio::test]

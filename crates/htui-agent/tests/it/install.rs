@@ -3821,7 +3821,7 @@ async fn root_facts_round_trip_through_serde() {
 /// No token, no root: `NoRoot`, exactly as `plan` refuses it — and no home is `NoRoot` too,
 /// since a target's root is only kept when it is under the home (A11).
 #[tokio::test]
-async fn root_facts_without_the_token_or_a_home_are_no_root() {
+async fn root_facts_without_the_token_are_no_root_and_without_a_home_no_home() {
     let tmp = tempfile::tempdir().expect("a temporary directory");
     let bare = ProbeEnv {
         cwd: tmp.path().join("cwd"),
@@ -3849,8 +3849,8 @@ async fn root_facts_without_the_token_or_a_home_are_no_root() {
     };
     let error = RootFacts::read(&homeless, "antigravity-acp", None)
         .await
-        .expect_err("no home, no root");
-    assert!(matches!(error, PlanError::NoRoot { .. }), "{error:?}");
+        .expect_err("no home, no facts");
+    assert_eq!(error, PlanError::NoHome, "R11: its own wording");
 }
 
 /// Facts that name a root elsewhere (a target's): what the remote has on disk decides.
@@ -4092,7 +4092,7 @@ async fn an_uploaded_archive_that_does_not_hash_to_the_sent_digest_is_refused() 
         .expect_err("a corrupt upload is refused");
 
     assert!(
-        matches!(&error, InstallError::Transport { message } if message.contains(&digest)),
+        matches!(&error, InstallError::UploadCorrupt { sent, .. } if *sent == digest),
         "{error:?}"
     );
     let pipeline = &rig.pipeline;

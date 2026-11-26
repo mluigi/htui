@@ -411,6 +411,13 @@ pub enum PlanError {
         /// [`INSTALL_ROOT_VAR`].
         var: &'static str,
     },
+    /// A target's machine has no home (plan MOD-131 A11): its install root cannot be told apart
+    /// from the plan's without one ([`RootFacts::read`]).
+    #[error(
+        "this machine has no home directory (HOME is unset), so its install root cannot be \
+         checked"
+    )]
+    NoHome,
     /// The document parsed and lists no such entry.
     #[error("the registry lists no entry `{id}`")]
     UnknownId {
@@ -645,6 +652,31 @@ pub enum InstallError {
     PlanChanged {
         /// What moved.
         what: String,
+    },
+    /// An archive uploaded by another machine does not hash to what that machine sent (plan
+    /// MOD-131 P56): the upload is removed and nothing is unpacked.
+    #[error(
+        "the uploaded archive {} hashes to {computed}, not the {sent} that was sent; nothing was \
+         unpacked",
+        path.display()
+    )]
+    UploadCorrupt {
+        /// Where the upload was.
+        path: PathBuf,
+        /// What the sender said it hashes to.
+        sent: String,
+        /// What it hashes to here.
+        computed: String,
+    },
+    /// The target's `htui target-install` answered that it could not carry the install out
+    /// (plan MOD-131 M4): its error's kind, and the sentence, escaped, or this box's sentence for
+    /// that kind ([`target::install_through`]).
+    #[error("{message}")]
+    Remote {
+        /// The kind of the target's own error.
+        kind: target::FailureKind,
+        /// The sentence.
+        message: String,
     },
 }
 

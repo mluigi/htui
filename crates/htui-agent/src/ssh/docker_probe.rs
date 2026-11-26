@@ -100,8 +100,9 @@ pub async fn probe_target(
     })
 }
 
-/// Step 3: the remote daemon runs containers as the ids they are given.
-async fn users_are_the_logins(cli: &DockerCli, dest: &SshDest) -> Result<(), String> {
+/// Step 3: the remote daemon runs containers as the ids they are given. Also the install site's
+/// check before its install container ([`super::install::open`], MOD-131 M4).
+pub(crate) async fn users_are_the_logins(cli: &DockerCli, dest: &SshDest) -> Result<(), String> {
     let argv = ["info", "--format", INFO_FORMAT].map(str::to_owned);
     let out = cli
         .run("info", &argv, DOCKER_TIMEOUT)

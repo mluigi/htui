@@ -5934,6 +5934,7 @@ async fn run_target_install(args: TargetInstallArgs) {
                         box_id: existing.0,
                         existing: existing.1.as_ref(),
                     };
+                    // F2 re-probes when `verb_started`; until then, the error alone.
                     let outcome = install_through(
                         site.site(),
                         &installer,
@@ -5942,7 +5943,8 @@ async fn run_target_install(args: TargetInstallArgs) {
                         &mut progress,
                         &cancel,
                     )
-                    .await;
+                    .await
+                    .map_err(|failure| failure.error);
                     site.close().await;
                     outcome
                 }

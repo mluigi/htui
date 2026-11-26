@@ -29,8 +29,8 @@ use htui_agent::probe::platform_key;
 use htui_agent::ssh::cli::SshCli;
 use htui_agent::ssh::host::{HelperBinary, SshHost};
 use htui_agent::ssh::install::{InstallSite, open};
-use htui_agent::ssh::remote_platform_mismatch;
 use htui_agent::ssh::testkit::FakeSsh;
+use htui_agent::ssh::{SshDest, remote_platform_mismatch, ssh_docker_user_namespace};
 use htui_agent::target_channel::{ExecSpec, StdinFrom, StdoutTo, TargetChannel};
 use htui_core::fixtures::ids;
 use htui_core::model::{BoxId, Target, TargetBinding, TargetId, TargetKind, target_not_bound};
@@ -315,6 +315,10 @@ async fn ssh_open_checks_the_platform_uploads_the_helper_once_and_runs_it() {
     assert_eq!(site.place(), HOST);
     assert_eq!(site.helper(), host.helper().remote_path());
     assert_eq!(site.container(), None);
+    assert!(
+        !site.site().relative_root,
+        "an ssh site compares roots as they are (A12)"
+    );
     let home = rig.home();
     assert_eq!(site.facts().home, home);
     assert_eq!(site.facts().root, home.join(".local/share/htui/agents"));
@@ -432,6 +436,7 @@ async fn ssh_docker_open_starts_a_labelled_install_container_and_close_removes_i
     assert_eq!(
         rig.docker_steps(),
         strings(&[
+            "info",
             "image inspect",
             "volume create",
             "run",
@@ -489,6 +494,10 @@ async fn ssh_docker_open_starts_a_labelled_install_container_and_close_removes_i
 
     assert_eq!(site.place(), format!("image {IMAGE} on {HOST}"));
     assert_eq!(site.helper(), HELPER_PATH);
+    assert!(
+        site.site().relative_root,
+        "an install container compares roots relative to the homes (A11)"
+    );
     let home = rig.docker.container_dir(&name).join("home/htui");
     assert_eq!(site.facts().home, home);
     assert_eq!(site.facts().root, home.join(".local/share/htui/agents"));
@@ -552,6 +561,30 @@ async fn ssh_docker_an_upload_into_the_home_is_found_by_the_next_container() {
     .await;
     assert_eq!(said, "PK\x03\x04 kept", "{}", there.display());
     next.close().await;
+}
+
+/// R5: M3's user-namespace check runs before the image is read: a daemon that maps container
+/// users to other ids is refused with nothing made.
+#[tokio::test]
+async fn ssh_docker_a_user_namespaced_daemon_is_refused_before_the_image() {
+    for kind in ["rootless", "userns"] {
+        let rig = Rig::new();
+        rig.docker.user_namespace(kind);
+        let host = rig.host().await;
+
+        let error = rig
+            .open(&host, &binding(TargetKind::SshDocker, Some(bound_box())))
+            .await
+            .expect_err("a user-namespaced daemon");
+
+        let dest = SshDest {
+            host: HOST.to_owned(),
+            user: None,
+            port: None,
+        };
+        assert_eq!(error, ssh_docker_user_namespace(&dest), "{kind}");
+        assert_eq!(rig.docker_steps(), strings(&["info"]), "{kind}");
+    }
 }
 
 #[tokio::test]

@@ -98,7 +98,7 @@ pub struct Uploaded<'a> {
 /// Step 1 is the only difference: instead of a download, the uploaded file is hashed
 /// ([`fetch::hash_file`]) and must hash to [`Uploaded::sha256`] — a killed sender can leave a
 /// short file that its `mv` still promoted. A file that does not is
-/// [`InstallError::Transport`] with nothing unpacked and the upload removed. Every later step —
+/// [`InstallError::UploadCorrupt`] with nothing unpacked and the upload removed. Every later step —
 /// the published digest, the unpack, the set-aside, the promote, the glob check, the probe, the
 /// rollback, the retention and the manifest — is [`install`]'s, unchanged.
 ///
@@ -438,13 +438,10 @@ async fn staged(
         ArchiveSource::Uploaded { sha256, .. } => {
             let hashed = fetch::hash_file(&staging.archive).await?;
             if !sha256.trim().eq_ignore_ascii_case(&hashed.sha256) {
-                return Err(InstallError::Transport {
-                    message: format!(
-                        "the uploaded archive {} hashes to {}, not the {sha256} that was sent; \
-                         nothing was unpacked",
-                        hashed.path.display(),
-                        hashed.sha256,
-                    ),
+                return Err(InstallError::UploadCorrupt {
+                    path: hashed.path.clone(),
+                    sent: sha256.trim().to_owned(),
+                    computed: hashed.sha256.clone(),
                 });
             }
             hashed

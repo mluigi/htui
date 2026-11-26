@@ -36,7 +36,9 @@ use crate::probe::{ProbeContext, ProbeEnv, ProbeStatus, Tier2, install_root};
 use crate::target_channel::{ExecSpec, StdinFrom, StdoutTo, TargetChannel};
 
 /// The version of the verb's stdin and stdout documents. The verb answers only its own.
-pub const TARGET_INSTALL_PROTOCOL: u32 = 1;
+///
+/// 2: [`TargetInstallRequest::Install::relative_root`] and [`TargetInstallAnswer::Failed::kind`].
+pub const TARGET_INSTALL_PROTOCOL: u32 = 2;
 
 /// How long the remote half of an install may run (plan P58): the verb's unpack, probe and
 /// rollback, and the upload before it. Once the verb runs it is not cancelled; it finishes under
@@ -58,6 +60,11 @@ pub const UPLOAD_ARCHIVE_SCRIPT: &str = r#"d=${1%/*}; mkdir -p "$d" || exit; t="
 
 /// The verb's name in argv, after the helper's path.
 const VERB: &str = "target-install";
+
+/// The file under `<root>/<id>/` an install on a target holds an exclusive lock on for its whole
+/// run (R7). It is left in place: removing a lock file another process may have opened would let
+/// a third take a lock on a new one.
+const INSTALL_LOCK: &str = ".install.lock";
 
 // ---------------------------------------------------------------------------------------------
 // The wire
@@ -97,9 +104,12 @@ pub enum TargetInstallRequest {
         box_id: BoxId,
         /// That box's stored row, so the probe honours a `manual` source.
         existing: Option<AgentBox>,
-        /// The home the plan's root was computed under (plan A11): the root is compared
-        /// relative to it.
+        /// The home the plan's root was computed under (plan A11).
         home: PathBuf,
+        /// Whether the roots are compared relative to the two homes when those differ: `true`
+        /// for an install container (ssh_docker, A11), whose home is not the planning
+        /// container's; `false` over ssh, where a home that moved is `PlanChanged` (A12).
+        relative_root: bool,
         /// The upload's nonce ([`layout::nonce`]'s shape).
         nonce: String,
         /// Lowercase hex sha256 of what this box uploaded.
@@ -128,9 +138,75 @@ pub enum TargetInstallAnswer {
     Installed(RemoteInstallOutcome),
     /// The request could not be carried out; the sentence says why.
     Failed {
+        /// What kind of failure it was, so the box that asked can word it or act on it.
+        kind: FailureKind,
         /// The sentence, as this machine wrote it.
         message: String,
     },
+}
+
+/// The kind of a [`TargetInstallAnswer::Failed`]: the [`InstallError`] variant the verb's
+/// pipeline stopped with, or [`Busy`](Self::Busy) for a held install lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// The upload does not hash to what the sender sent ([`InstallError::UploadCorrupt`]).
+    UploadCorrupt,
+    /// The plan's root is not this machine's ([`InstallError::PlanChanged`]).
+    PlanChanged,
+    /// The archive does not match its published digest ([`InstallError::DigestMismatch`]).
+    DigestMismatch,
+    /// The archive is refused ([`InstallError::Archive`]).
+    Archive,
+    /// Promoted, and the row's glob does not resolve it ([`InstallError::NotWhereTheRowLooks`]).
+    NotWhereTheRowLooks,
+    /// A filesystem step failed ([`InstallError::Io`]).
+    Io,
+    /// The probe's own machinery failed ([`InstallError::Driver`]).
+    Driver,
+    /// Another install of the same entry holds the root's lock (R7).
+    Busy,
+    /// Anything else, a facts request's failure included, and a kind this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl FailureKind {
+    /// The kind of `error`.
+    #[must_use]
+    pub const fn of(error: &InstallError) -> Self {
+        match error {
+            InstallError::UploadCorrupt { .. } => Self::UploadCorrupt,
+            InstallError::PlanChanged { .. } => Self::PlanChanged,
+            InstallError::DigestMismatch { .. } => Self::DigestMismatch,
+            InstallError::Archive { .. } => Self::Archive,
+            InstallError::NotWhereTheRowLooks { .. } => Self::NotWhereTheRowLooks,
+            InstallError::Io { .. } => Self::Io,
+            InstallError::Driver(_) => Self::Driver,
+            InstallError::Remote { kind, .. } => *kind,
+            InstallError::Cancelled
+            | InstallError::Network { .. }
+            | InstallError::Http(_)
+            | InstallError::Command { .. }
+            | InstallError::Transport { .. } => Self::Other,
+        }
+    }
+}
+
+/// Why [`install_through`] did not return the verb's outcome, and whether the verb had started
+/// by then (R1): once it has, the target may have changed, so the caller re-probes it (P59);
+/// before, nothing reached the install root.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct TargetInstallFailure {
+    /// `htui target-install` was started on the target with the install request. Set by a
+    /// verb that timed out, whose connection dropped, whose report could not be read, or that
+    /// answered [`TargetInstallAnswer::Failed`]; unset by the download, the digest check, the
+    /// facts request, the root check, the upload, a cancel, and a scratch file that could not be
+    /// written.
+    pub verb_started: bool,
+    /// What failed.
+    pub error: InstallError,
 }
 
 /// [`InstallOutcome`] on the wire, without its rows (plan P55): the box that installs writes the
@@ -375,6 +451,16 @@ pub fn upload_corrupt(place: &str) -> String {
     )
 }
 
+/// Another install of the registry entry `id` holds the install root's lock on `place` (R7).
+#[must_use]
+pub fn target_install_busy(id: &str, place: &str) -> String {
+    format!(
+        "another install of {} is running on {}; install again once it has ended",
+        escape_controls(id),
+        escape_controls(place)
+    )
+}
+
 /// What `htui target-install` printed on `place` could not be read as its report; `why` says how.
 #[must_use]
 pub fn target_install_output_unreadable(place: &str, why: &str) -> String {
@@ -401,14 +487,15 @@ pub fn target_install_protocol_unknown(got: u32) -> String {
 /// The whole body of `htui target-install` on the machine `env` describes (plan P55).
 ///
 /// `Facts` reads [`RootFacts`] of [`install_root`] (`config.disk_override` is the free space when
-/// set). `Install` refuses a plan whose root, relative to the home it was planned under, is not
-/// this machine's root relative to its own home (as they are when either root is outside its
-/// home; [`InstallError::PlanChanged`], MOD-20 H-16, A11),
-/// re-roots the plan at this machine's root, and runs [`install_uploaded`]; an upload that does
-/// not hash to the sender's digest is [`upload_corrupt`], removed with nothing unpacked.
+/// set). `Install` refuses a plan whose root is not this machine's (`same_root`:
+/// [`InstallError::PlanChanged`], MOD-20 H-16, A11, A12), re-roots the plan at this machine's
+/// root, takes the exclusive lock `<root>/<id>/.install.lock` (held: [`FailureKind::Busy`], R7;
+/// released on every path), and runs [`install_uploaded`]; an upload that does not hash to the
+/// sender's digest is [`InstallError::UploadCorrupt`], removed with nothing unpacked.
 /// [`InstallConfig::root_override`] is never applied: it is the installing box's test seam.
 ///
-/// Every failure to carry a request out is an answer ([`TargetInstallAnswer::Failed`]).
+/// Every failure to carry a request out is an answer ([`TargetInstallAnswer::Failed`]), its
+/// kind [`FailureKind::of`] the pipeline's error.
 ///
 /// # Errors
 /// [`target_install_protocol_unknown`] for an input of another protocol; nothing is read then.
@@ -426,6 +513,7 @@ pub async fn serve_here(
             match RootFacts::read(env, id, config.disk_override).await {
                 Ok(facts) => TargetInstallAnswer::Facts(facts),
                 Err(error) => TargetInstallAnswer::Failed {
+                    kind: FailureKind::Other,
                     message: error.to_string(),
                 },
             }
@@ -436,6 +524,7 @@ pub async fn serve_here(
             box_id,
             existing,
             home,
+            relative_root,
             nonce,
             sha256,
             now,
@@ -446,13 +535,14 @@ pub async fn serve_here(
                 box_id: *box_id,
                 existing: existing.as_ref(),
                 home,
+                relative_root: *relative_root,
                 nonce,
                 sha256,
                 now: *now,
             };
             match install_here(job, env, tier2, config).await {
                 Ok(outcome) => TargetInstallAnswer::Installed(RemoteInstallOutcome::from(&outcome)),
-                Err(message) => TargetInstallAnswer::Failed { message },
+                Err((kind, message)) => TargetInstallAnswer::Failed { kind, message },
             }
         }
     };
@@ -469,22 +559,24 @@ struct HereJob<'a> {
     box_id: BoxId,
     existing: Option<&'a AgentBox>,
     home: &'a Path,
+    relative_root: bool,
     nonce: &'a str,
     sha256: &'a str,
     now: DateTime<Utc>,
 }
 
-/// [`serve_here`]'s `Install`: the root check, the re-rooted plan, the pipeline.
+/// [`serve_here`]'s `Install`: the root check, the re-rooted plan, the lock, the pipeline. A
+/// failure is its kind and its sentence.
 async fn install_here(
     job: HereJob<'_>,
     env: &ProbeEnv,
     tier2: &dyn Tier2,
     config: InstallConfig,
-) -> Result<InstallOutcome, String> {
-    let plan = rooted_here(job.plan, job.home, env).map_err(|error| error.to_string())?;
-    let archive =
-        Layout::new(plan.root.clone()).staging_archive(&plan.registry_id, &plan.version, job.nonce);
-    let installer = Installer::new(config).map_err(|error| error.to_string())?;
+) -> Result<InstallOutcome, (FailureKind, String)> {
+    let refused = |error: InstallError| (FailureKind::of(&error), error.to_string());
+    let plan = rooted_here(job.plan, job.home, job.relative_root, env).map_err(refused)?;
+    let _lock = lock_entry(&Layout::new(plan.root.clone()), &plan.registry_id).await?;
+    let installer = Installer::new(config).map_err(refused)?;
     let ctx = ProbeContext {
         env: env.clone(),
         now: job.now,
@@ -507,22 +599,67 @@ async fn install_here(
         &CancellationToken::new(),
     )
     .await;
-    match outcome {
-        Ok(outcome) => Ok(outcome),
-        // On the uploaded route the pipeline answers `Transport` for one thing only: the upload
-        // does not hash to what the sender sent (`run.rs`, step 1), and the file is gone.
-        Err(InstallError::Transport { .. }) => Err(upload_corrupt(&archive.display().to_string())),
-        Err(error) => Err(error.to_string()),
+    outcome.map_err(refused)
+}
+
+/// The exclusive lock on `<root>/<id>/.install.lock` (R7), the directory made first: the open
+/// file, whose drop releases it, or [`FailureKind::Busy`] when another install holds it. An
+/// advisory `flock` (`LockFileEx` on Windows) ends with its process, so a killed install leaves
+/// no stale lock.
+async fn lock_entry(layout: &Layout, id: &str) -> Result<std::fs::File, (FailureKind, String)> {
+    let dir = layout.agent_dir(id);
+    let io = |error: &std::io::Error| {
+        let error = InstallError::Io {
+            what: format!("the install lock under {}", dir.display()),
+            message: error.to_string(),
+        };
+        (FailureKind::of(&error), error.to_string())
+    };
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| io(&error))?;
+    let path = dir.join(INSTALL_LOCK);
+    let taken = crate::contained::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    })
+    .await
+    .map_err(|error| io(&std::io::Error::other(error)))?;
+    match taken {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err((FailureKind::Busy, target_install_busy(id, "this machine"))),
+        Err(error) => Err(io(&error)),
     }
 }
 
 /// Whether the root `planned` (computed under `planned_home`) is the root `here` (under
-/// `here_home`), plan A11. When both sit under their homes they are compared relative to them,
-/// so a plan made in one container installs in another whose home differs (FakeDocker). A root
-/// outside its home (`HTUI_AGENTS_ROOT=/opt/agents` over ssh) has no relative form, so the roots
-/// are then compared as they are: MOD-20 H-16's absolute check. On ssh_docker such a root never
-/// gets here: the facts step refuses it (P53, [`target_install_root_not_kept`]).
-fn same_root(planned: &Path, planned_home: &Path, here: &Path, here_home: &Path) -> bool {
+/// `here_home`), plan A11, A12.
+///
+/// When the homes are equal, or `relative` is unset (an ssh site: a login whose `$HOME` moved
+/// between the plan and the confirm is `PlanChanged`), the roots are compared as they are:
+/// MOD-20 H-16's absolute check. Only for an install container (`relative`, ssh_docker), whose
+/// home need not be the planning container's (FakeDocker), are roots that both sit under their
+/// homes compared relative to them; a root outside its home has no relative form and is again
+/// compared as it is (A12: `HTUI_AGENTS_ROOT=/opt/agents`). On ssh_docker such a root never gets
+/// here: the facts step refuses it (P53, [`target_install_root_not_kept`]).
+fn same_root(
+    planned: &Path,
+    planned_home: &Path,
+    here: &Path,
+    here_home: &Path,
+    relative: bool,
+) -> bool {
+    if !relative || planned_home == here_home {
+        return planned == here;
+    }
     match (
         planned.strip_prefix(planned_home),
         here.strip_prefix(here_home),
@@ -532,12 +669,12 @@ fn same_root(planned: &Path, planned_home: &Path, here: &Path, here_home: &Path)
     }
 }
 
-/// `plan` re-rooted at this machine's install root, after checking that the root it names,
-/// relative to `home`, is this machine's root relative to its own home ([`same_root`], plan A11).
-/// Under real docker and over ssh both homes are equal, so this is MOD-20 H-16's absolute check.
+/// `plan` re-rooted at this machine's install root, after checking that the root it names is
+/// this machine's root ([`same_root`] with `relative`, plan A11, A12).
 fn rooted_here(
     plan: &InstallPlan,
     home: &Path,
+    relative: bool,
     env: &ProbeEnv,
 ) -> Result<InstallPlan, InstallError> {
     let changed = |what: String| InstallError::PlanChanged { what };
@@ -551,7 +688,7 @@ fn rooted_here(
         .home
         .as_deref()
         .ok_or_else(|| changed("this machine has no home directory".to_owned()))?;
-    if !same_root(&plan.root, home, &here, here_home) {
+    if !same_root(&plan.root, home, &here, here_home, relative) {
         return Err(changed(format!(
             "it installs under {} and this machine's install root is {}",
             plan.root.display(),
@@ -578,6 +715,9 @@ pub struct SiteRef<'a> {
     pub helper: &'a str,
     /// The ssh destination, or `image <ref> on <dest>`.
     pub place: &'a str,
+    /// Whether the plan's root and the site's are compared relative to their homes when those
+    /// differ (an install container, A11), or as they are (ssh, A12).
+    pub relative_root: bool,
 }
 
 /// The row-side inputs of [`install_through`].
@@ -610,10 +750,12 @@ pub async fn facts_through(
         protocol: TARGET_INSTALL_PROTOCOL,
         request: TargetInstallRequest::Facts { id: id.to_owned() },
     };
-    let report = run_verb(channel, helper, place, scratch, &input, FACTS_TIMEOUT).await?;
+    let report = run_verb(channel, helper, place, scratch, &input, FACTS_TIMEOUT)
+        .await
+        .map_err(|failure| failure.message)?;
     match report.answer {
         TargetInstallAnswer::Facts(facts) => Ok(facts),
-        TargetInstallAnswer::Failed { message } => Err(escape_controls(&message)),
+        TargetInstallAnswer::Failed { message, .. } => Err(escape_controls(&message)),
         TargetInstallAnswer::Installed(_) => Err(target_install_output_unreadable(
             place,
             "it answered an install to a facts request",
@@ -636,10 +778,17 @@ pub async fn facts_through(
 /// The scratch files are removed on every path.
 ///
 /// # Errors
-/// [`InstallError::Cancelled`]; the download's errors and [`InstallError::DigestMismatch`];
-/// [`InstallError::PlanChanged`] when the site's root is not the plan's (`same_root`);
-/// [`InstallError::Transport`] with the channel's, the upload's or the verb's sentence (a remote
-/// `Failed` answer is its sentence, escaped), or [`target_install_output_unreadable`].
+/// A [`TargetInstallFailure`] whose [`verb_started`](TargetInstallFailure::verb_started) says
+/// whether step 3 had begun. Before it: [`InstallError::Cancelled`]; the download's errors and
+/// [`InstallError::DigestMismatch`]; [`InstallError::PlanChanged`] when the site's root is not
+/// the plan's (`same_root` with [`SiteRef::relative_root`]); [`InstallError::Transport`] with
+/// the facts request's or the upload's sentence; [`InstallError::Io`] for a scratch file. Once
+/// the verb started: [`InstallError::Transport`] with the channel's sentence (a timeout, a dropped
+/// connection) or [`target_install_output_unreadable`]; a `Failed` answer is
+/// [`InstallError::Remote`] with its kind and its sentence escaped, or, for
+/// [`FailureKind::UploadCorrupt`] and [`FailureKind::Busy`], this box's sentence naming the
+/// site's place ([`upload_corrupt`] with the remote's two hashes after it,
+/// [`target_install_busy`]).
 pub async fn install_through(
     site: SiteRef<'_>,
     installer: &Installer,
@@ -647,11 +796,86 @@ pub async fn install_through(
     scratch: &Path,
     progress: &mut (dyn FnMut(InstallProgress) + Send),
     cancel: &CancellationToken,
-) -> Result<RemoteInstallOutcome, InstallError> {
-    let target_plan = job.plan;
+) -> Result<RemoteInstallOutcome, TargetInstallFailure> {
+    let not_started = |error| TargetInstallFailure {
+        verb_started: false,
+        error,
+    };
+    let (nonce, sha256) = upload_through(site, installer, job.plan, scratch, progress, cancel)
+        .await
+        .map_err(not_started)?;
+    let plan = &job.plan.plan;
+
+    // 3. There. Not cancelled from here: the verb promotes, and a promoted tree is committed.
+    let input = TargetInstallInput {
+        protocol: TARGET_INSTALL_PROTOCOL,
+        request: TargetInstallRequest::Install {
+            plan: plan.clone(),
+            agent: job.agent.clone(),
+            box_id: job.box_id,
+            existing: job.existing.cloned(),
+            home: job.plan.home.clone(),
+            relative_root: site.relative_root,
+            nonce,
+            sha256,
+            now: Utc::now(),
+        },
+    };
+    let failed = |verb_started: bool, message: String| TargetInstallFailure {
+        verb_started,
+        error: InstallError::Transport { message },
+    };
+    let report = run_verb(
+        site.channel,
+        site.helper,
+        site.place,
+        scratch,
+        &input,
+        REMOTE_INSTALL_TIMEOUT,
+    )
+    .await
+    .map_err(|failure| failed(failure.started, failure.message))?;
+    match report.answer {
+        TargetInstallAnswer::Installed(outcome) => Ok(outcome),
+        TargetInstallAnswer::Failed { kind, message } => Err(TargetInstallFailure {
+            verb_started: true,
+            error: remote_error(kind, &message, &plan.registry_id, site.place),
+        }),
+        TargetInstallAnswer::Facts(_) => Err(failed(
+            true,
+            target_install_output_unreadable(site.place, "it answered facts to an install request"),
+        )),
+    }
+}
+
+/// A remote `Failed { kind, message }` as this box says it: the upload-hash mismatch and a held
+/// lock name `place`, the rest is the remote's sentence, escaped.
+fn remote_error(kind: FailureKind, message: &str, id: &str, place: &str) -> InstallError {
+    let message = match kind {
+        FailureKind::UploadCorrupt => {
+            format!("{} ({})", upload_corrupt(place), escape_controls(message))
+        }
+        FailureKind::Busy => target_install_busy(id, place),
+        _ => escape_controls(message),
+    };
+    InstallError::Remote { kind, message }
+}
+
+/// Steps 1 and 2 of [`install_through`]: the download verified here, the site's facts and root
+/// check, the upload. Answers the upload's nonce and the digest computed here.
+async fn upload_through(
+    site: SiteRef<'_>,
+    installer: &Installer,
+    target_plan: &TargetInstallPlan,
+    scratch: &Path,
+    progress: &mut (dyn FnMut(InstallProgress) + Send),
+    cancel: &CancellationToken,
+) -> Result<(String, String), InstallError> {
     let plan = &target_plan.plan;
     let transport = |message: String| InstallError::Transport { message };
-    std::fs::create_dir_all(scratch).map_err(|error| scratch_error(scratch, &error))?;
+    tokio::fs::create_dir_all(scratch)
+        .await
+        .map_err(|error| scratch_error(scratch, &error))?;
     let nonce = layout::nonce();
     let local = ScratchFiles(vec![
         scratch.join(format!("target-install-{}.archive", uuid::Uuid::new_v4())),
@@ -690,7 +914,13 @@ pub async fn install_through(
     )
     .await?
     .map_err(transport)?;
-    if !same_root(&plan.root, &target_plan.home, &facts.root, &facts.home) {
+    if !same_root(
+        &plan.root,
+        &target_plan.home,
+        &facts.root,
+        &facts.home,
+        site.relative_root,
+    ) {
         return Err(InstallError::PlanChanged {
             what: format!(
                 "{} now installs under {}, and the plan under {}",
@@ -735,39 +965,7 @@ pub async fn install_through(
     }
     stop_if_cancelled(cancel)?;
     drop(local);
-
-    // 3. There. Not cancelled from here: the verb promotes, and a promoted tree is committed.
-    let input = TargetInstallInput {
-        protocol: TARGET_INSTALL_PROTOCOL,
-        request: TargetInstallRequest::Install {
-            plan: plan.clone(),
-            agent: job.agent.clone(),
-            box_id: job.box_id,
-            existing: job.existing.cloned(),
-            home: target_plan.home.clone(),
-            nonce,
-            sha256: downloaded.sha256,
-            now: Utc::now(),
-        },
-    };
-    let report = run_verb(
-        site.channel,
-        site.helper,
-        site.place,
-        scratch,
-        &input,
-        REMOTE_INSTALL_TIMEOUT,
-    )
-    .await
-    .map_err(transport)?;
-    match report.answer {
-        TargetInstallAnswer::Installed(outcome) => Ok(outcome),
-        TargetInstallAnswer::Failed { message } => Err(transport(escape_controls(&message))),
-        TargetInstallAnswer::Facts(_) => Err(transport(target_install_output_unreadable(
-            site.place,
-            "it answered facts to an install request",
-        ))),
-    }
+    Ok((nonce, downloaded.sha256))
 }
 
 /// `fut`, unless `cancel` trips first; the future is dropped then.
@@ -791,12 +989,22 @@ fn stop_if_cancelled(cancel: &CancellationToken) -> Result<(), InstallError> {
     }
 }
 
+/// Why [`run_verb`] answered no report: the sentence, and whether the verb was started (its exec
+/// was issued) by then.
+struct VerbFailure {
+    started: bool,
+    message: String,
+}
+
 /// `<helper> target-install` through `channel`: `input` from a scratch file, the report to
 /// another (at most [`TARGET_INSTALL_OUTPUT_CAP`] bytes), both removed after.
 ///
-/// A report that parses is taken whatever the exit code (the verb exits non-zero on a `Failed`
-/// answer); one that does not is [`target_install_output_unreadable`], naming the exit when the
-/// verb did not exit 0.
+/// A report that parses is taken whatever the exit code (the driver reads the report, not the
+/// exit: `htui target-install` exits 0 with a `Failed` answer, and non-zero only when it printed
+/// none); one that does not is [`target_install_output_unreadable`], naming the exit when the
+/// verb did not exit 0, and so is a report of another protocol. Every failure once the exec was
+/// issued is [`started`](VerbFailure::started): a channel error (a timeout, a dropped
+/// connection) cannot say whether the verb ran.
 async fn run_verb(
     channel: &dyn TargetChannel,
     helper: &str,
@@ -804,18 +1012,30 @@ async fn run_verb(
     scratch: &Path,
     input: &TargetInstallInput,
     timeout: Duration,
-) -> Result<TargetInstallReport, String> {
-    let unreadable = |why: &str| target_install_output_unreadable(place, why);
-    std::fs::create_dir_all(scratch).map_err(|error| scratch_error(scratch, &error).to_string())?;
+) -> Result<TargetInstallReport, VerbFailure> {
+    let before = |message: String| VerbFailure {
+        started: false,
+        message,
+    };
+    let after = |message: String| VerbFailure {
+        started: true,
+        message,
+    };
+    let unreadable = |why: &str| after(target_install_output_unreadable(place, why));
+    tokio::fs::create_dir_all(scratch)
+        .await
+        .map_err(|error| before(scratch_error(scratch, &error).to_string()))?;
     let stem = uuid::Uuid::new_v4();
     let files = ScratchFiles(vec![
         scratch.join(format!("target-install-{stem}.in.json")),
         scratch.join(format!("target-install-{stem}.out.json")),
     ]);
     let (input_path, output_path) = (&files.0[0], &files.0[1]);
-    let json =
-        serde_json::to_vec(input).map_err(|error| format!("the install's input: {error}"))?;
-    write_private(input_path, &json).map_err(|error| scratch_error(scratch, &error).to_string())?;
+    let json = serde_json::to_vec(input)
+        .map_err(|error| before(format!("the install's input: {error}")))?;
+    write_private(input_path, &json)
+        .await
+        .map_err(|error| before(scratch_error(scratch, &error).to_string()))?;
 
     let spec = ExecSpec {
         verb: "htui target-install",
@@ -833,30 +1053,42 @@ async fn run_verb(
     let out = channel
         .exec(&spec)
         .await
-        .map_err(|error| error.to_string())?;
-    let bytes = std::fs::read(output_path).unwrap_or_default();
+        .map_err(|error| after(error.to_string()))?;
+    let bytes = tokio::fs::read(output_path).await.map_err(|error| {
+        unreadable(&format!(
+            "its output could not be read back on this box: {error}"
+        ))
+    })?;
     let parsed = if bytes.iter().all(u8::is_ascii_whitespace) {
         Err("it printed nothing".to_owned())
     } else {
-        serde_json::from_slice::<TargetInstallReport>(&bytes).map_err(|error| error.to_string())
+        report_of(&bytes)
     };
-    let report = match parsed {
-        Ok(report) => report,
-        Err(_) if !out.ok() => {
-            return Err(unreadable(&format!(
-                "htui target-install ended with {}",
-                last_line(&out)
-            )));
-        }
-        Err(why) => return Err(unreadable(&why)),
-    };
-    if report.protocol != TARGET_INSTALL_PROTOCOL {
-        return Err(unreadable(&format!(
-            "it speaks protocol {}, and this build protocol {TARGET_INSTALL_PROTOCOL}",
-            report.protocol
-        )));
+    match parsed {
+        Ok(report) => Ok(report),
+        Err(_) if !out.ok() => Err(unreadable(&format!(
+            "htui target-install ended with {}",
+            last_line(&out)
+        ))),
+        Err(why) => Err(unreadable(&why)),
     }
-    Ok(report)
+}
+
+/// `bytes` as a report of this build's protocol. The protocol is read first, so a report of
+/// another protocol, whose shape may differ, is said as such rather than as a parse error.
+fn report_of(bytes: &[u8]) -> Result<TargetInstallReport, String> {
+    #[derive(Deserialize)]
+    struct Protocol {
+        protocol: u32,
+    }
+    if let Ok(Protocol { protocol }) = serde_json::from_slice::<Protocol>(bytes)
+        && protocol != TARGET_INSTALL_PROTOCOL
+    {
+        return Err(format!(
+            "it speaks protocol {protocol}, and this build protocol {TARGET_INSTALL_PROTOCOL}"
+        ));
+    }
+    serde_json::from_slice::<TargetInstallReport>(bytes).map_err(|error| error.to_string())
 }
 
 /// A scratch directory on this box that cannot be used.
@@ -872,14 +1104,16 @@ fn scratch_error(scratch: &Path, error: &std::io::Error) -> InstallError {
 
 /// Writes `bytes` to the new file `path`, readable by this user only (mode `0600` on Unix). An
 /// existing file is refused rather than reused.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
+async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
 
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(bytes)
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(bytes).await?;
+    file.flush().await
 }
 
 /// Scratch files removed when dropped.
