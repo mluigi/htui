@@ -28,8 +28,8 @@ use htui_agent::probe::ProbeStatus;
 use htui_agent::ssh::docker::SshDockerLocator;
 use htui_agent::ssh::{SshLocator, ssh_not_linux};
 use htui_core::model::{
-    Agent, AgentBox, AttachedBox, BoxId, BoxRow, NewChildBox, NewTarget, Target, TargetBinding,
-    TargetId, TargetKind, TargetStatus, target_name_refusal,
+    Agent, AgentBox, AgentId, AttachedBox, BoxId, BoxRow, NewChildBox, NewTarget, Target,
+    TargetBinding, TargetId, TargetKind, TargetStatus, target_name_refusal,
 };
 use htui_core::store::{CasOutcome, ReadStore, Result, StoreError, WriteStore};
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
@@ -86,9 +86,9 @@ pub struct TargetRow {
     /// [`why`] at the time of the read, with no probe key: the section renders its own with the
     /// key its stack binds.
     pub why: String,
-    /// One per `agent_box` row of the container box whose probe recorded a status: the agent's
-    /// name and that status, by name.
-    pub agents: Vec<(String, ProbeStatus)>,
+    /// Every **enabled** agent row, by name (MOD-131 M4 P60), with the bound box's status where
+    /// its probe recorded one; empty for the local target and offline.
+    pub agents: Vec<TargetAgent>,
     /// How a person logs in each `unauthenticated` agent (P40); a docker target's is empty off
     /// Linux.
     pub login: Vec<LoginHint>,
@@ -97,7 +97,28 @@ pub struct TargetRow {
     pub probed_from: Option<String>,
 }
 
+/// One agent of a target's card (MOD-131 M4 P60).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetAgent {
+    /// The agent row.
+    pub id: AgentId,
+    /// Its name.
+    pub name: String,
+    /// The status the bound box's `agent_box` row records; `None` when no probe wrote one.
+    pub status: Option<ProbeStatus>,
+    /// Whether the row declares an in-app source (`launch::declares_install`).
+    pub installable: bool,
+}
+
 impl TargetRow {
+    /// The `(name, status)` of each agent whose probe recorded a status, by name: what the
+    /// detail lists.
+    pub fn probed_agents(&self) -> impl Iterator<Item = (&str, ProbeStatus)> {
+        self.agents
+            .iter()
+            .filter_map(|agent| agent.status.map(|status| (agent.name.as_str(), status)))
+    }
+
     /// The hostname of the machine this target runs on when that is not `here` (P37): such a
     /// target is managed on its own machine. `None` for an unbound or local target, for an `ssh`
     /// or `ssh_docker` one, which any box drives (MOD-131 D1), and when `here` is unknown.
@@ -233,18 +254,26 @@ fn place(target: &Target, boxes: &[BoxRow]) -> (Option<BoxRow>, Option<BoxRow>) 
     (bound.cloned(), host.cloned())
 }
 
-/// The `(name, status)` of each of `rows` whose probe recorded a status, by name.
-fn agent_statuses(rows: &[AgentBox], agents: &[Agent]) -> Vec<(String, ProbeStatus)> {
-    let mut out: Vec<_> = rows
+/// Every enabled one of `agents`, by name (MOD-131 M4 P60): its status from its row among
+/// `rows` (the bound box's) when the probe recorded one, and whether it declares an in-app
+/// source.
+fn agent_statuses(rows: &[AgentBox], agents: &[Agent]) -> Vec<TargetAgent> {
+    let status_of = |agent: &Agent| {
+        let row = rows.iter().find(|row| row.agent_id == agent.id)?;
+        let status = row.probe.as_ref()?.get("status")?.clone();
+        serde_json::from_value::<ProbeStatus>(status).ok()
+    };
+    let mut out: Vec<_> = agents
         .iter()
-        .filter_map(|row| {
-            let status = row.probe.as_ref()?.get("status")?.clone();
-            let status = serde_json::from_value::<ProbeStatus>(status).ok()?;
-            let agent = agents.iter().find(|agent| agent.id == row.agent_id)?;
-            Some((agent.name.clone(), status))
+        .filter(|agent| agent.enabled)
+        .map(|agent| TargetAgent {
+            id: agent.id,
+            name: agent.name.clone(),
+            status: status_of(agent),
+            installable: htui_agent::launch::declares_install(&agent.launch),
         })
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -325,7 +354,12 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
         };
         let status = target.status(bound.as_ref(), host_of.as_ref());
         let why = why(&target, bound.as_ref(), host_of.as_ref(), None, now);
-        let agents_of = agent_statuses(&child_rows, &agents);
+        // The local target is installed on in Settings › Agents: its card lists none.
+        let agents_of = if target.kind == TargetKind::Local {
+            Vec::new()
+        } else {
+            agent_statuses(&child_rows, &agents)
+        };
         let probed_from = target
             .probed_at
             .and(target.probed_by)

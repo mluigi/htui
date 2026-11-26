@@ -17,6 +17,12 @@
 //! offline sentence. The login commands are derived on every read (P40) and drawn on lines of
 //! their own below their `run:` label, across the whole detail pane and broken only at spaces,
 //! so a word of one is never split and the lines copy back as the command (MOD-44 R1 S-M1).
+//!
+//! MOD-131 M4 P60: `a` on a bound ssh or ssh_docker target opens its agents list in place of the
+//! detail: every enabled agent, the bound box's status, and whether it installs in-app. `i`
+//! plans an install there, the plan's frame opens the install question, `y` sends the plan back
+//! unchanged, and `x` cancels; the stream's frames act here only while this section owns one
+//! (MOD-179 M2-D4), as Settings › Agents and Settings › Boxes do for theirs.
 
 use core::cell::Cell;
 
@@ -24,25 +30,33 @@ use chrono::{DateTime, Utc};
 use crossterm::event::KeyEvent;
 use htui_agent::docker::container::DockerLocator;
 use htui_agent::docker::{home_volume, not_linux};
+use htui_agent::install::PlanError;
+use htui_agent::install::target::{
+    TargetInstallDone, TargetInstallPlan, target_install_kind_refused,
+};
 use htui_agent::shell::quote;
 use htui_agent::ssh::docker::SshDockerLocator;
 use htui_agent::ssh::{
     SshLocator, ssh_host_refused, ssh_not_linux, ssh_port_refused, ssh_user_refused,
 };
-use htui_core::model::{Scope, TargetId, TargetKind};
+use htui_agent::{InstallPhase, ManualSteps};
+use htui_core::model::{AgentId, Scope, TargetId, TargetKind, target_not_bound};
 use htui_core::store::StoreError;
 use htui_store::DATABASE_UNREACHABLE;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 
-use crate::agent_worker::{PROBE_TARGET, TARGET_PROBE_RUNNING, probe_kind_refused};
+use super::agents::{CANCELLING, phase_cell};
+use crate::agent_worker::{
+    PROBE_TARGET, TARGET_INSTALL_RUNNING, TARGET_PROBE_RUNNING, probe_kind_refused,
+};
 use crate::app::{Ctx, Handled};
 use crate::keys::{Act, Hint, HintSpec, Keys, Stack, views};
-use crate::store_worker::{StoreReply, StoreRequest};
+use crate::store_worker::{InstallFrame, StoreReply, StoreRequest};
 use crate::target_settings::{
-    READ_NAME, REQUEST_NAMES, TargetRow, TargetsSnapshot, check_add, check_add_ssh,
+    READ_NAME, REQUEST_NAMES, TargetAgent, TargetRow, TargetsSnapshot, check_add, check_add_ssh,
     check_add_ssh_docker, image_refused, target_elsewhere, why,
 };
 use crate::ui::cells;
@@ -63,6 +77,60 @@ pub const HINT_BROWSE: HintSpec = &[
     Hint::One(Act::TargetsProbe, "probe"),
     Hint::One(Act::TargetsRetire, "retire"),
     Hint::One(Act::Reload, "reload"),
+];
+
+/// The Browse keys over a bound ssh or ssh_docker target (MOD-131 M4 P60): `a` lists its agents.
+pub const HINT_BROWSE_AGENTS: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::New, "new"),
+    Hint::One(Act::TargetsProbe, "probe"),
+    Hint::One(Act::TargetsRetire, "retire"),
+    Hint::One(Act::TargetsAgents, "agents"),
+    Hint::One(Act::Reload, "reload"),
+];
+
+/// [`HINT_BROWSE`] while this section's install is planned or runs (MOD-131 M4 P60): `x` still
+/// stops it once the agents list is left.
+pub const HINT_BROWSE_CANCEL: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::New, "new"),
+    Hint::One(Act::TargetsProbe, "probe"),
+    Hint::One(Act::TargetsRetire, "retire"),
+    Hint::One(Act::TargetsCancel, "cancel install"),
+    Hint::One(Act::Reload, "reload"),
+];
+
+/// [`HINT_BROWSE_AGENTS`] while this section's install is planned or runs (MOD-131 M4 P60).
+pub const HINT_BROWSE_AGENTS_CANCEL: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::New, "new"),
+    Hint::One(Act::TargetsProbe, "probe"),
+    Hint::One(Act::TargetsRetire, "retire"),
+    Hint::One(Act::TargetsAgents, "agents"),
+    Hint::One(Act::TargetsCancel, "cancel install"),
+    Hint::One(Act::Reload, "reload"),
+];
+
+/// The agents list's keys (MOD-131 M4 P60), with no install of this section's planned or running.
+pub const HINT_AGENTS: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::TargetsInstall, "install"),
+    Hint::One(Act::Reload, "reload"),
+    Hint::One(Act::Back, "back"),
+];
+
+/// The agents list's keys while this section's install is planned or runs (MOD-131 M4 P60).
+pub const HINT_AGENTS_RUNNING: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "move"),
+    Hint::One(Act::TargetsCancel, "cancel"),
+    Hint::One(Act::Reload, "reload"),
+    Hint::One(Act::Back, "back"),
+];
+
+/// The install question's keys (MOD-131 M4 P60): `y install · n/Esc cancel` by default.
+pub const HINT_CONSENT: HintSpec = &[
+    Hint::One(Act::ConfirmYes, "install"),
+    Hint::All(Act::ConfirmNo, "cancel"),
 ];
 
 /// The Browse keys offline: the list moves and reloads; every write refuses.
@@ -150,6 +218,76 @@ pub const PROBING: &str = "probing\u{2026}";
 
 /// The status cell of a docker row read offline: its status needs the server.
 pub const OFFLINE_STATUS: &str = "offline";
+
+/// The agents list's header word (MOD-131 M4 P60): ` agents on target <name>`.
+pub const AGENTS_TITLE: &str = "agents";
+
+/// An agents list row whose agent declares no in-app source (MOD-131 M4 P60, P62).
+pub const NO_INSTALL_SOURCE: &str = "no in-app source";
+
+/// An agents list row whose agent declares an in-app source (MOD-131 M4 P60).
+pub const INSTALLABLE: &str = "installable";
+
+/// An agents list with no enabled agent in it (MOD-131 M4 P60).
+pub const NO_AGENTS: &str = "no agent is enabled";
+
+/// What the section says of an install the user turned down (MOD-131 M4 P60).
+pub const DECLINED: &str = "install declined";
+
+/// What the section says of an install that was stopped (MOD-131 M4 P60).
+pub const CANCELLED: &str = "install cancelled";
+
+/// `i` while this section's install is planned or runs (MOD-131 M4 P60).
+pub const INSTALL_RUNNING: &str = "an install is already running";
+
+/// The hint's sign of an install question that waits behind another view (MOD-131 M4 P60).
+const QUESTION_WAITS: &str = "an install question waits";
+
+/// [`StoreRequest::TargetInstallPlan`]'s and [`StoreRequest::TargetInstallConfirm`]'s names:
+/// their refusals are the shell's sentence, and this section returns to `Idle` (MOD-131 M4 P60).
+const TARGET_INSTALL_NAMES: [&str; 2] = ["target_install_plan", "target_install_confirm"];
+
+/// [`StoreRequest::InstallCancel`]'s name, shared with an agent's and a code tool's cancel.
+const CANCEL_NAME: &str = "install_cancel";
+
+/// What the install acts of [`views::TARGETS_AGENTS`] the install question swallows rather than
+/// passes (Boxes' `BOXES_CONSENT_SWALLOWS`): the row under the question cannot move.
+const CONSENT_SWALLOWS: &[Act] = &[
+    Act::ListDown,
+    Act::ListUp,
+    Act::TargetsInstall,
+    Act::TargetsCancel,
+    Act::Reload,
+];
+
+/// Why `a` does not open `row`'s agents list (MOD-131 M4 P52, P60), in the worker's own words:
+/// a kind the in-app install does not reach, a build that drives no ssh, or a target no probe
+/// has bound yet.
+fn agents_refusal(row: &TargetRow) -> Option<String> {
+    if !matches!(row.target.kind, TargetKind::Ssh | TargetKind::SshDocker) {
+        return Some(target_install_kind_refused(
+            &row.target.name,
+            row.target.kind,
+        ));
+    }
+    if !cfg!(target_os = "linux") {
+        return Some(ssh_not_linux());
+    }
+    if row.target.box_id.is_none() {
+        return Some(target_not_bound(&row.target.name));
+    }
+    None
+}
+
+/// The one line a finished target install leaves (MOD-131 M4 P59), and whether it is a failure:
+/// the remote pipeline's or the re-probe's.
+fn done_notice(done: &TargetInstallDone) -> (String, bool) {
+    let failed = matches!(
+        done.remote,
+        htui_agent::install::target::RemoteInstallOutcome::Failed { .. }
+    ) || done.verdict.is_err();
+    (done.notice(), failed)
+}
 
 /// The add form's text fields for `kind`, in focus order below the `kind` row (MOD-131 P12): a
 /// docker target's name and image; an ssh target's name, host, user and port (the last two
@@ -349,6 +487,8 @@ pub struct TargetsSection {
     /// The target whose probe runs (P39): its row says [`PROBING`]. Cleared by `TargetProbed`
     /// or the probe's `Failed`.
     probing: Option<TargetId>,
+    /// How far the target install this section asked for has got (MOD-131 M4 P60).
+    install: Install,
     /// The one notice line; drawn in `theme.error` when `is_error` says so or it is a refusal.
     notice: Option<Notice>,
     /// The list's scroll as of the last render, for the Settings pane's scrollbar.
@@ -365,6 +505,102 @@ enum Mode {
     Add(Form),
     /// `d`: the retire question, then the retire in flight.
     Retire(Question),
+    /// `a` (MOD-131 M4 P60): a target's agents list in place of the detail, and the install
+    /// question over it while a plan for that target waits.
+    Agents {
+        /// The target listed.
+        target: TargetId,
+        /// The highlighted row of its agents.
+        cursor: usize,
+    },
+}
+
+/// How far a target install this section asked for has got (MOD-131 M4 P60; Boxes'
+/// `ToolInstall`, keyed on the target and the agent).
+#[derive(Debug, Default)]
+enum Install {
+    /// Nothing is planned, running or waiting to be read.
+    #[default]
+    Idle,
+    /// `i` was pressed and the pre-flight has not answered yet.
+    Planning {
+        /// The target it plans on.
+        target: TargetId,
+        /// The agent it plans.
+        agent: AgentId,
+    },
+    /// A plan waits for `y`, `n` or `Esc`. Held whole: `y` sends it back unchanged.
+    Pending {
+        /// Exactly what `y` accepts.
+        plan: Box<TargetInstallPlan>,
+    },
+    /// The user consented and the stream runs.
+    Running {
+        /// The target it installs on.
+        target: TargetId,
+        /// Whose row the progress cell belongs to.
+        agent: AgentId,
+        /// The phase of the last frame.
+        phase: InstallPhase,
+        /// How far into that phase.
+        done: u64,
+        /// The denominator, when the phase has one.
+        total: Option<u64>,
+        /// `x` was pressed, or the runtime acknowledged one.
+        cancelling: bool,
+    },
+    /// The plan failed on the network: the steps to route around it by hand.
+    Manual {
+        /// The target it planned on.
+        target: TargetId,
+        /// The steps.
+        steps: Box<ManualSteps>,
+        /// Why the plan stopped.
+        message: String,
+    },
+}
+
+impl Install {
+    /// Whether a stream of this section's is planned or runs: the frames it accepts.
+    fn owns_a_stream(&self) -> bool {
+        matches!(self, Self::Planning { .. } | Self::Running { .. })
+    }
+
+    /// The target and agent of a planned or running install.
+    fn subject(&self) -> Option<(TargetId, AgentId)> {
+        match self {
+            Self::Planning { target, agent } | Self::Running { target, agent, .. } => {
+                Some((*target, *agent))
+            }
+            Self::Pending { plan } => Some((plan.target, plan.plan.agent_id)),
+            Self::Idle | Self::Manual { .. } => None,
+        }
+    }
+
+    /// The progress cell of `agent`'s row on `target` while this install plans or runs it.
+    fn cell(&self, target: TargetId, agent: AgentId) -> Option<String> {
+        match self {
+            Self::Planning {
+                target: on,
+                agent: of,
+            } if *on == target && *of == agent => Some(phase_cell(InstallPhase::Planning, 0, None)),
+            Self::Running {
+                target: on,
+                agent: of,
+                cancelling: true,
+                ..
+            } if *on == target && *of == agent => Some(CANCELLING.to_owned()),
+            Self::Running {
+                target: on,
+                agent: of,
+                phase,
+                done,
+                total,
+                ..
+            } if *on == target && *of == agent => Some(phase_cell(*phase, *done, *total)),
+            _ => None,
+        }
+    }
 }
 
 /// One line on the notice row.
@@ -542,6 +778,298 @@ impl TargetsSection {
             Mode::Browse => views::TARGETS_BROWSE,
             Mode::Add(_) => views::TARGETS_FORM,
             Mode::Retire(_) => views::TARGETS_CONFIRM,
+            Mode::Agents { .. } if self.question_open() => views::TARGETS_CONSENT,
+            Mode::Agents { .. } => views::TARGETS_AGENTS,
+        }
+    }
+
+    /// The enabled agents of target `id`, empty when it is not listed.
+    fn agents_of(&self, id: TargetId) -> &[TargetAgent] {
+        self.rows()
+            .iter()
+            .find(|row| row.target.id == id)
+            .map_or(&[][..], |row| row.agents.as_slice())
+    }
+
+    /// The row of `agent` in target `id`'s agents list; the first row when it is not listed.
+    fn agent_row(&self, id: TargetId, agent: AgentId) -> usize {
+        self.agents_of(id)
+            .iter()
+            .position(|row| row.id == agent)
+            .unwrap_or(0)
+    }
+
+    /// Whether the install question is on screen: a plan waits for the target whose agents list
+    /// is open (MOD-131 M4 P60).
+    fn question_open(&self) -> bool {
+        match (&self.mode, &self.install) {
+            (Mode::Agents { target, .. }, Install::Pending { plan }) => plan.target == *target,
+            _ => false,
+        }
+    }
+
+    /// `a` (MOD-131 M4 P60): the selected target's agents list, or why not in the worker's
+    /// words ([`agents_refusal`]); a question or a stream of that target's opens over its row.
+    fn open_agents(&mut self) {
+        if let Some(refusal) = self.write_refusal() {
+            self.notice = refusal.map(Notice::Error);
+            return;
+        }
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        if let Some(refusal) = agents_refusal(row) {
+            self.notice = Some(Notice::Error(refusal));
+            return;
+        }
+        let target = row.target.id;
+        let cursor = match self.install.subject() {
+            Some((on, agent)) if on == target => self.agent_row(target, agent),
+            _ => 0,
+        };
+        self.mode = Mode::Agents { target, cursor };
+        self.notice = None;
+    }
+
+    /// One key in the agents list (MOD-131 M4 P60): the install question answers first while it
+    /// is open; otherwise the first candidate of [`views::TARGETS_AGENTS`] this state accepts,
+    /// and a global act or a declined one is the shell's.
+    fn on_agents_key(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        if self.question_open() {
+            return self.answer_consent(key, ctx);
+        }
+        let chord = ctx.pressed(&key);
+        for act in ctx.keys().actions(views::TARGETS_AGENTS, chord) {
+            match act {
+                Act::ListDown | Act::ListUp => {
+                    if let Mode::Agents { target, cursor } = self.mode {
+                        let last = self.agents_of(target).len().saturating_sub(1);
+                        let next = if act == Act::ListDown {
+                            (cursor + 1).min(last)
+                        } else {
+                            cursor.saturating_sub(1)
+                        };
+                        self.mode = Mode::Agents {
+                            target,
+                            cursor: next,
+                        };
+                    }
+                }
+                Act::TargetsInstall => self.begin_install(ctx),
+                Act::TargetsCancel if self.install.owns_a_stream() => self.cancel_install(ctx),
+                Act::Reload => ctx.request(StoreRequest::Targets),
+                // The manual steps were read once the list is left.
+                Act::Back => {
+                    if matches!(self.install, Install::Manual { .. }) {
+                        self.install = Install::Idle;
+                    }
+                    self.mode = Mode::Browse;
+                }
+                _ => continue,
+            }
+            return Handled::Consumed;
+        }
+        Handled::Pass
+    }
+
+    /// `i` (MOD-131 M4 P60): plan the highlighted agent on the listed target, or say why not.
+    /// Every refusal is local and sends nothing: the install ends with the target's re-probe, so
+    /// a probe beside it would race it, and the runtime holds one install at a time.
+    fn begin_install(&mut self, ctx: &Ctx<'_>) {
+        let Mode::Agents { target, cursor } = self.mode else {
+            return;
+        };
+        if let Some(refusal) = self.write_refusal() {
+            self.notice = refusal.map(Notice::Error);
+            return;
+        }
+        let refusal = if self.probing.is_some() {
+            Some(TARGET_PROBE_RUNNING.to_owned())
+        } else if self.install.owns_a_stream() {
+            Some(INSTALL_RUNNING.to_owned())
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.notice = Some(Notice::Error(refusal));
+            return;
+        }
+        let Some(agent) = self.agents_of(target).get(cursor) else {
+            return;
+        };
+        if !agent.installable {
+            let said = PlanError::NoSource {
+                agent: agent.name.clone(),
+            }
+            .to_string();
+            self.notice = Some(Notice::Error(said));
+            return;
+        }
+        let agent_id = agent.id;
+        self.install = Install::Planning {
+            target,
+            agent: agent_id,
+        };
+        self.notice = None;
+        ctx.request(StoreRequest::TargetInstallPlan { target, agent_id });
+    }
+
+    /// `x` (MOD-131 M4 P60): cancel the install this section planned or runs. The runtime
+    /// answers a cancel with nothing to stop with `Failed { "install_cancel" }`.
+    fn cancel_install(&mut self, ctx: &Ctx<'_>) {
+        if let Install::Running { cancelling, .. } = &mut self.install {
+            *cancelling = true;
+        }
+        ctx.request(StoreRequest::InstallCancel);
+    }
+
+    /// The install question (MOD-131 M4 P60) through [`views::TARGETS_CONSENT`]: `y` sends the
+    /// plan back unchanged, `n`/`Esc` decline. The list's own keys are swallowed so the row under
+    /// the question cannot move; anything else goes to the shell, so `q` still quits.
+    fn answer_consent(&mut self, key: KeyEvent, ctx: &Ctx<'_>) -> Handled {
+        let chord = ctx.pressed(&key);
+        for act in ctx.keys().actions(views::TARGETS_CONSENT, chord) {
+            match act {
+                Act::ConfirmYes => {
+                    if let Install::Pending { plan } =
+                        core::mem::replace(&mut self.install, Install::Idle)
+                    {
+                        self.install = Install::Running {
+                            target: plan.target,
+                            agent: plan.plan.agent_id,
+                            phase: InstallPhase::Planning,
+                            done: 0,
+                            total: None,
+                            cancelling: false,
+                        };
+                        self.notice = None;
+                        ctx.request(StoreRequest::TargetInstallConfirm { plan });
+                    }
+                }
+                Act::ConfirmNo => {
+                    self.install = Install::Idle;
+                    self.notice = Some(Notice::Info(DECLINED.to_owned()));
+                }
+                _ => continue,
+            }
+            return Handled::Consumed;
+        }
+        let swallowed = ctx
+            .keys()
+            .actions(views::TARGETS_AGENTS, chord)
+            .iter()
+            .any(|act| CONSENT_SWALLOWS.contains(act));
+        if swallowed {
+            Handled::Consumed
+        } else {
+            Handled::Pass
+        }
+    }
+
+    /// One install frame (MOD-131 M4 P60, MOD-179 M2-D4). Every install frame reaches every
+    /// Settings section, and an agent's or a code tool's install sends the same `Progress`,
+    /// `Cancelling`, `Cancelled` and `Failed`, so those act here only while this section owns a
+    /// stream: the runtime's one install claim means no other install streams then. A target plan
+    /// is taken only in answer to this section's own `Planning` for its target and agent, and
+    /// opens that target's agents list (from Browse or the list; an open form or question is not
+    /// closed under the user).
+    fn on_install_frame(&mut self, frame: &InstallFrame, ctx: &Ctx<'_>) {
+        let owns_a_stream = self.install.owns_a_stream();
+        match frame {
+            // Settings › Agents' and Settings › Boxes' own frames.
+            InstallFrame::Plan(_)
+            | InstallFrame::Done(_)
+            | InstallFrame::ToolPlan(_)
+            | InstallFrame::ToolDone(_) => {}
+            InstallFrame::Progress { .. }
+            | InstallFrame::Cancelling
+            | InstallFrame::Cancelled
+            | InstallFrame::Failed { .. }
+                if !owns_a_stream => {}
+            InstallFrame::TargetPlan(plan) => {
+                let asked = matches!(
+                    &self.install,
+                    Install::Planning { target, agent }
+                        if *target == plan.target && *agent == plan.plan.agent_id
+                );
+                if asked {
+                    let target = plan.target;
+                    let cursor = self.agent_row(target, plan.plan.agent_id);
+                    self.install = Install::Pending { plan: plan.clone() };
+                    if matches!(self.mode, Mode::Browse | Mode::Agents { .. }) {
+                        self.mode = Mode::Agents { target, cursor };
+                        self.notice = None;
+                    }
+                }
+            }
+            // The re-probe was recorded before this frame was sent: the re-read lists the target
+            // as it is now.
+            InstallFrame::TargetDone(done) => {
+                if matches!(self.install, Install::Running { .. }) {
+                    self.install = Install::Idle;
+                    let (said, failed) = done_notice(done);
+                    self.probe_said(if failed {
+                        Notice::Error(said)
+                    } else {
+                        Notice::Info(said)
+                    });
+                    ctx.request(StoreRequest::Targets);
+                }
+            }
+            InstallFrame::Progress { phase, done, total } => {
+                if let Install::Running {
+                    phase: at,
+                    done: reached,
+                    total: of,
+                    ..
+                } = &mut self.install
+                {
+                    *at = *phase;
+                    *reached = *done;
+                    *of = *total;
+                }
+            }
+            InstallFrame::Cancelling => {
+                if let Install::Running { cancelling, .. } = &mut self.install {
+                    *cancelling = true;
+                }
+            }
+            InstallFrame::Cancelled => {
+                self.install = Install::Idle;
+                self.probe_said(Notice::Info(CANCELLED.to_owned()));
+            }
+            // As a plan does, the steps open the target's agents list from Browse or the list.
+            InstallFrame::Failed {
+                message,
+                manual: Some(steps),
+            } => {
+                let subject = self.install.subject();
+                match subject {
+                    Some((target, agent)) => {
+                        self.install = Install::Manual {
+                            target,
+                            steps: steps.clone(),
+                            message: message.clone(),
+                        };
+                        if matches!(self.mode, Mode::Browse | Mode::Agents { .. }) {
+                            let cursor = self.agent_row(target, agent);
+                            self.mode = Mode::Agents { target, cursor };
+                            self.notice = None;
+                        } else {
+                            self.probe_said(Notice::Error(message.clone()));
+                        }
+                    }
+                    None => {
+                        self.install = Install::Idle;
+                        self.probe_said(Notice::Error(message.clone()));
+                    }
+                }
+            }
+            // Also a plan task's: the installer could not be built, or the task panicked.
+            InstallFrame::Failed { message, .. } => {
+                self.install = Install::Idle;
+                self.probe_said(Notice::Error(message.clone()));
+            }
         }
     }
 
@@ -647,6 +1175,9 @@ impl TargetsSection {
             Some(ssh_not_linux())
         } else if self.probing.is_some() {
             Some(TARGET_PROBE_RUNNING.to_owned())
+        } else if self.install.owns_a_stream() {
+            // MOD-131 M4 P58: the install ends with the target's whole re-probe.
+            Some(TARGET_INSTALL_RUNNING.to_owned())
         } else {
             None
         };
@@ -722,6 +1253,10 @@ impl TargetsSection {
                 Act::New => self.open_add(),
                 Act::TargetsProbe => self.probe(ctx),
                 Act::TargetsRetire => self.ask_retire(ctx.keys()),
+                Act::TargetsAgents => self.open_agents(),
+                // MOD-131 M4 P60: an install outlives leaving the agents list, and `x` still stops
+                // it; otherwise the key is not this state's.
+                Act::TargetsCancel if self.install.owns_a_stream() => self.cancel_install(ctx),
                 // Always allowed: a read never touches a write in flight.
                 Act::Reload => ctx.request(StoreRequest::Targets),
                 // Only when there is something to clear (Boxes' rule).
@@ -857,6 +1392,18 @@ impl TargetsSection {
     fn on_targets(&mut self, snapshot: &TargetsSnapshot, ctx: &Ctx<'_>) {
         let keys = ctx.keys();
         self.take(snapshot, ctx);
+        // MOD-131 M4 P60: the agents list follows its target; one gone from the list closes it.
+        if let Mode::Agents { target, cursor } = self.mode
+            && snapshot.read_failed.is_none()
+        {
+            match snapshot.rows.iter().find(|row| row.target.id == target) {
+                Some(row) => {
+                    let cursor = cursor.min(row.agents.len().saturating_sub(1));
+                    self.mode = Mode::Agents { target, cursor };
+                }
+                None => self.mode = Mode::Browse,
+            }
+        }
         match (self.busy, &self.mode) {
             (busy, Mode::Add(form)) if is_add(busy) && snapshot.added.is_some() => {
                 let name = form.text(NAME).to_owned();
@@ -909,12 +1456,27 @@ impl TargetsSection {
 
     /// The hint spec for the mode.
     fn hint_spec(&self) -> HintSpec {
+        let owns = self.install.owns_a_stream();
         match &self.mode {
             Mode::Browse if self.snapshot.is_none() || self.unavailable.is_some() => HINT_RELOAD,
             Mode::Browse if self.offline() => HINT_OFFLINE,
-            Mode::Browse => HINT_BROWSE,
+            Mode::Browse => {
+                // MOD-131 M4 P60: `a` is offered exactly where it opens a list.
+                let agents = self
+                    .selected_row()
+                    .is_some_and(|row| agents_refusal(row).is_none());
+                match (agents, owns) {
+                    (true, true) => HINT_BROWSE_AGENTS_CANCEL,
+                    (true, false) => HINT_BROWSE_AGENTS,
+                    (false, true) => HINT_BROWSE_CANCEL,
+                    (false, false) => HINT_BROWSE,
+                }
+            }
             Mode::Add(_) => HINT_FORM,
             Mode::Retire(_) => HINT_CONFIRM,
+            Mode::Agents { .. } if self.question_open() => HINT_CONSENT,
+            Mode::Agents { .. } if owns => HINT_AGENTS_RUNNING,
+            Mode::Agents { .. } => HINT_AGENTS,
         }
     }
 
@@ -924,6 +1486,13 @@ impl TargetsSection {
         if self.probing.is_some() {
             hint.push_str(" \u{b7} ");
             hint.push_str(PROBING);
+        }
+        let listing = matches!(self.mode, Mode::Agents { .. });
+        if self.install.owns_a_stream() && !listing {
+            hint.push_str(" \u{b7} installing\u{2026}");
+        }
+        if matches!(self.install, Install::Pending { .. }) && !self.question_open() {
+            hint.push_str(&format!(" \u{b7} {QUESTION_WAITS}"));
         }
         if self.busy.is_some() {
             hint.push_str(" \u{b7} saving\u{2026}");
@@ -952,10 +1521,131 @@ impl TargetsSection {
         let [list_area, detail] =
             Layout::horizontal([Constraint::Length(LIST_WIDTH), Constraint::Min(0)]).areas(area);
         self.render_list(frame, list_area, ctx);
-        if let Some(row) = self.selected_row() {
+        // MOD-131 M4 P60: the agents list replaces the detail, as Boxes' tools view does.
+        if let Mode::Agents { target, cursor } = self.mode {
+            self.render_agents(frame, detail, target, cursor, ctx);
+        } else if let Some(row) = self.selected_row() {
             let lines = self.detail(row, detail.width, ctx);
             frame.render_widget(Paragraph::new(lines), detail);
         }
+    }
+
+    /// The agents list (MOD-131 M4 P60): a dim header naming the target, one `kit::list` row per
+    /// enabled agent (name, status, and `installable`, [`NO_INSTALL_SOURCE`] or the progress
+    /// cell of a running install), then the install question's lines or a failed plan's manual
+    /// steps under a blank line.
+    fn render_agents(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        target: TargetId,
+        cursor: usize,
+        ctx: &Ctx<'_>,
+    ) {
+        let theme = ctx.theme;
+        let Some(row) = self.rows().iter().find(|row| row.target.id == target) else {
+            return;
+        };
+        // Behind the list's gutter cell, so the header lines up with the rows under it.
+        let mut header = vec![Line::styled(
+            format!(" {AGENTS_TITLE} on target {}", row.target.name),
+            theme.dim,
+        )];
+        if row.agents.is_empty() {
+            header.push(Line::styled(format!(" {NO_AGENTS}"), theme.dim));
+        }
+        let header_height = u16::try_from(header.len()).unwrap_or(u16::MAX);
+        let list_height = u16::try_from(row.agents.len()).unwrap_or(u16::MAX);
+        let [header_area, list_area, pane_area] = Layout::vertical([
+            Constraint::Length(header_height),
+            Constraint::Length(list_height),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        frame.render_widget(Paragraph::new(header), header_area);
+
+        let cells: Vec<[String; 3]> = row
+            .agents
+            .iter()
+            .map(|agent| {
+                let status = agent.status.map_or_else(
+                    || "\u{2014}".to_owned(),
+                    |status| status.as_str().to_owned(),
+                );
+                let source = self.install.cell(target, agent.id).unwrap_or_else(|| {
+                    if agent.installable {
+                        INSTALLABLE.to_owned()
+                    } else {
+                        NO_INSTALL_SOURCE.to_owned()
+                    }
+                });
+                [agent.name.clone(), status, source]
+            })
+            .collect();
+        let widths: [usize; 2] = core::array::from_fn(|column| {
+            cells
+                .iter()
+                .map(|cell| cells::cell_width(&cell[column]))
+                .max()
+                .unwrap_or(0)
+        });
+        let pad = |text: &str, width: usize| {
+            let gap = width.saturating_sub(cells::cell_width(text));
+            format!("{text}{}", " ".repeat(gap))
+        };
+        let lines: Vec<list::Row<'static>> = cells
+            .iter()
+            .map(|[name, status, source]| list::Row {
+                line: Line::styled(
+                    format!(
+                        "{}  {}  {source}",
+                        pad(name, widths[0]),
+                        pad(status, widths[1])
+                    ),
+                    theme.base,
+                ),
+                kind: RowKind::Item,
+            })
+            .collect();
+        let offset = list::scroll_into_view(cursor, 0, usize::from(list_area.height), lines.len());
+        list::render(
+            frame,
+            list_area,
+            &lines,
+            Some(cursor),
+            offset,
+            ctx.accent(),
+            theme,
+        );
+
+        let behind_gutter = |text: &str, style| Line::styled(format!(" {text}"), style);
+        let mut pane: Vec<Line<'static>> = Vec::new();
+        match &self.install {
+            Install::Pending { plan } if plan.target == target => {
+                pane.push(Line::default());
+                pane.extend(
+                    plan.consent_lines()
+                        .iter()
+                        .map(|line| behind_gutter(line, theme.base)),
+                );
+            }
+            Install::Manual {
+                target: on,
+                steps,
+                message,
+            } if *on == target => {
+                pane.push(Line::default());
+                pane.push(behind_gutter(message, theme.error));
+                pane.extend(
+                    steps
+                        .lines()
+                        .iter()
+                        .map(|line| behind_gutter(line, theme.base)),
+                );
+            }
+            _ => {}
+        }
+        frame.render_widget(Paragraph::new(pane).wrap(Wrap { trim: false }), pane_area);
     }
 
     /// The list: `<name>  <kind>  <status>`, the status [`PROBING`] while that row's probe runs.
@@ -1354,17 +2044,19 @@ fn detail_rows(
         };
         rows.push(("probed from", prober));
     }
-    if row.agents.is_empty() {
+    // MOD-131 M4 P60: the card lists every enabled agent; the detail, the probed ones as before.
+    let probed: Vec<(&str, _)> = row.probed_agents().collect();
+    if probed.is_empty() {
         rows.push(("agents", "\u{2014}".to_owned()));
     } else {
-        for (at, (name, status)) in row.agents.iter().enumerate() {
+        for (at, (name, status)) in probed.iter().enumerate() {
             let label = if at == 0 { "agents" } else { "" };
             rows.push((label, format!("{name}  {}", status.as_str())));
         }
     }
     let mut items: Vec<Detail> = rows.into_iter().map(Detail::field).collect();
     if row.login.is_empty() {
-        let value = if row.agents.is_empty() {
+        let value = if probed.is_empty() {
             "\u{2014}".to_owned()
         } else {
             ALL_LOGGED_IN.to_owned()
@@ -1521,7 +2213,7 @@ impl SettingsSection for TargetsSection {
                 }
                 Handled::Consumed
             }
-            Mode::Browse | Mode::Retire(_) => Handled::Pass,
+            Mode::Browse | Mode::Retire(_) | Mode::Agents { .. } => Handled::Pass,
         }
     }
 
@@ -1530,6 +2222,7 @@ impl SettingsSection for TargetsSection {
             Mode::Browse => self.on_browse_key(key, ctx),
             Mode::Add(_) => self.on_form_key(key, ctx),
             Mode::Retire(_) => self.on_question_key(key, ctx),
+            Mode::Agents { .. } => self.on_agents_key(key, ctx),
         }
     }
 
@@ -1574,6 +2267,20 @@ impl SettingsSection for TargetsSection {
             {
                 self.probing = None;
                 self.probe_said(Notice::Error(message.clone()));
+            }
+            StoreReply::Install(frame) => self.on_install_frame(frame, ctx),
+            // MOD-131 M4 P60: a refused pre-flight or confirm (the claim held, a probe running, a
+            // kind or a row refused) is the shell's sentence; all this section owes is a state a
+            // second `i` starts from.
+            StoreReply::Failed { request, .. } if TARGET_INSTALL_NAMES.contains(request) => {
+                self.install = Install::Idle;
+            }
+            // A cancel with nothing left to stop; an agent's or a tool's cancel shares the name,
+            // so only while this section owns a stream.
+            StoreReply::Failed { request, .. }
+                if *request == CANCEL_NAME && self.install.owns_a_stream() =>
+            {
+                self.install = Install::Idle;
             }
             _ => {}
         }

@@ -1597,6 +1597,75 @@ async fn y_confirms_exactly_the_plan_that_was_shown() {
     );
 }
 
+/// MOD-131 M4 P60 (MOD-179 M2-D4 both ways): a target install's own frames, its plan and its
+/// end, are Settings › Targets'; they leave this section's question open and its running install
+/// running.
+#[tokio::test]
+async fn a_target_installs_frames_leave_the_agents_pane_alone() {
+    let bench = SectionBench::new().await;
+    let row = registry_row("declared", true);
+    let agent_id = row.agent.id;
+    let mut section = section_over(&bench, vec![row]);
+    let plan = demo_plan(agent_id, "declared", Some(&"ab".repeat(32)));
+    let target_plan = htui_agent::install::target::TargetInstallPlan {
+        target: htui_core::model::TargetId::new(),
+        target_name: "devbox".to_owned(),
+        place: "dev.example".to_owned(),
+        home: PathBuf::from("/home/ci"),
+        plan: plan.clone(),
+    };
+    let target_done = htui_agent::install::target::TargetInstallDone {
+        target: target_plan.target,
+        target_name: "devbox".to_owned(),
+        agent_name: "declared".to_owned(),
+        remote: htui_agent::install::target::RemoteInstallOutcome::Failed {
+            record: InstallRecord {
+                sha256: "ab".repeat(32),
+                published: true,
+                archive: plan.archive_url.clone(),
+                platform: plan.platform.clone(),
+                installed_at: htui_core::fixtures::demo_at(0, 0),
+            },
+            version: "1.2.3".to_owned(),
+            status: ProbeStatus::Missing,
+            stderr_tail: None,
+            restored: None,
+        },
+        verdict: Err("the re-probe failed".to_owned()),
+    };
+    let target_frames = [
+        StoreReply::Install(InstallFrame::TargetPlan(Box::new(target_plan))),
+        StoreReply::Install(InstallFrame::TargetDone(Box::new(target_done))),
+    ];
+
+    // Pending: the question stays, and `y` still confirms this section's own plan.
+    bench.reply(
+        &mut section,
+        &StoreReply::Install(InstallFrame::Plan(Box::new(plan.clone()))),
+    );
+    let _ = bench.drained();
+    let before = render_section(&section, &bench.ctx());
+    for frame in &target_frames {
+        bench.reply(&mut section, frame);
+    }
+    assert_eq!(render_section(&section, &bench.ctx()), before);
+    assert!(bench.drained().is_empty());
+
+    // Running: the cell keeps the install's phase and nothing is read again.
+    assert_eq!(bench.key(&mut section, "y"), Handled::Consumed);
+    let _ = bench.drained();
+    let before = render_section(&section, &bench.ctx());
+    for frame in &target_frames {
+        bench.reply(&mut section, frame);
+    }
+    assert_eq!(render_section(&section, &bench.ctx()), before);
+    assert!(bench.drained().is_empty());
+    assert_eq!(
+        on_box_cell(&render_section(&section, &bench.ctx()), "declared"),
+        "planning\u{2026}"
+    );
+}
+
 /// The consent pane, every line of plan D13 in order — and both wordings of the digest line, since
 /// eight of the registry's forty entries publish no `sha256` and the honest sentence for those is
 /// what the user is agreeing to.

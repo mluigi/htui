@@ -10,7 +10,7 @@
 use chrono::{DateTime, Duration, Utc};
 use htui::store_worker::{StoreReply, StoreRequest, serve};
 use htui::target_settings::{
-    self, REQUEST_NAMES, TargetRow, TargetWrites, TargetsSnapshot, add_docker_target,
+    self, REQUEST_NAMES, TargetAgent, TargetRow, TargetWrites, TargetsSnapshot, add_docker_target,
     image_refused, target_elsewhere, why,
 };
 use htui_agent::probe::ProbeStatus;
@@ -177,7 +177,8 @@ async fn add_creates_a_docker_target_bound_to_a_container_of_this_box() {
         "never probed \u{b7} p probes it"
     );
     assert!(!dev.read_only(snapshot.here));
-    assert!(dev.agents.is_empty());
+    // MOD-131 M4 P60: every enabled agent is listed, and none has a status before a probe.
+    assert!(dev.agents.iter().all(|agent| agent.status.is_none()));
     assert!(dev.login.is_empty());
 
     let docker: Vec<_> = store
@@ -458,7 +459,7 @@ async fn an_unauthenticated_child_row_gives_one_login_hint() {
     let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
     let dev = row(&snapshot, "dev");
     assert_eq!(
-        dev.agents,
+        probed(dev),
         [(agent.name.clone(), ProbeStatus::Unauthenticated)]
     );
     assert_eq!(dev.login.len(), 1, "{:?}", dev.login);
@@ -469,6 +470,83 @@ async fn an_unauthenticated_child_row_gives_one_login_hint() {
         "{}",
         dev.login[0].command
     );
+}
+
+/// The `(name, status)` of each of `row`'s agents a probe wrote a status for, by name.
+fn probed(row: &TargetRow) -> Vec<(String, ProbeStatus)> {
+    row.agents
+        .iter()
+        .filter_map(|agent| agent.status.map(|status| (agent.name.clone(), status)))
+        .collect()
+}
+
+/// MOD-131 M4 P60: a row lists every **enabled** agent row, by name, not only those the probe
+/// wrote: each with the bound box's status when its probe wrote one, and whether the row declares
+/// an in-app source (`launch::declares_install`). A disabled row is not listed.
+#[tokio::test]
+async fn the_read_lists_every_enabled_agent_with_its_status_and_source() {
+    let mut data = demo_data();
+    for row in &mut data.boxes {
+        if row.id == ids::BOX {
+            row.probed_tags.push("docker".to_owned());
+        }
+    }
+    assert!(data.agents.len() > 2, "the demo seeds several agents");
+    let disabled = data.agents.last_mut().expect("an agent");
+    disabled.enabled = false;
+    let disabled = disabled.id;
+    let store = MemStore::from_demo(data.clone());
+    let backend = Backend::memory(store.clone());
+    let (snapshot, _) = added_dev(&backend).await;
+    let child = row(&snapshot, "dev")
+        .bound
+        .clone()
+        .expect("a container box");
+    let probed_agent = data.agents[0].clone();
+    let at = Utc::now();
+    store
+        .upsert_agent_box(&AgentBox {
+            agent_id: probed_agent.id,
+            box_id: child.id,
+            enabled: false,
+            version: None,
+            path: None,
+            probed_at: Some(at),
+            quota: None,
+            quota_at: None,
+            updated_at: at,
+            probe: Some(json!({ "status": "unauthenticated" })),
+        })
+        .await
+        .expect("a child row");
+
+    let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+    let dev = row(&snapshot, "dev");
+    let mut expected: Vec<TargetAgent> = data
+        .agents
+        .iter()
+        .filter(|agent| agent.enabled)
+        .map(|agent| TargetAgent {
+            id: agent.id,
+            name: agent.name.clone(),
+            status: (agent.id == probed_agent.id).then_some(ProbeStatus::Unauthenticated),
+            installable: htui_agent::launch::declares_install(&agent.launch),
+        })
+        .collect();
+    expected.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(dev.agents, expected);
+    assert!(dev.agents.iter().all(|agent| agent.id != disabled));
+    // The seeds hold both kinds, so the column is read rather than assumed.
+    assert!(
+        dev.agents.iter().any(|agent| agent.installable),
+        "{expected:?}"
+    );
+    assert!(
+        dev.agents.iter().any(|agent| !agent.installable),
+        "{expected:?}"
+    );
+    // The local target is no target to install on: it lists none.
+    assert!(row(&snapshot, LOCAL_TARGET_NAME).agents.is_empty());
 }
 
 /// P41: `Applied` drops the row.
@@ -1477,20 +1555,29 @@ mod section {
     use std::path::Path;
 
     use htui::agent_worker::{
-        ProbedTarget, TARGET_PROBE_RUNNING, TargetProbeReport, probe_kind_refused,
+        ProbedTarget, TARGET_INSTALL_RUNNING, TARGET_PROBE_RUNNING, TargetProbeReport,
+        probe_kind_refused,
     };
     use htui::app::{Action, Handled};
+    use htui::store_worker::InstallFrame;
     use htui::testkit::{Harness, SectionBench};
     use htui::ui::tabs::settings::targets::{
-        ALL_LOGGED_IN, DOCKER_FORM_HEADER, LOCAL_NOTE, NO_CONTAINER, PROBING,
-        SSH_DOCKER_FORM_HEADER, SSH_FORM_HEADER, UNKNOWN_PROBER, field_labels, local_elsewhere,
-        local_elsewhere_not_retired, local_not_retired, no_add_kind, remote_volume_removal,
-        retire_question, retire_remote_container_question, retire_remote_question,
-        retire_unbound_question, retired_remote, retired_remote_container,
+        AGENTS_TITLE, ALL_LOGGED_IN, DOCKER_FORM_HEADER, INSTALLABLE, LOCAL_NOTE, NO_CONTAINER,
+        NO_INSTALL_SOURCE, PROBING, SSH_DOCKER_FORM_HEADER, SSH_FORM_HEADER, UNKNOWN_PROBER,
+        field_labels, local_elsewhere, local_elsewhere_not_retired, local_not_retired, no_add_kind,
+        remote_volume_removal, retire_question, retire_remote_container_question,
+        retire_remote_question, retire_unbound_question, retired_remote, retired_remote_container,
     };
     use htui::ui::tabs::settings::{SettingsSection, SettingsTab, TargetsSection};
     use htui_agent::docker::container::{HostUser, login_command};
-    use htui_core::model::{Agent, BoxProbe, OsFamily, ProbedTool};
+    use htui_agent::install::target::{
+        RemoteInstallOutcome, TargetInstallDone, TargetInstallPlan, target_install_kind_refused,
+    };
+    use htui_agent::install::tool::{Manager, ToolAction, ToolPlan, ToolRoute};
+    use htui_agent::install::{InstallRecord, PlanError};
+    use htui_agent::{ArchiveFormat, InstallPhase, InstallPlan, ManualSteps};
+    use htui_core::model::{Agent, BoxProbe, OsFamily, ProbedTool, target_not_bound};
+    use std::path::PathBuf;
     use uuid::Uuid;
 
     use super::*;
@@ -3160,5 +3247,594 @@ mod section {
         let frame = harness.render();
         assert!(!frame.contains("dev  docker"), "{frame}");
         assert!(frame.contains("retired target dev"), "{frame}");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-131 M4 P60: the agents list, the install question and the stream
+    // -----------------------------------------------------------------------------------------
+
+    /// `devbox` bound and probed with the first demo agent not logged in, read again, and the
+    /// section on it: the world every agents-list case starts from.
+    async fn probed_devbox() -> (TargetsSnapshot, SectionBench, TargetsSection) {
+        let (store, backend, snapshot) = with_devbox().await;
+        let agent = demo_data().agents[0].clone();
+        probe_devbox(&store, &snapshot, &agent).await;
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let (bench, section) = bench_on(&snapshot, "devbox").await;
+        (snapshot, bench, section)
+    }
+
+    /// The place in `devbox`'s list of the first agent that does (`true`) or does not declare an
+    /// in-app source, and that agent.
+    fn agent_where(snapshot: &TargetsSnapshot, installable: bool) -> (usize, TargetAgent) {
+        row(snapshot, "devbox")
+            .agents
+            .iter()
+            .enumerate()
+            .find(|(_, agent)| agent.installable == installable)
+            .map(|(at, agent)| (at, agent.clone()))
+            .expect("the seeds hold an agent of each kind")
+    }
+
+    /// `a`, then `j` down to row `at`; whatever that sent is drained.
+    fn open_at(bench: &SectionBench, section: &mut TargetsSection, at: usize) {
+        assert_eq!(bench.key(section, "a"), Handled::Consumed);
+        for _ in 0..at {
+            bench.key(section, "j");
+        }
+        let _ = bench.drained();
+    }
+
+    /// A plan of `agent` on `target`, as the worker's pre-flight answers it: every value made up.
+    fn target_plan(target: &TargetRow, agent: &TargetAgent) -> TargetInstallPlan {
+        let root = PathBuf::from("/home/ci/.local/share/htui/agents");
+        TargetInstallPlan {
+            target: target.target.id,
+            target_name: target.target.name.clone(),
+            place: "dev.example".to_owned(),
+            home: PathBuf::from("/home/ci"),
+            plan: InstallPlan {
+                agent_id: agent.id,
+                agent_name: agent.name.clone(),
+                tool: "demo_server".to_owned(),
+                registry_id: "demo-acp".to_owned(),
+                registry_name: "Demo".to_owned(),
+                version: "1.2.3".to_owned(),
+                platform: "linux-x86_64".to_owned(),
+                archive_url: "http://127.0.0.1:1/archive.zip".to_owned(),
+                format: ArchiveFormat::Zip,
+                content_length: Some(4 * 1024 * 1024),
+                sha256: Some("ab".repeat(32)),
+                cmd: "./demo_server".to_owned(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                license: Some("proprietary".to_owned()),
+                license_url: None,
+                install_dir: root.join("demo-acp/1.2.3"),
+                root,
+                existing_versions: Vec::new(),
+                available_bytes: Some(64 * 1024 * 1024),
+                need_bytes: Some(16 * 1024 * 1024),
+                args_differ: false,
+                consent: None,
+                recorded: None,
+                registry_cached_age_secs: None,
+                planned_at: DateTime::<Utc>::UNIX_EPOCH,
+            },
+        }
+    }
+
+    /// The frame `plan` arrives in.
+    fn plan_frame(plan: &TargetInstallPlan) -> StoreReply {
+        StoreReply::Install(InstallFrame::TargetPlan(Box::new(plan.clone())))
+    }
+
+    /// The end of `plan`'s install: promoted there, and the re-probe found it not logged in.
+    fn installed(plan: &TargetInstallPlan) -> TargetInstallDone {
+        TargetInstallDone {
+            target: plan.target,
+            target_name: plan.target_name.clone(),
+            agent_name: plan.plan.agent_name.clone(),
+            remote: RemoteInstallOutcome::Installed {
+                record: InstallRecord {
+                    sha256: "ab".repeat(32),
+                    published: true,
+                    archive: plan.plan.archive_url.clone(),
+                    platform: plan.plan.platform.clone(),
+                    installed_at: DateTime::<Utc>::UNIX_EPOCH,
+                },
+                version: plan.plan.version.clone(),
+                dir: plan.plan.install_dir.clone(),
+                status: ProbeStatus::Unauthenticated,
+                removed_versions: Vec::new(),
+                digest_changed: false,
+            },
+            verdict: Ok(Some(ProbeStatus::Unauthenticated)),
+        }
+    }
+
+    /// The by-hand steps a plan that failed on the network leaves.
+    fn manual_steps() -> ManualSteps {
+        ManualSteps {
+            registry_url: "https://example.invalid/registry.json".to_owned(),
+            id: "demo-acp".to_owned(),
+            platform: "linux-x86_64".to_owned(),
+            version: Some("1.2.3".to_owned()),
+            unpack_into: PathBuf::from("/home/ci/.local/share/htui/agents/demo-acp/1.2.3"),
+            cmd: Some("./demo_server".to_owned()),
+            override_key: "HTUI_TOOL_DEMO_SERVER".to_owned(),
+        }
+    }
+
+    /// `i` on the installable row, its plan, and `y`: an install of it running; returns the plan.
+    fn run_install(
+        snapshot: &TargetsSnapshot,
+        bench: &SectionBench,
+        section: &mut TargetsSection,
+    ) -> TargetInstallPlan {
+        let (at, agent) = agent_where(snapshot, true);
+        open_at(bench, section, at);
+        bench.key(section, "i");
+        let plan = target_plan(row(snapshot, "devbox"), &agent);
+        bench.reply(section, &plan_frame(&plan));
+        bench.key(section, "y");
+        let _ = bench.drained();
+        plan
+    }
+
+    /// P60: `a` on a bound ssh target lists every enabled agent: its name, the bound box's status
+    /// (a dash before a probe wrote one) and whether it installs in-app. It sends nothing, and
+    /// `Esc` goes back to the target's detail.
+    #[tokio::test]
+    async fn agents_list() {
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        assert!(bench.key_hint(&section).contains("a agents"));
+        assert_eq!(bench.key(&mut section, "a"), Handled::Consumed);
+        assert!(requests(&bench).is_empty());
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        assert!(
+            flat.contains(&format!("{AGENTS_TITLE} on target devbox")),
+            "{frame}"
+        );
+        let devbox = row(&snapshot, "devbox");
+        assert!(devbox.agents.len() > 2, "{:?}", devbox.agents);
+        for agent in &devbox.agents {
+            let status = agent.status.map_or("\u{2014}", |status| status.as_str());
+            let source = if agent.installable {
+                INSTALLABLE
+            } else {
+                NO_INSTALL_SOURCE
+            };
+            assert!(
+                flat.contains(&format!("{} {status} {source}", agent.name)),
+                "{}: {frame}",
+                agent.name
+            );
+        }
+        let hint = bench.key_hint(&section);
+        assert!(hint.contains("i install"), "{hint}");
+        assert!(hint.contains("back"), "{hint}");
+        snap("agents_list", &frame);
+
+        assert_eq!(bench.key(&mut section, "esc"), Handled::Consumed);
+        let frame = self::frame(&bench, &section);
+        assert!(!listing(&frame), "{frame}");
+        assert!(self::flat(&frame).contains("host dev.example"), "{frame}");
+    }
+
+    /// P52, P60: `a` opens the list on a bound ssh or ssh_docker target only, and says why
+    /// anywhere else with the worker's own sentences: a docker target's names MOD-185, the local
+    /// one's Settings › Agents, and an unbound one is not bound yet. Nothing is sent.
+    #[tokio::test]
+    async fn a_opens_the_list_on_a_bound_ssh_or_ssh_docker_target_only() {
+        let (_, _, snapshot) = with_dev().await;
+        let (bench, mut section) = bench_on(&snapshot, "dev").await;
+        assert!(!bench.key_hint(&section).contains("agents"));
+        bench.key(&mut section, "a");
+        let frame = frame(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&target_install_kind_refused(
+                "dev",
+                TargetKind::Docker
+            ))),
+            "{frame}"
+        );
+        assert!(frame.contains("MOD-185"), "{frame}");
+        assert!(!listing(&frame), "{frame}");
+        assert!(requests(&bench).is_empty());
+
+        let (bench, mut section) = bench_on(&snapshot, LOCAL_TARGET_NAME).await;
+        bench.key(&mut section, "a");
+        assert!(
+            flat(&frame_of(&bench, &section)).contains(&flat(&target_install_kind_refused(
+                LOCAL_TARGET_NAME,
+                TargetKind::Local
+            ))),
+        );
+        assert!(requests(&bench).is_empty());
+
+        let (_, _, snapshot) = with_devbox().await;
+        let (bench, mut section) = bench_on(&snapshot, "devbox").await;
+        bench.key(&mut section, "a");
+        let frame = frame_of(&bench, &section);
+        assert!(
+            flat(&frame).contains(&flat(&target_not_bound("devbox"))),
+            "{frame}"
+        );
+        assert!(!listing(&frame), "{frame}");
+
+        // A bound ssh_docker target opens it.
+        let (store, backend, snapshot) = with_remote_dev().await;
+        let agent = demo_data().agents[0].clone();
+        probe_remote_dev(&store, &snapshot, &agent).await;
+        let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+        let (bench, mut section) = bench_on(&snapshot, "remote-dev").await;
+        assert!(bench.key_hint(&section).contains("a agents"));
+        bench.key(&mut section, "a");
+        let frame = frame_of(&bench, &section);
+        assert!(
+            flat(&frame).contains(&format!("{AGENTS_TITLE} on target remote-dev")),
+            "{frame}"
+        );
+        assert!(
+            flat(&frame).contains(&format!("{} unauthenticated", agent.name)),
+            "{frame}"
+        );
+    }
+
+    /// Whether `frame` shows a target's agents list (its header).
+    fn listing(frame: &str) -> bool {
+        flat(frame).contains(&format!("{AGENTS_TITLE} on target"))
+    }
+
+    /// The section's frame at [`WIDTH`] (a name the cases that shadow `frame` can still call).
+    fn frame_of(bench: &SectionBench, section: &TargetsSection) -> String {
+        frame(bench, section)
+    }
+
+    /// P60: `i` plans the highlighted row on this target; the plan's frame opens the question
+    /// with `TargetInstallPlan::consent_lines`; `y` sends the plan back unchanged; the progress
+    /// cell follows the frames; `x` cancels; `TargetDone` says the notice and reads again.
+    #[tokio::test]
+    async fn i_plans_y_confirms_the_plan_shown_and_done_reads_again() {
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        let devbox = row(&snapshot, "devbox").clone();
+        let (at, agent) = agent_where(&snapshot, true);
+        open_at(&bench, &mut section, at);
+
+        assert_eq!(bench.key(&mut section, "i"), Handled::Consumed);
+        match &requests(&bench)[..] {
+            [StoreRequest::TargetInstallPlan { target, agent_id }] => {
+                assert_eq!(*target, devbox.target.id);
+                assert_eq!(*agent_id, agent.id);
+            }
+            other => panic!("one plan request: {other:?}"),
+        }
+        assert!(flat(&frame(&bench, &section)).contains(&format!("{} ", agent.name)));
+        assert!(frame(&bench, &section).contains("planning\u{2026}"));
+        // A second `i` while it plans sends nothing.
+        bench.key(&mut section, "i");
+        assert!(requests(&bench).is_empty());
+
+        let plan = target_plan(&devbox, &agent);
+        bench.reply(&mut section, &plan_frame(&plan));
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        for line in plan.consent_lines() {
+            assert!(flat.contains(&self::flat(&line)), "{line}: {frame}");
+        }
+        let hint = bench.key_hint(&section);
+        assert!(hint.contains("y install"), "{hint}");
+        snap("agents_consent", &frame);
+        // The list under the question does not move.
+        assert_eq!(bench.key(&mut section, "j"), Handled::Consumed);
+        assert!(requests(&bench).is_empty());
+
+        assert_eq!(bench.key(&mut section, "y"), Handled::Consumed);
+        match &requests(&bench)[..] {
+            [StoreRequest::TargetInstallConfirm { plan: sent }] => assert_eq!(**sent, plan),
+            other => panic!("one confirm: {other:?}"),
+        }
+        bench.reply(
+            &mut section,
+            &StoreReply::Install(InstallFrame::Progress {
+                phase: InstallPhase::Uploading,
+                done: 1024 * 1024,
+                total: Some(4 * 1024 * 1024),
+            }),
+        );
+        let frame = self::frame(&bench, &section);
+        assert!(frame.contains("uploading 25%"), "{frame}");
+        assert!(
+            !self::flat(&frame).contains("license"),
+            "the question closed: {frame}"
+        );
+        assert!(bench.key_hint(&section).contains("x cancel"));
+        snap("agents_running", &frame);
+
+        assert_eq!(bench.key(&mut section, "x"), Handled::Consumed);
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::InstallCancel]
+        ));
+        bench.reply(&mut section, &StoreReply::Install(InstallFrame::Cancelling));
+        assert!(self::frame(&bench, &section).contains("cancelling\u{2026}"));
+
+        let done = installed(&plan);
+        bench.reply(
+            &mut section,
+            &StoreReply::Install(InstallFrame::TargetDone(Box::new(done.clone()))),
+        );
+        assert!(matches!(requests(&bench)[..], [StoreRequest::Targets]));
+        let frame = self::frame(&bench, &section);
+        assert!(
+            self::flat(&frame).contains(&self::flat(&done.notice())),
+            "{frame}"
+        );
+        assert!(!frame.contains("cancelling"), "{frame}");
+        snap("agents_done", &frame);
+    }
+
+    /// P60: `n` and `Esc` decline the question: `install declined`, nothing is sent, and `i`
+    /// plans again.
+    #[tokio::test]
+    async fn n_or_esc_declines_the_question() {
+        for answer in ["n", "esc"] {
+            let (snapshot, bench, mut section) = probed_devbox().await;
+            let (at, agent) = agent_where(&snapshot, true);
+            open_at(&bench, &mut section, at);
+            bench.key(&mut section, "i");
+            let plan = target_plan(row(&snapshot, "devbox"), &agent);
+            bench.reply(&mut section, &plan_frame(&plan));
+            let _ = bench.drained();
+            assert_eq!(bench.key(&mut section, answer), Handled::Consumed);
+            assert!(requests(&bench).is_empty(), "{answer}");
+            let frame = frame(&bench, &section);
+            assert!(frame.contains("install declined"), "{answer}: {frame}");
+            assert!(!flat(&frame).contains("license"), "{answer}: {frame}");
+            assert!(listing(&frame), "the list stays: {frame}");
+            bench.key(&mut section, "i");
+            assert!(matches!(
+                requests(&bench)[..],
+                [StoreRequest::TargetInstallPlan { .. }]
+            ));
+        }
+    }
+
+    /// P52, P60: `i` on a row that declares no source says MOD-20's sentence and sends nothing;
+    /// `p` while an install runs says the worker's own refusal, as does a second `i`.
+    #[tokio::test]
+    async fn i_without_a_source_and_p_while_installing_are_refused_here() {
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        let (at, agent) = agent_where(&snapshot, false);
+        open_at(&bench, &mut section, at);
+        bench.key(&mut section, "i");
+        assert!(requests(&bench).is_empty());
+        let said = PlanError::NoSource {
+            agent: agent.name.clone(),
+        }
+        .to_string();
+        assert!(flat(&frame(&bench, &section)).contains(&flat(&said)));
+
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        run_install(&snapshot, &bench, &mut section);
+        bench.key(&mut section, "esc");
+        bench.key(&mut section, "p");
+        assert!(requests(&bench).is_empty());
+        assert!(flat(&frame(&bench, &section)).contains(&flat(TARGET_INSTALL_RUNNING)));
+        // Out of the list, the hint still says an install runs, and `x` still stops it.
+        assert!(bench.key_hint(&section).contains("installing\u{2026}"));
+        bench.key(&mut section, "x");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::InstallCancel]
+        ));
+    }
+
+    /// P60: a plan that failed on the network leaves MOD-20's by-hand steps under the list;
+    /// `Esc` closes them.
+    #[tokio::test]
+    async fn a_plan_that_failed_on_the_network_shows_the_manual_steps() {
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        let (at, _) = agent_where(&snapshot, true);
+        open_at(&bench, &mut section, at);
+        bench.key(&mut section, "i");
+        let _ = bench.drained();
+        let steps = manual_steps();
+        bench.reply(
+            &mut section,
+            &StoreReply::Install(InstallFrame::Failed {
+                message: "the registry could not be read".to_owned(),
+                manual: Some(Box::new(steps.clone())),
+            }),
+        );
+        let frame = frame(&bench, &section);
+        let flat = flat(&frame);
+        assert!(flat.contains("the registry could not be read"), "{frame}");
+        for line in steps.lines() {
+            assert!(flat.contains(&self::flat(&line)), "{line}: {frame}");
+        }
+        assert!(!frame.contains("planning"), "{frame}");
+        snap("agents_manual", &frame);
+
+        bench.key(&mut section, "esc");
+        bench.key(&mut section, "a");
+        let frame = self::frame(&bench, &section);
+        assert!(listing(&frame), "{frame}");
+        assert!(!frame.contains("could not be read"), "{frame}");
+    }
+
+    /// An agent install's plan and a code tool install's: frames of streams Targets never asked for.
+    fn foreign_frames(plan: &TargetInstallPlan) -> Vec<StoreReply> {
+        let tool = ToolPlan {
+            key: "faketool".to_owned(),
+            probe: "faketool".to_owned(),
+            action: ToolAction::Install,
+            installed: None,
+            latest: "1.2.0".to_owned(),
+            platform: "linux-x86_64".to_owned(),
+            route: ToolRoute::Manager {
+                manager: Manager::Mise,
+                program: PathBuf::from("/usr/local/bin/mise"),
+                steps: Vec::new(),
+                version: Some("1.2.0".to_owned()),
+                index_digest: None,
+            },
+            license: None,
+            license_url: None,
+            consent: None,
+            planned_at: DateTime::<Utc>::UNIX_EPOCH,
+        };
+        vec![
+            StoreReply::Install(InstallFrame::Plan(Box::new(plan.plan.clone()))),
+            StoreReply::Install(InstallFrame::ToolPlan(Box::new(tool))),
+            StoreReply::Install(InstallFrame::Progress {
+                phase: InstallPhase::Downloading,
+                done: 10,
+                total: Some(100),
+            }),
+            StoreReply::Install(InstallFrame::Cancelling),
+            StoreReply::Install(InstallFrame::Failed {
+                message: "another install failed".to_owned(),
+                manual: None,
+            }),
+            StoreReply::Install(InstallFrame::Failed {
+                message: "another registry could not be read".to_owned(),
+                manual: Some(Box::new(manual_steps())),
+            }),
+            StoreReply::Install(InstallFrame::Cancelled),
+            // A cancel Targets did not send, refused with nothing to stop.
+            StoreReply::Failed {
+                request: "install_cancel",
+                message: "no install is running".to_owned(),
+            },
+        ]
+    }
+
+    /// P60, MOD-179 M2-D4: an agent's or a code tool's install frames, and a refused cancel
+    /// Targets did not send, leave Targets alone: idle, with the question open, or with the manual
+    /// steps on screen. A target plan Targets did not ask for is not taken either.
+    #[tokio::test]
+    async fn another_installs_frames_leave_targets_alone() {
+        // Idle, over the list.
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        let (at, agent) = agent_where(&snapshot, true);
+        let plan = target_plan(row(&snapshot, "devbox"), &agent);
+        open_at(&bench, &mut section, at);
+        let before = frame(&bench, &section);
+        let mut frames = foreign_frames(&plan);
+        frames.push(plan_frame(&plan));
+        for reply in &frames {
+            bench.reply(&mut section, reply);
+        }
+        assert_eq!(frame(&bench, &section), before);
+        assert!(requests(&bench).is_empty());
+
+        // Pending: the question stays, and `y` still confirms it.
+        bench.key(&mut section, "i");
+        bench.reply(&mut section, &plan_frame(&plan));
+        let _ = bench.drained();
+        let before = frame(&bench, &section);
+        for reply in foreign_frames(&plan) {
+            bench.reply(&mut section, &reply);
+        }
+        assert_eq!(frame(&bench, &section), before);
+        assert!(requests(&bench).is_empty());
+        bench.key(&mut section, "y");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::TargetInstallConfirm { .. }]
+        ));
+
+        // Manual: the steps stay.
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        open_at(&bench, &mut section, at);
+        bench.key(&mut section, "i");
+        bench.reply(
+            &mut section,
+            &StoreReply::Install(InstallFrame::Failed {
+                message: "the registry could not be read".to_owned(),
+                manual: Some(Box::new(manual_steps())),
+            }),
+        );
+        let _ = bench.drained();
+        let before = frame(&bench, &section);
+        for reply in foreign_frames(&target_plan(row(&snapshot, "devbox"), &agent)) {
+            bench.reply(&mut section, &reply);
+        }
+        assert_eq!(frame(&bench, &section), before);
+        assert!(requests(&bench).is_empty());
+    }
+
+    /// P60, MOD-179 R1a L5: a refused cancel while Targets' own install runs ends its stream, and
+    /// `i` plans again.
+    #[tokio::test]
+    async fn a_refused_cancel_ends_this_sections_own_stream() {
+        let (snapshot, bench, mut section) = probed_devbox().await;
+        run_install(&snapshot, &bench, &mut section);
+        bench.reply(
+            &mut section,
+            &StoreReply::Install(InstallFrame::Progress {
+                phase: InstallPhase::Downloading,
+                done: 10,
+                total: Some(100),
+            }),
+        );
+        assert!(frame(&bench, &section).contains("downloading 10%"));
+        bench.reply(
+            &mut section,
+            &StoreReply::Failed {
+                request: "install_cancel",
+                message: "no install is running".to_owned(),
+            },
+        );
+        assert!(!frame(&bench, &section).contains("downloading"));
+        bench.key(&mut section, "i");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::TargetInstallPlan { .. }]
+        ));
+    }
+
+    /// P60: a rebound `[settings.targets]` moves the agents, install and cancel keys.
+    #[tokio::test]
+    async fn rebound_agents_install_and_cancel_keys_move() {
+        let (snapshot, _, _) = probed_devbox().await;
+        let keys = htui::keys::load_str(
+            "version = 2\n[settings.targets]\nagents = [\"A\"]\ninstall = [\"I\"]\ncancel = [\"X\"]\n",
+        )
+        .expect("the file loads");
+        let bench = SectionBench::new().await.with_keys(keys);
+        let mut snapshot = snapshot.clone();
+        snapshot.added = Some(row(&snapshot, "devbox").target.id);
+        let mut section = TargetsSection::new();
+        bench.reply(
+            &mut section,
+            &StoreReply::Targets(Box::new(snapshot.clone())),
+        );
+        let _ = bench.drained();
+        assert_eq!(bench.key(&mut section, "a"), Handled::Pass);
+        assert!(!listing(&frame(&bench, &section)));
+        bench.key(&mut section, "A");
+        assert!(listing(&frame(&bench, &section)));
+        let (at, _) = agent_where(&snapshot, true);
+        for _ in 0..at {
+            bench.key(&mut section, "j");
+        }
+        bench.key(&mut section, "i");
+        assert!(requests(&bench).is_empty());
+        bench.key(&mut section, "I");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::TargetInstallPlan { .. }]
+        ));
+        bench.key(&mut section, "x");
+        assert!(requests(&bench).is_empty());
+        bench.key(&mut section, "X");
+        assert!(matches!(
+            requests(&bench)[..],
+            [StoreRequest::InstallCancel]
+        ));
     }
 }

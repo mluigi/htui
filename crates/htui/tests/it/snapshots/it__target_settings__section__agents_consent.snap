@@ -1,0 +1,17 @@
+---
+source: crates/htui/tests/it/target_settings.rs
+expression: frame
+---
+▌devbox  ssh  ready           agents on target devbox
+ this box  local  ready      ▌agy         —                installable
+                              claude      unauthenticated  no in-app source
+                              claude-cli  —                no in-app source
+
+                              on      target devbox (dev.example)
+                              install Demo 1.2.3 for agy (linux-x86_64)
+                              from    http://127.0.0.1:1/archive.zip — 4.0 MB
+                              into    /home/ci/.local/share/htui/agents/demo-acp/1.2.3
+                              licence proprietary — y accepts these terms
+                              digest  sha256 published: verified before unpacking
+                              disk    64.0 MB free, 16.0 MB needed (4× the archive)
+                              existing none

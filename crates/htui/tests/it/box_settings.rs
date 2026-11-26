@@ -3676,6 +3676,78 @@ fn network_failure(steps: &ManualSteps) -> StoreReply {
     })
 }
 
+/// MOD-131 M4 P60 (M2-D4 both ways): a target install's own frames, its plan and its end, are
+/// Settings › Targets'; they leave the tools view alone, with the question open or an install
+/// running.
+#[tokio::test]
+async fn a_target_installs_frames_leave_the_tools_view_alone() {
+    let plan = agent_plan();
+    let target_plan = htui_agent::install::target::TargetInstallPlan {
+        target: htui_core::model::TargetId::new(),
+        target_name: "devbox".to_owned(),
+        place: "dev.example".to_owned(),
+        home: PathBuf::from("/home/ci"),
+        plan: plan.clone(),
+    };
+    let target_done = htui_agent::install::target::TargetInstallDone {
+        target: target_plan.target,
+        target_name: "devbox".to_owned(),
+        agent_name: plan.agent_name.clone(),
+        remote: htui_agent::install::target::RemoteInstallOutcome::Installed {
+            record: InstallRecord {
+                sha256: "ab".repeat(32),
+                published: true,
+                archive: plan.archive_url.clone(),
+                platform: plan.platform.clone(),
+                installed_at: DateTime::<Utc>::UNIX_EPOCH,
+            },
+            version: plan.version.clone(),
+            dir: plan.install_dir.clone(),
+            status: ProbeStatus::Ready,
+            removed_versions: Vec::new(),
+            digest_changed: false,
+        },
+        verdict: Ok(Some(ProbeStatus::Ready)),
+    };
+    let target_frames = [
+        StoreReply::Install(InstallFrame::TargetPlan(Box::new(target_plan))),
+        StoreReply::Install(InstallFrame::TargetDone(Box::new(target_done))),
+    ];
+
+    // Pending: the question stays open, and `y` still confirms it.
+    let (bench, mut section) = tools_bench().await;
+    bench.key(&mut section, "c");
+    bench.key(&mut section, "i");
+    let tool = tool_plan("faketool", ToolAction::Update, Some("1.0.0"));
+    bench.reply(&mut section, &plan_frame(&tool));
+    let _ = bench.drained();
+    let before = bench.render_section(&section, 100);
+    for frame in &target_frames {
+        bench.reply(&mut section, frame);
+    }
+    assert_eq!(bench.render_section(&section, 100), before);
+    assert!(requests(&bench).is_empty());
+    bench.key(&mut section, "y");
+    assert!(matches!(
+        requests(&bench).as_slice(),
+        [StoreRequest::ToolInstallConfirm { .. }]
+    ));
+
+    // Running: the row keeps its progress cell and nothing is read again.
+    let (bench, mut section) = tools_bench().await;
+    run_faketool(&bench, &mut section);
+    bench.reply(
+        &mut section,
+        &progress(InstallPhase::Downloading, 10, Some(100)),
+    );
+    let before = bench.render_section(&section, 100);
+    for frame in &target_frames {
+        bench.reply(&mut section, frame);
+    }
+    assert_eq!(bench.render_section(&section, 100), before);
+    assert!(requests(&bench).is_empty());
+}
+
 /// M2-D4 (M1 R1b in reverse): an agent install's frames never touch Boxes, idle, with a consent
 /// open or with manual steps on screen.
 #[tokio::test]
