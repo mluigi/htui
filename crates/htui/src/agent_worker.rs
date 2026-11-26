@@ -5849,18 +5849,19 @@ async fn plan_on_target(
     let site = htui_agent::ssh::install::open(&host, &binding, &id, scratch.path())
         .await
         .map_err(refused)?;
-    let planned =
-        htui_agent::install::plan_from(installer, agent, site.facts(), &cache_root, Utc::now())
-            .await;
+    // The site's part is done once its facts are read: an ssh_docker site's install container
+    // is removed before the registry is read, never kept alive through the registry calls.
     let place = site.place().to_owned();
-    let home = site.facts().home.clone();
+    let facts = site.facts().clone();
     site.close().await;
+    let planned =
+        htui_agent::install::plan_from(installer, agent, &facts, &cache_root, Utc::now()).await;
     match planned {
         Ok(plan) => Ok(htui_agent::install::target::TargetInstallPlan {
             target: binding.target.id,
             target_name: binding.target.name,
             place,
-            home,
+            home: facts.home,
             plan,
         }),
         Err(PlanError::Network { message, manual }) => {
@@ -5880,12 +5881,19 @@ async fn plan_on_target(
 /// only writes. The verdict is the agent's row on the bound box read back (`R-AGT-6`); the
 /// remote pipeline's own probe only decided keep or roll back.
 ///
-/// Every frame goes to the request's own address; [`InstallFrame::TargetDone`] is sent after the
-/// re-probe was recorded. Cancel is observed through the download and the upload; once the verb
-/// runs it finishes. A failure before the verb answered (the host, the site, the download, the
-/// upload, the verb's transport) re-probes nothing: the target was not changed.
+/// Every frame goes to the request's own address, and every [`InstallFrame::Failed`] names the
+/// target (`on <target>: …`). Cancel is observed through the download and the upload; once the
+/// verb runs it finishes. A failure before the verb started (the host, the site, the download,
+/// the upload) re-probes nothing: nothing reached the target's install root. Once the verb
+/// started, the target may have changed whatever it answered (a `Failed` answer, a timeout, a
+/// lost connection or report), so the re-probe runs as after a success, and the request ends
+/// after it was recorded: [`InstallFrame::TargetDone`] with the verb's report, or
+/// [`InstallFrame::Failed`] with the failure and the re-probe's verdict ([`after_the_verb`]),
+/// since there is no report for `TargetDone` to carry.
 async fn run_target_install(args: TargetInstallArgs) {
-    use htui_agent::install::target::{TargetInstallDone, TargetInstallJob, install_through};
+    use htui_agent::install::target::{
+        TargetInstallDone, TargetInstallFailure, TargetInstallJob, install_through,
+    };
 
     let TargetInstallArgs {
         backend,
@@ -5899,7 +5907,7 @@ async fn run_target_install(args: TargetInstallArgs) {
     let addr = frames.addr();
     let failed = |message: String| {
         StoreReply::Install(InstallFrame::Failed {
-            message,
+            message: on_target(&start.target.name, &message),
             manual: None,
         })
     };
@@ -5922,11 +5930,15 @@ async fn run_target_install(args: TargetInstallArgs) {
         );
     };
 
+    let not_started = |error| TargetInstallFailure {
+        verb_started: false,
+        error,
+    };
     let remote = tokio::select! {
-        () = cancel.cancelled() => Err(InstallError::Cancelled),
+        () = cancel.cancelled() => Err(not_started(InstallError::Cancelled)),
         prepared = prepare_target_install(&backend, &start, &plan, &agent, &program) => {
             match prepared {
-                Err(message) => Err(InstallError::Transport { message }),
+                Err(message) => Err(not_started(InstallError::Transport { message })),
                 Ok((site, scratch, existing)) => {
                     let job = TargetInstallJob {
                         plan: &plan,
@@ -5934,7 +5946,6 @@ async fn run_target_install(args: TargetInstallArgs) {
                         box_id: existing.0,
                         existing: existing.1.as_ref(),
                     };
-                    // F2 re-probes when `verb_started`; until then, the error alone.
                     let outcome = install_through(
                         site.site(),
                         &installer,
@@ -5943,32 +5954,42 @@ async fn run_target_install(args: TargetInstallArgs) {
                         &mut progress,
                         &cancel,
                     )
-                    .await
-                    .map_err(|failure| failure.error);
+                    .await;
                     site.close().await;
                     outcome
                 }
             }
         }
     };
+    // Once the verb started, its failure waits for the re-probe; before, it ends the request.
     let remote = match remote {
-        Ok(remote) => remote,
-        Err(InstallError::Cancelled) => {
+        Ok(remote) => Ok(remote),
+        Err(TargetInstallFailure {
+            verb_started: true,
+            error,
+        }) => Err(error.to_string()),
+        Err(TargetInstallFailure {
+            error: InstallError::Cancelled,
+            ..
+        }) => {
             frames.reply(&addr, StoreReply::Install(InstallFrame::Cancelled));
             return;
         }
-        Err(InstallError::Network { message, manual }) => {
+        Err(TargetInstallFailure {
+            error: InstallError::Network { message, manual },
+            ..
+        }) => {
             frames.reply(
                 &addr,
                 StoreReply::Install(InstallFrame::Failed {
-                    message,
+                    message: on_target(&start.target.name, &message),
                     manual: Some(manual),
                 }),
             );
             return;
         }
-        Err(err) => {
-            frames.reply(&addr, failed(err.to_string()));
+        Err(TargetInstallFailure { error, .. }) => {
+            frames.reply(&addr, failed(error.to_string()));
             return;
         }
     };
@@ -6005,17 +6026,45 @@ async fn run_target_install(args: TargetInstallArgs) {
         Ok(_) => installed_status(&backend, &start.writer, start.target.id, agent.id).await,
         Err(why) => Err(why),
     };
-    let done = TargetInstallDone {
-        target: start.target.id,
-        target_name: name,
-        agent_name: agent.name.clone(),
-        remote,
-        verdict,
+    let reply = match remote {
+        Ok(remote) => InstallFrame::TargetDone(Box::new(TargetInstallDone {
+            target: start.target.id,
+            target_name: name,
+            agent_name: agent.name.clone(),
+            remote,
+            verdict,
+        })),
+        Err(why) => InstallFrame::Failed {
+            message: after_the_verb(&on_target(&name, &why), &agent.name, &verdict),
+            manual: None,
+        },
     };
-    frames.reply(
-        &addr,
-        StoreReply::Install(InstallFrame::TargetDone(Box::new(done))),
-    );
+    frames.reply(&addr, StoreReply::Install(reply));
+}
+
+/// A target install's failure as its request's [`InstallFrame::Failed`] says it (MOD-131 M4
+/// P59): `on <target>: <why>`.
+fn on_target(target: &str, why: &str) -> String {
+    format!("on {}: {why}", htui_agent::docker::escape_controls(target))
+}
+
+/// A failure once the verb had started, followed by the re-probe's verdict on `agent` (R-AGT-6):
+/// what the target holds now is the probe's to say, never the failure's.
+fn after_the_verb(
+    failure: &str,
+    agent: &str,
+    verdict: &Result<Option<ProbeStatus>, String>,
+) -> String {
+    let escape = htui_agent::docker::escape_controls;
+    match verdict {
+        Ok(Some(status)) => format!(
+            "{failure} \u{b7} the re-probe reads {} {}",
+            escape(agent),
+            status.as_str()
+        ),
+        Ok(None) => format!("{failure} \u{b7} the re-probe wrote no row for it"),
+        Err(why) => format!("{failure} \u{b7} the re-probe failed: {}", escape(why)),
+    }
 }
 
 /// The install site of a confirmed target install, the scratch directory its files go through,

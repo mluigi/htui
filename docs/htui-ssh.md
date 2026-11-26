@@ -159,6 +159,10 @@ under the list instead, as Settings › Agents does.
    re-probe failed: <why>`. A failed install reads `install of <version> on <target> failed:
    <line>; <previous version> restored` (or `the tree is left in place` when there was none).
    The remote pipeline's own probe only decides keep or roll back; the row is the re-probe's.
+   Once `htui target-install` started, a failure (its `Failed` answer, a timeout, a lost
+   connection or report) may still have changed the target, so the re-probe runs all the same
+   and the failure reads `on <target>: <why> · the re-probe reads <agent> <status>`. A failure
+   before it (the download, the upload) re-probes nothing and reads `on <target>: <why>`.
 
 **Where the tree lands.** Under the login's own data directory, as the login's user: nothing
 needs root. The root is `$HTUI_AGENTS_ROOT` when the login's environment sets it, else

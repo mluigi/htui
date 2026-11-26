@@ -1216,6 +1216,37 @@ mod on_target {
             std::fs::canonicalize(self.ssh.home(DEST)).expect("the fake home")
         }
 
+        /// The helper as [`Rig::new`] writes it, except that an install request (the only one
+        /// that carries a nonce) runs the real verb with its report thrown away, then runs
+        /// `tail`: what the driver reads is `tail`'s, while the tree was installed. Called before
+        /// [`Rig::runtime`].
+        fn verb_then(&self, tail: &str) {
+            let wrapper = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = target-install ]; then\n\
+                 input=$(cat)\n\
+                 case \"$input\" in\n\
+                 *'\"nonce\"'*)\n\
+                 printf '%s\\n' \"$input\" | '{HTUI}' \"$@\" >/dev/null\n\
+                 {tail}\n\
+                 ;;\n\
+                 esac\n\
+                 printf '%s\\n' \"$input\" | exec '{HTUI}' \"$@\"\n\
+                 fi\n\
+                 exec '{HTUI}' \"$@\"\n"
+            );
+            write_executable(&self.helper, &wrapper);
+        }
+
+        /// When the target was last probed.
+        async fn probed_at(&self, target: TargetId) -> Option<chrono::DateTime<chrono::Utc>> {
+            self.store
+                .target(target)
+                .await
+                .expect("the target")
+                .probed_at
+        }
+
         /// Whether any ssh call wrote under an install root's `.staging/`.
         fn uploaded_an_archive(&self) -> bool {
             self.ssh
@@ -1647,6 +1678,7 @@ mod on_target {
         let target = rig.target(TargetKind::Ssh).await;
         let mut runtime = rig.runtime();
         bind(&mut runtime, &rig, target).await;
+        let probed_at = rig.probed_at(target).await;
         let plan = plan(&mut runtime, &rig, target).await;
         let root = plan.plan.root.clone();
 
@@ -1662,17 +1694,173 @@ mod on_target {
             Some(StoreReply::Install(InstallFrame::Failed { message, manual })) => {
                 assert!(manual.is_none(), "not a network failure");
                 assert!(message.contains("sha256"), "{message}");
+                // R4: the failure names the target.
+                assert!(message.starts_with(&format!("on {NAME}: ")), "{message}");
             }
             other => panic!("a mismatch fails the install: {other:?}"),
         }
         assert!(!rig.uploaded_an_archive(), "nothing was sent");
         assert!(!phases(&replies).contains(&"uploading".to_owned()));
+        // R1: the verb never started, so nothing is re-probed.
+        assert!(!phases(&replies).contains(&"probing".to_owned()));
+        assert_eq!(
+            rig.probed_at(target).await,
+            probed_at,
+            "a failure before the verb re-probes nothing"
+        );
         assert!(
             !root.join(".staging").exists()
                 || std::fs::read_dir(root.join(".staging"))
                     .map(|e| e.count())
                     .unwrap_or(0)
                     == 0
+        );
+        runtime.shutdown(Duration::ZERO).await;
+    }
+
+    /// A confirmed install whose verb started and then failed (`tail` replaces its report):
+    /// the stream re-probes, then ends `Failed`, sent after the probe was recorded. Answers the
+    /// failure's sentence.
+    async fn a_started_verb_that_failed(tail: &str) -> String {
+        let rig = Rig::new(archive(Duration::ZERO), None, MemStore::demo()).await;
+        rig.verb_then(tail);
+        let target = rig.target(TargetKind::Ssh).await;
+        let mut runtime = rig.runtime();
+        bind(&mut runtime, &rig, target).await;
+        let probed_at = rig.probed_at(target).await;
+        assert_ne!(
+            stored_status(&rig, target).await,
+            Some(ProbeStatus::Ready),
+            "nothing installed yet"
+        );
+        let plan = plan(&mut runtime, &rig, target).await;
+        let replies = stream(
+            &mut runtime,
+            &rig.backend,
+            StoreRequest::TargetInstallConfirm {
+                plan: Box::new(plan),
+            },
+        )
+        .await;
+        assert_eq!(
+            phases(&replies),
+            ["downloading", "verifying", "uploading", "probing"],
+            "{replies:?}"
+        );
+        let message = match replies.last() {
+            Some(StoreReply::Install(InstallFrame::Failed {
+                message,
+                manual: None,
+            })) => message.clone(),
+            other => panic!("the install ends Failed: {other:?}"),
+        };
+        assert!(message.starts_with(&format!("on {NAME}: ")), "{message}");
+        // The verdict is the probe's (R-AGT-6): the verb did install before its report was lost.
+        assert!(
+            message.ends_with(&format!("the re-probe reads {ROW} ready")),
+            "{message}"
+        );
+        assert_eq!(stored_status(&rig, target).await, Some(ProbeStatus::Ready));
+        let written = rig.store.target(target).await.expect("the target");
+        assert_eq!(written.probed_by, Some(ids::BOX), "this box re-probed it");
+        assert!(written.probed_at > probed_at, "re-probed after the verb");
+        runtime.shutdown(Duration::ZERO).await;
+        message
+    }
+
+    /// R1: a verb that answered `Failed` may have changed the target: the whole target probe
+    /// runs, its rows are the ones stored, and the failure names the target and the verdict.
+    #[tokio::test]
+    async fn a_verb_that_answers_failed_reprobes_the_target() {
+        let answer = format!(
+            "printf '%s\\n' '{{\"protocol\":{},\"answer\":{{\"failed\":{{\"kind\":\"io\",\"message\":\"the disk filled up\"}}}}}}'\nexit 0",
+            htui_agent::install::target::TARGET_INSTALL_PROTOCOL
+        );
+        let message = a_started_verb_that_failed(&answer).await;
+        assert!(message.contains("the disk filled up"), "{message}");
+    }
+
+    /// R1: a verb whose report never came back (its connection lost, its timeout passed, its
+    /// output unreadable) may have run: the target is re-probed as after a success.
+    #[tokio::test]
+    async fn a_verb_whose_report_is_lost_reprobes_the_target() {
+        let message = a_started_verb_that_failed("exit 3").await;
+        assert!(message.contains("htui target-install"), "{message}");
+    }
+
+    /// R8: the plan's install container is closed before the registry is read, so it is not
+    /// kept alive through the registry calls.
+    #[tokio::test]
+    async fn the_plans_install_container_is_gone_before_the_registry_is_read() {
+        let rig = Rig::new(archive(Duration::ZERO), None, MemStore::demo()).await;
+        let document = registry_document(&rig.fixture.url("/archive.zip"));
+        rig.fixture.route(
+            "/registry.json",
+            Route {
+                status: 200,
+                body: serde_json::to_vec(&document).expect("the document serialises"),
+                chunk_delay: Duration::from_secs(3),
+            },
+        );
+        let target = rig.target(TargetKind::SshDocker).await;
+        let mut runtime = rig.runtime();
+        bind(&mut runtime, &rig, target).await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let served = runtime
+            .serve(
+                &rig.backend,
+                &tx,
+                &envelope(StoreRequest::TargetInstallPlan {
+                    target,
+                    agent_id: rig.agent,
+                }),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        let mut asked = false;
+        for _ in 0..1200 {
+            if rig
+                .fixture
+                .lines()
+                .iter()
+                .any(|line| line == "GET /registry.json")
+            {
+                asked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            asked,
+            "the plan reads the registry: {:?}",
+            rig.fixture.lines()
+        );
+        let role = format!("{LABEL_ROLE}={ROLE_INSTALL}");
+        let calls = rig.docker.calls();
+        let container = calls
+            .iter()
+            .filter(|call| call.first().map(String::as_str) == Some("run"))
+            .filter(|call| call.contains(&role))
+            .find_map(|call| {
+                let at = call.iter().position(|arg| arg == "--name")?;
+                call.get(at + 1).cloned()
+            })
+            .expect("the plan's install container");
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.first().map(String::as_str) == Some("rm")
+                    && call.contains(&container)),
+            "{container} is removed before the registry answered: {calls:?}"
+        );
+        let rest = to_the_end(&mut rx).await;
+        assert!(
+            matches!(
+                rest.last(),
+                Some(StoreReply::Install(InstallFrame::TargetPlan(_)))
+            ),
+            "{rest:?}"
         );
         runtime.shutdown(Duration::ZERO).await;
     }
