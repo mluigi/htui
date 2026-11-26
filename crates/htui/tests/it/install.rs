@@ -1043,3 +1043,637 @@ async fn boxes_tool_install_y_streams_to_installed_and_the_probe_lists_it() {
         "the box re-read reached the section: {browse}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// MOD-131 M4 T5: an install on an ssh or ssh_docker target, through the worker
+// ---------------------------------------------------------------------------------------------
+
+/// MOD-131 M4 T5 (P58, P59, P63): `TargetInstallPlan` and `TargetInstallConfirm` served by the
+/// agent runtime over this file's fixture registry, the fake ssh (with the fake docker on its
+/// remote's `PATH` for ssh_docker) and this build's `htui` as the helper: the uploaded helper,
+/// and the fake docker's stand-in for the image's, are each a two-line script that `exec`s it, so
+/// every `child-probe` and `target-install` on the "remote" is the real verb without copying a
+/// debug binary into every fake home.
+///
+/// The row installed declares no handshake, so the remote probe resolves the promoted tree by its
+/// glob and never runs it; the demo's seeded rows are switched off, so the re-probe asks about
+/// this row alone.
+#[cfg(target_os = "linux")]
+mod on_target {
+    use std::path::PathBuf;
+
+    use htui::agent_worker::Served;
+    use htui::store_worker::{
+        InstallFrame, Origin, ReplyEnvelope, RequestEnvelope, StoreReply, StoreRequest,
+    };
+    use htui_agent::docker::testkit::FakeDocker;
+    use htui_agent::docker::{LABEL_ROLE, ROLE_INSTALL, home_volume};
+    use htui_agent::install::target::{RemoteInstallOutcome, TargetInstallDone, TargetInstallPlan};
+    use htui_agent::probe::ProbeStatus;
+    use htui_agent::ssh::cli::SshCli;
+    use htui_agent::ssh::testkit::FakeSsh;
+    use htui_core::fixtures::{demo_data, ids};
+    use htui_core::model::{BoxId, NewRemoteBox, NewTarget, OsFamily, TargetId, TargetKind};
+    use htui_core::store::ReadStore;
+    use htui_store::Backend;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::write_executable::write_executable;
+
+    const HTUI: &str = env!("CARGO_BIN_EXE_htui");
+    /// The ssh destination (a short one: the control sockets live under the scratch directory).
+    const DEST: &str = "h";
+    /// What the remote's `uname -n` answers.
+    const MACHINE: &str = "machine.example";
+    /// The target's name.
+    const NAME: &str = "remote-dev";
+    const IMAGE: &str = "example/dev:1";
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    /// Long enough for a probe, a plan or an install over the fakes on a loaded box.
+    const LIMIT: Duration = Duration::from_secs(240);
+    /// The archive's one file: a shell text the probe resolves and never runs.
+    const BODY: &[u8] = b"#!/bin/sh\necho demo\n";
+
+    /// [`install_row`] with no handshake.
+    fn target_row(id: AgentId) -> Agent {
+        let mut row = install_row(id);
+        row.launch["discovery"]["handshake"] = json!(false);
+        row
+    }
+
+    /// A fixture registry, the fake ssh whose [`DEST`] is Linux on this box's architecture with
+    /// the fake docker on its `PATH` and [`IMAGE`] there, the helpers, and a store with only
+    /// the target row enabled.
+    struct Rig {
+        scratch: tempfile::TempDir,
+        fixture: Fixture,
+        ssh: FakeSsh,
+        docker: FakeDocker,
+        helper: PathBuf,
+        store: MemStore,
+        backend: Backend,
+        agent: AgentId,
+    }
+
+    impl Rig {
+        /// `archive` at `/archive.zip`, published with `sha256` when given, over `store`.
+        async fn new(archive: Route, sha256: Option<&str>, store: MemStore) -> Self {
+            let scratch = tempfile::Builder::new()
+                .prefix("t")
+                .tempdir_in("/tmp")
+                .expect("scratch");
+            let fixture = Fixture::start().await;
+            fixture.route("/archive.zip", archive);
+            let mut document = registry_document(&fixture.url("/archive.zip"));
+            if let Some(sha256) = sha256 {
+                document["agents"][0]["distribution"]["binary"][platform_key()]["sha256"] =
+                    json!(sha256);
+            }
+            fixture.route(
+                "/registry.json",
+                Route {
+                    status: 200,
+                    body: serde_json::to_vec(&document).expect("the document serialises"),
+                    chunk_delay: Duration::ZERO,
+                },
+            );
+
+            let ssh = FakeSsh::new(scratch.path().join("f"));
+            ssh.platform(DEST, "Linux", std::env::consts::ARCH, MACHINE);
+            let docker = FakeDocker::new(scratch.path().join("d"));
+            docker.add_image(IMAGE, DIGEST);
+            ssh.docker(DEST, &docker.program());
+            let wrapper = format!("#!/bin/sh\nexec '{HTUI}' \"$@\"\n");
+            let helper = scratch.path().join("b").join("htui");
+            write_executable(&helper, &wrapper);
+            docker.helper(&wrapper);
+
+            for summary in store.agents().await.expect("the memory store never fails") {
+                let mut agent = summary.agent;
+                if agent.enabled {
+                    let at = agent.updated_at;
+                    agent.enabled = false;
+                    store
+                        .upsert_agent(&agent, Some(at))
+                        .await
+                        .expect("a seeded row is switched off");
+                }
+            }
+            let agent = AgentId::new();
+            store
+                .upsert_agent(&target_row(agent), None)
+                .await
+                .expect("the row lands");
+            let backend = Backend::memory(store.clone());
+            Self {
+                scratch,
+                fixture,
+                ssh,
+                docker,
+                helper,
+                store,
+                backend,
+                agent,
+            }
+        }
+
+        /// A runtime installing from the fixture (its registry cache under the scratch
+        /// directory), driving the fake as its ssh and the wrapper as this box's `htui`.
+        fn runtime(&self) -> AgentRuntime {
+            AgentRuntime::new(DriverFactory::new())
+                .with_installer(InstallConfig::new(
+                    self.fixture.base(),
+                    Some(self.scratch.path().join("agents")),
+                ))
+                .with_ssh_cli(
+                    SshCli::at(self.ssh.program()).with_control_dir(self.scratch.path().join("c")),
+                )
+                .with_ssh_helper(&self.helper)
+        }
+
+        /// A target of `kind` reaching [`DEST`] (from [`IMAGE`] for ssh_docker), unbound.
+        async fn target(&self, kind: TargetKind) -> TargetId {
+            let locator = if kind == TargetKind::SshDocker {
+                json!({ "host": DEST, "image": IMAGE })
+            } else {
+                json!({ "host": DEST })
+            };
+            self.store
+                .create_target(NewTarget {
+                    id: TargetId::new(),
+                    name: NAME.to_owned(),
+                    kind,
+                    locator,
+                })
+                .await
+                .expect("a target")
+                .id
+        }
+
+        /// The remote's home, canonical, as its `$HOME` names it.
+        fn home(&self) -> PathBuf {
+            std::fs::canonicalize(self.ssh.home(DEST)).expect("the fake home")
+        }
+
+        /// Whether any ssh call wrote under an install root's `.staging/`.
+        fn uploaded_an_archive(&self) -> bool {
+            self.ssh
+                .calls()
+                .iter()
+                .flatten()
+                .any(|arg| arg.contains("/.staging/"))
+        }
+    }
+
+    /// The first frames of `request`, served by `runtime`, up to and including its last.
+    async fn stream(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        request: StoreRequest,
+    ) -> Vec<StoreReply> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let served = runtime.serve(backend, &tx, &envelope(request)).await;
+        assert!(
+            matches!(served, Served::Deferred),
+            "served from a task: {served:?}"
+        );
+        to_the_end(&mut rx).await
+    }
+
+    fn envelope(request: StoreRequest) -> RequestEnvelope {
+        RequestEnvelope {
+            seq: 1,
+            origin: Origin::App,
+            request,
+        }
+    }
+
+    /// Whether `reply` ends a stream.
+    fn ends(reply: &StoreReply) -> bool {
+        matches!(
+            reply,
+            StoreReply::Install(
+                InstallFrame::TargetPlan(_)
+                    | InstallFrame::TargetDone(_)
+                    | InstallFrame::Cancelled
+                    | InstallFrame::Failed { .. }
+            ) | StoreReply::Failed { .. }
+                | StoreReply::TargetProbed(_)
+        )
+    }
+
+    /// Every frame until one that ends the stream.
+    async fn to_the_end(rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>) -> Vec<StoreReply> {
+        let mut out = Vec::new();
+        loop {
+            let reply = tokio::time::timeout(LIMIT, rx.recv())
+                .await
+                .expect("a frame in time")
+                .expect("the stream is open")
+                .reply;
+            let end = ends(&reply);
+            out.push(reply);
+            if end {
+                return out;
+            }
+        }
+    }
+
+    /// Binds `target` with a first probe from `runtime`.
+    async fn bind(runtime: &mut AgentRuntime, rig: &Rig, target: TargetId) {
+        let replies = stream(runtime, &rig.backend, StoreRequest::ProbeTarget(target)).await;
+        match replies.last() {
+            Some(StoreReply::TargetProbed(report)) => {
+                assert!(report.outcome.is_ok(), "the first probe binds: {report:?}");
+            }
+            other => panic!("a target probe report: {other:?}"),
+        }
+    }
+
+    /// The plan `TargetInstallPlan` answers.
+    async fn plan(runtime: &mut AgentRuntime, rig: &Rig, target: TargetId) -> TargetInstallPlan {
+        let replies = stream(
+            runtime,
+            &rig.backend,
+            StoreRequest::TargetInstallPlan {
+                target,
+                agent_id: rig.agent,
+            },
+        )
+        .await;
+        match replies.last() {
+            Some(StoreReply::Install(InstallFrame::TargetPlan(plan))) => (**plan).clone(),
+            other => panic!("a target plan: {other:?}"),
+        }
+    }
+
+    /// The phases a stream went through, each once, in order.
+    fn phases(replies: &[StoreReply]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for reply in replies {
+            if let StoreReply::Install(InstallFrame::Progress { phase, .. }) = reply {
+                let phase = phase.to_string();
+                if out.last() != Some(&phase) {
+                    out.push(phase);
+                }
+            }
+        }
+        out
+    }
+
+    /// The `TargetDone` a stream ended with.
+    fn done(replies: &[StoreReply]) -> TargetInstallDone {
+        match replies.last() {
+            Some(StoreReply::Install(InstallFrame::TargetDone(done))) => (**done).clone(),
+            other => panic!("the install ends TargetDone: {other:?}"),
+        }
+    }
+
+    /// The agent's status on `target`'s bound box, as the store holds it.
+    async fn stored_status(rig: &Rig, target: TargetId) -> Option<ProbeStatus> {
+        let bound = rig
+            .store
+            .target(target)
+            .await
+            .expect("the target")
+            .box_id
+            .expect("bound");
+        rig.store
+            .agent_boxes(bound)
+            .await
+            .expect("the bound box's rows")
+            .into_iter()
+            .find(|row| row.agent_id == rig.agent)
+            .and_then(|row| row.probe?.get("status").cloned())
+            .and_then(|status| serde_json::from_value(status).ok())
+    }
+
+    fn archive(chunk_delay: Duration) -> Route {
+        Route {
+            status: 200,
+            body: stored_zip(BODY),
+            chunk_delay,
+        }
+    }
+
+    /// P54, P58, P59 over ssh: the plan's `into` is under the remote's home and cost the registry
+    /// `GET` and the `HEAD` only; the install streams its phases and ends `TargetDone` whose
+    /// verdict is the re-probe's row for the agent on the remote box, recorded by this box.
+    #[tokio::test]
+    async fn an_ssh_target_plans_installs_and_reads_the_reprobes_verdict() {
+        let rig = Rig::new(archive(Duration::ZERO), None, MemStore::demo()).await;
+        let target = rig.target(TargetKind::Ssh).await;
+        let mut runtime = rig.runtime();
+        bind(&mut runtime, &rig, target).await;
+
+        let plan = plan(&mut runtime, &rig, target).await;
+        let home = rig.home();
+        assert_eq!(plan.target, target);
+        assert_eq!(plan.target_name, NAME);
+        assert_eq!(plan.place, DEST);
+        assert_eq!(plan.home, home);
+        assert_eq!(plan.plan.root, home.join(".local/share/htui/agents"));
+        assert!(
+            plan.plan.install_dir.starts_with(&plan.plan.root),
+            "{:?}",
+            plan.plan.install_dir
+        );
+        assert!(
+            plan.consent_lines()[0].starts_with(&format!("on      target {NAME} ({DEST})")),
+            "{:?}",
+            plan.consent_lines()
+        );
+        assert_eq!(
+            rig.fixture.lines(),
+            vec![
+                "GET /registry.json".to_owned(),
+                "HEAD /archive.zip".to_owned()
+            ],
+            "the document and the size, and no archive byte"
+        );
+        assert!(!rig.uploaded_an_archive());
+
+        let replies = stream(
+            &mut runtime,
+            &rig.backend,
+            StoreRequest::TargetInstallConfirm {
+                plan: Box::new(plan),
+            },
+        )
+        .await;
+        assert_eq!(
+            phases(&replies),
+            ["downloading", "verifying", "uploading", "probing"],
+            "{replies:?}"
+        );
+        let done = done(&replies);
+        assert_eq!(done.target, target);
+        assert_eq!(done.target_name, NAME);
+        assert_eq!(done.agent_name, ROW);
+        assert!(
+            matches!(&done.remote, RemoteInstallOutcome::Installed { version, status: ProbeStatus::Ready, .. } if version == ENTRY_VERSION),
+            "{:?}",
+            done.remote
+        );
+        assert_eq!(done.verdict, Ok(Some(ProbeStatus::Ready)));
+        assert_eq!(stored_status(&rig, target).await, Some(ProbeStatus::Ready));
+        let written = rig.store.target(target).await.expect("the target");
+        assert_eq!(written.probed_by, Some(ids::BOX), "this box re-probed it");
+        assert_eq!(written.probe_error, None);
+        assert!(
+            home.join(".local/share/htui/agents")
+                .join(ENTRY_ID)
+                .join(ENTRY_VERSION)
+                .join(TOOL)
+                .is_file(),
+            "the tree is on the remote"
+        );
+        assert!(
+            !home.join(".local/share/htui/agents/.registry").exists(),
+            "the registry cache is this box's, never the remote's"
+        );
+        runtime.shutdown(Duration::ZERO).await;
+    }
+
+    /// D1: a target another box bound is installed on from this box, and the re-probe is this
+    /// box's.
+    #[tokio::test]
+    async fn a_target_another_box_bound_is_installed_from_this_box() {
+        let mut data = demo_data();
+        let mut other = data
+            .boxes
+            .iter()
+            .find(|row| row.id == ids::BOX)
+            .expect("the fixture box")
+            .clone();
+        other.id = BoxId::new();
+        other.hostname = "OTHER-BOX".to_owned();
+        let other_id = other.id;
+        data.boxes.push(other);
+        let rig = Rig::new(archive(Duration::ZERO), None, MemStore::from_demo(data)).await;
+        let target = rig.target(TargetKind::Ssh).await;
+        rig.store
+            .bind_remote_box(NewRemoteBox {
+                id: BoxId::new(),
+                owner: other_id,
+                hostname: MACHINE.to_owned(),
+                os_family: OsFamily::Linux,
+                target,
+            })
+            .await
+            .expect("bound by the other box");
+
+        let mut runtime = rig.runtime();
+        let plan = plan(&mut runtime, &rig, target).await;
+        let replies = stream(
+            &mut runtime,
+            &rig.backend,
+            StoreRequest::TargetInstallConfirm {
+                plan: Box::new(plan),
+            },
+        )
+        .await;
+        assert_eq!(done(&replies).verdict, Ok(Some(ProbeStatus::Ready)));
+        let written = rig.store.target(target).await.expect("the target");
+        assert_eq!(written.probed_by, Some(ids::BOX));
+        runtime.shutdown(Duration::ZERO).await;
+    }
+
+    /// P53, P57, A11 over ssh_docker: the plan is made in one install container and the install
+    /// runs in another over the same home volume; the re-probe's image probe finds the tree there.
+    #[tokio::test]
+    async fn an_ssh_docker_target_installs_into_its_home_volume() {
+        let rig = Rig::new(archive(Duration::ZERO), None, MemStore::demo()).await;
+        let target = rig.target(TargetKind::SshDocker).await;
+        let mut runtime = rig.runtime();
+        bind(&mut runtime, &rig, target).await;
+
+        let plan = plan(&mut runtime, &rig, target).await;
+        assert_eq!(plan.place, format!("image {IMAGE} on {DEST}"));
+        assert!(
+            plan.plan.root.starts_with(&plan.home),
+            "the root is in the home volume: {:?} under {:?}",
+            plan.plan.root,
+            plan.home
+        );
+        let replies = stream(
+            &mut runtime,
+            &rig.backend,
+            StoreRequest::TargetInstallConfirm {
+                plan: Box::new(plan),
+            },
+        )
+        .await;
+        assert_eq!(
+            phases(&replies),
+            ["downloading", "verifying", "uploading", "probing"],
+            "{replies:?}"
+        );
+        let done = done(&replies);
+        assert!(
+            matches!(done.remote, RemoteInstallOutcome::Installed { .. }),
+            "{:?}",
+            done.remote
+        );
+        assert_eq!(done.verdict, Ok(Some(ProbeStatus::Ready)));
+        assert_eq!(stored_status(&rig, target).await, Some(ProbeStatus::Ready));
+
+        let role = format!("{LABEL_ROLE}={ROLE_INSTALL}");
+        let installs: Vec<String> = rig
+            .docker
+            .calls()
+            .into_iter()
+            .filter(|call| call.first().map(String::as_str) == Some("run"))
+            .filter(|call| call.contains(&role))
+            .filter_map(|call| {
+                let at = call.iter().position(|arg| arg == "--name")?;
+                call.get(at + 1).cloned()
+            })
+            .collect();
+        assert_eq!(installs.len(), 2, "one for the plan, one for the install");
+        assert_ne!(installs[0], installs[1], "two containers");
+
+        // Every container is gone; the tree waits in the volume for the next one.
+        let tree = rig
+            .docker
+            .root()
+            .join("vdata")
+            .join(home_volume(target))
+            .join(".local/share/htui/agents")
+            .join(ENTRY_ID)
+            .join(ENTRY_VERSION)
+            .join(TOOL);
+        let mut kept = false;
+        for _ in 0..100 {
+            if tree.is_file() {
+                kept = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(kept, "the tree is in the home volume: {}", tree.display());
+        runtime.shutdown(Duration::ZERO).await;
+    }
+
+    /// `x` during the download: the stream ends `Cancelled`, nothing reached the remote's
+    /// `.staging/`, and nothing was re-probed.
+    #[tokio::test]
+    async fn x_during_the_download_ends_cancelled_with_nothing_on_the_remote() {
+        let rig = Rig::new(archive(Duration::from_secs(30)), None, MemStore::demo()).await;
+        let target = rig.target(TargetKind::Ssh).await;
+        let mut runtime = rig.runtime();
+        bind(&mut runtime, &rig, target).await;
+        let probed_at = rig
+            .store
+            .target(target)
+            .await
+            .expect("the target")
+            .probed_at;
+        let plan = plan(&mut runtime, &rig, target).await;
+        let root = plan.plan.root.clone();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let served = runtime
+            .serve(
+                &rig.backend,
+                &tx,
+                &envelope(StoreRequest::TargetInstallConfirm {
+                    plan: Box::new(plan),
+                }),
+            )
+            .await;
+        assert!(matches!(served, Served::Deferred), "{served:?}");
+        loop {
+            let reply = tokio::time::timeout(LIMIT, rx.recv())
+                .await
+                .expect("a frame in time")
+                .expect("open")
+                .reply;
+            match reply {
+                StoreReply::Install(InstallFrame::Progress { phase, .. })
+                    if phase.to_string() == "downloading" =>
+                {
+                    break;
+                }
+                other => assert!(!ends(&other), "the download is under way: {other:?}"),
+            }
+        }
+        let cancelling = runtime
+            .serve(&rig.backend, &tx, &envelope(StoreRequest::InstallCancel))
+            .await;
+        assert!(
+            matches!(
+                cancelling,
+                Served::Reply(StoreReply::Install(InstallFrame::Cancelling))
+            ),
+            "{cancelling:?}"
+        );
+        let rest = to_the_end(&mut rx).await;
+        assert!(
+            matches!(
+                rest.last(),
+                Some(StoreReply::Install(InstallFrame::Cancelled))
+            ),
+            "{rest:?}"
+        );
+        assert!(!rig.uploaded_an_archive());
+        let staged = std::fs::read_dir(root.join(".staging"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(staged, 0, "no .staging entry on the remote");
+        assert_eq!(
+            rig.store
+                .target(target)
+                .await
+                .expect("the target")
+                .probed_at,
+            probed_at,
+            "a cancelled install re-probes nothing"
+        );
+        runtime.shutdown(Duration::ZERO).await;
+    }
+
+    /// R-AGT-10: an archive that does not hash to the published digest ends `Failed`, and nothing
+    /// was uploaded.
+    #[tokio::test]
+    async fn a_digest_mismatch_fails_with_nothing_uploaded() {
+        let rig = Rig::new(
+            archive(Duration::ZERO),
+            Some(&"0".repeat(64)),
+            MemStore::demo(),
+        )
+        .await;
+        let target = rig.target(TargetKind::Ssh).await;
+        let mut runtime = rig.runtime();
+        bind(&mut runtime, &rig, target).await;
+        let plan = plan(&mut runtime, &rig, target).await;
+        let root = plan.plan.root.clone();
+
+        let replies = stream(
+            &mut runtime,
+            &rig.backend,
+            StoreRequest::TargetInstallConfirm {
+                plan: Box::new(plan),
+            },
+        )
+        .await;
+        match replies.last() {
+            Some(StoreReply::Install(InstallFrame::Failed { message, manual })) => {
+                assert!(manual.is_none(), "not a network failure");
+                assert!(message.contains("sha256"), "{message}");
+            }
+            other => panic!("a mismatch fails the install: {other:?}"),
+        }
+        assert!(!rig.uploaded_an_archive(), "nothing was sent");
+        assert!(!phases(&replies).contains(&"uploading".to_owned()));
+        assert!(
+            !root.join(".staging").exists()
+                || std::fs::read_dir(root.join(".staging"))
+                    .map(|e| e.count())
+                    .unwrap_or(0)
+                    == 0
+        );
+        runtime.shutdown(Duration::ZERO).await;
+    }
+}
