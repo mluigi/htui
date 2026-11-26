@@ -54,6 +54,10 @@ model only after the maintainer agrees: a silent fallback would spoil the compar
 - `scripts/task-lane.js` — the Workflow-tool script for the implementation phase (step 4); its header documents `args`
 - `scripts/brief-pack.py` — prints a brief plus the current source of the symbols its `context` blocks name (an
   implementer's first command); `--check` lists entries that do not resolve (the main thread, after writing briefs)
+- `scripts/lanes.py` — groups a plan's tasks into lanes that can run side by side, from the briefs' **Depends on**
+  and **Files** bullets (step 4, "Parallel lanes")
+- `references/agent-reading.md` — the reading-rules block pasted into every hand-started agent's prompt (planner,
+  fact-check, architect, reviewer), so no agent learns the Gortex hook by being refused
 - `scripts/task-check.py` — one command for a task's tests, clippy (both feature sets) and rustfmt on its crates,
   printing only failures; `--brief` reads the commands from the brief's **Check** bullet
 - `references/engine-agy.md` and `scripts/task_lane.py` — agy only (see Engines): the agy mechanics per step, and the
@@ -158,7 +162,9 @@ Apply `references/routing.md`. Print the verdict block (path, criteria fired, re
 | **plan** | `plan` with the HANDOFF item text as input → plan fact-check → implementation phase below.                                                                                                                                                                                |
 
 The `plan` skill's own "WAIT for CONFIRM" is waived when it runs from here: say so in its prompt, and ask it for the
-`context` block of step 4.1 in every task section (the planner is the one agent that has already found the code). A plan that raises
+`context` block of step 4.1 in every task section (the planner is the one agent that has already found the code).
+Every agent started by hand in steps 3 to 4 (planner, fact-check, architect, reviewer) gets the block of
+`references/agent-reading.md` in its prompt, verbatim. A plan that raises
 open questions of its own is the one reason for it to stop and ask the maintainer (as `plan-prd` already does).
 
 ### 3.5 Plan fact-check (PRD/plan paths, before implementation)
@@ -191,7 +197,11 @@ catches the defect. Review authority sits in one place, the review gate.
    from, one `path :: symbol, symbol` line per file (`Type::method`, `impl Type`, a window `L120-190`, or a bare path
    for a short file or an outline): `scripts/brief-pack.py` prints those bodies under the brief, so the implementer does
    not spend its first turns finding them. Name what the task reads and changes, not the whole neighbourhood: about
-   1,500 lines are printed per brief and the rest is listed by line range. Shared decisions sit in one short section. A plan that lacks this is amended before sub-step 2, not
+   1,500 lines are printed per brief and the rest is listed by line range. Each task section has a `- **Depends on**:`
+   bullet (task keys, or `none`) naming only the tasks whose code it calls or edits, never "everything before it", and a
+   `- **Files**` bullet with every owned path backticked: `scripts/lanes.py` reads both, and a task missing either is
+   never run in parallel. When the work allows it, shape the tasks so that after the foundation they fall into two or
+   more groups that share no file: that is what lets lanes run side by side. Shared decisions sit in one short section. A plan that lacks this is amended before sub-step 2, not
    patched by an architect.
    **`code-architect` runs only when C2 fired** (new public API, module seam or engine-structure decision) or the
    maintainer asks for it. Its blueprint then holds the design decisions and the deltas to the plan, not a second
@@ -221,8 +231,26 @@ catches the defect. Review authority sits in one place, the review gate.
    - **Workflow shape** (and whenever the accepted verdict recommends ultracode for **implement**):
      run `scripts/task-lane.js` through the Workflow tool with `scriptPath` and `args` (the header of the script
      documents them). One run takes one lane of serial tasks on one checkout; parallel lanes are concurrent runs in
-     separate worktrees. The accepted verdict is the orchestration opt-in; one implementer per task, never more
+     separate worktrees (**Parallel lanes** below). The accepted verdict is the orchestration opt-in; one implementer per task, never more
      agents than the plan has tasks plus the verifiers below.
+   - **Parallel lanes** (workflow and agents shapes). Run
+     `python3 .claude/skills/handoff-run/scripts/lanes.py .claude/plans/<name>.briefs/T*.md` (the briefs of the round
+     about to run, not a later fix round's) and print its output. One lane, no waves: serial, as above. Otherwise:
+     1. The **trunk**, if it names one, runs first as one serial lane on the item checkout.
+     2. Then the lanes run at the same time, at most three: lane A stays on the item checkout, each other lane gets
+        `git worktree add ../<checkout>-lane-<X> -b <branch>-lane-<X> HEAD` and its own `task-lane.js` run with that
+        `dir` and `branch`. Put `export CARGO_TARGET_DIR=<item checkout>/target` in each lane's `env` line so the
+        lanes share built dependencies (cargo queues the builds on its own lock), and say in `env` that a worktree is
+        not indexed.
+     3. When every lane has ended, on the item checkout: `git merge --no-ff <branch>-lane-<X>` for each, then
+        `git worktree remove` and `git branch -d` (a sandbox cannot be purged while a linked worktree exists). The
+        lanes share no file, so a conflict means a task left its file list: stop, resolve it on the main thread, and
+        say so in the report.
+     4. The targeted checks of sub-step 5 then run once over the merged tree; they are the first time the lanes'
+        work meets, so they are not optional here.
+     A plan that is one lane but prints **waves** may take the same steps per wave (groups of one wave side by side,
+     merged before the next wave) when a wave holds two groups of real size; for small tasks the worktree and merge
+     cost more than they save, and it stays serial. `lanes.py --done T1,T2` recomputes after tasks have landed.
    - **Verifier, by exception** (agents and workflow shapes). A task gets one read-only verifier (conformance and breakage in one agent, over
      the task's own commit range) only when it is a **foundation** task that later tasks build on, or a
      **fix round** (sub-step 6 below). Medium and high findings get one repair; a repaired high gets one re-check of the

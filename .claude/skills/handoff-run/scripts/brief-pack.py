@@ -23,6 +23,11 @@ The brief lists what to include in fenced blocks whose info string is "context",
   path :: L<a>-<b>      a line window.
   path                  the whole file when it is short, else an outline (its item signatures with lines).
 
+A brief with no context block (one written before this script) still gets its code: the paths of its
+"**Files**" bullet are taken as entries, each with the backticked names that follow it. Names that do not
+resolve there are skipped without a NOT FOUND line (a Files bullet also names what the task will add), and a
+path with no resolvable name gets an outline capped at --outline rows.
+
 Symbols are resolved against the working tree at the moment the script runs, so a brief written before an
 earlier task of the lane moved the code still finds it. Resolution is textual (no compiler, no index): it
 works in a sandbox and in a worktree alike. A symbol longer than --max-symbol lines, and everything past the
@@ -37,6 +42,11 @@ import sys
 TICK = chr(96)
 ITEM = r'(?:fn|struct|enum|trait|type|const|static|mod|union|macro_rules!)'
 QUAL = r'(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:async\s+)?(?:const\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?'
+
+
+def slurp(path):
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        return fh.read()
 
 
 def strip_code(lines):
@@ -186,24 +196,60 @@ def entries(brief_text):
     return out
 
 
-def pack(brief, root, max_symbol, max_total, whole):
-    text = open(brief, encoding='utf-8', errors='replace').read()
+PATHISH = re.compile(r'^[\w./-]+/[\w./-]+\.\w+$|^[\w-]+\.(?:toml|md|rs|json|yaml|sql|sh|py)$')
+NAMEISH = re.compile(r'^(?:impl )?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$')
+
+
+def bullet(text, label):
+    """The text of the first '- **<label>**' bullet with its continuation lines."""
+    out, on = [], False
+    for line in text.splitlines():
+        if re.match(r'^\s*[-*]\s+\*\*' + label + r'\*\*', line):
+            on = True
+        elif on and (re.match(r'^[-*]\s+\*\*', line) or line.startswith('#')):
+            break
+        if on:
+            out.append(line)
+    return '\n'.join(out)
+
+
+def files_bullet(text):
+    """Entries derived from the Files bullet: each path with the backticked names up to the next path."""
+    out = []
+    for tok in re.findall(TICK + r'([^' + TICK + r'\n]+)' + TICK, bullet(text, 'Files')):
+        tok = tok.strip()
+        if PATHISH.match(tok):
+            out.append((tok, []))
+        elif out and NAMEISH.match(tok) and tok not in out[-1][1]:
+            out[-1][1].append(tok)
+    return out
+
+
+def pack(brief, root, max_symbol, max_total, whole, rows_cap=120):
+    text = slurp(brief)
     blocks, missing, deferred, used = [], [], [], 0
-    for path, syms in entries(text):
+    listed = entries(text)
+    derived = not listed
+    for path, syms in listed or files_bullet(text):
         full = os.path.join(root, path)
         if not os.path.isfile(full):
-            missing.append('%s (no such file)' % path)
+            if not derived:
+                missing.append('%s (no such file)' % path)
             continue
-        lines = open(full, encoding='utf-8', errors='replace').read().split('\n')
+        lines = slurp(full).split('\n')
         if lines and lines[-1] == '':
             lines.pop()
         code = strip_code(lines)
+        if derived:
+            syms = [s for s in syms if resolve(lines, code, s)]
         if not syms:
             if len(lines) <= whole and used + len(lines) <= max_total:
                 blocks.append(('%s (whole file, %d lines)' % (path, len(lines)), lines))
                 used += len(lines)
             else:
                 rows = outline(lines, code)
+                if len(rows) > rows_cap:
+                    rows = rows[:rows_cap] + ['        ... %d more items' % (len(rows) - rows_cap)]
                 blocks.append(('%s (outline of %d lines: line, signature)' % (path, len(lines)), rows))
                 used += len(rows)
             continue
@@ -234,6 +280,7 @@ def main():
     ap.add_argument('--max-symbol', type=int, default=220, help='lines; a longer symbol is listed, not printed')
     ap.add_argument('--max-total', type=int, default=1500, help='lines of source printed per brief')
     ap.add_argument('--whole', type=int, default=250, help='a bare path at most this long is printed whole')
+    ap.add_argument('--outline', type=int, default=120, help='rows of an outline printed per file')
     a = ap.parse_args()
     root = a.root
     if not root:
@@ -244,10 +291,10 @@ def main():
             root = os.getcwd()
     bad = 0
     for brief in a.briefs:
-        text, blocks, missing, deferred = pack(brief, root, a.max_symbol, a.max_total, a.whole)
+        text, blocks, missing, deferred = pack(brief, root, a.max_symbol, a.max_total, a.whole, a.outline)
         if a.check:
             if not entries(text):
-                print('%s: no context block' % brief)
+                print('%s: no context block (the Files bullet is used instead: %d paths)' % (brief, len(files_bullet(text))))
             for m in missing:
                 print('%s: NOT FOUND %s' % (brief, m))
             bad += len(missing)

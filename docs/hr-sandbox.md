@@ -919,6 +919,7 @@ save collide, an entry can land interleaved. This is a known, accepted limitatio
 bats --filter-tags '!docker' tests/hr              # 125 cases (95 hr, 29 hr-mint, 1 task-lane); stub docker, fixture repos
 bats --filter-tags docker tests/hr/hr.bats         # D1–D5; real image and containers
 python3 -I -B -m unittest discover -s tests/hr -p 'test_task_lane.py'   # the task-lane case on its own
+python3 -I -B -m unittest discover -s tests/hr -p 'test_brief_tools.py' # brief-pack.py, task-check.py, lanes.py (17 cases)
 ```
 
 The agy cases in `hr.bats` (50–60) check the `~/.gemini` layout in `compose.hr.yaml`, the host

@@ -34,7 +34,8 @@ SIGNAL = re.compile(
 
 def checks_of(brief):
     """The cargo commands of a brief's **Check** bullet (the bullet and its indented continuation lines)."""
-    lines = open(brief, encoding='utf-8', errors='replace').read().splitlines()
+    with open(brief, encoding='utf-8', errors='replace') as fh:
+        lines = fh.read().splitlines()
     out, on = [], False
     for line in lines:
         if re.match(r'^\s*[-*]\s+\*\*Check\*\*', line):
@@ -62,7 +63,8 @@ def run(name, cmd, logdir, tail, cap):
     with open(path, 'w') as log:
         code = subprocess.run(cmd, shell=True, stdout=log, stderr=subprocess.STDOUT).returncode
     took = int(time.time() - began)
-    text = open(path, errors='replace').read().splitlines()
+    with open(path, errors='replace') as fh:
+        text = fh.read().splitlines()
     summary = [l.strip() for l in text if re.match(r'^(\s+Summary |test result: )', l)]
     if code == 0:
         print('PASS %-28s %4ds  %s' % (name, took, '; '.join(summary)[:160]))
