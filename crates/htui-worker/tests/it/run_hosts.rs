@@ -1373,3 +1373,88 @@ async fn production_parts_give_ssh_docker_runs_their_side_beside_ssh_and_docker_
         "the ssh host's beside the ssh_docker host's"
     );
 }
+
+/// MOD-131 M3 review B-L2: the ssh host's rebuild case
+/// ([`the_ssh_host_hashes_its_helper_once_at_first_use_and_outlives_a_repo_map_rebuild`]) for
+/// the ssh_docker host. Its helper is hashed at the first open of a run on an
+/// ssh_docker target and not again at a repo-map rebuild. `RUN_5`'s container, which another
+/// process of this server left on the remote's docker and which is live at the rebuild, stays,
+/// and once the run is cancelled the next sweep removes it: the host the rebuild kept still
+/// reaches that docker.
+#[tokio::test]
+async fn the_ssh_docker_host_hashes_its_helper_once_and_outlives_a_repo_map_rebuild() {
+    if let Err(skip) = usable_git() {
+        println!("{skip}");
+        return;
+    }
+    let dir = short_dir();
+    let root = std::fs::canonicalize(dir.path()).expect("the directory exists");
+    let orch = driven_demo(&root).await;
+    let server = orch.store.server_id().to_owned();
+    let ssh = FakeSsh::new(root.join("ssh"));
+    let helper = write_fake_helper(&root.join("b"));
+    let remote = FakeDocker::new(root.join("rd"));
+    remote.add_image(IMAGE, DIGEST);
+    ssh.docker(SSH_DOCKER_HOST, &remote.program());
+    held_on(&remote, Some(&server), ids::RUN_5);
+    let docker = FakeDocker::new(root.join("docker"));
+    let mut runtime = production(Role::Worker, &root)
+        .with_docker_cli(DockerCli::at(docker.program()))
+        .with_ssh_cli(SshCli::at(ssh.program()).with_control_dir(root.join("c")))
+        .with_ssh_helper(helper);
+
+    // The first sweep builds the parts while no target is an ssh_docker one.
+    sweep(&mut runtime, &orch.store).await;
+    assert_eq!(runtime.isolator_builds(), 1);
+    assert_eq!(runtime.ssh_helper_hashes().await, 0, "no ssh use, no hash");
+
+    // A run on an ssh_docker target opens the remote's docker: the helper is hashed then, and
+    // the next sweep finds `RUN_5`'s container there, live.
+    bind_ssh_docker_target(&orch).await;
+    let run = enqueue_fake(&orch, ids::HTUI_FEAT_3)
+        .await
+        .expect("an ssh_docker target is runnable on Linux");
+    let _pids = PidDirs(vec![run]);
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert_eq!(runtime.ssh_helper_hashes().await, 1);
+    let row = run_row(&orch.store, run).await;
+    assert_eq!(row.status, RunStatus::Failed, "{row:?}");
+    assert_eq!(
+        remote.status(&run_name(run)),
+        None,
+        "the run's end removed it"
+    );
+
+    // A new repo moves the repo map: the next sweep rebuilds the parts.
+    checkout(&orch.store, &root, "beta").await;
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert_eq!(runtime.isolator_builds(), 2);
+    assert_eq!(
+        remote.status(&run_name(ids::RUN_5)).as_deref(),
+        Some("running"),
+        "the live run's container stays"
+    );
+
+    // `RUN_5` cancelled: the host the rebuild kept still holds it, so the sweep releases it.
+    orch.store
+        .finish_run(ids::RUN_5, RunStatus::Cancelled, None, orch.clock.now())
+        .await
+        .expect("the parked run is cancellable");
+    sweep_within(&mut runtime, &orch.store, SSH_PATIENCE).await;
+    assert_eq!(
+        remote.status(&run_name(ids::RUN_5)),
+        None,
+        "the cancelled run's container goes"
+    );
+    assert!(
+        !names_run(&docker.calls(), ids::RUN_5),
+        "this box's docker never sees it: {:?}",
+        docker.calls()
+    );
+    assert_eq!(
+        runtime.ssh_helper_hashes().await,
+        1,
+        "a rebuild hashes nothing"
+    );
+}
