@@ -188,7 +188,7 @@ confirm() {
 # rest: every ${X} compose.hr.yaml reads, the three `compose exec -e NAME` forwards (the value rides
 # the environment, never a command line) and the terminal. A bats case pins the compose part to the
 # file, so a new variable cannot be left out unnoticed.
-SUDO_KEEP_ENV=HR_AGY_DIR,HR_CARGO_EMPTY,HR_CLAUDE_JSON,HR_CLAUDE_MASK,HR_CLAUDE_PROJECT,HR_CPUS,HR_GID,HR_GIT_EMAIL,HR_GIT_NAME,HR_HOME,HR_HOST_REPO,HR_IMAGE,HR_ITEM,HR_MISE_PATH,HR_SRC,HR_STATE_HOST,HR_TMP,HR_UID,TERM,COLORTERM,ANTHROPIC_API_KEY,HR_MODELS,HR_GORTEX_WAIT
+SUDO_KEEP_ENV=HR_AGY_DIR,HR_CARGO_EMPTY,HR_CLAUDE_JSON,HR_CLAUDE_MASK,HR_CLAUDE_PROJECT,HR_CPUS,HR_GID,HR_GIT_EMAIL,HR_GIT_NAME,HR_GORTEX_CONFIG,HR_GORTEX_INSTRUCTIONS,HR_HOME,HR_HOST_REPO,HR_IMAGE,HR_ITEM,HR_MISE_PATH,HR_SRC,HR_STATE_HOST,HR_TMP,HR_UID,TERM,COLORTERM,ANTHROPIC_API_KEY,HR_MODELS,HR_GORTEX_WAIT
 
 # resolve_docker — sets DOCKER, the argv of every docker call (COMPOSE starts with it). HR_DOCKER
 # wins: one executable as given (its path may hold blanks), else split on blanks. Unset: plain
@@ -548,6 +548,14 @@ set_reg() {
 LOCAL_MOUNTS=("$HOME/.local/bin" "$HOME/.local/share/mise/installs" "$HOME/.local/share/uv/python"
     "$HOME/.local/share/uv/tools")
 
+# The host Gortex files a sandbox mounts read-only (compose.hr.yaml), each at its default path under the
+# same $HOME inside. Since 0.64 Gortex follows XDG: the config in ~/.config/gortex, the instructions
+# its CLAUDE.md imports beside its stores in ~/.local/share/gortex (before that all of it, models
+# included, sat in ~/.gortex). The host sources honour XDG_*_HOME; the targets are where the
+# container's own Gortex looks, which has no XDG variables set.
+GORTEX_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/gortex/config.yaml"
+GORTEX_INSTRUCTIONS="${XDG_DATA_HOME:-$HOME/.local/share}/gortex/instructions"
+
 # What of ~/.claude a run does not see (re-review M-C; compose.hr.yaml masks them): directories
 # get an empty tmpfs, files a per-run empty file from RUN_DIR/claude-mask. Everything else in
 # ~/.claude stays shared read-write, and projects/<the run's project> is bound back. Files are
@@ -775,6 +783,7 @@ host_env() {
     host_repo
     export HR_HOST_REPO="$HOST"
     export HR_HOME="$HOME"
+    export HR_GORTEX_CONFIG="$GORTEX_CONFIG" HR_GORTEX_INSTRUCTIONS="$GORTEX_INSTRUCTIONS"
     export HR_UID HR_GID
     HR_UID="$(id -u)"
     HR_GID="$(id -g)"
@@ -978,8 +987,8 @@ cmd_up() {
 
     # 6. preflight: every host source the compose file mounts, the state dir, leasing on
     local p
-    for p in "${LOCAL_MOUNTS[@]}" "$HOME/.claude" "$HOME/.claude.json" "$HOME/.gortex/config.yaml" \
-        "$HOME/.gortex/instructions" "$HOME/.gortex/models"; do
+    for p in "${LOCAL_MOUNTS[@]}" "$HOME/.claude" "$HOME/.claude.json" "$GORTEX_CONFIG" \
+        "$GORTEX_INSTRUCTIONS"; do
         [[ -e "$p" ]] || die 2 "missing $p (the sandbox mounts or copies it)"
     done
     host_env 1

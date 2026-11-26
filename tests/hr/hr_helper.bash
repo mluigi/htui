@@ -19,6 +19,7 @@ HR_COMPOSE_FILE="$HR_TEST_REPO_ROOT/docker/hr/compose.hr.yaml"
 hr_clear_env() {
     unset HR_SANDBOX HR_ITEM HR_SRC HR_CLAUDE_JSON HR_CPUS HR_IMAGE HR_NO_GUM HR_GIT_NAME \
         HR_GIT_EMAIL HR_HOME HR_UID HR_GID HR_STATE_HOST HR_MISE_PATH HR_INTERACTIVE HR_DOCKER \
+        XDG_CONFIG_HOME XDG_DATA_HOME HR_GORTEX_CONFIG HR_GORTEX_INSTRUCTIONS \
         HR_ROOT HR_SSD_ROOT HR_RUNS HR_HOST_REPO XDG_CONFIG_HOME GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE \
         GIT_CONFIG_GLOBAL HR_TEST_DOCKER_IMAGE HR_TEST_DOCKER_RUNNING HR_TEST_DOCKER_FAIL_UP \
         HR_TEST_DOCKER_RUN HR_TEST_DOCKER_VOLUMES HR_CLAUDE_PROJECT HR_CLAUDE_MASK HR_AGY_DIR \
@@ -71,10 +72,10 @@ hr_fake_home() {
     local h="$1"
     hr_assert_tmp_path "$h" || return 1
     mkdir -p "$h/.claude" "$h/.local/bin" "$h/.local/share/mise/installs" "$h/.local/share/uv/python" \
-        "$h/.local/share/uv/tools" "$h/.gortex/instructions" "$h/.gortex/models" "$h/.config/git"
+        "$h/.local/share/uv/tools" "$h/.local/share/gortex/instructions" "$h/.config/gortex" "$h/.config/git"
     printf '{"fake": "claude.json"}\n' >"$h/.claude.json"
     chmod 644 "$h/.claude.json"
-    printf 'fake: gortex\n' >"$h/.gortex/config.yaml"
+    printf 'fake: gortex\n' >"$h/.config/gortex/config.yaml"
     printf '**/.claude/settings.local.json\n*.fake-global-ignore\n' >"$h/.config/git/ignore"
     # agy (TOOL-19): its MCP config (gortex, fetch, and a disabled coolify) and its settings.
     mkdir -p "$h/.gemini/config" "$h/.gemini/antigravity-cli"

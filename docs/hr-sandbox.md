@@ -49,8 +49,10 @@ Linux only. The design, and why it is built this way, is in
   `~/.local/share/uv/tools` — so a sandbox always uses exactly the versions you have on the host.
   The rest of `~/.local` is never mounted: it holds credentials. `up` looks for `claude` and `uv`
   under `~/.local/share/mise/installs/<tool>/latest` (set `HR_MISE_PATH` to override). It also needs
-  those four directories, `~/.claude.json`, `~/.gortex/config.yaml`, `~/.gortex/instructions/` and
-  `~/.gortex/models/`.
+  those four directories, `~/.claude.json`, `~/.config/gortex/config.yaml` and
+  `~/.local/share/gortex/instructions/` (Gortex 0.64 and later; `XDG_CONFIG_HOME` and `XDG_DATA_HOME`
+  move the host sources, the sandbox mounts them at the default paths). Gortex before 0.64 kept
+  these in `~/.gortex`, which `up` no longer looks at.
 - **A git identity** (`git config user.name` and `user.email`) in this repo: the run commits as
   you.
 - **For `attach --agy` only:** `agy` installed through mise
@@ -609,7 +611,7 @@ runs rather than letting them pile up.
 | `~/.gemini/antigravity-cli/plugins` | same path | **read-only**: a plugin a run wrote would run in your next host agy session. `bin/` and `builtin/` are the run's own (in its home): agy writes `bin/agentapi` before every command and extracts `builtin/` itself, so read-only copies of the host's broke every `run_command` |
 | `~/.gemini/config` (plugins, hooks, `skills.json`, rules), `~/.gemini/claude-sync` | same paths | **read-only**, for the same reason; sync on the host ([agy in a run](#agy-in-a-run)) |
 | `~/.gemini/config/mcp_config.json` | `<run directory>/agy/mcp_config.json` | read-only, per run: the run's MCP set (below) |
-| `~/.gortex` config, instructions, models | same path | read-only |
+| `~/.config/gortex/config.yaml`, `~/.local/share/gortex/instructions` | same paths | read-only; the rest of `~/.config/gortex` is a per-run tmpfs and the rest of `~/.local/share/gortex` the run's Gortex volume |
 | `~/.headroom`, `~/.serena`, `~/.cache/uv` | same path | read-write, shared. A run made with `--headroom` keeps its proxy's state and logs in `/tmp/headroom` instead, so a proxy never writes here |
 | this repo's `.remember/` | `.remember/` in the clone | read-write, shared |
 | state directory (ID leases) | `/hr-state` | read-write, shared |
