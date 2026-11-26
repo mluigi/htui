@@ -8407,6 +8407,18 @@ where
                 .store
                 .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &rows)
                 .await?;
+            // MOD-145 P15 (F2 O-L3): a repo-less candidate records its session folder, as
+            // `walk_live_step` does.
+            if rows.is_empty() {
+                self.parts
+                    .store
+                    .set_isolation_path(
+                        StepFence::Lease(self.parts.owner),
+                        step.id,
+                        &prepared.cwd.to_string_lossy(),
+                    )
+                    .await?;
+            }
             // MOD-145 P7: a folder has no commit row.
             let before: Vec<RunStepCommit> = prepared
                 .trees
@@ -9167,6 +9179,18 @@ where
                 .store
                 .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &rows)
                 .await?;
+            // MOD-145 P15 (F2 O-L3): a repo-less part records its session folder, as
+            // `walk_live_step` does.
+            if rows.is_empty() {
+                self.parts
+                    .store
+                    .set_isolation_path(
+                        StepFence::Lease(self.parts.owner),
+                        step.id,
+                        &prepared.cwd.to_string_lossy(),
+                    )
+                    .await?;
+            }
             // MOD-145 P7: a folder has no commit row.
             let before: Vec<RunStepCommit> = prepared
                 .trees
@@ -14098,6 +14122,150 @@ mod tests {
             [0],
             "a `fan_out = 1` phase asks once, for index 0"
         );
+    }
+
+    /// F2 O-L3: a repo-less fan-out group's candidates have no tree row, so each records its
+    /// session folder as `isolation_path`, as a single step does (MOD-145 P15): the Runs pane
+    /// opens it. (`PromoteStep` refuses every candidate, `PromoteCandidate`, so a candidate never
+    /// opens a chat from it.)
+    #[tokio::test]
+    async fn a_repo_less_candidate_records_its_session_folder() {
+        let harness = Harness::new().await;
+        harness.free_feat_3().await;
+        harness
+            .repoint(ids::HTUI_FEAT_3, |phase| {
+                if phase.name == "prd" {
+                    phase.fan_out = 2;
+                }
+            })
+            .await;
+
+        let CommandOutcome::Started { run, .. } = harness
+            .dispatch(Command::StartRun {
+                item: ids::HTUI_FEAT_3,
+                mode: RunMode::Manual,
+                repo_scope: None,
+                workspace: None,
+                on: None,
+            })
+            .await
+            .expect("the walk starts")
+        else {
+            panic!("`StartRun` answers `Started`");
+        };
+        let candidates: Vec<_> = harness
+            .orch
+            .steps(run)
+            .await
+            .into_iter()
+            .filter(|step| step.phase_name == "prd")
+            .collect();
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        for step in &candidates {
+            assert!(
+                harness
+                    .orch
+                    .store
+                    .step_trees(step.id)
+                    .await
+                    .expect("MemStore never fails a read")
+                    .is_empty(),
+                "no repo, no tree"
+            );
+            assert_eq!(
+                step.isolation_path.as_deref(),
+                Some(format!("/fake/trees/{run}/{}", step.id).as_str()),
+                "candidate {}",
+                step.fanout_index
+            );
+        }
+    }
+
+    /// F2 O-L3: a repo-less divided node's parts have no tree row either, so each records its
+    /// session folder as `isolation_path`.
+    #[tokio::test]
+    async fn a_repo_less_part_records_its_session_folder() {
+        let harness = Harness::new().await;
+        harness.free_feat_3().await;
+        harness
+            .repoint(ids::HTUI_FEAT_3, |phase| {
+                phase.gate = Gate::Never;
+                phase.input_kinds.clear();
+            })
+            .await;
+        let store = &harness.orch.store;
+        let graph = store
+            .resolve_graph(ids::HTUI_FEAT_3)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the item resolves to a graph")
+            .graph
+            .id;
+        let mut body = store
+            .graph_body(graph)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the item's graph is there");
+        let node = body
+            .nodes
+            .iter_mut()
+            .find(|node| node.phase.name == "implement")
+            .expect("FEAT-3's graph has `implement`");
+        node.phase.split = htui_core::model::Split::Divide;
+        node.phase.fan_out = 1;
+        let phase = node.phase.id;
+        node.parts = ["api", "ui"]
+            .into_iter()
+            .enumerate()
+            .map(|(position, key)| htui_core::model::PhasePart {
+                phase_id: phase,
+                position: i32::try_from(position).expect("two parts"),
+                key: key.to_owned(),
+                title: format!("The {key}"),
+                brief: format!("Build the {key} part."),
+                owned_paths: vec![format!("src/{key}/**")],
+                acceptance: None,
+                agent_id: None,
+                model: None,
+                persona_id: None,
+            })
+            .collect();
+        let revision = body.graph.revision;
+        let outcome = store
+            .replace_graph(graph, revision, body)
+            .await
+            .expect("the store takes the divided graph");
+        assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+
+        let CommandOutcome::Started { run, .. } = harness
+            .dispatch(Command::StartRun {
+                item: ids::HTUI_FEAT_3,
+                mode: RunMode::Manual,
+                repo_scope: None,
+                workspace: None,
+                on: None,
+            })
+            .await
+            .expect("the divided walk starts")
+        else {
+            panic!("`StartRun` answers `Started`");
+        };
+        let parts: Vec<_> = harness
+            .orch
+            .steps(run)
+            .await
+            .into_iter()
+            .filter(|step| step.role == StepRole::Part)
+            .collect();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        for part in &parts {
+            assert_eq!(
+                part.isolation_path.as_deref(),
+                Some(format!("/fake/trees/{run}/{}", part.id).as_str()),
+                "part {}",
+                part.id
+            );
+        }
     }
 
     /// Plan D71 across a group: the selector is asked once per `fanout_index`, every index before
