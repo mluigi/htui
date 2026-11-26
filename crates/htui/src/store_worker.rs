@@ -21,7 +21,7 @@ use htui_agent::auth::{AuthCall, AuthChoice, AuthMethodInfo};
 use htui_agent::driver::{AgentSessionRef, DriverCaps, PermissionAnswer, PermissionRequestId};
 use htui_agent::event::{DriverEnvelope, StopReason};
 use htui_agent::probe::ProbeStatus;
-use htui_core::model::{ACTIVITY_PAGE, ActivityPage, Executor};
+use htui_core::model::{ACTIVITY_PAGE, ActivityPage, Executor, Vcs};
 use htui_core::model::{
     AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey,
     BindingKind, BoxChoices, BoxEdit, BoxId, BoxInfo, CitationKind, CommandId, CommandPatch,
@@ -118,7 +118,7 @@ pub const PROMPT_PREVIEW: &str = "prompt_preview";
 
 /// [`StoreRequest::name`] of [`StoreRequest::ListDir`] (MOD-49 plan P3, blueprint D2). Not in
 /// `hierarchy::REQUEST_NAMES`: a listing reads this box's filesystem and no store, so it is not one
-/// of the thirteen offline refusals, and the Hierarchy section matches its `Failed` by this name.
+/// of the fourteen offline refusals, and the Hierarchy section matches its `Failed` by this name.
 pub const LIST_DIR: &str = "list_dir";
 
 /// [`StoreRequest::name`] of the seven queue requests (MOD-12 D9, M3 D7), in variant order: the
@@ -979,10 +979,10 @@ pub enum StoreRequest {
     /// Apply the pending migrations (`R-STO-5`), after the user answered `y`.
     ApplyMigrations,
 
-    // The thirteen hierarchy requests of `Settings > Hierarchy` (MOD-15 milestone 3, D5/D6). Each
+    // The fourteen hierarchy requests of `Settings > Hierarchy` (MOD-15 milestone 3, D5/D6). Each
     // carries **only what the user typed**: `created_by` and the box a path belongs to are filled
     // in by [`crate::hierarchy::serve`] from `Backend` identity, so no view holds a `UserId` or a
-    // `BoxId`. All thirteen are served through one or-ed arm of [`try_serve`].
+    // `BoxId`. All fourteen are served through one or-ed arm of [`try_serve`].
     /// The whole tree of one workspace for `Settings > Hierarchy` (D5).
     Hierarchy(WorkspaceId),
     /// `created_by` is the worker's (`Backend::this_user`); the section never holds a `UserId`.
@@ -1031,18 +1031,21 @@ pub enum StoreRequest {
         patch: ProjectPatch,
     },
     /// Creates a repo; `is_primary: true` demotes the project's current primary in the same
-    /// transaction (M1 D10).
+    /// transaction (M1 D10). The project's first live repo is primary whatever `is_primary`
+    /// says (MOD-106).
     CreateRepo {
         /// The project the repo belongs to.
         project: ProjectId,
-        /// `repo.name`, unique within the project.
+        /// `repo.name`, unique among the project's live repos.
         name: String,
-        /// `repo.remote_url`.
+        /// `repo.remote_url`; `None` for a folder (MOD-145 P4).
         remote_url: Option<String>,
-        /// `repo.default_branch`.
-        default_branch: String,
+        /// `repo.default_branch`: required for git, `None` for a folder (MOD-145 P4).
+        default_branch: Option<String>,
         /// `repo.is_primary`.
         is_primary: bool,
+        /// `repo.vcs`: a git repository or a plain folder (MOD-145 P2); immutable once created.
+        vcs: Vcs,
     },
     /// CAS on `updated_at`. `project` is the repo's owner, so the reply can re-read its workspace:
     /// the seam has no `repo(id)` reader and a `Stale` outcome must answer the same tree an
@@ -1057,7 +1060,9 @@ pub enum StoreRequest {
         /// The columns to write.
         patch: RepoPatch,
     },
-    /// This box's checkout path for a repo, canonicalised or refused (D8).
+    /// This box's checkout path for a repo, canonicalised or refused (D8). A git repo's path must
+    /// open as a repository; a folder's may hold `.git`, with a hint (MOD-145 P20). Answers
+    /// [`StoreReply::HierarchyPathSet`].
     SetRepoPath {
         /// The repo's project, for the same reason [`StoreRequest::UpdateRepo`] carries it.
         project: ProjectId,
@@ -1077,8 +1082,21 @@ pub enum StoreRequest {
     /// with exactly one matching checkout gets a canonical row, inserted only where none exists,
     /// so a manual path is never replaced. Answers [`StoreReply::RepoPathsInferred`].
     InferRepoPaths(WorkspaceId),
+    /// MOD-106: archives a repo (CAS on `updated_at`): it leaves scope, overlap and repo maps and
+    /// keeps its history; when it was primary, `successor` (else the oldest live repo) becomes
+    /// primary. Answers the tree, or `HierarchyStale` on a spent token.
+    ArchiveRepo {
+        /// The repo's project, for the same reason [`StoreRequest::UpdateRepo`] carries it.
+        project: ProjectId,
+        /// The repo to archive.
+        id: RepoId,
+        /// The `updated_at` the confirmation opened on.
+        expected: DateTime<Utc>,
+        /// The live repo that becomes primary when `id` is the primary; `None` picks the oldest.
+        successor: Option<RepoId>,
+    },
 
-    // MOD-49 (plan P3): not one of the thirteen above — no store, no box row, no writer.
+    // MOD-49 (plan P3): not one of the fourteen above — no store, no box row, no writer.
     /// The directories in `path` on **this** box, for the path picker (MOD-49 P1, P3, P4). A read:
     /// the section that sends it marks nothing busy (P11). Answers [`StoreReply::DirListing`], or
     /// `Failed { request: "list_dir" }` carrying the guard's sentence about the path as typed.
@@ -2140,7 +2158,7 @@ impl StoreRequest {
             Self::AuthCancel => "auth_cancel",
             Self::StoreState => "store_state",
             Self::ApplyMigrations => "apply_migrations",
-            // The thirteen of `hierarchy::REQUEST_NAMES`, in that order. String literals, because
+            // The fourteen of `hierarchy::REQUEST_NAMES`, in that order. String literals, because
             // this stays a `const fn`.
             Self::Hierarchy(..) => "hierarchy",
             Self::CreateWorkspace { .. } => "create_workspace",
@@ -2155,6 +2173,7 @@ impl StoreRequest {
             Self::DeleteWorkspace(..) => "delete_workspace",
             Self::DeleteProject(..) => "delete_project",
             Self::InferRepoPaths(..) => "infer_repo_paths",
+            Self::ArchiveRepo { .. } => "archive_repo",
             // MOD-49: outside `hierarchy::REQUEST_NAMES` on purpose (blueprint D2).
             Self::ListDir { .. } => LIST_DIR,
             // The thirteen of `catalogue::REQUEST_NAMES`, in that order (MOD-15 M4 D5, MOD-137
@@ -2455,6 +2474,14 @@ pub enum StoreReply {
     /// A CAS write found the row changed (M1 D3): the tree as it is now, for the editor to
     /// reload against (D7). Never a scope change — the editor is still open.
     HierarchyStale(Box<HierarchySnapshot>),
+    /// Answer to [`StoreRequest::SetRepoPath`] (MOD-145 P20): the tree with the path stored, and
+    /// the hint a folder whose path holds `.git` gets (`None` otherwise).
+    HierarchyPathSet {
+        /// The workspace re-read after the write.
+        tree: Box<HierarchySnapshot>,
+        /// The one line the section shows under the tree, when there is one.
+        hint: Option<String>,
+    },
     /// MOD-147 D6: answer to [`StoreRequest::CreateProject`]: the tree with the new project linked,
     /// its slug, and the prefixes its kinds share with the workspace's scope row (kind order of
     /// the new project; empty when none). A notice, never a refusal.
@@ -3702,7 +3729,7 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
             request: request.name(),
             message: NO_AGENT_RUNTIME.to_owned(),
         },
-        // The thirteen hierarchy requests plus MOD-10 M4's scope write (D6; not one of
+        // The fourteen hierarchy requests plus MOD-10 M4's scope write (D6; not one of
         // `hierarchy::REQUEST_NAMES`, blueprint A-11) and the Secrets section's tree read (R1
         // L-3), or-ed rather than guarded: this `match` has no wildcard, and an arm with a guard
         // does not count towards exhaustivity, so `_ if …` would be an E0004 here (MOD-15 M3 plan
@@ -3722,9 +3749,10 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::DeleteWorkspace(..)
         | StoreRequest::DeleteProject(..)
         | StoreRequest::InferRepoPaths(..)
+        | StoreRequest::ArchiveRepo { .. }
         | StoreRequest::SetProjectSecretScope { .. }
         | StoreRequest::SecretsTree(..) => hierarchy::serve(backend, request).await?,
-        // The thirteen catalogue requests, or-ed for the same reason the fourteen above are: a
+        // The thirteen catalogue requests, or-ed for the same reason the sixteen above are: a
         // guard does not count towards exhaustivity in a wildcard-free `match`, so `_ if …` would
         // be an E0004 here (MOD-15 M3 plan F-12, M4 plan F-2).
         StoreRequest::Catalogue(..)

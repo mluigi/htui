@@ -1447,8 +1447,10 @@ impl HierarchySection {
                     project,
                     name: editor.text(0),
                     remote_url: super::some_text(editor.text(1)),
-                    default_branch: editor.text(2),
+                    default_branch: Some(editor.text(2)),
                     is_primary,
+                    // MOD-145: the kind row is T8's; until then the form registers git repos.
+                    vcs: Vcs::Git,
                 }
             }
             EditorKind::EditRepo { project, id } => {
@@ -1797,6 +1799,17 @@ impl SettingsSection for HierarchySection {
                 self.clamp_cursor();
             }
             StoreReply::HierarchyStale(snapshot) => self.on_stale(snapshot, ctx.keys()),
+            // MOD-145 P20: a path write's tree, then the hint a folder holding `.git` is stored
+            // with, after any `stored as …` notice the write left.
+            StoreReply::HierarchyPathSet { tree, hint } => {
+                self.on_tree(tree, ctx);
+                if let Some(hint) = hint {
+                    self.notice = Some(match self.notice.take() {
+                        Some(before) => format!("{before} \u{b7} {hint}"),
+                        None => hint.clone(),
+                    });
+                }
+            }
             // MOD-7 milestone 4 (D117): a tree like any other, then what the pass did. A notice a
             // write left (`stored as …`, a follow-up's cause) is kept in front of the report; a
             // refusal shown during the walk is not, since the walk it waited for is over.
@@ -2224,6 +2237,7 @@ pub(crate) fn inferred_notice(
     let mut unmatched = Vec::new();
     let mut ambiguous = Vec::new();
     let mut refused = Vec::new();
+    let mut folders = Vec::new();
     for line in &report.repos {
         match &line.outcome {
             InferOutcome::Inferred { .. } => inferred += 1,
@@ -2233,12 +2247,14 @@ pub(crate) fn inferred_notice(
                 ambiguous.push(format!("{} ({candidates})", line.name));
             }
             InferOutcome::Refused(_) => refused.push(line.name.clone()),
+            // MOD-145 P19: never walked for; counted apart from what inference could have set.
+            InferOutcome::Folder => folders.push(line.name.clone()),
             // Only in a truncated report, which answered above.
             InferOutcome::ScanTruncated => {}
         }
     }
 
-    let total = report.repos.len() - already;
+    let total = report.repos.len() - already - folders.len();
     let mut parts = vec![format!("inferred {inferred} of {total}")];
     if already > 0 {
         parts.push(format!("{already} already set"));
@@ -2251,6 +2267,9 @@ pub(crate) fn inferred_notice(
         if !names.is_empty() {
             parts.push(format!("{label}: {}", capped(names)));
         }
+    }
+    if !folders.is_empty() {
+        parts.push(format!("set a folder's path by hand: {}", capped(&folders)));
     }
     let mut notice = parts.join(" \u{b7} ");
     if !(unmatched.is_empty() && ambiguous.is_empty() && refused.is_empty()) {
@@ -2296,6 +2315,7 @@ fn doing(busy: &str) -> &'static str {
         "delete_reach" => "counting rows",
         "delete_project" => "deleting the project",
         "infer_repo_paths" => "inferring the repo paths",
+        "archive_repo" => "archiving the repo",
         _ => "writing",
     }
 }

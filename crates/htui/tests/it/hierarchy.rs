@@ -22,11 +22,13 @@ use htui::ui::tabs::settings::hierarchy::joined_notice;
 use htui::ui::tabs::settings::{AgentsSection, HierarchySection, SettingsSection, SettingsTab};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    IntegrateMode, ItemKindId, NewItemKind, NewProject, ProjectId, ProjectPatch, RepoBoxPath,
-    RepoId, RepoPatch, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
+    IntegrateMode, ItemId, ItemKindId, NewItem, NewItemKind, NewProject, NewRun, ProjectId,
+    ProjectPatch, RepoBoxPath, RepoId, RepoPatch, RunId, RunMode, Vcs, WorkspaceBoxPath,
+    WorkspaceId, WorkspacePatch,
 };
 use htui_core::root_path::{DirEntry, DirListing};
 use htui_core::store::{DeleteReach, DeleteTarget, MemStore, ReadStore, WriteStore};
+use htui_core::store::{folder_has_no_git_fields, git_needs_branch, repo_in_use};
 use htui_orch::infer::{MAX_DIRS, MatchedBy};
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE, PgStore};
@@ -46,7 +48,9 @@ fn demo() -> Backend {
 #[track_caller]
 fn tree(reply: StoreReply) -> HierarchySnapshot {
     match reply {
-        StoreReply::Hierarchy(Some(tree)) | StoreReply::HierarchyJoined { tree, .. } => *tree,
+        StoreReply::Hierarchy(Some(tree))
+        | StoreReply::HierarchyJoined { tree, .. }
+        | StoreReply::HierarchyPathSet { tree, .. } => *tree,
         other => panic!("expected a tree: {other:?}"),
     }
 }
@@ -98,7 +102,7 @@ async fn a_hierarchy_read_of_nil_is_none() {
     );
 }
 
-/// `StoreRequest::name` and `hierarchy::REQUEST_NAMES` are the same thirteen strings in the same
+/// `StoreRequest::name` and `hierarchy::REQUEST_NAMES` are the same fourteen strings in the same
 /// order: the section matches a `Failed` reply by name, and the two lists drifting apart would
 /// make a refusal land on no one.
 #[test]
@@ -134,8 +138,9 @@ fn hierarchy_names_are_stable() {
             project: ProjectId::default(),
             name: String::new(),
             remote_url: None,
-            default_branch: String::new(),
+            default_branch: Some(String::new()),
             is_primary: false,
+            vcs: Vcs::Git,
         },
         StoreRequest::UpdateRepo {
             project: ProjectId::default(),
@@ -152,9 +157,17 @@ fn hierarchy_names_are_stable() {
         StoreRequest::DeleteWorkspace(WorkspaceId::default()),
         StoreRequest::DeleteProject(ProjectId::default()),
         StoreRequest::InferRepoPaths(WorkspaceId::default()),
+        StoreRequest::ArchiveRepo {
+            project: ProjectId::default(),
+            id: RepoId::default(),
+            expected: Utc::now(),
+            successor: None,
+        },
     ];
 
     assert_eq!(requests.len(), REQUEST_NAMES.len());
+    assert_eq!(REQUEST_NAMES.len(), 14);
+    assert_eq!(REQUEST_NAMES[13], "archive_repo");
     for (request, expected) in requests.iter().zip(REQUEST_NAMES) {
         assert_eq!(request.name(), expected);
     }
@@ -337,8 +350,9 @@ async fn create_repo_then_p_moves_the_primary() {
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: Some(format!("https://git.invalid/{name}.git")),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
+                vcs: Vcs::Git,
             },
         )
         .await;
@@ -762,8 +776,9 @@ async fn an_unlinked_project_is_refused_before_anything_is_written() {
                 project: orphan.id,
                 name: "alpha".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: Vcs::Git,
             },
         )
         .await,
@@ -1001,7 +1016,7 @@ async fn offline_refuses_every_hierarchy_request_by_name() {
     }
 }
 
-/// One of each of the thirteen, in `REQUEST_NAMES` order. The ids are nil where the request never
+/// One of each of the fourteen, in `REQUEST_NAMES` order. The ids are nil where the request never
 /// reaches a store.
 fn hierarchy_requests() -> Vec<StoreRequest> {
     vec![
@@ -1035,8 +1050,9 @@ fn hierarchy_requests() -> Vec<StoreRequest> {
             project: ProjectId::default(),
             name: "alpha".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
+            vcs: Vcs::Git,
         },
         StoreRequest::UpdateRepo {
             project: ProjectId::default(),
@@ -1053,6 +1069,12 @@ fn hierarchy_requests() -> Vec<StoreRequest> {
         StoreRequest::DeleteWorkspace(WorkspaceId::default()),
         StoreRequest::DeleteProject(ProjectId::default()),
         StoreRequest::InferRepoPaths(WorkspaceId::default()),
+        StoreRequest::ArchiveRepo {
+            project: ProjectId::default(),
+            id: RepoId::default(),
+            expected: Utc::now(),
+            successor: None,
+        },
     ]
 }
 
@@ -1076,8 +1098,9 @@ async fn create_repo(backend: &Backend, name: &str, remote: Option<&str>) -> Rep
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: remote.map(str::to_owned),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: Vcs::Git,
             },
         )
         .await,
@@ -1267,8 +1290,10 @@ async fn inference_leaves_a_manual_row_and_reports_it_already_set() {
     let backend = demo();
     let root = tempfile::tempdir().expect("a throwaway workspace root");
     checkout(root.path(), "docs", None);
+    // MOD-145 P20: a git repo's manual path is a repository too.
     let elsewhere = root.path().join("elsewhere");
     fs::create_dir(&elsewhere).expect("the manual path exists");
+    repo_with_one_commit(&elsewhere);
     let docs = create_repo(&backend, "docs", None).await;
     set_root(&backend, root.path()).await;
     let _ = tree(
@@ -1509,8 +1534,9 @@ async fn a_path_this_pass_writes_is_held_for_the_next_repo() {
                 project: renderer,
                 name: "tools".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: Vcs::Git,
             },
         )
         .await,
@@ -1575,6 +1601,356 @@ async fn a_checkout_held_by_another_repo_is_not_a_candidate() {
     assert_eq!(outcome(&report, "tools2"), &InferOutcome::AlreadySet);
     assert_eq!(outcome(&report, "tools"), &InferOutcome::NoMatch);
     assert_eq!(local_path(&tree, "tools"), None, "no row for `tools`");
+}
+
+// ---- MOD-145 T7: registration checks, the app path of MOD-106, archive, folders ----
+
+/// The `HierarchyPathSet` a path write answers: its tree and hint, or a panic naming what came
+/// back instead.
+#[track_caller]
+fn path_set(reply: StoreReply) -> (HierarchySnapshot, Option<String>) {
+    match reply {
+        StoreReply::HierarchyPathSet { tree, hint } => (*tree, hint),
+        other => panic!("expected a path write's answer: {other:?}"),
+    }
+}
+
+/// A repo of `vcs` named `name` in `vulkan-tutorials`, created through the worker; its id. A
+/// folder carries no remote and no branch.
+async fn create_repo_of(backend: &Backend, name: &str, vcs: Vcs) -> RepoId {
+    let created = tree(
+        serve(
+            backend,
+            &StoreRequest::CreateRepo {
+                project: ids::PROJECT_VULKAN,
+                name: name.to_owned(),
+                remote_url: None,
+                default_branch: vcs.is_git().then(|| "main".to_owned()),
+                is_primary: false,
+                vcs,
+            },
+        )
+        .await,
+    );
+    created.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.name == name)
+        .expect("the new repo is in the tree")
+        .repo
+        .id
+}
+
+/// One `SetRepoPath` for `repo` of `vulkan-tutorials`.
+async fn set_repo_path(backend: &Backend, repo: RepoId, path: &Path) -> StoreReply {
+    serve(
+        backend,
+        &StoreRequest::SetRepoPath {
+            project: ids::PROJECT_VULKAN,
+            repo,
+            path: path.display().to_string(),
+        },
+    )
+    .await
+}
+
+/// MOD-145 P20: a git repo's path must open as a repository, and the refusal names the path as
+/// typed; a real repository is stored with no hint.
+#[tokio::test]
+async fn a_git_repo_path_must_be_a_repository() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let plain = root.path().join("plain");
+    fs::create_dir(&plain).expect("a plain directory");
+    let core = create_repo_of(&backend, "core", Vcs::Git).await;
+
+    let (request, message) = refusal(set_repo_path(&backend, core, &plain).await);
+    assert_eq!(request, "set_repo_path");
+    assert!(
+        message.contains(&htui::hierarchy::not_a_git_repository(
+            &plain.display().to_string()
+        )),
+        "the refusal is the sentence over the typed path: {message}"
+    );
+    let after = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    assert_eq!(local_path(&after, "core"), None, "nothing was stored");
+
+    let repo = checkout(root.path(), "core", None);
+    let (tree, hint) = path_set(set_repo_path(&backend, core, &repo).await);
+    assert_eq!(hint, None, "a git repo on a repository has nothing to say");
+    assert_eq!(
+        local_path(&tree, "core").map(|row| row.local_path),
+        Some(canonical(&repo))
+    );
+}
+
+/// MOD-145 P20: a folder is stored on a plain directory with no hint, and on one holding `.git`
+/// with the hint that it could be registered as git.
+#[tokio::test]
+async fn a_folder_path_is_stored_and_a_git_one_is_hinted() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let plain = root.path().join("notes");
+    fs::create_dir(&plain).expect("a plain directory");
+    let gitty = root.path().join("site");
+    fs::create_dir_all(gitty.join(".git")).expect("a directory holding .git");
+    let notes = create_repo_of(&backend, "notes", Vcs::Folder).await;
+    let site = create_repo_of(&backend, "site", Vcs::Folder).await;
+
+    let (tree, hint) = path_set(set_repo_path(&backend, notes, &plain).await);
+    assert_eq!(hint, None);
+    assert_eq!(
+        local_path(&tree, "notes").map(|row| row.local_path),
+        Some(canonical(&plain))
+    );
+
+    let (tree, hint) = path_set(set_repo_path(&backend, site, &gitty).await);
+    assert_eq!(
+        hint,
+        Some(htui::hierarchy::folder_holds_git(
+            &gitty.display().to_string()
+        ))
+    );
+    assert_eq!(
+        local_path(&tree, "site").map(|row| row.local_path),
+        Some(canonical(&gitty)),
+        "the hint does not refuse the write"
+    );
+}
+
+/// MOD-145 P4 through the worker: a folder with a remote is the store's refusal, under the
+/// request's own name; a git repo with no branch likewise.
+#[tokio::test]
+async fn create_repo_answers_the_kind_refusals() {
+    let backend = demo();
+    let (request, message) = refusal(
+        serve(
+            &backend,
+            &StoreRequest::CreateRepo {
+                project: ids::PROJECT_VULKAN,
+                name: "notes".to_owned(),
+                remote_url: Some("https://git.invalid/notes.git".to_owned()),
+                default_branch: None,
+                is_primary: false,
+                vcs: Vcs::Folder,
+            },
+        )
+        .await,
+    );
+    assert_eq!(request, "create_repo");
+    assert!(
+        message.contains(&folder_has_no_git_fields("notes")),
+        "{message}"
+    );
+
+    let (_, message) = refusal(
+        serve(
+            &backend,
+            &StoreRequest::CreateRepo {
+                project: ids::PROJECT_VULKAN,
+                name: "core".to_owned(),
+                remote_url: None,
+                default_branch: None,
+                is_primary: false,
+                vcs: Vcs::Git,
+            },
+        )
+        .await,
+    );
+    assert!(message.contains(&git_needs_branch("core")), "{message}");
+}
+
+/// MOD-106 on the app path: the project's first live repo comes back primary though the form
+/// said `n`; the second does not take the flag.
+#[tokio::test]
+async fn the_first_repo_is_primary_whatever_the_form_said() {
+    let backend = demo();
+    create_repo_of(&backend, "notes", Vcs::Folder).await;
+    create_repo_of(&backend, "core", Vcs::Git).await;
+
+    let tree = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    let rows: Vec<(&str, bool, Vcs)> = tree.projects[0]
+        .repos
+        .iter()
+        .map(|entry| {
+            (
+                entry.repo.name.as_str(),
+                entry.repo.is_primary,
+                entry.repo.vcs,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("core", false, Vcs::Git), ("notes", true, Vcs::Folder)]
+    );
+}
+
+/// The tree's repos of `vulkan-tutorials` as `(name, primary, archived)`, in tree order.
+fn repo_rows(tree: &HierarchySnapshot) -> Vec<(String, bool, bool)> {
+    tree.projects[0]
+        .repos
+        .iter()
+        .map(|entry| {
+            (
+                entry.repo.name.clone(),
+                entry.repo.is_primary,
+                entry.repo.archived_at.is_some(),
+            )
+        })
+        .collect()
+}
+
+/// MOD-106: `ArchiveRepo` answers the tree with the repo archived, after the live ones, and the
+/// named successor primary; the same token again is `HierarchyStale`.
+#[tokio::test]
+async fn archive_repo_moves_the_primary_and_lists_the_archived_last() {
+    let backend = demo();
+    let alpha = create_repo_of(&backend, "alpha", Vcs::Git).await;
+    create_repo_of(&backend, "beta", Vcs::Git).await;
+    let gamma = create_repo_of(&backend, "gamma", Vcs::Git).await;
+    let before = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    let token = before.projects[0].repos[0].repo.updated_at;
+    let archive = StoreRequest::ArchiveRepo {
+        project: ids::PROJECT_VULKAN,
+        id: alpha,
+        expected: token,
+        successor: Some(gamma),
+    };
+
+    let after = tree(serve(&backend, &archive).await);
+    assert_eq!(
+        repo_rows(&after),
+        vec![
+            ("beta".to_owned(), false, false),
+            ("gamma".to_owned(), true, false),
+            ("alpha".to_owned(), false, true),
+        ],
+        "the archived repo follows the live ones; the successor is primary"
+    );
+
+    let again = serve(&backend, &archive).await;
+    let StoreReply::HierarchyStale(current) = again else {
+        panic!("a spent token answers the current tree: {again:?}");
+    };
+    assert_eq!(
+        repo_rows(&current),
+        repo_rows(&after),
+        "nothing more was written"
+    );
+}
+
+/// MOD-106: a repo a live run holds in its scope is not archived, and the store's sentence reaches
+/// the reply as a `Failed` under `archive_repo`.
+#[tokio::test]
+async fn archive_repo_refuses_a_repo_a_live_run_holds() {
+    let store = MemStore::demo();
+    let backend = Backend::memory(store.clone());
+    let core = create_repo_of(&backend, "core", Vcs::Git).await;
+    let docs = create_repo_of(&backend, "docs", Vcs::Git).await;
+    let item = store
+        .mint_item(NewItem {
+            id: ItemId::new(),
+            project_id: ids::PROJECT_VULKAN,
+            kind_id: vulkan_kind(&store).await,
+            title: "holds docs".to_owned(),
+            body: String::new(),
+            required_tags: Vec::new(),
+            touched_paths: Vec::new(),
+            priority: 0,
+            step_graph_id: None,
+            target_id: None,
+            created_by: ids::USER,
+            box_id: None,
+        })
+        .await
+        .expect("an item")
+        .id;
+    let snapshot = store
+        .run(ids::RUN_1)
+        .await
+        .expect("run")
+        .and_then(|run| run.graph_snapshot)
+        .expect("RUN_1 carries a snapshot");
+    store
+        .create_run(NewRun {
+            workspace_id: None,
+            id: RunId::new(),
+            project_id: ids::PROJECT_VULKAN,
+            item_id: item,
+            mode: RunMode::Manual,
+            target_box_id: ids::BOX,
+            executing_box_id: None,
+            started_by: ids::USER,
+            graph_snapshot: serde_json::from_value(snapshot).expect("RUN_1's snapshot"),
+            repo_scope: vec![docs],
+            queued_at: Utc::now(),
+            batch_id: None,
+            target: None,
+            parent_run_id: None,
+            parent_step_id: None,
+        })
+        .await
+        .expect("a queued run");
+    let tree = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    let token = tree.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.id == docs)
+        .expect("docs")
+        .repo
+        .updated_at;
+
+    let (request, message) = refusal(
+        serve(
+            &backend,
+            &StoreRequest::ArchiveRepo {
+                project: ids::PROJECT_VULKAN,
+                id: docs,
+                expected: token,
+                successor: Some(core),
+            },
+        )
+        .await,
+    );
+    assert_eq!(request, "archive_repo");
+    assert!(message.contains(&repo_in_use("docs", 1)), "{message}");
+}
+
+/// The first kind of `vulkan-tutorials`.
+async fn vulkan_kind(store: &MemStore) -> ItemKindId {
+    store
+        .item_kinds(ids::PROJECT_VULKAN)
+        .await
+        .expect("the kinds read")
+        .first()
+        .expect("the project has a kind")
+        .id
+}
+
+/// MOD-145 P19: a folder is never walked for: it reports `Folder` and gets no row, even with a
+/// checkout of its name under the root; a git repo beside it is inferred as before.
+#[tokio::test]
+async fn inference_skips_folders() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway workspace root");
+    let core = checkout(root.path(), "core", None);
+    checkout(root.path(), "notes", None);
+    create_repo_of(&backend, "core", Vcs::Git).await;
+    create_repo_of(&backend, "notes", Vcs::Folder).await;
+    set_root(&backend, root.path()).await;
+
+    let (tree, report) = infer(&backend).await;
+
+    assert_eq!(outcome(&report, "notes"), &InferOutcome::Folder);
+    assert_eq!(local_path(&tree, "notes"), None, "no row for the folder");
+    assert_eq!(
+        outcome(&report, "core"),
+        &InferOutcome::Inferred {
+            path: canonical(&core),
+            by: MatchedBy::Name,
+        }
+    );
 }
 
 // -------------------------------------------------------------------------------------------
@@ -2069,8 +2445,9 @@ async fn p_moves_the_primary() {
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
+                vcs: Vcs::Git,
             },
         )
         .await;
@@ -2259,8 +2636,9 @@ async fn tree_with_two_repos(backend: &Backend) -> HierarchySnapshot {
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
+                vcs: Vcs::Git,
             },
         )
         .await;
@@ -3173,6 +3551,8 @@ async fn picking_in_the_shell_lists_the_root_and_keeps_h_and_l() {
     for name in ["alpha", "beta"] {
         fs::create_dir(dir.path().join(name)).expect("the directory is created");
     }
+    // MOD-145 P20: `alpha` is a git repo, so its checkout is a repository; `.git` is hidden.
+    repo_with_one_commit(&dir.path().join("alpha"));
     let root = canonical(dir.path());
     let mut harness = hierarchy_over(rooted_store(&root).await)
         .await

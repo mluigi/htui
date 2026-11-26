@@ -233,8 +233,9 @@ async fn has_remote_reads_the_projects_repos() {
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: remote.map(str::to_owned),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             },
         )
         .await;
