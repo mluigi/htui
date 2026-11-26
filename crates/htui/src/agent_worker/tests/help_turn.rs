@@ -649,3 +649,35 @@ async fn a_cancel_queued_as_the_help_turn_ends_is_answered_once() {
         .expect("the help's run");
     assert_eq!(run.status, RunStatus::Done, "nothing was cut");
 }
+
+/// [`run`] as it was before MOD-87: the cancel is queued **before** the future is polled. It
+/// pins a cancel read before the first pull (MOD-55 A-2), which a help's script that only a
+/// cancel ends needs.
+async fn run_with_cancel_queued(
+    runtime: &mut AgentRuntime,
+    backend: &Backend,
+    request: StoreRequest,
+) -> (StepId, Vec<ReplyEnvelope>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let envelope = envelope(7, request);
+    let Served::Start { step_id, task } = runtime.serve(backend, &tx, &envelope).await else {
+        panic!("a chat start opens a session")
+    };
+    let cancel_envelope = RequestEnvelope {
+        seq: 8,
+        origin: envelope.origin.clone(),
+        request: StoreRequest::ChatCancel { step_id },
+    };
+    let cancel = runtime.serve(backend, &tx, &cancel_envelope).await;
+    assert!(
+        matches!(cancel, Served::Deferred),
+        "the session answers its own cancel: {cancel:?}"
+    );
+    task.await;
+    drop(tx);
+    let mut replies = Vec::new();
+    while let Some(reply) = rx.recv().await {
+        replies.push(reply);
+    }
+    (step_id, replies)
+}
