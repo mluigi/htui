@@ -205,6 +205,12 @@ pub enum Command {
     /// writes nothing but stdout.
     #[command(hide = true, name = "child-probe")]
     ChildProbe,
+    /// Install an agent on the machine this runs on for an ssh or ssh_docker target (MOD-131 M4):
+    /// one JSON input on stdin (the root's facts, or an install from an archive already uploaded
+    /// beside the install root), one JSON report on stdout. Started by htui on the target, never
+    /// by hand; it writes nothing but stdout and the install root.
+    #[command(hide = true, name = "target-install")]
+    TargetInstall,
     /// Run one agent session on an ssh target (MOD-131): read the session's stdin preamble, set
     /// its environment, staged files and relay link up, run the agent, clean up and exit with its
     /// code. Started by htui's session wrapper on the target, never by hand; it writes nothing to

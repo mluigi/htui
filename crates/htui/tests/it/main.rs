@@ -73,6 +73,7 @@ mod ssh_probe;
 mod ssh_session;
 mod state_cli_pg;
 mod stop_cli_pg;
+mod target_install_cmd;
 mod target_session_cmd;
 mod target_settings;
 mod templates;

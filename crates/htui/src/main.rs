@@ -68,13 +68,15 @@ fn run_bounded<T>(
 }
 
 /// Sentry options for `args`, or `None` when the command must never touch Sentry or the network:
-/// `htui child-probe` runs inside a target container, `htui mcp` is a child stdio relay and
-/// `htui target-session` runs an agent session on an ssh target.
+/// `htui child-probe` runs inside a target container, `htui target-install` installs an agent on
+/// a target, `htui mcp` is a child stdio relay and `htui target-session` runs an agent session on
+/// an ssh target.
 fn sentry_options(args: &htui::cli::Args) -> Option<sentry::ClientOptions> {
     if matches!(
         args.command,
         Some(
             htui::cli::Command::ChildProbe
+                | htui::cli::Command::TargetInstall
                 | htui::cli::Command::Mcp
                 | htui::cli::Command::TargetSession { .. }
         )
@@ -132,6 +134,7 @@ async fn body(args: htui::cli::Args) -> ExitCode {
 /// 2), a [`StateExit`](htui::state_cmd::StateExit)'s (MOD-92: 3, 2 or 1), an
 /// [`EmitExit`](htui::claude_emit::EmitExit)'s (MOD-93: 2 or 1), a
 /// [`ChildProbeExit`](htui::child_probe_cmd::ChildProbeExit)'s (MOD-44: 2 or 1), a
+/// [`TargetInstallExit`](htui::target_install_cmd::TargetInstallExit)'s (MOD-131 M4: 2 or 1), a
 /// [`TargetSessionExit`](htui::target_session_cmd::TargetSessionExit)'s (MOD-131: the session's),
 /// else 1.
 fn exit_code(error: &anyhow::Error) -> u8 {
@@ -170,6 +173,11 @@ fn exit_code(error: &anyhow::Error) -> u8 {
         })
         .or_else(|| {
             error
+                .downcast_ref::<htui::target_install_cmd::TargetInstallExit>()
+                .map(htui::target_install_cmd::TargetInstallExit::code)
+        })
+        .or_else(|| {
+            error
                 .downcast_ref::<htui::target_session_cmd::TargetSessionExit>()
                 .map(htui::target_session_cmd::TargetSessionExit::code)
         })
@@ -188,7 +196,9 @@ fn exit_code(error: &anyhow::Error) -> u8 {
 /// (1) is still reported. MOD-93: no `htui claude emit` end, whatever its code: its sentences carry
 /// home paths. MOD-44 P13: no `htui child-probe` end either, whatever its code: it runs inside a
 /// container for the box that asked, which reports the failure as that target's probe state.
-/// MOD-131 P26: no `htui target-session` end either: its code is an agent session's.
+/// MOD-131 P26: no `htui target-session` end either: its code is an agent session's. MOD-131 M4
+/// P55: no `htui target-install` end either, as `child-probe`'s: it runs on a target for the box
+/// that asked, which reports the failure as that install's outcome.
 fn reports_to_sentry(error: &anyhow::Error, code: u8) -> bool {
     code != 2
         && error
@@ -205,6 +215,9 @@ fn reports_to_sentry(error: &anyhow::Error, code: u8) -> bool {
             .is_none()
         && error
             .downcast_ref::<htui::child_probe_cmd::ChildProbeExit>()
+            .is_none()
+        && error
+            .downcast_ref::<htui::target_install_cmd::TargetInstallExit>()
             .is_none()
         && error
             .downcast_ref::<htui::target_session_cmd::TargetSessionExit>()
@@ -224,6 +237,7 @@ mod tests {
     use htui::mcp_cmd::McpExit;
     use htui::provision::ProvisionExit;
     use htui::state_cmd::StateExit;
+    use htui::target_install_cmd::TargetInstallExit;
     use htui::target_session_cmd::TargetSessionExit;
     use htui::worker_cmd::WorkerExit;
 
@@ -328,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn child_probe_mcp_and_target_session_skip_sentry() {
+    fn child_probe_target_install_mcp_and_target_session_skip_sentry() {
         use clap::Parser;
         let has_sentry = |argv: &[&str]| {
             super::sentry_options(
@@ -337,6 +351,7 @@ mod tests {
             .is_some()
         };
         assert!(!has_sentry(&["htui", "child-probe"]));
+        assert!(!has_sentry(&["htui", "target-install"]));
         assert!(!has_sentry(&["htui", "mcp"]));
         assert!(!has_sentry(&[
             "htui",
@@ -414,6 +429,27 @@ mod tests {
             assert!(!reports_to_sentry(&error, expected), "{error}");
             assert!(!reports_to_sentry(&error, 1), "by type: {error}");
             let wrapped = error.context("while probing");
+            assert_eq!(super::exit_code(&wrapped), expected, "{wrapped:#}");
+            assert!(!reports_to_sentry(&wrapped, expected), "{wrapped:#}");
+        }
+    }
+
+    /// MOD-131 M4 P55: `htui target-install` exits 2 refused, 1 failed, wrapped or not, and
+    /// neither reaches Sentry, by its type and not only by its code.
+    #[test]
+    fn target_install_exits_are_2_1_and_never_reach_sentry() {
+        assert_eq!(TargetInstallExit::Refused(String::new()).code(), 2);
+        assert_eq!(TargetInstallExit::Failed(String::new()).code(), 1);
+        for exit in [
+            TargetInstallExit::Refused("the target install input is not readable".into()),
+            TargetInstallExit::Failed("cannot write stdout".into()),
+        ] {
+            let expected = exit.code();
+            let error = anyhow::Error::from(exit);
+            assert_eq!(super::exit_code(&error), expected, "{error}");
+            assert!(!reports_to_sentry(&error, expected), "{error}");
+            assert!(!reports_to_sentry(&error, 1), "by type: {error}");
+            let wrapped = error.context("while installing");
             assert_eq!(super::exit_code(&wrapped), expected, "{wrapped:#}");
             assert!(!reports_to_sentry(&wrapped, expected), "{wrapped:#}");
         }
