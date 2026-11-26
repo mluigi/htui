@@ -637,7 +637,7 @@ pub async fn facts_through(
 ///
 /// # Errors
 /// [`InstallError::Cancelled`]; the download's errors and [`InstallError::DigestMismatch`];
-/// [`InstallError::PlanChanged`] when the site's root is not the plan's ([`same_root`]);
+/// [`InstallError::PlanChanged`] when the site's root is not the plan's (`same_root`);
 /// [`InstallError::Transport`] with the channel's, the upload's or the verb's sentence (a remote
 /// `Failed` answer is its sentence, escaped), or [`target_install_output_unreadable`].
 pub async fn install_through(
