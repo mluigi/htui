@@ -471,3 +471,38 @@ fn only_skipped_rows_above_the_choice_are_substitutions() {
         "`claude`/`sonnet` is eligible even though `claude`/`opus` was skipped"
     );
 }
+
+/// A gated `prd` phase with no candidates, for tests that fill in only what they read.
+fn phase_fixture() -> SnapshotPhase {
+    SnapshotPhase {
+        position: 0,
+        name: "prd".to_owned(),
+        fan_out: 1,
+        gate: Gate::Always,
+        gate_effective: Gate::Always,
+        gate_hard: true,
+        retry_limit: 1,
+        input_kinds: Vec::new(),
+        output_kind: "prd".to_owned(),
+        isolation: htui_core::model::Isolation::Worktree,
+        command_queue: htui_core::model::CommandQueue::Off,
+        verify_command: None,
+        deadline_seconds: Some(7200),
+        template: htui_core::model::SnapshotTemplate {
+            name: "prd".to_owned(),
+            version: 1,
+        },
+        token_budget: None,
+        candidates: Vec::new(),
+        judge: None,
+        persona: None,
+        role: htui_core::model::NodeRole::Step,
+        palette: false,
+        plan_scope: None,
+        divide: None,
+        subgraph: None,
+        mcp: Vec::new(),
+        commands: Vec::new(),
+        env: Vec::new(),
+    }
+}

@@ -287,3 +287,35 @@ async fn a_hard_failure_still_cleans_up() {
         "plan D36: after every terminal `finish_run`, `fail_hard`'s included"
     );
 }
+
+fn harness_steps() -> htui_core::model::RunStep {
+    htui_core::fixtures::demo_data()
+        .steps
+        .into_iter()
+        .find(|step| step.run_id == ids::RUN_1 && step.position == 0)
+        .expect("RUN_1 has a step at position 0")
+}
+
+async fn phase_of(orch: &FakeOrchestrator) -> SnapshotPhase {
+    let item = orch
+        .store
+        .item(ids::HTUI_FEAT_1)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the fixture holds FEAT-1");
+    crate::graph::resolve(
+        &orch.store,
+        &orch.graphs(),
+        &item,
+        RunMode::Manual,
+        &BTreeMap::new(),
+        None,
+        orch.box_id(),
+        None,
+    )
+    .await
+    .expect("the stand-in supplies rung 1")
+    .snapshot
+    .phases
+    .remove(0)
+}

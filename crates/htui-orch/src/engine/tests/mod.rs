@@ -224,41 +224,6 @@ fn verdict(body: &str) -> htui_core::model::Document {
     }
 }
 
-/// A gated `prd` phase with no candidates, for tests that fill in only what they read.
-fn phase_fixture() -> SnapshotPhase {
-    SnapshotPhase {
-        position: 0,
-        name: "prd".to_owned(),
-        fan_out: 1,
-        gate: Gate::Always,
-        gate_effective: Gate::Always,
-        gate_hard: true,
-        retry_limit: 1,
-        input_kinds: Vec::new(),
-        output_kind: "prd".to_owned(),
-        isolation: htui_core::model::Isolation::Worktree,
-        command_queue: htui_core::model::CommandQueue::Off,
-        verify_command: None,
-        deadline_seconds: Some(7200),
-        template: htui_core::model::SnapshotTemplate {
-            name: "prd".to_owned(),
-            version: 1,
-        },
-        token_budget: None,
-        candidates: Vec::new(),
-        judge: None,
-        persona: None,
-        role: htui_core::model::NodeRole::Step,
-        palette: false,
-        plan_scope: None,
-        divide: None,
-        subgraph: None,
-        mcp: Vec::new(),
-        commands: Vec::new(),
-        env: Vec::new(),
-    }
-}
-
 /// MOD-164 D11: `steps` less the run's capture row, which a run that failed a step ends with
 /// (skipped here: these harnesses set no light model).
 fn without_capture(steps: Vec<htui_core::model::RunStep>) -> Vec<htui_core::model::RunStep> {
@@ -569,14 +534,6 @@ async fn bind_persona(
     );
 }
 
-fn harness_steps() -> htui_core::model::RunStep {
-    htui_core::fixtures::demo_data()
-        .steps
-        .into_iter()
-        .find(|step| step.run_id == ids::RUN_1 && step.position == 0)
-        .expect("RUN_1 has a step at position 0")
-}
-
 /// A [`super::RunFence`] holding exactly the runs it names, as the worker's `RunLocks` would
 /// for a run whose command is live.
 struct Held(Vec<htui_core::model::RunId>);
@@ -749,30 +706,6 @@ fn choice_rows(
             )
         })
         .collect()
-}
-
-async fn phase_of(orch: &FakeOrchestrator) -> SnapshotPhase {
-    let item = orch
-        .store
-        .item(ids::HTUI_FEAT_1)
-        .await
-        .expect("MemStore never fails a read")
-        .expect("the fixture holds FEAT-1");
-    crate::graph::resolve(
-        &orch.store,
-        &orch.graphs(),
-        &item,
-        RunMode::Manual,
-        &BTreeMap::new(),
-        None,
-        orch.box_id(),
-        None,
-    )
-    .await
-    .expect("the stand-in supplies rung 1")
-    .snapshot
-    .phases
-    .remove(0)
 }
 
 /// What a [`SpecSpy`] saw: stage 4's spec and the prompt of every start, in start order.
