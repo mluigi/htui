@@ -2415,6 +2415,25 @@ async fn a_joined_reply_is_adopted_passively() {
     assert!(bench.drained().is_empty(), "adopted passively: {shown}");
 }
 
+/// MOD-145 review A-L2: a path write's answer (`HierarchyPathSet`) carries the tree, which the
+/// section adopts passively like any other hierarchy reply.
+#[tokio::test]
+async fn a_path_set_reply_is_adopted_passively() {
+    let (bench, mut section, tree) = loaded(configured()).await;
+    let mut set = tree.clone();
+    set.projects[0].project.slug = "vulkan-path-set".to_owned();
+    bench.reply(
+        &mut section,
+        &StoreReply::HierarchyPathSet {
+            tree: Box::new(set),
+            hint: None,
+        },
+    );
+    let shown = frame(&bench, &section);
+    assert!(shown.contains("vulkan-path-set"), "{shown}");
+    assert!(bench.drained().is_empty(), "adopted passively: {shown}");
+}
+
 #[tokio::test]
 async fn a_tree_of_another_workspace_is_not_adopted() {
     let (bench, mut section, tree) = loaded(configured()).await;

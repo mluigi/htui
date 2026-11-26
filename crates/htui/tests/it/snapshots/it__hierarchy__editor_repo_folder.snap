@@ -1,6 +1,5 @@
 ---
 source: crates/htui/tests/it/hierarchy.rs
-assertion_line: 5028
 expression: "bench.render_section(&section, 100)"
 ---
  Graphics (graphics) — folder on this box: ~/workspaces/graphics (default)
@@ -26,9 +25,9 @@ expression: "bench.render_section(&section, 100)"
 
 
 
+
  name
  remote url
- default branch   main
- primary (y/n)    y
-▌kind             ‹ folder ›
-                  a plain folder: no remote, no branch; runs work on a copy or in place
+ primary (y/n)   y
+▌kind            ‹ folder ›
+                 a plain folder: no remote, no branch; runs work on a copy or in place

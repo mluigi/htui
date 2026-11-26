@@ -169,6 +169,15 @@ const HINT_EDITING_CHOICE: HintSpec = &[
     Hint::One(Act::FieldCancel, "cancel"),
 ];
 
+/// The new-repo form's keys on its `kind` row (MOD-145 P21, review A-L9): [`HINT_EDITING`] with
+/// the choice keys first, named for what they cycle.
+const HINT_EDITING_KIND: HintSpec = &[
+    Hint::Pair(Act::ChoicePrev, Act::ChoiceNext, "kind"),
+    Hint::Pair(Act::FormNextField, Act::FormPrevField, "field"),
+    Hint::One(Act::FieldSubmit, "save"),
+    Hint::One(Act::FieldCancel, "cancel"),
+];
+
 /// The repo editor's `integrate` row's label (MOD-133 M2 E8).
 const INTEGRATE_LABEL: &str = "integrate";
 
@@ -716,6 +725,9 @@ impl HierarchySection {
                     HINT_BROWSE
                 }
             }
+            Mode::Editing(editor) if editor.on_choice() && editor.vcs.is_some() => {
+                HINT_EDITING_KIND
+            }
             Mode::Editing(editor) if editor.on_choice() => HINT_EDITING_CHOICE,
             Mode::Editing(_) => HINT_EDITING,
             Mode::Picking { .. } => HINT_PICKING,
@@ -986,7 +998,12 @@ impl HierarchySection {
                 };
                 // A project's first repo is offered as the primary one, because a project with
                 // repos and no primary is reachable by the schema and wanted by nothing (D12).
-                let primary = if entry.repos.is_empty() { "y" } else { "n" };
+                // Review A-L6: a project whose repos are all archived has no primary either.
+                let primary = if entry.repos.iter().any(|repo| repo.repo.is_live()) {
+                    "n"
+                } else {
+                    "y"
+                };
                 let project = entry.project.id;
                 self.open(
                     EditorKind::NewRepo(project),
@@ -1350,9 +1367,17 @@ impl HierarchySection {
                 (entry.project.id, entry.project.slug.clone())
             }
             // A repo is removed by deleting its project or not at all: `delete_repo` is not on the
-            // seam and this milestone adds no method to it.
+            // seam. Review A-L9: archiving is what takes one out of use.
             Row::Repo { .. } => {
-                self.notice = Some("repos are not deleted here".to_owned());
+                let archive = ctx
+                    .keys()
+                    .label(views::HIERARCHY_BROWSE, Act::HierarchyArchive);
+                self.notice = Some(match archive {
+                    Some(archive) => {
+                        format!("repos are not deleted here: `{archive}` archives one")
+                    }
+                    None => "repos are not deleted here: archive one instead".to_owned(),
+                });
                 return;
             }
         };
@@ -1512,13 +1537,12 @@ impl HierarchySection {
                 let Mode::Editing(editor) = &mut self.mode else {
                     return Handled::Pass;
                 };
-                let len = editor.rows().max(1);
                 let on_choice = editor.on_choice();
                 let mut step = EditorStep::Done(modal_rest(stack, chord));
                 for act in ctx.keys().actions(stack, chord) {
                     match act {
-                        Act::FormNextField => editor.focus = (editor.focus + 1) % len,
-                        Act::FormPrevField => editor.focus = (editor.focus + len - 1) % len,
+                        Act::FormNextField => editor.step_focus(true),
+                        Act::FormPrevField => editor.step_focus(false),
                         Act::ChoicePrev if on_choice => editor.cycle_choice(false),
                         Act::ChoiceNext if on_choice => editor.cycle_choice(true),
                         Act::FieldSubmit if on_choice => {
@@ -2328,6 +2352,27 @@ impl Editor {
         self.fields.len() + usize::from(self.has_choice())
     }
 
+    /// One step of focus, forward or back, past the rows the form hides.
+    fn step_focus(&mut self, forward: bool) {
+        let len = self.rows().max(1);
+        for _ in 0..len {
+            self.focus = if forward {
+                (self.focus + 1) % len
+            } else {
+                (self.focus + len - 1) % len
+            };
+            if !self.hidden(self.focus) {
+                break;
+            }
+        }
+    }
+
+    /// Whether field `index` is hidden: a new folder's `default branch`, which it never sends
+    /// (MOD-145 P21, review A-L9). What it holds stays, for a kind cycled back to `git`.
+    fn hidden(&self, index: usize) -> bool {
+        self.vcs == Some(Vcs::Folder) && index == BRANCH_FIELD
+    }
+
     /// Whether the form has a choice row after its fields.
     const fn has_choice(&self) -> bool {
         self.integrate.is_some() || self.vcs.is_some()
@@ -2432,9 +2477,14 @@ impl Editor {
     /// carrying the marker and the cursor, the labels in one shared column; the repo editor's
     /// `integrate` choice last (MOD-133 M2 E8).
     fn form(&self) -> Form<'_> {
-        let form = self.fields.iter().fold(Form::new(), |form, field| {
-            form.field(form::Field::new(field.label, Value::Text(&field.input)))
-        });
+        let form = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.hidden(*index))
+            .fold(Form::new(), |form, (_, field)| {
+                form.field(form::Field::new(field.label, Value::Text(&field.input)))
+            });
         let form = match self.integrate {
             Some(choice) => form.field(self.integrate_field(choice)),
             None => form,
@@ -2443,7 +2493,9 @@ impl Editor {
             Some(vcs) => form.field(self.kind_field(vcs)),
             None => form,
         };
-        form.focus(self.focus).editing(true)
+        // The focus as a row of the form drawn, past the hidden ones before it.
+        let shown = self.focus - (0..self.focus).filter(|index| self.hidden(*index)).count();
+        form.focus(shown).editing(true)
     }
 }
 
