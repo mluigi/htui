@@ -4935,3 +4935,418 @@ async fn n_on_the_workspace_row_still_creates_a_project() {
     assert_eq!((slug.as_str(), name.as_str()), ("shaders", "Shaders"));
     assert_eq!(description, "");
 }
+
+// ---- MOD-145 T8: the kind row, folder and archived rows, the archive pane (P21) ----
+
+/// A fixed archive stamp, so a frame never carries the day it ran.
+fn archived_on() -> chrono::DateTime<Utc> {
+    chrono::DateTime::parse_from_rfc3339("2026-11-01T09:30:00Z")
+        .expect("a timestamp")
+        .with_timezone(&Utc)
+}
+
+/// `vulkan-tutorials` with `alpha` (primary) and `beta` as [`tree_with_two_repos`] builds them,
+/// the folder `docs` and the git repo `old`, archived (its stamp fixed at [`archived_on`]).
+async fn tree_with_a_folder_and_an_archived_repo(backend: &Backend) -> HierarchySnapshot {
+    let _ = tree_with_two_repos(backend).await;
+    create_repo_of(backend, "docs", Vcs::Folder).await;
+    let old = create_repo_of(backend, "old", Vcs::Git).await;
+    let before = demo_tree(backend, ids::WORKSPACE_GRAPHICS).await;
+    let token = before.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.id == old)
+        .expect("old is listed")
+        .repo
+        .updated_at;
+    let mut after = tree(
+        serve(
+            backend,
+            &StoreRequest::ArchiveRepo {
+                project: ids::PROJECT_VULKAN,
+                id: old,
+                expected: token,
+                successor: None,
+            },
+        )
+        .await,
+    );
+    for entry in &mut after.projects[0].repos {
+        if entry.repo.archived_at.is_some() {
+            entry.repo.archived_at = Some(archived_on());
+        }
+    }
+    after
+}
+
+/// The line of `frame` whose row names `name`, trimmed, or a panic naming the frame.
+#[track_caller]
+fn repo_line(frame: &str, name: &str) -> String {
+    frame
+        .lines()
+        .map(past_gutter)
+        .find(|line| line.trim_start().starts_with(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("the {name} row: {frame}"))
+        .trim()
+        .to_owned()
+}
+
+/// P21: the new-repo form gains a `kind` choice row after its fields, `git` by default, cycled by
+/// the choice keys and named by the choice hint while the cursor is on it.
+#[tokio::test]
+async fn the_new_repo_form_has_a_kind_row() {
+    let bench = SectionBench::new().await;
+    let mut section = bench_over_demo(&bench).await;
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "n");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(
+        field_line(&frame, "kind"),
+        field_line(&frame, "primary (y/n)").map(|line| line + 1),
+        "the kind row follows the fields: {frame}"
+    );
+    assert_eq!(
+        field_value(&frame, "kind").as_deref(),
+        Some("\u{2039} git \u{203a}"),
+        "{frame}"
+    );
+    for _ in 0..4 {
+        assert_eq!(bench.key(&mut section, "down"), Handled::Consumed);
+    }
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains(" mode \u{b7} "), "the choice hint: {hint}");
+    for (key, word) in [("right", "folder"), ("right", "git"), ("left", "folder")] {
+        assert_eq!(bench.key(&mut section, key), Handled::Consumed);
+        let frame = bench.render_section(&section, 100);
+        assert_eq!(
+            field_value(&frame, "kind"),
+            Some(format!("\u{2039} {word} \u{203a}")),
+            "after `{key}`: {frame}"
+        );
+    }
+    assert!(bench.drained().is_empty(), "a choice is not a write");
+    insta::assert_snapshot!("editor_repo_folder", bench.render_section(&section, 100));
+}
+
+/// The `CreateRepo` one press emitted, or a panic naming what was emitted instead.
+#[track_caller]
+fn created_repo(emitted: &[Action]) -> (Option<String>, Option<String>, Vcs) {
+    match emitted {
+        [
+            Action::Store(StoreRequest::CreateRepo {
+                remote_url,
+                default_branch,
+                vcs,
+                ..
+            }),
+        ] => (remote_url.clone(), default_branch.clone(), *vcs),
+        other => panic!("one `CreateRepo`: {other:?}"),
+    }
+}
+
+/// The new-repo form on `vulkan-tutorials`, `name` typed, focus on the `kind` row.
+async fn new_repo_on_kind(bench: &SectionBench, name: &str) -> HierarchySection {
+    let mut section = bench_over_demo(bench).await;
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "n");
+    type_at(bench, &mut section, name);
+    for _ in 0..4 {
+        bench.key(&mut section, "down");
+    }
+    section
+}
+
+/// P21: a folder is created with no remote and no branch, whatever the branch field holds; a git
+/// repo keeps its branch.
+#[tokio::test]
+async fn a_folder_is_sent_without_a_remote_or_a_branch() {
+    let bench = SectionBench::new().await;
+    let mut section = new_repo_on_kind(&bench, "notes").await;
+    bench.key(&mut section, "right");
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        created_repo(&bench.drained()),
+        (None, None, Vcs::Folder),
+        "a folder carries no git field"
+    );
+
+    let mut section = new_repo_on_kind(&bench, "core").await;
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        created_repo(&bench.drained()),
+        (None, Some("main".to_owned()), Vcs::Git)
+    );
+}
+
+/// P21: a folder with a typed remote is refused by the form with the store's own sentence, and
+/// nothing is sent.
+#[tokio::test]
+async fn a_folder_with_a_typed_remote_is_refused_by_the_form() {
+    let bench = SectionBench::new().await;
+    let mut section = new_repo_on_kind(&bench, "notes").await;
+    bench.key(&mut section, "right");
+    // Up to the `remote url` field: past `primary (y/n)` and `default branch`.
+    for _ in 0..3 {
+        bench.key(&mut section, "up");
+    }
+    type_at(&bench, &mut section, "git@example.com:notes.git");
+    bench.key(&mut section, "enter");
+    assert!(bench.drained().is_empty(), "nothing is written");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        flat(&frame).contains(&folder_has_no_git_fields("notes")),
+        "the refusal is the notice: {frame}"
+    );
+}
+
+/// P21: a folder row reads `<name>  folder  —  <path>` and an archived row
+/// `<name>  archived <date>`, dimmed, after the live ones; the git rows keep `demo_80`'s bytes.
+#[tokio::test]
+async fn folder_and_archived_rows_render() {
+    let bench = SectionBench::new().await;
+    let tree = tree_with_a_folder_and_an_archived_repo(&demo()).await;
+    let section = picker_section(&bench, tree, Some(HOME));
+    let frame = bench.render_section(&section, 80);
+    assert_eq!(
+        repo_line(&frame, "alpha"),
+        "alpha \u{b7} primary  main  \u{2014}  unset"
+    );
+    assert_eq!(repo_line(&frame, "beta"), "beta  main  \u{2014}  unset");
+    assert_eq!(repo_line(&frame, "docs"), "docs  folder  \u{2014}  unset");
+    assert_eq!(repo_line(&frame, "old"), "old  archived 2026-11-01");
+    let demo_80 = include_str!("snapshots/it__hierarchy__demo_80.snap");
+    for name in ["alpha", "beta"] {
+        assert!(
+            demo_80.contains(&format!("     {}  ", repo_line(&frame, name))),
+            "the {name} row keeps demo_80's bytes"
+        );
+    }
+    let buffer = drawn(&bench, &section, 80);
+    let dim = Theme::default().dim.fg;
+    let y = (0..buffer.area.height)
+        .find(|y| row_text(&buffer, *y).contains("old  archived"))
+        .expect("the archived row is drawn");
+    let x = (0..buffer.area.width)
+        .find(|x| buffer[(*x, y)].symbol() == "o")
+        .expect("its name");
+    assert_eq!(buffer[(x, y)].fg, dim.unwrap_or(Color::Reset), "dimmed");
+    insta::assert_snapshot!("folder_and_archived_80", frame);
+}
+
+/// The `ArchiveRepo` one press emitted, or a panic naming what was emitted instead.
+#[track_caller]
+fn archived_request(emitted: &[Action]) -> (RepoId, Option<RepoId>) {
+    match emitted {
+        [Action::Store(StoreRequest::ArchiveRepo { id, successor, .. })] => (*id, *successor),
+        other => panic!("one `ArchiveRepo`: {other:?}"),
+    }
+}
+
+/// The id of `name` in `tree`'s first project.
+#[track_caller]
+fn repo_id(tree: &HierarchySnapshot, name: &str) -> RepoId {
+    tree.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.name == name)
+        .unwrap_or_else(|| panic!("{name} is listed"))
+        .repo
+        .id
+}
+
+/// `alpha` (primary), `beta` and `gamma`, created in that order, as a bench section.
+async fn three_repos(bench: &SectionBench) -> (HierarchySection, HierarchySnapshot) {
+    let backend = demo();
+    let _ = tree_with_two_repos(&backend).await;
+    create_repo_of(&backend, "gamma", Vcs::Git).await;
+    let tree = demo_tree(&backend, ids::WORKSPACE_GRAPHICS).await;
+    (picker_section(bench, tree.clone(), Some(HOME)), tree)
+}
+
+/// P21, MOD-106: `a` on the primary of several live repos opens the pane with the others as its
+/// successor choice, oldest first; `j` moves it; `Enter` sends the chosen one.
+#[tokio::test]
+async fn a_on_the_primary_chooses_a_successor() {
+    let bench = SectionBench::new().await;
+    let (mut section, tree) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    assert_eq!(bench.key(&mut section, "a"), Handled::Consumed);
+    assert!(
+        bench.drained().is_empty(),
+        "the pane opens; nothing is sent"
+    );
+    assert!(section.captures_input(), "the pane is a mode");
+    insta::assert_snapshot!("archive_successor", bench.render_section(&section, 100));
+    assert!(
+        bench.key_hint(&section).contains("successor"),
+        "{}",
+        bench.key_hint(&section)
+    );
+
+    bench.key(&mut section, "j");
+    let frame = bench.render_section(&section, 100);
+    let chosen = frame
+        .lines()
+        .find(|line| line.contains('\u{25b8}'))
+        .unwrap_or_else(|| panic!("a chosen successor: {frame}"));
+    assert!(chosen.contains("gamma"), "{frame}");
+
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        archived_request(&bench.drained()),
+        (repo_id(&tree, "alpha"), Some(repo_id(&tree, "gamma")))
+    );
+}
+
+/// P21: `Esc` closes the pane and sends nothing.
+#[tokio::test]
+async fn esc_closes_the_archive_pane() {
+    let bench = SectionBench::new().await;
+    let (mut section, _) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    assert_eq!(bench.key(&mut section, "esc"), Handled::Consumed);
+    assert!(bench.drained().is_empty(), "nothing is sent");
+    assert!(!section.captures_input(), "back in Browse");
+}
+
+/// P21: `a` on a repo that is not the primary, or on the only repo, asks a plain confirm and
+/// sends no successor.
+#[tokio::test]
+async fn a_on_a_non_primary_or_the_only_repo_is_a_plain_confirm() {
+    let bench = SectionBench::new().await;
+    let (mut section, tree) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "a");
+    let frame = bench.render_section(&section, 100);
+    assert!(!frame.contains('\u{25b8}'), "no successor choice: {frame}");
+    assert!(flat(&frame).contains("archive `beta`"), "{frame}");
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        archived_request(&bench.drained()),
+        (repo_id(&tree, "beta"), None)
+    );
+
+    let backend = demo();
+    create_repo_of(&backend, "solo", Vcs::Git).await;
+    let tree = demo_tree(&backend, ids::WORKSPACE_GRAPHICS).await;
+    let mut section = picker_section(&bench, tree.clone(), Some(HOME));
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        !frame.contains('\u{25b8}'),
+        "no successor to choose: {frame}"
+    );
+    insta::assert_snapshot!("archive_confirm", frame);
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        archived_request(&bench.drained()),
+        (repo_id(&tree, "solo"), None)
+    );
+}
+
+/// P21: `a`, `e`, `p` and `b` on an archived row say so and send nothing.
+#[tokio::test]
+async fn keys_on_an_archived_row_are_refused_with_a_notice() {
+    let bench = SectionBench::new().await;
+    let tree = tree_with_a_folder_and_an_archived_repo(&demo()).await;
+    let mut section = picker_section(&bench, tree, Some(HOME));
+    // workspace, project, alpha, beta, docs, old.
+    for _ in 0..5 {
+        bench.key(&mut section, "j");
+    }
+    for key in ["a", "e", "p", "b"] {
+        assert_eq!(bench.key(&mut section, key), Handled::Consumed, "{key}");
+        assert!(bench.drained().is_empty(), "`{key}` sends nothing");
+        assert!(!section.captures_input(), "`{key}` opens nothing");
+        let frame = bench.render_section(&section, 100);
+        assert!(
+            flat(&frame).contains("`old` is archived"),
+            "`{key}`'s notice: {frame}"
+        );
+    }
+}
+
+/// P21: `a` on a project row names the row it wants and opens nothing.
+#[tokio::test]
+async fn a_on_a_project_row_wants_a_repo_row() {
+    let bench = SectionBench::new().await;
+    let (mut section, _) = three_repos(&bench).await;
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "a");
+    assert!(bench.drained().is_empty());
+    assert!(!section.captures_input());
+    let frame = bench.render_section(&section, 100);
+    assert!(flat(&frame).contains("`a` wants a repo row"), "{frame}");
+}
+
+/// P21: the tree that answers the archive closes the pane; a refusal closes it too.
+#[tokio::test]
+async fn the_archive_reply_closes_the_pane() {
+    let bench = SectionBench::new().await;
+    let (mut section, tree) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    bench.key(&mut section, "enter");
+    let _ = bench.drained();
+    assert!(section.captures_input(), "open until the reply");
+    bench.reply(
+        &mut section,
+        &StoreReply::Hierarchy(Some(Box::new(tree.clone()))),
+    );
+    assert!(!section.captures_input(), "the tree closed it");
+
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    bench.key(&mut section, "enter");
+    let _ = bench.drained();
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "archive_repo",
+            message: "in use".to_owned(),
+        },
+    );
+    assert!(!section.captures_input(), "a refusal closed it");
+}
+
+/// P21: the browse hint names `archive` after `memory`, past the 100-column cut-off, so the
+/// `demo` snapshot's hint row does not move.
+#[tokio::test]
+async fn the_browse_hint_names_archive_after_memory() {
+    let bench = SectionBench::new().await;
+    let section = bench_over_demo(&bench).await;
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("m memory \u{b7} a archive"), "{hint}");
+}
+
+/// P21, C35: a folder's edit form has `name` alone: no remote, no branch, no `integrate` row (so
+/// `push` is never offered); `Enter` sends the name and nothing else.
+#[tokio::test]
+async fn a_folder_edit_form_has_its_name_only() {
+    let bench = SectionBench::new().await;
+    let tree = tree_with_a_folder_and_an_archived_repo(&demo()).await;
+    let mut section = picker_section(&bench, tree, Some(HOME));
+    // workspace, project, alpha, beta, docs.
+    for _ in 0..4 {
+        bench.key(&mut section, "j");
+    }
+    bench.key(&mut section, "e");
+    let frame = bench.render_section(&section, 100);
+    assert!(field_line(&frame, "name").is_some(), "{frame}");
+    for label in ["remote url", "default branch", "integrate"] {
+        assert_eq!(field_line(&frame, label), None, "no `{label}`: {frame}");
+    }
+    assert!(!frame.contains("push"), "{frame}");
+    type_at(&bench, &mut section, "2");
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        repo_patch(&bench.drained()),
+        RepoPatch {
+            name: Some("docs2".to_owned()),
+            ..RepoPatch::default()
+        }
+    );
+}

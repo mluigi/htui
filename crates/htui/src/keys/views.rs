@@ -275,6 +275,7 @@ pub const HIERARCHY_BROWSE: Stack<'static> = Stack::new(&[
             Act::HierarchyInfer,
             Act::HierarchyMemory,
             Act::HierarchyDocuments,
+            Act::HierarchyArchive,
         ],
     ),
     SETTINGS,
@@ -307,6 +308,17 @@ pub const HIERARCHY_DELETE_COUNTING: Stack<'static> = Stack::new(&[
 /// Settings > Hierarchy, the delete warning.
 pub const HIERARCHY_DELETE_WARN: Stack<'static> =
     Stack::new(&[Layer::view(Context::SettingsHierarchy, &[]), CONFIRM, MODAL]);
+
+/// Settings > Hierarchy, the archive question (MOD-145 P21): `j`/`k` move the primary's
+/// successor, and the editor's `field.submit`/`field.cancel` (`Enter`/`Esc`) archive and close,
+/// as they save and close the Hierarchy forms. No text field is open, but the `[field]` layer
+/// makes it a capturing stack: a modal one, which it is.
+pub const HIERARCHY_ARCHIVE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsHierarchy, &[]),
+    Layer::only(Context::Field, &[Act::FieldSubmit, Act::FieldCancel]),
+    LIST,
+    MODAL,
+]);
 
 /// Settings > Hierarchy > Memory, the list (MOD-163 D22). The pane captures input, so no
 /// `SETTINGS` layer: sections do not cycle while it is open. MOD-166 M3 D7 adds the entry's
@@ -2040,6 +2052,7 @@ mod tests {
         HIERARCHY_EDITOR,
         HIERARCHY_DELETE_COUNTING,
         HIERARCHY_DELETE_WARN,
+        HIERARCHY_ARCHIVE,
         MEMORY_BROWSE,
         MEMORY_EDIT,
         MEMORY_BODY,
@@ -2688,6 +2701,15 @@ mod tests {
         // MOD-147 M3 D9: the Hierarchy owner documents pane; `o` opens it, and it captures input
         // so `h` cycles no section.
         assert_eq!(resolve(HIERARCHY_BROWSE, "o"), [Act::HierarchyDocuments]);
+        // MOD-145 P21: `a` opens the archive question, whose `j`/`k` move the successor,
+        // `Enter` archives and `Esc` closes.
+        assert_eq!(resolve(HIERARCHY_BROWSE, "a"), [Act::HierarchyArchive]);
+        assert_eq!(resolve(HIERARCHY_ARCHIVE, "j"), [Act::ListDown]);
+        assert_eq!(resolve(HIERARCHY_ARCHIVE, "k"), [Act::ListUp]);
+        assert_eq!(resolve(HIERARCHY_ARCHIVE, "enter"), [Act::FieldSubmit]);
+        assert_eq!(resolve(HIERARCHY_ARCHIVE, "esc"), [Act::FieldCancel]);
+        assert_eq!(resolve(HIERARCHY_ARCHIVE, "y"), []);
+        assert_eq!(resolve(HIERARCHY_ARCHIVE, "q"), []);
         assert_eq!(resolve(DOCUMENTS_BROWSE, "enter"), [Act::DocumentsView]);
         assert_eq!(resolve(DOCUMENTS_BROWSE, "v"), [Act::DocumentsNewVersion]);
         assert_eq!(resolve(DOCUMENTS_BROWSE, "n"), [Act::New]);
@@ -3317,6 +3339,8 @@ mod tests {
                 "CAPTURE",
                 "AGENTS_FORM",
                 "HIERARCHY_EDITOR",
+                // MOD-145 P21: the archive question answers on the field's submit and cancel.
+                "HIERARCHY_ARCHIVE",
                 "MEMORY_EDIT",
                 "MEMORY_BODY",
                 "MEMORY_FACTS",
@@ -3452,7 +3476,8 @@ mod tests {
         // MOD-128 M1 D11: Skills › Tools' browse, 128.
         // MOD-154 D8: Backlog's status request review modal, 129.
         // MOD-131 M4 P60: Settings › Targets' agents list and install question, 131.
-        assert_eq!(views.len(), 131);
+        // MOD-145 P21: the Hierarchy archive question, 132.
+        assert_eq!(views.len(), 132);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

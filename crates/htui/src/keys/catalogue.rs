@@ -1094,6 +1094,9 @@ pub enum Act {
     TargetsInstall,
     /// `settings.targets.cancel`: cancel the running target install (MOD-131 M4 P60).
     TargetsCancel,
+    /// `settings.hierarchy.archive`: archive the selected repo, choosing the primary's successor
+    /// (MOD-145 P21, MOD-106).
+    HierarchyArchive,
     /// `requirements.toggle_view`: the requirements sub-tab between its tree and its graph
     /// (MOD-118 M2 D8).
     RequirementsToggleView,
@@ -1589,6 +1592,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         "documents",
         &["o"],
         "documents",
+    ),
+    // MOD-145 P21: a repo row opens its archive question.
+    row(
+        Act::HierarchyArchive,
+        SettingsHierarchy,
+        "archive",
+        &["a"],
+        "archive",
     ),
     // [settings.kinds]
     // kinds.rs:1460.
@@ -3610,6 +3621,7 @@ mod tests {
         Act::TargetsAgents,
         Act::TargetsInstall,
         Act::TargetsCancel,
+        Act::HierarchyArchive,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3915,6 +3927,7 @@ mod tests {
             Act::TargetsAgents => 296,
             Act::TargetsInstall => 297,
             Act::TargetsCancel => 298,
+            Act::HierarchyArchive => 299,
         }
     }
 
@@ -3969,6 +3982,16 @@ mod tests {
             assert_eq!(spec.defaults, [key]);
             assert_eq!(spec.help, label);
         }
+    }
+
+    /// MOD-145 P21: Settings › Hierarchy's archive is `a`, in `[settings.hierarchy]`.
+    #[test]
+    fn settings_hierarchy_archive_is_a() {
+        let archive = Act::HierarchyArchive.spec().expect("archive has a row");
+        assert_eq!(archive.context, Context::SettingsHierarchy);
+        assert_eq!(archive.name, "archive");
+        assert_eq!(archive.defaults, ["a"]);
+        assert_eq!(archive.help, "archive");
     }
 
     /// MOD-117 M2 D15: the components sub-tab's `u` cycles a project's use, in `[workspaces]`.
@@ -4087,7 +4110,8 @@ mod tests {
         // MOD-128 M1 D11: `skills.tools_toggle` and `skills.tools_project`, 295.
         // MOD-128 M2 D10: `skills.tools_probe`, 296.
         // MOD-131 M4 P60: `settings.targets.agents`, `install` and `cancel`, 299.
-        assert_eq!(CATALOGUE.len(), 299);
+        // MOD-145 P21: `settings.hierarchy.archive`, 300.
+        assert_eq!(CATALOGUE.len(), 300);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

@@ -119,6 +119,7 @@ choose_path = ["b"]              # choose path
 infer       = ["i"]              # infer paths
 memory      = ["m"]              # memory
 documents   = ["o"]              # documents
+archive     = ["a"]              # archive
 next_field  = ["tab", "down"]    # next field
 prev_field  = ["backtab", "up"]  # previous field
 

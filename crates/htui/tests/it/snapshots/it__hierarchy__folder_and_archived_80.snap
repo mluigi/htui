@@ -1,0 +1,11 @@
+---
+source: crates/htui/tests/it/hierarchy.rs
+assertion_line: 5130
+expression: frame
+---
+▌Graphics (graphics) — folder on this box: ~/workspaces/graphics (default)
+   vulkan-tutorials  Vulkan Tutorials
+     alpha · primary  main  —  unset
+     beta  main  —  unset
+     docs  folder  —  unset
+     old  archived 2026-11-01

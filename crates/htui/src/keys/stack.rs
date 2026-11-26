@@ -468,6 +468,12 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     // MOD-131 M4 P60: Settings › Targets' agents list and its install question, appended likewise.
     ("in a Targets agents list", views::TARGETS_AGENTS),
     ("in the Targets install question", views::TARGETS_CONSENT),
+    // MOD-145 P21: the Hierarchy archive question, appended so every first-reported phrase is
+    // unchanged.
+    (
+        "in the Hierarchy archive question",
+        views::HIERARCHY_ARCHIVE,
+    ),
 ];
 
 impl Keys {
@@ -581,7 +587,8 @@ mod tests {
         // MOD-128 M1 D11: Skills › Tools' browse, 135.
         // MOD-154 D8: Backlog's status request review modal, 136.
         // MOD-131 M4 P60: Settings › Targets' agents list and install question, 138.
-        assert_eq!(DECLARED.len(), 138);
+        // MOD-145 P21: the Hierarchy archive question, 139.
+        assert_eq!(DECLARED.len(), 139);
         assert_eq!(
             DECLARED[54],
             (

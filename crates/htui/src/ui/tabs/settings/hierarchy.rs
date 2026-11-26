@@ -39,7 +39,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use htui_core::store::{DeleteReach, DeleteTarget};
+use htui_core::store::{DeleteReach, DeleteTarget, folder_has_no_git_fields, repo_archived};
 
 use crate::app::{Action, Ctx, Handled};
 use crate::component_host::Retire;
@@ -124,8 +124,24 @@ const HINT_BROWSE: HintSpec = &[
     // MOD-147 M3 D9: before `memory`, so it shows in the cut-off hint line.
     Hint::One(Act::HierarchyDocuments, "documents"),
     Hint::One(Act::HierarchyMemory, "memory"),
+    // MOD-145 P21: after `memory`, past the cut-off of the 100-column hint line.
+    Hint::One(Act::HierarchyArchive, "archive"),
     Hint::One(Act::Delete, "delete"),
     Hint::One(Act::Reload, "reload"),
+];
+
+/// The archive question's keys when the primary's successor is chosen (MOD-145 P21), through
+/// [`views::HIERARCHY_ARCHIVE`]: `j/k successor · Enter archive · Esc cancel` by default.
+const HINT_ARCHIVING_SUCCESSOR: HintSpec = &[
+    Hint::Pair(Act::ListDown, Act::ListUp, "successor"),
+    Hint::One(Act::FieldSubmit, "archive"),
+    Hint::One(Act::FieldCancel, "cancel"),
+];
+
+/// The archive question's keys with no successor to choose: a plain confirm (MOD-145 P21).
+const HINT_ARCHIVING: HintSpec = &[
+    Hint::One(Act::FieldSubmit, "archive"),
+    Hint::One(Act::FieldCancel, "cancel"),
 ];
 
 /// Browse's keys with nothing read: only the one that does not need a tree. A workspace is
@@ -162,6 +178,20 @@ const INTEGRATE_HELP: &str =
 
 /// The index of the repo editor's `remote url` field, which `push` needs non-empty.
 const REMOTE_URL_FIELD: usize = 1;
+
+/// The index of the new-repo form's `default branch` field, which a folder neither needs nor
+/// sends (MOD-145 P21).
+const BRANCH_FIELD: usize = 2;
+
+/// The new-repo form's `kind` row's label (MOD-145 P21).
+const KIND_LABEL: &str = "kind";
+
+/// The `kind` row's help for a git repo.
+const KIND_GIT_HELP: &str = "a git repository: worktrees, commits and a run branch";
+
+/// The `kind` row's help for a plain folder.
+const KIND_FOLDER_HELP: &str =
+    "a plain folder: no remote, no branch; runs work on a copy or in place";
 
 /// The picker's section hint (MOD-49 blueprint D17): the popup carries the full key list; the
 /// way out goes through the mode's stack (MOD-67 M6), so it drops while the go-to field is open,
@@ -277,6 +307,9 @@ const NAMES_SHOWN: usize = 3;
 /// What follows the primary repo's name on its row (MOD-83: a word, where a bare `*` stood).
 const PRIMARY: &str = " \u{b7} primary";
 
+/// What marks the chosen successor in the archive question (MOD-145 P21).
+const CHOSEN: &str = "\u{25b8}";
+
 /// One row of the flat list the section draws and the cursor indexes.
 ///
 /// Positions rather than ids: the list is rebuilt from the snapshot on every reply, and an index
@@ -379,6 +412,11 @@ struct Editor {
     inherited: Option<IntegrateMode>,
     /// The word the row shows for the default, `default (local)`.
     default_word: String,
+    /// MOD-145 P21: the new repo's kind, `Some` only for [`EditorKind::NewRepo`]: a choice row
+    /// after the fields, as `integrate` is on the edit form. A kind is never edited (P3).
+    vcs: Option<Vcs>,
+    /// MOD-145 P21: the edit form is a folder's (`name` alone, no `integrate` row).
+    folder: bool,
 }
 
 /// What one key on an editor's non-field row comes to, decided while the editor is borrowed and
@@ -386,9 +424,9 @@ struct Editor {
 enum EditorStep {
     /// Handled, or not, in place.
     Done(Handled),
-    /// The field's submit, on the `integrate` row.
+    /// The field's submit, on a choice row.
     Submit,
-    /// The field's cancel, on the `integrate` row.
+    /// The field's cancel, on a choice row.
     Cancel,
 }
 
@@ -434,6 +472,25 @@ enum Mode {
         owner: DocumentOwner,
         /// The pane. Boxed, as the memory pane is.
         pane: Box<OwnerDocumentsPane>,
+    },
+    /// MOD-145 P21, MOD-106: `a` on a live repo: the archive question, with the primary's
+    /// successor to choose when there is one. Stays open while the write is in flight.
+    Archiving {
+        /// The repo's project.
+        project: ProjectId,
+        /// The repo.
+        id: RepoId,
+        /// Its name, for the question.
+        name: String,
+        /// The `updated_at` the question opened on.
+        expected: DateTime<Utc>,
+        /// The project's other live repos, oldest first, when `id` is the primary; empty for a
+        /// plain confirm.
+        successors: Vec<(RepoId, String)>,
+        /// Index into `successors`.
+        chosen: usize,
+        /// Whether `id` is the project's last live repo.
+        last: bool,
     },
 }
 
@@ -588,31 +645,11 @@ impl HierarchySection {
                         }),
                 ),
                 Row::Repo { project, index } => list::Row {
-                    line: Line::styled(
-                        snapshot
-                            .projects
-                            .get(project)
-                            .and_then(|entry| entry.repos.get(index))
-                            .map_or_else(String::new, |entry| {
-                                format!(
-                                    "    {}{}  {}  {}  {}",
-                                    entry.repo.name,
-                                    if entry.repo.is_primary { PRIMARY } else { "" },
-                                    // MOD-145: a folder has no branch; its kind stands there.
-                                    entry
-                                        .repo
-                                        .default_branch
-                                        .as_deref()
-                                        .unwrap_or(Vcs::Folder.as_str()),
-                                    entry.repo.remote_url.as_deref().unwrap_or("\u{2014}"),
-                                    entry
-                                        .local_path
-                                        .as_ref()
-                                        .map_or("unset", |path| path.local_path.as_str())
-                                )
-                            }),
-                        theme.base,
-                    ),
+                    line: snapshot
+                        .projects
+                        .get(project)
+                        .and_then(|entry| entry.repos.get(index))
+                        .map_or_else(Line::default, |entry| repo_line(entry, theme)),
                     kind: RowKind::Item,
                 },
             })
@@ -633,6 +670,13 @@ impl HierarchySection {
             // the memory pane draws over the whole section too (MOD-163 D20).
             Mode::Picking { .. } | Mode::Memory { .. } | Mode::Documents { .. } => Vec::new(),
             Mode::Deleting { slug, stage, .. } => delete_pane(slug, stage, width, theme),
+            Mode::Archiving {
+                name,
+                successors,
+                chosen,
+                last,
+                ..
+            } => archive_pane(name, successors, *chosen, *last, width, ctx),
         }
     }
 
@@ -672,7 +716,7 @@ impl HierarchySection {
                     HINT_BROWSE
                 }
             }
-            Mode::Editing(editor) if editor.on_integrate() => HINT_EDITING_CHOICE,
+            Mode::Editing(editor) if editor.on_choice() => HINT_EDITING_CHOICE,
             Mode::Editing(_) => HINT_EDITING,
             Mode::Picking { .. } => HINT_PICKING,
             // Answered above; the pane names its own keys.
@@ -683,6 +727,8 @@ impl HierarchySection {
                 DeleteStage::Typed { .. } => HINT_TYPED,
                 DeleteStage::InFlight(_) => HINT_DELETING,
             },
+            Mode::Archiving { successors, .. } if successors.is_empty() => HINT_ARCHIVING,
+            Mode::Archiving { .. } => HINT_ARCHIVING_SUCCESSOR,
         };
         let keys = keys.hint(self.stack(), spec);
         match self.busy {
@@ -713,6 +759,7 @@ impl HierarchySection {
                 DeleteStage::Warn(_) => views::HIERARCHY_DELETE_WARN,
                 DeleteStage::Typed { .. } | DeleteStage::InFlight(_) => views::CAPTURE,
             },
+            Mode::Archiving { .. } => views::HIERARCHY_ARCHIVE,
         }
     }
 
@@ -771,6 +818,14 @@ impl HierarchySection {
                         && let Some(row) = self.selected()
                     {
                         self.begin_delete(row, ctx);
+                    }
+                }
+                // MOD-145 P21: a live repo row opens its archive question.
+                Act::HierarchyArchive => {
+                    if !self.refuse(ctx.keys())
+                        && let Some(row) = self.selected()
+                    {
+                        self.begin_archive(row, ctx.keys());
                     }
                 }
                 // MOD-163 D20: a project row opens its memory pane. A read, so not `busy`; refused
@@ -908,6 +963,8 @@ impl HierarchySection {
             integrate: None,
             inherited: None,
             default_word: String::new(),
+            vcs: None,
+            folder: false,
         });
     }
 
@@ -941,6 +998,10 @@ impl HierarchySection {
                     ],
                     None,
                 );
+                // MOD-145 P21: the kind row, `git` until it is cycled.
+                if let Mode::Editing(editor) = &mut self.mode {
+                    editor.vcs = Some(Vcs::Git);
+                }
             }
         }
     }
@@ -984,6 +1045,26 @@ impl HierarchySection {
                     return;
                 };
                 let (owner, repo) = entry;
+                if !repo.repo.is_live() {
+                    self.notice = Some(repo_archived(&repo.repo.name));
+                    return;
+                }
+                // MOD-145 P21: a folder has a name and nothing else to edit: no remote, no
+                // branch, and no `integrate` row, since it integrates locally only.
+                if !repo.repo.vcs.is_git() {
+                    self.open(
+                        EditorKind::EditRepo {
+                            project: owner.project.id,
+                            id: repo.repo.id,
+                        },
+                        vec![Field::required("name", &repo.repo.name)],
+                        Some(repo.repo.updated_at),
+                    );
+                    if let Mode::Editing(editor) = &mut self.mode {
+                        editor.folder = true;
+                    }
+                    return;
+                }
                 let fields = vec![
                     Field::required("name", &repo.repo.name),
                     Field::optional("remote url", repo.repo.remote_url.as_deref().unwrap_or("")),
@@ -1056,6 +1137,10 @@ impl HierarchySection {
                 else {
                     return;
                 };
+                if !repo.repo.is_live() {
+                    self.notice = Some(repo_archived(&repo.repo.name));
+                    return;
+                }
                 (
                     PathTarget::RepoPath {
                         project: owner,
@@ -1097,6 +1182,10 @@ impl HierarchySection {
                 else {
                     return;
                 };
+                if !repo.repo.is_live() {
+                    self.notice = Some(repo_archived(&repo.repo.name));
+                    return;
+                }
                 let request = StoreRequest::UpdateRepo {
                     project: owner,
                     id: repo.repo.id,
@@ -1118,6 +1207,120 @@ impl HierarchySection {
                     None => "only a repo row can be made primary".to_owned(),
                 });
             }
+        }
+    }
+
+    /// `a`: the archive question for the repo under the cursor (MOD-145 P21, MOD-106). The
+    /// primary of a project with other live repos chooses its successor among them, oldest first
+    /// (the store's own default first); any other live repo is a plain confirm. An archived row,
+    /// and a row that is not a repo's, say so and open nothing.
+    fn begin_archive(&mut self, row: Row, keys: &Keys) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let Row::Repo { project, index } = row else {
+            let archive = keys.label(views::HIERARCHY_BROWSE, Act::HierarchyArchive);
+            self.notice = Some(match archive {
+                Some(archive) => format!("`{archive}` wants a repo row"),
+                None => "only a repo row can be archived".to_owned(),
+            });
+            return;
+        };
+        let Some(owner) = snapshot.projects.get(project) else {
+            return;
+        };
+        let Some(entry) = owner.repos.get(index) else {
+            return;
+        };
+        if !entry.repo.is_live() {
+            self.notice = Some(repo_archived(&entry.repo.name));
+            return;
+        }
+        let mut others: Vec<&RepoEntry> = owner
+            .repos
+            .iter()
+            .filter(|other| other.repo.is_live() && other.repo.id != entry.repo.id)
+            .collect();
+        others.sort_by_key(|other| (other.repo.created_at, other.repo.id));
+        let successors = if entry.repo.is_primary {
+            others
+                .iter()
+                .map(|other| (other.repo.id, other.repo.name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.notice = None;
+        self.mode = Mode::Archiving {
+            project: owner.project.id,
+            id: entry.repo.id,
+            name: entry.repo.name.clone(),
+            expected: entry.repo.updated_at,
+            successors,
+            chosen: 0,
+            last: others.is_empty(),
+        };
+    }
+
+    /// One key in the archive question (MOD-145 P21), through [`views::HIERARCHY_ARCHIVE`]:
+    /// `list.down`/`up` move the successor (wrapping), `field.submit` sends the archive and keeps
+    /// the question open until its reply, `field.cancel` closes it. Modal as the delete warning is.
+    fn on_archiving_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
+        let stack = views::HIERARCHY_ARCHIVE;
+        let chord = ctx.pressed(&key);
+        let acts = ctx.keys().actions(stack, chord);
+        let Mode::Archiving {
+            project,
+            id,
+            expected,
+            successors,
+            chosen,
+            ..
+        } = &mut self.mode
+        else {
+            return Handled::Pass;
+        };
+        let mut request = None;
+        let mut close = false;
+        let mut handled = false;
+        for act in acts {
+            match act {
+                Act::ListDown if !successors.is_empty() => {
+                    *chosen = (*chosen + 1) % successors.len();
+                }
+                Act::ListUp if !successors.is_empty() => {
+                    *chosen = (*chosen + successors.len() - 1) % successors.len();
+                }
+                Act::ListDown | Act::ListUp => {}
+                Act::FieldSubmit => {
+                    request = Some(StoreRequest::ArchiveRepo {
+                        project: *project,
+                        id: *id,
+                        expected: *expected,
+                        successor: successors.get(*chosen).map(|(id, _)| *id),
+                    });
+                }
+                Act::FieldCancel => close = true,
+                // A global act, or nothing.
+                _ => continue,
+            }
+            handled = true;
+            break;
+        }
+        if close {
+            self.mode = Mode::Browse;
+            self.notice = None;
+        }
+        if let Some(request) = request
+            && !self.in_flight()
+        {
+            self.notice = None;
+            self.send(request, ctx);
+        }
+        if handled {
+            Handled::Consumed
+        } else {
+            modal_rest(stack, chord)
         }
     }
 
@@ -1255,7 +1458,8 @@ impl HierarchySection {
             | Mode::Editing(_)
             | Mode::Picking { .. }
             | Mode::Memory { .. }
-            | Mode::Documents { .. } => None,
+            | Mode::Documents { .. }
+            | Mode::Archiving { .. } => None,
         }
     }
 
@@ -1287,7 +1491,8 @@ impl HierarchySection {
             | Mode::Deleting { .. }
             | Mode::Picking { .. }
             | Mode::Memory { .. }
-            | Mode::Documents { .. } => {
+            | Mode::Documents { .. }
+            | Mode::Archiving { .. } => {
                 return Handled::Pass;
             }
         };
@@ -1308,14 +1513,14 @@ impl HierarchySection {
                     return Handled::Pass;
                 };
                 let len = editor.rows().max(1);
-                let on_choice = editor.on_integrate();
+                let on_choice = editor.on_choice();
                 let mut step = EditorStep::Done(modal_rest(stack, chord));
                 for act in ctx.keys().actions(stack, chord) {
                     match act {
                         Act::FormNextField => editor.focus = (editor.focus + 1) % len,
                         Act::FormPrevField => editor.focus = (editor.focus + len - 1) % len,
-                        Act::ChoicePrev if on_choice => editor.cycle_integrate(false),
-                        Act::ChoiceNext if on_choice => editor.cycle_integrate(true),
+                        Act::ChoicePrev if on_choice => editor.cycle_choice(false),
+                        Act::ChoiceNext if on_choice => editor.cycle_choice(true),
                         Act::FieldSubmit if on_choice => {
                             step = EditorStep::Submit;
                             break;
@@ -1401,9 +1606,14 @@ impl HierarchySection {
         let Mode::Editing(editor) = &self.mode else {
             return;
         };
+        // MOD-145 P21: a new folder sends no branch, so its field is not required.
+        let folder = editor.vcs == Some(Vcs::Folder);
         if let Some(missing) = editor
             .fields
             .iter()
+            .enumerate()
+            .filter(|(index, _)| !(folder && *index == BRANCH_FIELD))
+            .map(|(_, field)| field)
             .find(|field| field.required && field.text().is_empty())
         {
             self.notice = Some(format!("`{}` is required", missing.label));
@@ -1443,14 +1653,23 @@ impl HierarchySection {
                     self.notice = Some("`primary (y/n)` is y or n".to_owned());
                     return;
                 };
+                // MOD-145 P21: a folder has no remote and no branch; a typed remote is refused
+                // here with the store's own sentence, and the branch field is not sent.
+                let vcs = editor.vcs.unwrap_or_default();
+                if !vcs.is_git() && editor.has_remote() {
+                    self.notice = Some(folder_has_no_git_fields(&editor.text(0)));
+                    return;
+                }
                 StoreRequest::CreateRepo {
                     project,
                     name: editor.text(0),
-                    remote_url: super::some_text(editor.text(1)),
-                    default_branch: Some(editor.text(2)),
+                    remote_url: vcs
+                        .is_git()
+                        .then(|| super::some_text(editor.text(REMOTE_URL_FIELD)))
+                        .flatten(),
+                    default_branch: vcs.is_git().then(|| editor.text(BRANCH_FIELD)),
                     is_primary,
-                    // MOD-145: the kind row is T8's; until then the form registers git repos.
-                    vcs: Vcs::Git,
+                    vcs,
                 }
             }
             EditorKind::EditRepo { project, id } => {
@@ -1461,6 +1680,21 @@ impl HierarchySection {
                 // MOD-133 M2 E8: the form is the guard; the stores keep no remote check.
                 if let Some(refusal) = editor.integrate_refusal() {
                     self.notice = Some(refusal);
+                    return;
+                }
+                // MOD-145 P21: a folder's form is its name.
+                if editor.folder {
+                    let request = StoreRequest::UpdateRepo {
+                        project,
+                        id,
+                        expected,
+                        patch: RepoPatch {
+                            name: Some(editor.text(0)),
+                            ..RepoPatch::default()
+                        },
+                    };
+                    self.notice = None;
+                    self.send(request, ctx);
                     return;
                 }
                 StoreRequest::UpdateRepo {
@@ -1505,7 +1739,8 @@ impl HierarchySection {
                 | Mode::Browse
                 | Mode::Deleting { .. }
                 | Mode::Memory { .. }
-                | Mode::Documents { .. } => false,
+                | Mode::Documents { .. }
+                | Mode::Archiving { .. } => false,
             };
         if let Some(name) = write {
             self.notice = self.written(name, snapshot);
@@ -1514,7 +1749,11 @@ impl HierarchySection {
             // confirmation nobody answered, and the `Deleted` that followed would report a slug the
             // section had already forgotten. The delete flow ends through `Deleted`,
             // `DeleteReach(None)`, a refusal or `Esc`.
-            if matches!(self.mode, Mode::Editing(_) | Mode::Picking { .. }) {
+            // MOD-145 P21: so does the archive question, whose write this is.
+            if matches!(
+                self.mode,
+                Mode::Editing(_) | Mode::Picking { .. } | Mode::Archiving { .. }
+            ) {
                 self.mode = Mode::Browse;
             }
         }
@@ -1606,6 +1845,15 @@ impl HierarchySection {
         };
         let retry = changed_elsewhere(retry.as_deref());
         self.busy = None;
+        // MOD-145 P21: the archive question closes on a spent token; its key asks again.
+        if matches!(self.mode, Mode::Archiving { .. }) {
+            self.snapshot = Some(snapshot.clone());
+            self.clamp_cursor();
+            self.mode = Mode::Browse;
+            let archive = keys.label(views::HIERARCHY_BROWSE, Act::HierarchyArchive);
+            self.notice = Some(reloaded(archive.as_deref()));
+            return;
+        }
         let refreshed = match &self.mode {
             Mode::Editing(editor) => Some(reload(snapshot, editor.kind)),
             // MOD-49 blueprint D19: unreachable — path writes are upserts and never answer
@@ -1613,9 +1861,11 @@ impl HierarchySection {
             Mode::Picking { .. } => Some(Reload::Keep),
             // `p` is the one write with no editor behind it, and a delete has no CAS token at all.
             // The memory and documents panes write no tree, so a tree's CAS miss is never theirs.
-            Mode::Browse | Mode::Deleting { .. } | Mode::Memory { .. } | Mode::Documents { .. } => {
-                None
-            }
+            Mode::Browse
+            | Mode::Deleting { .. }
+            | Mode::Memory { .. }
+            | Mode::Documents { .. }
+            | Mode::Archiving { .. } => None,
         };
         self.snapshot = Some(snapshot.clone());
         self.clamp_cursor();
@@ -1706,7 +1956,7 @@ impl SettingsSection for HierarchySection {
             }
             Mode::Memory { pane, .. } => pane.on_paste(text),
             Mode::Documents { pane, .. } => pane.on_paste(text),
-            Mode::Browse | Mode::Deleting { .. } => Handled::Pass,
+            Mode::Browse | Mode::Deleting { .. } | Mode::Archiving { .. } => Handled::Pass,
         }
     }
 
@@ -1739,6 +1989,9 @@ impl SettingsSection for HierarchySection {
         }
         if matches!(self.mode, Mode::Deleting { .. }) {
             return self.on_deleting_key(key, ctx);
+        }
+        if matches!(self.mode, Mode::Archiving { .. }) {
+            return self.on_archiving_key(key, ctx);
         }
         self.on_browse_key(key, ctx)
     }
@@ -1910,6 +2163,11 @@ impl SettingsSection for HierarchySection {
                 if let Mode::Picking { chosen, .. } = &mut self.mode {
                     *chosen = None;
                 }
+                // MOD-145 P21: a refused archive (a run holds the repo, say) closes its question;
+                // the status line says why.
+                if matches!(self.mode, Mode::Archiving { .. }) {
+                    self.mode = Mode::Browse;
+                }
                 // A delete that was refused must not leave `deleting…` or `counting rows…` on
                 // screen: neither stage has anything left to wait for. `InFlight` goes back to the
                 // counts the user already saw, where `y` retries and `Esc` stops; `Counting` has no
@@ -2064,14 +2322,33 @@ impl Editor {
             .map_or_else(String::new, |field| field.text().to_owned())
     }
 
-    /// The rows focus cycles over: the fields, then the `integrate` row when there is one.
+    /// The rows focus cycles over: the fields, then the choice row (`integrate` on the edit form,
+    /// `kind` on the new-repo form, MOD-145 P21) when there is one.
     fn rows(&self) -> usize {
-        self.fields.len() + usize::from(self.integrate.is_some())
+        self.fields.len() + usize::from(self.has_choice())
     }
 
-    /// Whether the focus is on the `integrate` row (MOD-133 M2 E8).
-    fn on_integrate(&self) -> bool {
-        self.integrate.is_some() && self.focus == self.fields.len()
+    /// Whether the form has a choice row after its fields.
+    const fn has_choice(&self) -> bool {
+        self.integrate.is_some() || self.vcs.is_some()
+    }
+
+    /// Whether the focus is on the choice row (MOD-133 M2 E8, MOD-145 P21).
+    fn on_choice(&self) -> bool {
+        self.has_choice() && self.focus == self.fields.len()
+    }
+
+    /// One step of the choice row: `integrate`'s mode, or the new repo's kind (two values, so
+    /// either way flips it).
+    fn cycle_choice(&mut self, forward: bool) {
+        if self.integrate.is_some() {
+            self.cycle_integrate(forward);
+        } else if let Some(vcs) = &mut self.vcs {
+            *vcs = match vcs {
+                Vcs::Git => Vcs::Folder,
+                Vcs::Folder => Vcs::Git,
+            };
+        }
     }
 
     /// One step of the `integrate` choice: `default → local → push → pull_request → default`
@@ -2105,7 +2382,31 @@ impl Editor {
     fn integrate_refusal(&self) -> Option<String> {
         self.integrate
             .flatten()
-            .and_then(|mode| mode.selectable_refusal(self.has_remote()))
+            .and_then(|mode| self.mode_refusal(mode))
+    }
+
+    /// Why `mode` cannot be this repo's: a folder integrates locally only (MOD-145 C35), a git
+    /// repo as MOD-133 reads its remote.
+    fn mode_refusal(&self, mode: IntegrateMode) -> Option<String> {
+        if self.folder {
+            mode.folder_refusal()
+        } else {
+            mode.selectable_refusal(self.has_remote())
+        }
+    }
+
+    /// The new-repo form's `kind` row (MOD-145 P21): the choice, a folder's typed remote as the
+    /// row's error, else what the kind is as help.
+    fn kind_field(&self, vcs: Vcs) -> form::Field<'_> {
+        let field = form::Field::new(KIND_LABEL, Value::Choice(vcs.as_str()));
+        if !vcs.is_git() && self.has_remote() {
+            return field.error(folder_has_no_git_fields(&self.text(0)));
+        }
+        field.help(if vcs.is_git() {
+            KIND_GIT_HELP
+        } else {
+            KIND_FOLDER_HELP
+        })
     }
 
     /// The `integrate` row (MOD-133 M2 E8): the choice, its refusal as the row's error, and as
@@ -2123,7 +2424,7 @@ impl Editor {
             .is_none()
             .then_some(self.inherited)
             .flatten()
-            .and_then(|mode| mode.selectable_refusal(self.has_remote()));
+            .and_then(|mode| self.mode_refusal(mode));
         field.help(inherited.unwrap_or_else(|| INTEGRATE_HELP.to_owned()))
     }
 
@@ -2136,6 +2437,10 @@ impl Editor {
         });
         let form = match self.integrate {
             Some(choice) => form.field(self.integrate_field(choice)),
+            None => form,
+        };
+        let form = match self.vcs {
+            Some(vcs) => form.field(self.kind_field(vcs)),
             None => form,
         };
         form.focus(self.focus).editing(true)
@@ -2323,6 +2628,85 @@ fn doing(busy: &str) -> &'static str {
 /// The repo at `index` of a project entry, with the project it belongs to.
 fn repo_at(owner: &ProjectEntry, index: usize) -> Option<(ProjectId, &RepoEntry)> {
     owner.repos.get(index).map(|repo| (owner.project.id, repo))
+}
+
+/// One repo's row (MOD-145 P21): `    <name>[ · primary]  <branch>  <remote>  <path>` for a live
+/// repo, a folder's kind standing in its branch cell (`    docs  folder  —  <path>`); an archived
+/// repo, dimmed, `    <name>  archived <YYYY-MM-DD>`.
+fn repo_line(entry: &RepoEntry, theme: &Theme) -> Line<'static> {
+    let repo = &entry.repo;
+    if let Some(archived) = repo.archived_at {
+        return Line::styled(
+            format!(
+                "    {}  archived {}",
+                repo.name,
+                archived.format("%Y-%m-%d")
+            ),
+            theme.dim,
+        );
+    }
+    let branch = if repo.vcs.is_git() {
+        repo.default_branch.as_deref().unwrap_or("")
+    } else {
+        repo.vcs.as_str()
+    };
+    Line::styled(
+        format!(
+            "    {}{}  {}  {}  {}",
+            repo.name,
+            if repo.is_primary { PRIMARY } else { "" },
+            branch,
+            repo.remote_url.as_deref().unwrap_or("\u{2014}"),
+            entry
+                .local_path
+                .as_ref()
+                .map_or("unset", |path| path.local_path.as_str())
+        ),
+        theme.base,
+    )
+}
+
+/// The archive question's pane (MOD-145 P21): what archiving does, then, for the primary, the
+/// live repos that can take its place, the chosen one marked in the accent; for the last live
+/// repo, that the project is left without one.
+fn archive_pane(
+    name: &str,
+    successors: &[(RepoId, String)],
+    chosen: usize,
+    last: bool,
+    width: u16,
+    ctx: &Ctx<'_>,
+) -> Vec<Line<'static>> {
+    let theme = ctx.theme;
+    let width = usize::from(width).max(1);
+    let mut lines: Vec<Line<'static>> = wrapped(
+        &format!("archive `{name}`: it leaves every new run's scope and keeps its history"),
+        width,
+    )
+    .into_iter()
+    .map(|line| Line::styled(line, theme.base))
+    .collect();
+    if last {
+        lines.extend(
+            wrapped(
+                "it is the project's last live repo: runs then go without one",
+                width,
+            )
+            .into_iter()
+            .map(|line| Line::styled(line, theme.dim)),
+        );
+    }
+    if !successors.is_empty() {
+        lines.push(Line::styled("the primary moves to:", theme.dim));
+        for (index, (_, successor)) in successors.iter().enumerate() {
+            lines.push(if index == chosen {
+                Line::styled(format!("  {CHOSEN} {successor}"), ctx.accent())
+            } else {
+                Line::styled(format!("    {successor}"), theme.base)
+            });
+        }
+    }
+    lines
 }
 
 /// The pane of a project's delete, every warning line in `theme.error` (D9).

@@ -1,0 +1,34 @@
+---
+source: crates/htui/tests/it/hierarchy.rs
+assertion_line: 5173
+expression: "bench.render_section(&section, 100)"
+---
+ Graphics (graphics) — folder on this box: ~/workspaces/graphics (default)
+   vulkan-tutorials  Vulkan Tutorials
+▌    alpha · primary  main  —  unset
+     beta  main  —  unset
+     gamma  main  —  unset
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+archive `alpha`: it leaves every new run's scope and keeps its history
+the primary moves to:
+  ▸ beta
+    gamma
