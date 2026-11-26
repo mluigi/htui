@@ -1025,6 +1025,16 @@ items it follows are done.
 
 ### Deferred backlog
 
+- [ ] **CLEAN-13 - Split the giant, most-changed Rust files into logical modules.** No behaviour change (a refactor: no
+  requirement to cite).
+  The eight most-changed files are the largest (`htui-orch/src/engine.rs` 35.6K lines, `htui-core/src/store/conformance.rs`
+  58.5K, `store/mem.rs` 26.6K, `htui-orch/src/conformance.rs` 26.1K, `htui/src/agent_worker.rs` 24.3K,
+  `htui-store/src/pg/write.rs` 17.6K, `htui/src/store_worker.rs` 11.6K), and item runs pay for it in read windows
+  (2026-11-26 transcript profile: 69% of what implementers read came through `git show`/`sed` windows). Three moves, one
+  file per commit: (1) inline `mod tests` into child files by topic (about 52K lines out of four files); (2) conformance
+  suites into one file per area, `CASES` kept in place; (3) giant impl blocks by area, a trait impl
+  (`impl WriteStore for PgStore`) keeping thin delegating methods. Land when few hr runs are in flight: open branches
+  touching these files conflict on merge.
 - [ ] **MOD-175 - Qdrant collection admin calls get a longer client deadline than searches** (from TOOL-16).
   `R-STO-8`. `vector.rs::client_config` sets no timeout, so every call carries qdrant-client's default 5 s.
   Creating a collection and its five payload indexes (`ensure_collection`, reached from
@@ -1138,5 +1148,5 @@ items it follows are done.
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
 | MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
-| CLEAN-N | 0 |
+| CLEAN-N | 1 (CLEAN-13 split the giant Rust files) |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |
