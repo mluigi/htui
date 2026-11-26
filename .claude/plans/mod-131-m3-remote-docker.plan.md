@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-131-driven-ssh-targets.prd.md`
 **Selected Milestone**: 3 — Remote docker
 **Complexity**: Large
-**Status**: planned (2026-11-25), against `a1d411ee`; fact-checked and amended the same day (two slices + code-architect: A1-A12) (M2 merged: `e9df4674..718b6288`).
+**Status**: complete (2026-11-26, `60345079..4d532893`; review fixed in F1-F3); planned (2026-11-25), against `a1d411ee`; fact-checked and amended the same day (two slices + code-architect: A1-A12) (M2 merged: `e9df4674..718b6288`).
 **Routing**: PRD path (C2, C3, C4), ultracode for implement, run by `/handoff-run MOD-131` in the `hr/MOD-131`
 sandbox, which has **no `ssh`, `sshd` or `docker`**. Sandbox tests compose the two fakes: M1's fake ssh
 (`htui_agent::ssh::testkit::FakeSsh`) runs the remote command string with `<host>/bin` first on its `PATH`, and a
