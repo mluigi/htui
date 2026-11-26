@@ -565,9 +565,9 @@ Measured with `split-rs.py outline` and a member outliner over `git show HEAD:<f
 
 | File | Lines | What makes it big | Rest |
 |---|---|---|---|
-| `crates/htui-orch/src/engine.rs` | 13580 | `impl<'a, S, G, I, V, C, A, K> Engine<…>` L1163–12525 (**11363**, 215 methods: 23 `pub`, 1 `pub(crate)`, 191 private; no section comments) | use block, the engine's types and traits (L1–1162), private helpers and the `test-support` fakes (L12526–13580): 2217 |
+| `crates/htui-orch/src/engine.rs` | 13580 | `impl<'a, S, G, I, V, C, A, K> Engine<…>` L1163–12525 (**11363**, 215 methods: 23 `pub`, 1 `pub(crate)`, 191 private; 11 members open with a non-doc comment, 5 of them `// -- … ---` banners at L3469, L3900, L5221, L7633, L10338: M3-D5 carries each with its member, four coincide with T7 area starts) | use block, the engine's types and traits (L1–1162), private helpers and the `test-support` fakes (L12526–13580): 2217 |
 | `crates/htui-core/src/store/mem.rs` | 17707 | 9 `impl State` blocks (`impl State` L2155–12043 **9889**, 288 methods; `#2` memory 723, `#3` permissions/relay 406, `#4` follow-ups 303, `#5` targets 919, `#6` index 182, `#7` indexer lease 63, `#8` activity 414, `#9` worker logs 123); `impl MemStore` 1516 (75 methods, 71 `pub`); `impl WriteStore for MemStore` 1702 (218 thin methods: each locks and calls `State`); `impl MemoryEdit` 200 | use block, types, `ReadStore` and four small trait impls: ≈1.29K |
-| `crates/htui-store/src/pg/write.rs` | 17916 | `impl WriteStore for PgStore` L4170–16387 (**12218**, 218 methods, every one `async fn`: 27 > 100 lines, 96 of 41–100, 74 of 11–40, 36 ≤ 10) | free items L187–4168 (≈3980: 94 fns, 6 structs, 3 enums, 3 consts, 3 impls: locks, fences, link/document/memory/requirement/target/graph helpers), `impl PgStore` blocks (`#5` 758 holds `delete_workspace_once`, `#6` queue 393, three small), use block 167 |
+| `crates/htui-store/src/pg/write.rs` | 17916 | `impl WriteStore for PgStore` L4170–16387 (**12218**, 218 methods, every one `async fn`: 25 > 100 lines, 91 of 41–100, 66 of 11–40, 36 ≤ 10) | free items L187–4168 (≈3980: 94 fns, 6 structs, 3 enums, 3 consts, 3 impls: locks, fences, link/document/memory/requirement/target/graph helpers), `impl PgStore` blocks (`#5` 758 holds `delete_workspace_once`, `#6` queue 393, three small), use block 165 (L21–185) |
 | `crates/htui/src/agent_worker.rs` | 8716 | `impl AgentRuntime` L934–3856 (**2923**, 74 methods; `start` 357, `serve_request` 338, `bind_promoted` 205); free fns of the verbs: probes, installs, tool reads, auth, frames, chat (`run_chat` 448, `run_turn` 180) | use block, consts, types incl. `struct AgentRuntime` (151): L1–933 |
 | `crates/htui/src/store_worker.rs` | 5942 | `enum StoreRequest` L179–2029 (**1851**, one enum) + `impl StoreRequest` 284; `enum StoreReply` 822; `try_serve` 501; `spawn_with_concepts` 706 | use block, consts, envelopes |
 | `crates/htui-store/src/pg/read.rs` | 5392 | not touched (M3-D9) | |
@@ -584,7 +584,9 @@ Measured with `split-rs.py outline` and a member outliner over `git show HEAD:<f
   `refining_impl_trait`: the bounds are the trait's), and a caller's `+ Send` still holds for the concrete store.
 - **G2 — No textual hazards in the five files' production code.** No `macro_rules!`, `include!`/`include_str!`,
   `file!()`, `module_path!()`, `line!()`; one `#[path]` (agent_worker's `write_executable`, `#[cfg(test)]`, stays). No
-  path-leading `self::`. Path-leading `super::` in code: write.rs 22 lines (all `super::relay::…`), mem.rs
+  path-leading `self::`. `tracing` macros default their target to `module_path!()` (engine 59 sites, agent_worker 42,
+  store_worker 23, write.rs 1): moved sites log as e.g. `htui_orch::engine::walk`; `logging/source.rs` matches by
+  path-boundary prefix, so `Source` is unchanged, and no test or snapshot pins these targets. Path-leading `super::` in code: write.rs 22 lines (all `super::relay::…`), mem.rs
   1; engine/agent_worker/store_worker 0. Intra-doc links through `super::`/`self::`: 0 in all five. Lines with `pub(super)`:
   write.rs 26 (callers in sibling `pg` modules name them `super::write::…`), others 0.
 - **G3 — Who names these modules from outside.** `pub mod engine` (`htui-orch/src/lib.rs:49`), `pub mod mem`
@@ -600,7 +602,7 @@ Measured with `split-rs.py outline` and a member outliner over `git show HEAD:<f
     the four into `walk.rs`, `fanout.rs` (2) and `judge.rs`: M3-D12.
   - `htui-store/src/pg/read.rs:5306` `delete_workspace_live_literal_matches_run_status` reads
     `include_str!("write.rs")` for `async fn delete_workspace_once(` up to the first `"\n    }\n"`. That method is an
-    inherent member of `impl PgStore#5` (L16795–17003), not a trait member: M3-D9 keeps it in `write.rs`.
+    inherent member (L16795–17003) of `impl PgStore#5` (L16765–17522), not a trait member: M3-D9 keeps it in `write.rs`.
   - `htui-core/src/store/conformance.rs` `every_cross_referenced_test_name_exists` reads `mem.rs` plus every `.rs` under
     `src/store/mem/` recursively (D9, `conformance.rs:59561`): production files moved there are read too, and more
     text only adds definitions. No change.
@@ -626,6 +628,33 @@ Measured with `split-rs.py outline` and a member outliner over `git show HEAD:<f
   `fn`s returning the body's future unawaited (G1), so the awaited future and every poll frame are the ones of today;
   the delegate's own frame lives only while it builds the future. F9 still holds (opt-level 0 inlines nothing across
   modules, a move changes no frame).
+
+## Verified claims (M3 fact-check, 2026-11-27, against `bc0f9900f`)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| Line counts and block spans/member counts (Measurements) | TRUE | `git grep -c ''`; the splitter's lexer over `git show HEAD:` |
+| `impl Engine` has no section comments | FALSE → amended | 11 members lead with a comment, 5 banners |
+| write.rs member size buckets | FALSE → amended | 25 / 91 / 66 / 36 = 218 |
+| write.rs use block 167 | PARTLY → amended | 165 (L21–185) |
+| T7, T8, T10, T11 areas: spans exact, contiguous, cover every member once, every file ≤ 3K | TRUE | largest `engine::walk` ≈ 2.43K; parents 2.34K / 1.27K / 2.06K / 1.44K |
+| T9 areas and free-item ranges | TRUE | 98 free fns placed; children ≤ 1.84K |
+| T9 199 delegates + 19 whole | FALSE → amended | 198 + 20 (`open_permissions` in no span); write.rs ≈ 2.14K |
+| G1 trait shape and `PgStore` member shape | TRUE | `traits.rs:488-489`; 218 `async fn`, ident params only, ≤ 6 params |
+| G1 delegate probe (clippy `-D warnings -W refining_impl_trait`, `+ Send` caller) | TRUE | `/tmp/f13/p1` |
+| Globs: `pub use child::*` over `pub(super)`/`pub` items, private glob seen by siblings, child `impl super::S` reads private fields, `pub(super) use` over `pub(in crate::pg)` | TRUE | `/tmp/f13/p1..p3`, clean under `-D warnings` |
+| No `fn *_impl` exists in the four crates | TRUE | search |
+| G2 textual hazards | PARTLY → amended | `tracing` default targets follow `module_path!()`; no pin |
+| G3 module declarations | TRUE | lines as stated |
+| G4 scrubber sites and areas; fifth site `capture.rs:393` | TRUE | `prompt_digest.rs:1692-1704` |
+| G4 `impl PgStore#5` span | PARTLY → amended | block L16765–17522, method L16795–17003 |
+| G4 mem scanner recursive; extensibility path rules; token scanners | TRUE | `conformance.rs:59561`; `extensibility.rs:398-431,583` |
+| G5 `SQLX_OFFLINE`, G6 lints | TRUE | `.cargo/config.toml`; root `Cargo.toml` |
+| G7 area names pass `check_topic`; no child file exists | TRUE | all 40 names checked |
+| T9 glob `pub(super) use` for every area | FALSE → amended | `hierarchy` holds `pub(crate)` items → `pub(crate) use` |
+| `StepLock` is a struct | FALSE → amended | an enum: moves |
+| Task independence | PARTLY → amended | Files disjoint; T7 and T8 share the `htui-core` crate (test file vs `src`) |
+| T6 context windows name `cmd_split`, `check_bare_uses`, `_reexported`, `verify_file` | TRUE | L1352, L1944, L1935, L1988 |
 
 ## M3 shared decisions
 
@@ -663,7 +692,7 @@ M3-D8 replaces D8 for M3.
   whole text (docs and attributes with it) into an inherent `impl PgStore` block of the child as
   `pub(super) async fn <name>_impl(<params>) -> R { <body> }` and leaves in the trait impl the generated
   `fn <name>(<params>) -> impl Future<Output = R> { self.<name>_impl(<args>) }` (no docs, no `async`, no `.await`:
-  G1, G8). A member no longer than its delegate plus two lines stays whole (19 of 218). Derived names are refused
+  G1, G8). A member no longer than its delegate plus two lines stays whole (19 of 218 by size; T9 keeps 20 whole, see there). Derived names are refused
   when any `.rs` under the crate's `src/` already defines `fn <name>_impl`. Docs go with the body because 199 delegates
   with docs would not fit the cap; the cost is that the impl-specific docs leave `PgStore`'s public rustdoc (the
   trait's docs show instead) and are checked under `--document-private-items` (T9).
@@ -694,7 +723,7 @@ M3-D8 replaces D8 for M3.
 - **M3-D11 — Base, commits, order.** One source file per commit, `refactor(<crate>): CLEAN-13 M3 T<n> <file> by area
   into <stem>/`; the body lists each area with its member/item counts and the verify summary. T6 → T7 → T8 → T9 → T10 →
   T11 serially in one checkout (each check builds the crates below it). After T6, T7, T8, T9 and (T10 → T11) touch
-  disjoint files and crates and may run as lanes in separate worktrees (~10G `target/` each).
+  disjoint files (T7 and T8 both touch `htui-core`: a test file and `src`, safe in separate worktrees) and may run as lanes in separate worktrees (~10G `target/` each).
 - **M3-D12 — The scrubber pin reads `engine/**`.** In `prompt_digest.rs`
   `the_engine_scrubs_the_record_with_the_scrubber_it_holds`: the source becomes `src/engine.rs` plus every `.rs` under
   `src/engine/` except the `tests/` subtree, recursive, sorted (as D9 reads `mem/`), each line reported as
@@ -900,7 +929,7 @@ crates/htui-core/src/store/conformance.rs :: L59559-59585
   | `catalogue` | `append_prompt_template` .. `project_types` | `mcp_name_taken` .. `persona_insert_refused`; `persona_json` .. `skill_version_miss` | 1.54K |
   | `settings` | `set_setting` .. `clear_queue_setting` | `impl PgStore#3` (Qdrant URL), `#4` (queue setting reads), `#6` (the queue, `pub`) | 1.1K |
   | `runs` | `create_run` .. `pending_stops` | `slot_full`, `cancel_parked_run` | 1.85K |
-  | `steps` | `create_step` .. `command_runs` | `step_exists` .. `collect_fence` (`StepLock` moves; `RunCollectRow` and its impl stay, M3-D3); `run_plan_insert_refused` | 1.42K |
+  | `steps` | `create_step` .. `command_runs` | `step_exists` .. `collect_fence` (`StepLock`, an enum, moves; `RunCollectRow` and its impl stay, M3-D3); `run_plan_insert_refused` | 1.42K |
   | `landing` | `write_document` .. `add_note` | `finish_run_on`, `write_integrations`; `#5`'s `close_out_accepted_once`, `close_out_on` | 1.56K |
   | `requirements` | `set_requirement_spec` .. `reconfirm` (the thin permission/relay/follow-up members after it stay whole) | `mint_in` .. `revise_in` (`RequirementEdit` stays) | 0.8K |
   | `links_commands` | `write_step_document` .. `command_log_of_run` | `link_reaches` .. `insert_document` (`DocOwner`, `StepScope` stay) | 1.45K |
@@ -908,9 +937,9 @@ crates/htui-core/src/store/conformance.rs :: L59559-59585
 
   **Stays in `write.rs`**: the `//!` docs and use block (≈186), the structs, the shared consts and
   `rows`/`begin_repeatable_read`/`is_serialization_failure`/`concurrent_write`, `impl PgStore#5` holding only
-  `delete_workspace_once` (M3-D9), and the trait impl: 199 delegates plus 19 members kept whole (≈1.47K) — ≈ 2.1K.
+  `delete_workspace_once` (M3-D9), and the trait impl: 198 delegates plus 20 members kept whole (≈1.5K) — ≈ 2.14K. The 20: the 4 short members inside spans (`default_target`, `workspace_projects`, `workspace_box_paths`, `usable_graphs`), the 15 after `reconfirm` (`open_permission` .. `close_dropped_follow_ups`) and `open_permissions` (L15696), which sits in no span.
   The `pub(super)` helpers (`mint_in`, `revise_in`, `upsert_link`, `step_scope`, …) become `pub(in crate::pg)` and
-  the parent's `pub(super) use <area>::*;` keeps `super::write::…` valid for `pg/*` (G3); D6 turns their
+  the glob width M3-D4 computes keeps `super::write::…` valid for `pg/*` (G3): `pub(crate) use hierarchy::*;` (`scope_row_id`, `insert_scope_row` are `pub(crate)`, used at `pg/read.rs:1385`, `pg/mod.rs:605`), `pub(super) use` for `items_agents`, `graphs`, `catalogue`, `requirements`, `links_commands`, a private glob or none for the rest; D6 turns their
   `super::relay::…` into `super::super::relay::…`.
 - **Approach**: per area: `$S delegate crates/htui-store/src/pg/write.rs --impl 'impl WriteStore for PgStore' --into <area> --span <first>..<last> --doc "…"`
   (it creates the child with its `impl PgStore` block), then `$S split … --into <area> --vis --append --span …`
