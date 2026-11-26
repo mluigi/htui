@@ -2,6 +2,8 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[MOD-145](docs/decisions/mod/mod-145.md)** - Plain-folder repos and repo-less runs (done, 2026-11-26)
+- **[MOD-106](docs/decisions/mod/mod-106.md)** - Enforce one primary repo per project (done, 2026-11-26)
 - **[MOD-131](docs/decisions/mod/mod-131.md)** - Driven targets over ssh: ssh and remote-docker launch, relay tunnel, remote bootstrap (done, 2026-11-26)
 - **[MOD-154](docs/decisions/mod/mod-154.md)** - `item_status` as a typed request (done, 2026-11-26)
 - **[MOD-128](docs/decisions/mod/mod-128.md)** - Toolbox bundle entries with linked parts and probe status (done, 2026-11-25)

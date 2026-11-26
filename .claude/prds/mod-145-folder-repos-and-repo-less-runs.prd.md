@@ -90,9 +90,9 @@ MOD-147 workspace folder and MOD-131 driven targets have landed since ANA-35):
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | Repo kinds and one primary | Folders register; "repos but no primary" is unreachable; repos archive instead of deleting; `needs_repo` stored | in-progress | `.claude/plans/mod-145-folder-repos-and-repo-less-runs.plan.md` |
-| 2 | Runs over folders and no repos | A folder-only, a mixed and a repo-less project each run a graph; refusals fire at snapshot | in-progress | `.claude/plans/mod-145-folder-repos-and-repo-less-runs.plan.md` |
-| 3 | Edges and surfaces | `touched_paths`, cwd → project, clone and driven-target refusals; Settings kind picker and archive; MCP | in-progress | `.claude/plans/mod-145-folder-repos-and-repo-less-runs.plan.md` |
+| 1 | Repo kinds and one primary | Folders register; "repos but no primary" is unreachable; repos archive instead of deleting; `needs_repo` stored | complete | `.claude/plans/mod-145-folder-repos-and-repo-less-runs.plan.md` |
+| 2 | Runs over folders and no repos | A folder-only, a mixed and a repo-less project each run a graph; refusals fire at snapshot | complete | `.claude/plans/mod-145-folder-repos-and-repo-less-runs.plan.md` |
+| 3 | Edges and surfaces | `touched_paths`, cwd → project, clone and driven-target refusals; Settings kind picker and archive; MCP | complete | `.claude/plans/mod-145-folder-repos-and-repo-less-runs.plan.md` |
 
 The milestones are one plan executed in one run (the plan may merge or split them); they are listed so
 the phase notes have names.
@@ -116,4 +116,4 @@ the phase notes have names.
 | Snapshot sweep across TUI tests (repo rows gain a kind) | medium | low | count in the plan's fact-check |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning via /plan.*
+*Status: COMPLETE (2026-11-26) — all three milestones landed on hr/MOD-145; write-up docs/decisions/mod/mod-145.md.*

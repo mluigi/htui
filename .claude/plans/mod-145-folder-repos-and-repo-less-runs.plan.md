@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/mod-145-folder-repos-and-repo-less-runs.prd.md`
 **Selected Milestone**: all three (1 Repo kinds and one primary, 2 Runs over folders and no repos, 3 Edges and surfaces), one plan, one run
 **Complexity**: Large
-**Status**: planned (2026-11-26) against `1e7e6235` on `hr/MOD-145`. **Fact-checked 2026-11-26: 73 claims, 3 FALSE, 11 PARTLY, all amended.** OQ-1/OQ-2 answers already recorded (below).
+**Status**: implemented (2026-11-26, `85793cb9..ae0eadd5`, write-up `docs/decisions/mod/mod-145.md`); planned against `1e7e6235` on `hr/MOD-145`. **Fact-checked 2026-11-26: 73 claims, 3 FALSE, 11 PARTLY, all amended.** OQ-1/OQ-2 answers already recorded (below).
 **Routing**: PRD path, run by `/handoff-run MOD-145` in the `hr/MOD-145` sandbox (HR_SANDBOX=1): Postgres 18.7 trust auth on
 `localhost:5439` (`HTUI_TEST_DATABASE_URL=postgres://postgres@localhost:5439/postgres` is set), no docker, no git credentials.
 Code navigation in this plan was done through Gortex (search/read/relations); snapshot and `.sqlx` counts were read off the files.
