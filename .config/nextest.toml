@@ -24,6 +24,11 @@ nextest-version = { required = "0.9.151" }
 # A new live docker case goes in one of those modules. Being ignored, they are
 # listed only with `--run-ignored all` added to the show-config line above.
 #
+# The `#[ignore]`d live ssh_docker cases (MOD-131 M3) sit in an
+# `ssh_docker_live` module in the same three `it` binaries, each with its own
+# `ONE_AT_A_TIME` lock, and join `live-docker` too: each starts a user-level
+# sshd whose login makes real containers and volumes on the same daemon.
+#
 # The `#[ignore]`d live ssh cases (MOD-131) sit in an `ssh_live` module in the
 # same three `it` binaries, each with its own `ONE_AT_A_TIME` lock, and share
 # `live-ssh`: each starts a user-level sshd, and the kill cases read this box's
@@ -44,7 +49,7 @@ filter = 'package(htui-agent) and binary(it) and test(/^(agy|auth|cli|isolation)
 test-group = 'live-agent'
 
 [[profile.default.overrides]]
-filter = 'binary(it) and test(/^docker_live::/)'
+filter = 'binary(it) and test(/^(docker|ssh_docker)_live::/)'
 test-group = 'live-docker'
 
 [[profile.default.overrides]]
