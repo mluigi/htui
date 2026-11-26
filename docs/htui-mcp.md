@@ -81,7 +81,7 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `item_status` | `status`, `reason` (at most 2048 bytes), `resolution` (optional, only with `closed`) | `{"request_id", "requested_status", "status": "pending", "resolution"?}`: a status request, not a status move |
 | `item_link` | `op` (`add` or `remove`), `to` (an item key: `FEAT-12` in this project, `api:FEAT-12` in another project of its workspaces, `@shop:WS-1` for a workspace's own item), `kind` | `{"from", "to", "kind", "live"}`; `to` is canonical: bare in this project, `slug:KEY` elsewhere |
 | `search_concepts` | `query`, `project` (optional), `types` (optional), `statuses` (optional), `limit` (optional, 1 to 20, default 10) | `{"hits": […], "unavailable"?: […]}` |
-| `command_run` | `class` (`build`, `test` or `run`), `command`, `cwd` (optional), `timeout_secs` (optional, 1 to 1800, default 1800), `repo` (optional) | `{"exit_code", "status", "output", "truncated", "command_run_id"}` |
+| `command_run` | `class` (`build`, `test` or `run`), `command`, `cwd` (optional), `timeout_secs` (optional, 1 to 1800, default 1800), `repo` (optional: another of the step's repo directories, [below](#what-a-call-does)) | `{"exit_code", "status", "output", "truncated", "command_run_id"}` |
 | `command_start` | as `command_run` | `{"command_run_id", "status": "queued"}`, at once |
 | `command_wait` | `command_run_id`, `deadline` (RFC 3339, at most 300 s away), `pattern` (optional), `after_line` (optional, default 0) | `{"status", "exit_code", "matched", "line_no", "line", "tail", "next_line", "total_lines", "deadline_reached"}` |
 | `command_cancel` | `command_run_id` | `{"command_run_id", "status", "exit_code"}` |
@@ -623,8 +623,12 @@ The class `verify` belongs to the orchestrator's own verification: `command_run`
    step's extra worktrees, for example) by its last path component, and the command runs there
    instead of in the session's working directory. A name that is none of them is refused as
    ``refused: repo `x` is not one of: a, b``, and one that two directories share as
-   ``refused: repo `x` names more than one directory``. `cwd`, when given, must be a relative path
-   with no `..` that names an existing directory under that directory (or under the session's
+   ``refused: repo `x` names more than one directory``. Those directories are the step's other
+   trees, one per live repo of its scope (an archived repo has none): a git repo's worktree, copy
+   or checkout, and a plain folder's copy (`worktree` and `copy` phases) or the folder itself
+   (`local`). A session with no other directory (one repo, or a project with none) answers
+   ``refused: repo `x` is not one of: (none)``. `cwd`, when given, must be a relative path with no
+   `..` that names an existing directory under that directory (or under the session's
    working directory); the default is that directory itself. The
    command may not be empty. `timeout_secs` must be 1 to 1800. A session runs one `command_run`
    at a time: a call while its previous one is still queued or running is refused at once with

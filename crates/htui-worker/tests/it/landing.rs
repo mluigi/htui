@@ -137,8 +137,9 @@ impl Harness {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: Some(REMOTE.to_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the repo is fresh")

@@ -1,0 +1,33 @@
+---
+source: crates/htui/tests/it/hierarchy.rs
+expression: "bench.render_section(&section, 100)"
+---
+ Graphics (graphics) — folder on this box: ~/workspaces/graphics (default)
+▌  vulkan-tutorials  Vulkan Tutorials
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ name
+ remote url
+ primary (y/n)   y
+▌kind            ‹ folder ›
+                 a plain folder: no remote, no branch; runs work on a copy or in place

@@ -250,8 +250,9 @@ impl Fixture {
                 project_id: ids::PROJECT_HTUI,
                 name: REPO_NAME.to_owned(),
                 remote_url: Some(bare.to_string_lossy().into_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no repo yet");
@@ -279,6 +280,7 @@ impl Fixture {
                     name: REPO_NAME.to_owned(),
                     local_path: path.clone(),
                     is_primary: true,
+                    vcs: htui_core::model::Vcs::Git,
                 },
             )]),
             scratch_root: root.join("trees"),

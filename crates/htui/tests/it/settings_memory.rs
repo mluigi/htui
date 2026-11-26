@@ -302,8 +302,9 @@ async fn m_on_the_workspace_or_a_repo_row_says_pick_a_project() {
             project: ids::PROJECT_VULKAN,
             name: "core".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         },
     )
     .await;

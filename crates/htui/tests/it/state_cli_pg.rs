@@ -32,6 +32,7 @@ use htui_core::model::{
     BoxId, DraftId, GraphSnapshot, IndexedCollection, ItemFilter, ItemId, KeyQualifier, NewDraft,
     NewItem, NewRepo, NewRequirementDraft, NewRun, NewRunStep, NewStatusRequest, RepoBoxPath,
     RepoId, RequirementDraftOp, Resolution, RunId, RunMode, Scope, Status, StatusRequestId, StepId,
+    WorkspaceBoxPath,
 };
 use htui_core::qdrant::QdrantUrl;
 use htui_core::store::{DraftStore, ReadStore as _, StepFence, WriteStore as _};
@@ -689,8 +690,9 @@ async fn cwd_scopes_to_the_registered_checkout() {
             project_id: ids::PROJECT_HTUI,
             name: "mod-92-cwd".into(),
             remote_url: None,
-            default_branch: "main".into(),
+            default_branch: Some("main".into()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("a repo");
@@ -749,6 +751,117 @@ async fn cwd_scopes_to_the_registered_checkout() {
     .await;
     assert_eq!(missing.code(), 2, "{}", missing.pretty());
     assert_eq!(missing.error_code(), "cwd_unresolved");
+    db.drop_db().await;
+}
+
+/// MOD-145 OQ-1: `--cwd` inside this box's folder of a workspace, in no registered checkout, is
+/// that workspace's `status`; a checkout inside the folder still wins; outside both is
+/// `cwd_unmatched` as before.
+#[tokio::test]
+async fn cwd_inside_a_workspace_folder_reads_the_workspace() {
+    let Some(db) = testkit::demo_db().await else {
+        return;
+    };
+    let folder = tempfile::tempdir().expect("a workspace folder");
+    let outside = tempfile::tempdir().expect("somewhere else");
+    let notes = folder.path().join("notes").join("deep");
+    let checkout = folder.path().join("htui");
+    std::fs::create_dir_all(&notes).expect("mkdir");
+    std::fs::create_dir_all(checkout.join("src")).expect("mkdir");
+    db.store
+        .upsert_workspace_box_path(&WorkspaceBoxPath {
+            workspace_id: ids::WORKSPACE_GRAPHICS,
+            box_id: ids::BOX,
+            folder_path: std::fs::canonicalize(folder.path())
+                .expect("canonical")
+                .display()
+                .to_string(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("this box's folder of graphics");
+    let repo = db
+        .store
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "mod-145-cwd".into(),
+            remote_url: None,
+            default_branch: Some("main".into()),
+            is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
+        })
+        .await
+        .expect("a repo");
+    db.store
+        .upsert_repo_box_path(&RepoBoxPath {
+            repo_id: repo.id,
+            box_id: ids::BOX,
+            local_path: std::fs::canonicalize(&checkout)
+                .expect("canonical")
+                .display()
+                .to_string(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("this box's checkout");
+    let identity = fixture_identity();
+    let slugs = |run: &Ran| -> (String, Vec<String>) {
+        (
+            run.document["workspace"]["slug"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            run.document["projects"]
+                .as_array()
+                .expect("projects")
+                .iter()
+                .map(|p| p["slug"].as_str().unwrap_or_default().to_owned())
+                .collect(),
+        )
+    };
+
+    let in_folder = ran(Verb::Status, cwd(notes), &db.url, Some(&identity), WAIT).await;
+    assert_eq!(in_folder.code(), 0, "{}", in_folder.pretty());
+    assert_eq!(
+        slugs(&in_folder),
+        ("graphics".to_owned(), vec!["vulkan-tutorials".to_owned()]),
+        "the workspace's status: {}",
+        in_folder.pretty()
+    );
+
+    let in_checkout = ran(
+        Verb::Status,
+        cwd(checkout.join("src")),
+        &db.url,
+        Some(&identity),
+        WAIT,
+    )
+    .await;
+    assert_eq!(in_checkout.code(), 0, "{}", in_checkout.pretty());
+    assert_eq!(
+        slugs(&in_checkout).1,
+        vec!["htui".to_owned()],
+        "the checkout inside the folder wins"
+    );
+
+    let elsewhere = ran(
+        Verb::Status,
+        cwd(outside.path().to_path_buf()),
+        &db.url,
+        Some(&identity),
+        WAIT,
+    )
+    .await;
+    assert_eq!(elsewhere.code(), 2, "{}", elsewhere.pretty());
+    assert_eq!(elsewhere.error_code(), "cwd_unmatched");
+    // Review A-L1: the sentence names both things `--cwd` looks for.
+    let message = elsewhere.message();
+    assert!(
+        message
+            .ends_with("is in no repository registered on this box and no workspace folder on it"),
+        "{message}"
+    );
     db.drop_db().await;
 }
 
@@ -1355,8 +1468,9 @@ async fn live_qdrant_a_search_over_an_index_answers_in_scope() {
             project_id: ids::PROJECT_HTUI,
             name: "r1-search-cwd".into(),
             remote_url: None,
-            default_branch: "main".into(),
+            default_branch: Some("main".into()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("a repo");

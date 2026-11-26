@@ -397,8 +397,9 @@ async fn o_on_a_repo_row_shows_the_notice() {
             project: ids::PROJECT_VULKAN,
             name: "core".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         },
     )
     .await;

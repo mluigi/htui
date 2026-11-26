@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use htui_core::model::{
-    Isolation, LandOutcome, PremergeReport, RepoId, RunId, RunStepCommit, RunStepTree, StepId,
+    Isolation, LandOutcome, PremergeReport, RepoId, RunId, RunStepCommit, RunStepTree, StepId, Vcs,
 };
 use htui_core::prompt::DiffBlock;
 
 pub mod copy;
 pub mod env_files;
+pub mod folder;
 pub mod git;
 pub mod real;
 
@@ -68,8 +69,22 @@ pub enum IsolateError {
 pub struct PreparedTree {
     /// The `run_step_tree` row, ready for `upsert_step_tree`.
     pub tree: RunStepTree,
-    /// The repo's `HEAD` at the moment the tree was prepared.
+    /// The repo's `HEAD` at the moment the tree was prepared; a folder's sentinel base
+    /// (MOD-145 P2), the same as `tree.base_ref`.
     pub before_hash: String,
+    /// MOD-145 P7: the repo's kind, so the engine leaves a folder out of the commit rows without
+    /// a store read.
+    pub vcs: Vcs,
+}
+
+/// MOD-145 P13: what [`Isolator::sync_folders`] copied back for one folder `copy` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderSync {
+    /// The folder.
+    pub repo: RepoId,
+    /// How many paths the step changed in its copy (added, changed or deleted), all now in the
+    /// source: `run_step_tree.files_changed`.
+    pub files_changed: u32,
 }
 
 /// Stage 2's result: the trees, and the directory the agent session runs in.
@@ -471,4 +486,21 @@ pub trait Isolator: Send + Sync + fmt::Debug {
     /// An `Err` (no usable `git`, a verb past its budget) is not a refusal: the engine leaves the
     /// record `pending` for the next sweep.
     fn land<'a>(&'a self, request: &'a LandRequest) -> IsolatorFuture<'a, LandOutcome>;
+
+    /// MOD-145 P8, P13: each folder `copy` row of `trees` copied back into its source, one
+    /// [`FolderSync`] per such row in the order of `trees`; every other row is ignored.
+    ///
+    /// Per row, the copy's changes against its manifest go back to the source unless the source
+    /// changed the same path to something else meanwhile. Every folder is checked before any byte
+    /// is written: one conflict anywhere refuses (`real::folder_conflict`) and writes nothing in
+    /// any folder. A path the source already holds as the copy does is not a conflict, so a sync
+    /// interrupted part-way is run again. An isolator that holds no folders keeps this default.
+    fn sync_folders<'a>(
+        &'a self,
+        step: StepId,
+        trees: &'a [RunStepTree],
+    ) -> IsolatorFuture<'a, Vec<FolderSync>> {
+        let _ = (step, trees);
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }

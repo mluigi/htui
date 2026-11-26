@@ -772,10 +772,15 @@ pub struct RunStepTree {
     pub mode: Isolation,
     /// `run_step_tree.path`: absolute, on the executing box.
     pub path: String,
-    /// `run_step_tree.base_ref`.
+    /// `run_step_tree.base_ref`: a commit for git; a folder carries a sentinel
+    /// ([`crate::model::FOLDER_LOCAL_BASE`], [`crate::model::folder_copy_base`]).
     pub base_ref: String,
     /// `run_step_tree.dirty`.
     pub dirty: bool,
+    /// `run_step_tree.files_changed` (MOD-145 P8): the paths a folder copy wrote back to its
+    /// source; `None` until it does, and on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_changed: Option<i32>,
 }
 
 /// `run.graph_snapshot` (`R-ORCH-11`, ANA-2 §5.1): the graph as it was at queue time.

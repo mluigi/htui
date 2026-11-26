@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     BoxId, BoxRow, NewProject, NewRepo, NewWorkspace, ProjectId, ProjectRef, RepoBoxPath, RepoId,
-    TargetId, TargetKind, TargetStatus, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
-    WorkspaceSummary, project_folder, workspace_folder,
+    TargetId, TargetKind, TargetStatus, Vcs, Workspace, WorkspaceBoxPath, WorkspaceId,
+    WorkspacePatch, WorkspaceSummary, project_folder, workspace_folder,
 };
 use htui_core::root_path::{RootRefusal, canonical_root};
 use htui_core::store::{
@@ -644,8 +644,9 @@ impl Setup<'_> {
                 project_id: project.id,
                 name: checkout.name.clone(),
                 remote_url: checkout.remote.clone(),
-                default_branch: checkout.branch.clone(),
+                default_branch: Some(checkout.branch.clone()),
                 is_primary: true,
+                vcs: Vcs::Git,
             })
             .await?;
         self.writer
@@ -1649,10 +1650,10 @@ mod tests {
         assert_eq!(
             (
                 repo.name.as_str(),
-                repo.default_branch.as_str(),
+                repo.default_branch.as_deref(),
                 repo.remote_url.as_deref()
             ),
-            ("api", "main", None)
+            ("api", Some("main"), None)
         );
         assert!(repo.is_primary);
         assert_eq!(paths, [repo_path]);
@@ -1770,7 +1771,7 @@ mod tests {
 
         let (repo, paths) = the_repo(&backend, project.project_id).await;
         assert_eq!(repo.name, "api");
-        assert_eq!(repo.default_branch, "main");
+        assert_eq!(repo.default_branch.as_deref(), Some("main"));
         assert_eq!(repo.remote_url, Some(redact_remote(&url)));
         assert_eq!(paths, [repo_path]);
     }
@@ -1814,7 +1815,7 @@ mod tests {
         assert_eq!(repo_path, text(&canonical(&checkout)));
         let (repo, paths) = the_repo(&backend, project.project_id).await;
         assert_eq!(repo.name, "web");
-        assert_eq!(repo.default_branch, branch);
+        assert_eq!(repo.default_branch, Some(branch));
         assert_eq!(repo.remote_url.as_deref(), Some("https://host/x.git"));
         assert_eq!(paths, [repo_path]);
         assert_eq!(
@@ -2456,7 +2457,7 @@ mod tests {
         assert_eq!(repo_path, text(&canonical(&linked)));
         let (repo, paths) = the_repo(&backend, project.project_id).await;
         assert_eq!(repo.name, "linked");
-        assert_eq!(repo.default_branch, "feature");
+        assert_eq!(repo.default_branch.as_deref(), Some("feature"));
         assert_eq!(paths, [repo_path]);
     }
 

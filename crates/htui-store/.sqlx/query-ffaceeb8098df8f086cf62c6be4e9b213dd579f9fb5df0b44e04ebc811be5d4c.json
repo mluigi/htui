@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, project_id, name, remote_url, default_branch, is_primary, created_at, updated_at FROM repo WHERE project_id = $1 AND updated_at > $2 ORDER BY updated_at",
+  "query": "\n            UPDATE repo SET\n                name           = COALESCE($3, name),\n                remote_url     = CASE WHEN $4 THEN $5 ELSE remote_url END,\n                default_branch = COALESCE($6, default_branch),\n                is_primary     = COALESCE($7, is_primary),\n                integrate      = CASE WHEN $8 THEN $9 ELSE integrate END\n             WHERE id = $1 AND updated_at = $2\n            RETURNING id         AS \"id: RepoId\",\n                      project_id AS \"project_id: ProjectId\",\n                      name,\n                      remote_url,\n                      default_branch,\n                      is_primary,\n                      archived_at,\n                      vcs        AS \"vcs: htui_core::model::Vcs\",\n                      integrate  AS \"integrate: IntegrateMode\",\n                      created_at,\n                      updated_at\n            ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "id",
+        "name": "id: RepoId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "project_id",
+        "name": "project_id: ProjectId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -71,6 +71,39 @@
       },
       {
         "ordinal": 6,
+        "name": "archived_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "archived_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "vcs: htui_core::model::Vcs",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "vcs"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "integrate: IntegrateMode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "integrate"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +114,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -95,7 +128,14 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Timestamptz"
+        "Timestamptz",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool",
+        "Text"
       ]
     },
     "nullable": [
@@ -103,11 +143,14 @@
       false,
       false,
       true,
+      true,
       false,
+      true,
       false,
+      true,
       false,
       false
     ]
   },
-  "hash": "adc566fc9087ec7baebf48161cbde18e24ddcaad8086ee1bab1ed56432703b18"
+  "hash": "ffaceeb8098df8f086cf62c6be4e9b213dd579f9fb5df0b44e04ebc811be5d4c"
 }

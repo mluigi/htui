@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id         AS \"id: RepoId\",\n                   project_id AS \"project_id: ProjectId\",\n                   name,\n                   remote_url,\n                   default_branch,\n                   is_primary,\n                   integrate  AS \"integrate: IntegrateMode\",\n                   created_at,\n                   updated_at\n              FROM repo\n             WHERE project_id = $1\n             ORDER BY name COLLATE \"C\"\n            ",
+  "query": "\n            SELECT id         AS \"id: RepoId\",\n                   project_id AS \"project_id: ProjectId\",\n                   name,\n                   remote_url,\n                   default_branch,\n                   is_primary,\n                   archived_at,\n                   vcs        AS \"vcs: htui_core::model::Vcs\",\n                   integrate  AS \"integrate: IntegrateMode\",\n                   created_at,\n                   updated_at\n              FROM repo\n             WHERE project_id = $1\n             ORDER BY name COLLATE \"C\", archived_at NULLS LAST, id\n            ",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,28 @@
       },
       {
         "ordinal": 6,
+        "name": "archived_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "archived_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "vcs: htui_core::model::Vcs",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repo",
+            "name": "vcs"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "integrate: IntegrateMode",
         "type_info": "Text",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +114,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -113,12 +135,14 @@
       false,
       false,
       true,
+      true,
       false,
+      true,
       false,
       true,
       false,
       false
     ]
   },
-  "hash": "28b84019fa1d70578e56a2f688420ae4270d5453d003a11a63216573e6440413"
+  "hash": "405168f025c48758f5ec1be73f110a6b64d8829df233c666ca02112f3ca73bf4"
 }

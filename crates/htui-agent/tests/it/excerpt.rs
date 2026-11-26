@@ -1062,11 +1062,13 @@ fn repo_row(name: &str, is_primary: bool) -> Repo {
         project_id: ProjectId::new(),
         name: name.to_owned(),
         remote_url: None,
-        default_branch: "main".to_owned(),
+        default_branch: Some("main".to_owned()),
         is_primary,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         integrate: None,
+        archived_at: None,
+        vcs: htui_core::model::Vcs::Git,
     }
 }
 
@@ -1079,6 +1081,7 @@ fn tree_row(repo: RepoId, path: &str) -> RunStepTree {
         path: path.to_owned(),
         base_ref: "main".to_owned(),
         dirty: false,
+        files_changed: None,
     }
 }
 

@@ -274,16 +274,18 @@ pub(crate) mod tests {
             .upsert_agent_box(&ready_on_box(agent, demo_at(0, 0)))
             .await
             .expect("the agent_box row lands");
-        // The demo project has no repo, and a promoted step chats in its own tree: the primary
-        // repo is the scope a default `StartRun` resolves to.
+        // The demo project has no repo. A repo-less step chats in its session folder (MOD-145 P15),
+        // but these cases promote a step and read its tree, so the fixture gives the project a
+        // primary repo: the scope a default `StartRun` resolves to.
         store
             .create_repo(NewRepo {
                 id: RepoId::new(),
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no repo yet");

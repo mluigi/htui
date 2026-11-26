@@ -10,6 +10,7 @@ htui worker [--pool-size N] [--dsn-stdin] [--qdrant-key-stdin] [--log PATH]
 ```
 
 - [What it does, and what it does not do yet](#what-it-does-and-what-it-does-not-do-yet)
+- [Isolation per repo: git repos, plain folders and repo-less runs](#isolation-per-repo-git-repos-plain-folders-and-repo-less-runs)
 - [Who executes on a box: the executor setting](#who-executes-on-a-box-the-executor-setting)
 - [The TUI on a worker box](#the-tui-on-a-worker-box)
 - [Permission requests on worker steps](#permission-requests-on-worker-steps)
@@ -100,6 +101,90 @@ What it does not do yet:
 - It does not install itself; `htui provision <host>` installs it on another Linux machine (see
   [Provisioning a remote box](#provisioning-a-remote-box)). The
   [sample unit](#running-it-as-a-systemd-service) is for doing it by hand.
+
+## Isolation per repo: git repos, plain folders and repo-less runs
+
+A project's repos are git checkouts or plain folders: each is registered as one or the other in
+Settings › Hierarchy, and the kind never changes (archive the repo and register it again). A step's
+phase names one isolation mode, and each repo of the run's scope gets it as its kind allows:
+
+| Phase isolation | A git repo | A plain folder |
+|---|---|---|
+| `worktree` | a worktree on the run's branch | a copy, as under `copy` |
+| `copy` | a copy of the checkout | a copy with a manifest, copied back once the step is `done` |
+| `local` | the checkout itself | the folder itself |
+| `shared_serialized` | the checkout, one session at a time | refused when the run starts: `` `<repo>` is a plain folder: `shared_serialized` needs git; set `<phase>` to `copy` or `local` `` |
+
+Each tree row of a step records the mode its repo got, so a step can hold a worktree of a git repo
+beside a copy of a folder; every tree is `<run>/<step>/<repo name>/` under the box's trees
+directory. A folder has no commits, branch, remote or integration record: its steps write no
+commit row, no run branch names it, and it integrates `local` only. The item's close-out table
+gives each folder tree of a `done` step a row: `folder: <n> files changed` (`folder: 1 file
+changed`), `folder: not copied back`, or `in place` (`local`). Two more refusals when the run starts: a phase that fans out
+above 1 over a folder it copies (only one copy can go back), and a `divide` phase with a folder in
+scope (its parts are merged with git). A driven target never runs a folder (see
+[`htui-docker.md`](htui-docker.md#what-a-run-does)).
+
+### A folder's copy and its manifest
+
+When a step copies a folder, htui also writes a **manifest**: the sha256 of every file the copy
+starts with (a symlink by its target text), at `<run>/manifests/<step>/<repo name>.json` beside the
+run's trees, outside the session's working directory, so the agent never sees it. Only the
+project's own copy excludes apply: the build directories a git repo's copy skips when the project
+names none (`target/`, `node_modules/`, `out/`, `dist/`, ...) are a folder's like any other, since
+a folder's `out/` is as likely documents. `copy_max_total_bytes` applies as for a git repo. A
+`.git` at any depth (a nested repository's own data) and special files (FIFOs, sockets, devices)
+are never copied, recorded or written back. The tree's base reads `folder:sha256:<digest of the
+manifest>`, and a folder worked in place `folder:local`. A copy left without its manifest by a
+crash is made again when the step is retried.
+
+Once the step is `done` and its git trees are merged, htui **copies the folder back**: every file
+the agent added, changed or deleted in the copy since the manifest is written to the folder, or
+removed from it, one file at a time through a temporary file and a rename. Excluded paths are never
+read or written, and nothing outside the folder is ever written. The count goes on the tree row and
+into the close-out. A copy-back cut short (a crash, a lapsed lease) is simply run again: a file the
+folder already holds as the copy has it counts as written, and a temporary file the crash left in
+the folder (`.<name>.htui-tmp-<nonce>`) is removed first. A tree row that already has its count is
+not copied back a second time. The copy and its manifest go with the
+run's directory when the run is cleaned up; the folder itself is never removed.
+
+### `folder_conflict`: you and the agent changed the same file
+
+The copy-back compares three pictures of each path: the manifest (what the copy started with), the
+copy now, and the folder now. A path the agent changed is a **conflict** when the folder changed it
+too, to something else. One conflict anywhere refuses the whole copy-back, and nothing is written in
+any folder of the step: the step stays `done`, the run parks, and the item gets the note
+
+```
+reconcile refused for step <step> at position <n>: folder_conflict: <repo> (copy at <copy>): <path>, <path>; the step stays `done` and the run is parked
+```
+
+naming the step's copy and the first 20 paths, then `and <n> more`. To clear it, **resolve each
+named file**: make the file in the folder and the file in the step's copy (`<copy>/<path>`, kept
+while the run is parked; cancelling the run removes it with the run's directory, so take what you
+want from it first) the same, holding your version, the agent's
+or a merge of both. Then **Unblock** the item (`u`): the run reconciles the step again and copies
+the folder back, now with no conflict. A file you put back as it was when the step started takes
+the agent's version.
+
+`folder_manifest_missing: <repo>: the copy's manifest is gone, so nothing is copied back` parks the
+run the same way when the manifest was removed by hand: nothing can tell the agent's changes from
+the folder's any more. Copy what you want from the step's copy by hand, then cancel the run.
+`folder_manifest_changed: <repo>: the copy's manifest is not the one written when the copy was
+made, so nothing is copied back` parks it the same way when the manifest's digest is no longer the
+tree's base (the manifest sits next to the session's folder, where a step could rewrite it); the
+remedy is the same.
+
+### Runs with no repo
+
+A project may have no live repo at all. Its steps run in a **session folder** of their own,
+`<run>/<step>/` under the box's trees directory, which htui records as the step's isolation path; no
+`git` is run for them, so a box with no usable git walks them. The step's verification runs there,
+and a promoted step's chat opens there. A phase flagged `needs_repo` refuses such a run when it
+starts: `` `<phase>` needs a repo and this project has none ``. (The seeded graphs flag no phase;
+an existing software project's `reproduce`, `implement`, `fix` and `review` phases were flagged
+when its database was upgraded.) An item of such a project names no touched paths: each is refused
+with "this project has no repos, so it has no paths to touch".
 
 ## Sending a run to another box
 
@@ -344,7 +429,7 @@ adopts the run and decides from what reached Postgres and the step's tree:
 |---|---|
 | after the step's session started, before or after some of its log was written | The step fails `interrupted` (its log so far is kept), the item gets a note "… did not finish; … retrying as attempt N", and a new attempt runs in a fresh tree. With the retry budget spent, the run parks instead. |
 | after the step's output document was written, before its work was captured | As above: the document alone does not finish a step. |
-| after the step's work was captured (every repository's commit recorded) and its document written | The step is settled `done` without a new session, and the run walks on. |
+| after the step's work was captured (every git repository's commit recorded; a plain folder records none) and its document written | The step is settled `done` without a new session, and the run walks on. |
 
 A step whose checkout was used in place and was not clean when the step started is never reset:
 the run parks with the tree's path and its starting commit in the note.

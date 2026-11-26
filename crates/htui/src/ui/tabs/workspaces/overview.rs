@@ -262,11 +262,12 @@ pub fn workspace_lines(
         .max()
         .unwrap_or(0);
     for entry in &overview.tree.projects {
+        // MOD-145 P21: live repos only; an archived one is never the project's path.
         let primary = entry
             .repos
             .iter()
             .find(|repo| repo.repo.is_primary)
-            .or_else(|| entry.repos.first());
+            .or_else(|| entry.repos.iter().find(|repo| repo.repo.is_live()));
         let (path, style) = repo_path(primary, theme);
         let name = format!("{}  ", cells::fit(&entry.project.name, column));
         lines.extend(hanging(
@@ -327,32 +328,7 @@ pub fn project_lines(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if entry.repos.is_empty() {
-        lines.push(Line::styled(NO_REPOS, theme.dim));
-    }
-    let column = entry
-        .repos
-        .iter()
-        .map(|repo| cells::cell_width(&repo_name(repo)))
-        .max()
-        .unwrap_or(0);
-    for repo in &entry.repos {
-        let (path, style) = repo_path(Some(repo), theme);
-        lines.extend(hanging(
-            vec![
-                Span::styled("repo ", theme.dim),
-                Span::styled(
-                    format!("{}  ", cells::fit(&repo_name(repo), column)),
-                    theme.base,
-                ),
-            ],
-            column + 7,
-            &path,
-            style,
-            width,
-        ));
-    }
+    let mut lines = repo_lines(&entry.repos, width, theme);
     let (components, style) = project_components(&overview.components, entry.project.id, theme);
     lines.extend(labelled("components", &components, style, width, theme));
 
@@ -385,12 +361,46 @@ pub fn project_lines(
     lines
 }
 
-/// `name`, or `name (primary)` for the project's primary repo.
+/// A project's repo rows, `repo <name>  <path>`: its live repos only (MOD-145 P21, MOD-106: an
+/// archived repo is out of every scope, so the overview does not list it), or [`NO_REPOS`].
+fn repo_lines(repos: &[RepoEntry], width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let live: Vec<&RepoEntry> = repos.iter().filter(|repo| repo.repo.is_live()).collect();
+    if live.is_empty() {
+        return vec![Line::styled(NO_REPOS, theme.dim)];
+    }
+    let column = live
+        .iter()
+        .map(|repo| cells::cell_width(&repo_name(repo)))
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    for repo in live {
+        let (path, style) = repo_path(Some(repo), theme);
+        lines.extend(hanging(
+            vec![
+                Span::styled("repo ", theme.dim),
+                Span::styled(
+                    format!("{}  ", cells::fit(&repo_name(repo), column)),
+                    theme.base,
+                ),
+            ],
+            column + 7,
+            &path,
+            style,
+            width,
+        ));
+    }
+    lines
+}
+
+/// `name`, or `name (primary)` for the project's primary repo; a plain folder says so
+/// (MOD-145 P21): `name (folder)`, `name (primary, folder)`.
 fn repo_name(repo: &RepoEntry) -> String {
-    if repo.repo.is_primary {
-        format!("{} (primary)", repo.repo.name)
-    } else {
-        repo.repo.name.clone()
+    match (repo.repo.is_primary, repo.repo.vcs.is_git()) {
+        (true, true) => format!("{} (primary)", repo.repo.name),
+        (false, true) => repo.repo.name.clone(),
+        (true, false) => format!("{} (primary, {})", repo.repo.name, repo.repo.vcs),
+        (false, false) => format!("{} ({})", repo.repo.name, repo.repo.vcs),
     }
 }
 
@@ -461,6 +471,59 @@ mod tests {
             resume,
             steps,
         }
+    }
+
+    /// A repo row of the demo project: `vcs`, primary or not, archived or not.
+    fn repo_entry(
+        name: &str,
+        vcs: htui_core::model::Vcs,
+        primary: bool,
+        archived: bool,
+    ) -> RepoEntry {
+        let now = Utc::now();
+        RepoEntry {
+            repo: htui_core::model::Repo {
+                id: htui_core::model::RepoId::new(),
+                project_id: ids::PROJECT_VULKAN,
+                name: name.to_owned(),
+                vcs,
+                remote_url: None,
+                default_branch: vcs.is_git().then(|| "main".to_owned()),
+                is_primary: primary,
+                archived_at: archived.then_some(now),
+                integrate: None,
+                created_at: now,
+                updated_at: now,
+            },
+            local_path: None,
+        }
+    }
+
+    /// MOD-145 P21: an archived repo is not listed, a folder says `folder`, and the git rows read
+    /// as before.
+    #[test]
+    fn repo_rows_list_live_repos_and_name_a_folder() {
+        use htui_core::model::Vcs;
+        let theme = Theme::default();
+        let repos = [
+            repo_entry("core", Vcs::Git, true, false),
+            repo_entry("docs", Vcs::Folder, false, false),
+            repo_entry("old", Vcs::Git, false, true),
+        ];
+        assert_eq!(
+            text(&repo_lines(&repos, 200, &theme)),
+            [
+                "repo core (primary)  not on this box",
+                "repo docs (folder)   not on this box",
+            ]
+        );
+        let only_archived = [repo_entry("old", Vcs::Git, false, true)];
+        assert_eq!(text(&repo_lines(&only_archived, 200, &theme)), [NO_REPOS]);
+        let folder_primary = [repo_entry("notes", Vcs::Folder, true, false)];
+        assert_eq!(
+            text(&repo_lines(&folder_primary, 200, &theme)),
+            ["repo notes (primary, folder)  not on this box"]
+        );
     }
 
     /// The Runs section at a width nothing here wraps at.

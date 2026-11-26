@@ -1277,6 +1277,7 @@ impl ReadStore for CacheStore {
                     path: text(row, "path")?,
                     base_ref: text(row, "base_ref")?,
                     dirty: bool_col(get::<i64>(row, "dirty")?),
+                    files_changed: None,
                 })
             })
             .collect()

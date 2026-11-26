@@ -74,6 +74,20 @@ impl IntegrateMode {
             Self::Local | Self::Push => None,
         }
     }
+
+    /// MOD-145 P12: why a plain folder repo cannot take this mode, or `None` when it may. A
+    /// folder has no remote and no branch, so it integrates [`IntegrateMode::Local`] only
+    /// (`chk_repo_git_fields`); Settings › Hierarchy's repo-row checks call it beside
+    /// [`Self::selectable_refusal`].
+    #[must_use]
+    pub fn folder_refusal(self) -> Option<String> {
+        match self {
+            Self::Local => None,
+            Self::Push | Self::PullRequest => {
+                Some("a plain folder integrates locally only".to_owned())
+            }
+        }
+    }
 }
 
 str_enum!(
@@ -325,6 +339,19 @@ mod tests {
                 expected,
                 "{mode}, has_remote {has_remote}"
             );
+        }
+    }
+
+    /// MOD-145 P12: a plain folder integrates `local` only.
+    #[test]
+    fn folder_refusal_allows_local_only() {
+        let folder = "a plain folder integrates locally only";
+        for (mode, expected) in [
+            (IntegrateMode::Local, None),
+            (IntegrateMode::Push, Some(folder)),
+            (IntegrateMode::PullRequest, Some(folder)),
+        ] {
+            assert_eq!(mode.folder_refusal().as_deref(), expected, "{mode}");
         }
     }
 

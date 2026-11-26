@@ -22,11 +22,13 @@ use htui::ui::tabs::settings::hierarchy::joined_notice;
 use htui::ui::tabs::settings::{AgentsSection, HierarchySection, SettingsSection, SettingsTab};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    IntegrateMode, ItemKindId, NewItemKind, NewProject, ProjectId, ProjectPatch, RepoBoxPath,
-    RepoId, RepoPatch, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
+    IntegrateMode, ItemId, ItemKindId, NewItem, NewItemKind, NewProject, NewRun, ProjectId,
+    ProjectPatch, RepoBoxPath, RepoId, RepoPatch, RunId, RunMode, Vcs, WorkspaceBoxPath,
+    WorkspaceId, WorkspacePatch,
 };
 use htui_core::root_path::{DirEntry, DirListing};
 use htui_core::store::{DeleteReach, DeleteTarget, MemStore, ReadStore, WriteStore};
+use htui_core::store::{folder_has_no_git_fields, git_needs_branch, repo_in_use};
 use htui_orch::infer::{MAX_DIRS, MatchedBy};
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_store::{Backend, CacheStore, DATABASE_UNREACHABLE, PgStore};
@@ -46,7 +48,9 @@ fn demo() -> Backend {
 #[track_caller]
 fn tree(reply: StoreReply) -> HierarchySnapshot {
     match reply {
-        StoreReply::Hierarchy(Some(tree)) | StoreReply::HierarchyJoined { tree, .. } => *tree,
+        StoreReply::Hierarchy(Some(tree))
+        | StoreReply::HierarchyJoined { tree, .. }
+        | StoreReply::HierarchyPathSet { tree, .. } => *tree,
         other => panic!("expected a tree: {other:?}"),
     }
 }
@@ -98,7 +102,7 @@ async fn a_hierarchy_read_of_nil_is_none() {
     );
 }
 
-/// `StoreRequest::name` and `hierarchy::REQUEST_NAMES` are the same thirteen strings in the same
+/// `StoreRequest::name` and `hierarchy::REQUEST_NAMES` are the same fourteen strings in the same
 /// order: the section matches a `Failed` reply by name, and the two lists drifting apart would
 /// make a refusal land on no one.
 #[test]
@@ -134,8 +138,9 @@ fn hierarchy_names_are_stable() {
             project: ProjectId::default(),
             name: String::new(),
             remote_url: None,
-            default_branch: String::new(),
+            default_branch: Some(String::new()),
             is_primary: false,
+            vcs: Vcs::Git,
         },
         StoreRequest::UpdateRepo {
             project: ProjectId::default(),
@@ -152,9 +157,17 @@ fn hierarchy_names_are_stable() {
         StoreRequest::DeleteWorkspace(WorkspaceId::default()),
         StoreRequest::DeleteProject(ProjectId::default()),
         StoreRequest::InferRepoPaths(WorkspaceId::default()),
+        StoreRequest::ArchiveRepo {
+            project: ProjectId::default(),
+            id: RepoId::default(),
+            expected: Utc::now(),
+            successor: None,
+        },
     ];
 
     assert_eq!(requests.len(), REQUEST_NAMES.len());
+    assert_eq!(REQUEST_NAMES.len(), 14);
+    assert_eq!(REQUEST_NAMES[13], "archive_repo");
     for (request, expected) in requests.iter().zip(REQUEST_NAMES) {
         assert_eq!(request.name(), expected);
     }
@@ -337,8 +350,9 @@ async fn create_repo_then_p_moves_the_primary() {
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: Some(format!("https://git.invalid/{name}.git")),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
+                vcs: Vcs::Git,
             },
         )
         .await;
@@ -762,8 +776,9 @@ async fn an_unlinked_project_is_refused_before_anything_is_written() {
                 project: orphan.id,
                 name: "alpha".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: Vcs::Git,
             },
         )
         .await,
@@ -1001,7 +1016,7 @@ async fn offline_refuses_every_hierarchy_request_by_name() {
     }
 }
 
-/// One of each of the thirteen, in `REQUEST_NAMES` order. The ids are nil where the request never
+/// One of each of the fourteen, in `REQUEST_NAMES` order. The ids are nil where the request never
 /// reaches a store.
 fn hierarchy_requests() -> Vec<StoreRequest> {
     vec![
@@ -1035,8 +1050,9 @@ fn hierarchy_requests() -> Vec<StoreRequest> {
             project: ProjectId::default(),
             name: "alpha".to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: false,
+            vcs: Vcs::Git,
         },
         StoreRequest::UpdateRepo {
             project: ProjectId::default(),
@@ -1053,6 +1069,12 @@ fn hierarchy_requests() -> Vec<StoreRequest> {
         StoreRequest::DeleteWorkspace(WorkspaceId::default()),
         StoreRequest::DeleteProject(ProjectId::default()),
         StoreRequest::InferRepoPaths(WorkspaceId::default()),
+        StoreRequest::ArchiveRepo {
+            project: ProjectId::default(),
+            id: RepoId::default(),
+            expected: Utc::now(),
+            successor: None,
+        },
     ]
 }
 
@@ -1076,8 +1098,9 @@ async fn create_repo(backend: &Backend, name: &str, remote: Option<&str>) -> Rep
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: remote.map(str::to_owned),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: Vcs::Git,
             },
         )
         .await,
@@ -1267,8 +1290,10 @@ async fn inference_leaves_a_manual_row_and_reports_it_already_set() {
     let backend = demo();
     let root = tempfile::tempdir().expect("a throwaway workspace root");
     checkout(root.path(), "docs", None);
+    // MOD-145 P20: a git repo's manual path is a repository too.
     let elsewhere = root.path().join("elsewhere");
     fs::create_dir(&elsewhere).expect("the manual path exists");
+    repo_with_one_commit(&elsewhere);
     let docs = create_repo(&backend, "docs", None).await;
     set_root(&backend, root.path()).await;
     let _ = tree(
@@ -1509,8 +1534,9 @@ async fn a_path_this_pass_writes_is_held_for_the_next_repo() {
                 project: renderer,
                 name: "tools".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: Vcs::Git,
             },
         )
         .await,
@@ -1575,6 +1601,356 @@ async fn a_checkout_held_by_another_repo_is_not_a_candidate() {
     assert_eq!(outcome(&report, "tools2"), &InferOutcome::AlreadySet);
     assert_eq!(outcome(&report, "tools"), &InferOutcome::NoMatch);
     assert_eq!(local_path(&tree, "tools"), None, "no row for `tools`");
+}
+
+// ---- MOD-145 T7: registration checks, the app path of MOD-106, archive, folders ----
+
+/// The `HierarchyPathSet` a path write answers: its tree and hint, or a panic naming what came
+/// back instead.
+#[track_caller]
+fn path_set(reply: StoreReply) -> (HierarchySnapshot, Option<String>) {
+    match reply {
+        StoreReply::HierarchyPathSet { tree, hint } => (*tree, hint),
+        other => panic!("expected a path write's answer: {other:?}"),
+    }
+}
+
+/// A repo of `vcs` named `name` in `vulkan-tutorials`, created through the worker; its id. A
+/// folder carries no remote and no branch.
+async fn create_repo_of(backend: &Backend, name: &str, vcs: Vcs) -> RepoId {
+    let created = tree(
+        serve(
+            backend,
+            &StoreRequest::CreateRepo {
+                project: ids::PROJECT_VULKAN,
+                name: name.to_owned(),
+                remote_url: None,
+                default_branch: vcs.is_git().then(|| "main".to_owned()),
+                is_primary: false,
+                vcs,
+            },
+        )
+        .await,
+    );
+    created.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.name == name)
+        .expect("the new repo is in the tree")
+        .repo
+        .id
+}
+
+/// One `SetRepoPath` for `repo` of `vulkan-tutorials`.
+async fn set_repo_path(backend: &Backend, repo: RepoId, path: &Path) -> StoreReply {
+    serve(
+        backend,
+        &StoreRequest::SetRepoPath {
+            project: ids::PROJECT_VULKAN,
+            repo,
+            path: path.display().to_string(),
+        },
+    )
+    .await
+}
+
+/// MOD-145 P20: a git repo's path must open as a repository, and the refusal names the path as
+/// typed; a real repository is stored with no hint.
+#[tokio::test]
+async fn a_git_repo_path_must_be_a_repository() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let plain = root.path().join("plain");
+    fs::create_dir(&plain).expect("a plain directory");
+    let core = create_repo_of(&backend, "core", Vcs::Git).await;
+
+    let (request, message) = refusal(set_repo_path(&backend, core, &plain).await);
+    assert_eq!(request, "set_repo_path");
+    assert!(
+        message.contains(&htui::hierarchy::not_a_git_repository(
+            &plain.display().to_string()
+        )),
+        "the refusal is the sentence over the typed path: {message}"
+    );
+    let after = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    assert_eq!(local_path(&after, "core"), None, "nothing was stored");
+
+    let repo = checkout(root.path(), "core", None);
+    let (tree, hint) = path_set(set_repo_path(&backend, core, &repo).await);
+    assert_eq!(hint, None, "a git repo on a repository has nothing to say");
+    assert_eq!(
+        local_path(&tree, "core").map(|row| row.local_path),
+        Some(canonical(&repo))
+    );
+}
+
+/// MOD-145 P20: a folder is stored on a plain directory with no hint, and on one holding `.git`
+/// with the hint that it could be registered as git.
+#[tokio::test]
+async fn a_folder_path_is_stored_and_a_git_one_is_hinted() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let plain = root.path().join("notes");
+    fs::create_dir(&plain).expect("a plain directory");
+    let gitty = root.path().join("site");
+    fs::create_dir_all(gitty.join(".git")).expect("a directory holding .git");
+    let notes = create_repo_of(&backend, "notes", Vcs::Folder).await;
+    let site = create_repo_of(&backend, "site", Vcs::Folder).await;
+
+    let (tree, hint) = path_set(set_repo_path(&backend, notes, &plain).await);
+    assert_eq!(hint, None);
+    assert_eq!(
+        local_path(&tree, "notes").map(|row| row.local_path),
+        Some(canonical(&plain))
+    );
+
+    let (tree, hint) = path_set(set_repo_path(&backend, site, &gitty).await);
+    assert_eq!(
+        hint,
+        Some(htui::hierarchy::folder_holds_git(
+            &gitty.display().to_string()
+        ))
+    );
+    assert_eq!(
+        local_path(&tree, "site").map(|row| row.local_path),
+        Some(canonical(&gitty)),
+        "the hint does not refuse the write"
+    );
+}
+
+/// MOD-145 P4 through the worker: a folder with a remote is the store's refusal, under the
+/// request's own name; a git repo with no branch likewise.
+#[tokio::test]
+async fn create_repo_answers_the_kind_refusals() {
+    let backend = demo();
+    let (request, message) = refusal(
+        serve(
+            &backend,
+            &StoreRequest::CreateRepo {
+                project: ids::PROJECT_VULKAN,
+                name: "notes".to_owned(),
+                remote_url: Some("https://git.invalid/notes.git".to_owned()),
+                default_branch: None,
+                is_primary: false,
+                vcs: Vcs::Folder,
+            },
+        )
+        .await,
+    );
+    assert_eq!(request, "create_repo");
+    assert!(
+        message.contains(&folder_has_no_git_fields("notes")),
+        "{message}"
+    );
+
+    let (_, message) = refusal(
+        serve(
+            &backend,
+            &StoreRequest::CreateRepo {
+                project: ids::PROJECT_VULKAN,
+                name: "core".to_owned(),
+                remote_url: None,
+                default_branch: None,
+                is_primary: false,
+                vcs: Vcs::Git,
+            },
+        )
+        .await,
+    );
+    assert!(message.contains(&git_needs_branch("core")), "{message}");
+}
+
+/// MOD-106 on the app path: the project's first live repo comes back primary though the form
+/// said `n`; the second does not take the flag.
+#[tokio::test]
+async fn the_first_repo_is_primary_whatever_the_form_said() {
+    let backend = demo();
+    create_repo_of(&backend, "notes", Vcs::Folder).await;
+    create_repo_of(&backend, "core", Vcs::Git).await;
+
+    let tree = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    let rows: Vec<(&str, bool, Vcs)> = tree.projects[0]
+        .repos
+        .iter()
+        .map(|entry| {
+            (
+                entry.repo.name.as_str(),
+                entry.repo.is_primary,
+                entry.repo.vcs,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![("core", false, Vcs::Git), ("notes", true, Vcs::Folder)]
+    );
+}
+
+/// The tree's repos of `vulkan-tutorials` as `(name, primary, archived)`, in tree order.
+fn repo_rows(tree: &HierarchySnapshot) -> Vec<(String, bool, bool)> {
+    tree.projects[0]
+        .repos
+        .iter()
+        .map(|entry| {
+            (
+                entry.repo.name.clone(),
+                entry.repo.is_primary,
+                entry.repo.archived_at.is_some(),
+            )
+        })
+        .collect()
+}
+
+/// MOD-106: `ArchiveRepo` answers the tree with the repo archived, after the live ones, and the
+/// named successor primary; the same token again is `HierarchyStale`.
+#[tokio::test]
+async fn archive_repo_moves_the_primary_and_lists_the_archived_last() {
+    let backend = demo();
+    let alpha = create_repo_of(&backend, "alpha", Vcs::Git).await;
+    create_repo_of(&backend, "beta", Vcs::Git).await;
+    let gamma = create_repo_of(&backend, "gamma", Vcs::Git).await;
+    let before = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    let token = before.projects[0].repos[0].repo.updated_at;
+    let archive = StoreRequest::ArchiveRepo {
+        project: ids::PROJECT_VULKAN,
+        id: alpha,
+        expected: token,
+        successor: Some(gamma),
+    };
+
+    let after = tree(serve(&backend, &archive).await);
+    assert_eq!(
+        repo_rows(&after),
+        vec![
+            ("beta".to_owned(), false, false),
+            ("gamma".to_owned(), true, false),
+            ("alpha".to_owned(), false, true),
+        ],
+        "the archived repo follows the live ones; the successor is primary"
+    );
+
+    let again = serve(&backend, &archive).await;
+    let StoreReply::HierarchyStale(current) = again else {
+        panic!("a spent token answers the current tree: {again:?}");
+    };
+    assert_eq!(
+        repo_rows(&current),
+        repo_rows(&after),
+        "nothing more was written"
+    );
+}
+
+/// MOD-106: a repo a live run holds in its scope is not archived, and the store's sentence reaches
+/// the reply as a `Failed` under `archive_repo`.
+#[tokio::test]
+async fn archive_repo_refuses_a_repo_a_live_run_holds() {
+    let store = MemStore::demo();
+    let backend = Backend::memory(store.clone());
+    let core = create_repo_of(&backend, "core", Vcs::Git).await;
+    let docs = create_repo_of(&backend, "docs", Vcs::Git).await;
+    let item = store
+        .mint_item(NewItem {
+            id: ItemId::new(),
+            project_id: ids::PROJECT_VULKAN,
+            kind_id: vulkan_kind(&store).await,
+            title: "holds docs".to_owned(),
+            body: String::new(),
+            required_tags: Vec::new(),
+            touched_paths: Vec::new(),
+            priority: 0,
+            step_graph_id: None,
+            target_id: None,
+            created_by: ids::USER,
+            box_id: None,
+        })
+        .await
+        .expect("an item")
+        .id;
+    let snapshot = store
+        .run(ids::RUN_1)
+        .await
+        .expect("run")
+        .and_then(|run| run.graph_snapshot)
+        .expect("RUN_1 carries a snapshot");
+    store
+        .create_run(NewRun {
+            workspace_id: None,
+            id: RunId::new(),
+            project_id: ids::PROJECT_VULKAN,
+            item_id: item,
+            mode: RunMode::Manual,
+            target_box_id: ids::BOX,
+            executing_box_id: None,
+            started_by: ids::USER,
+            graph_snapshot: serde_json::from_value(snapshot).expect("RUN_1's snapshot"),
+            repo_scope: vec![docs],
+            queued_at: Utc::now(),
+            batch_id: None,
+            target: None,
+            parent_run_id: None,
+            parent_step_id: None,
+        })
+        .await
+        .expect("a queued run");
+    let tree = tree(serve(&backend, &StoreRequest::Hierarchy(ids::WORKSPACE_GRAPHICS)).await);
+    let token = tree.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.id == docs)
+        .expect("docs")
+        .repo
+        .updated_at;
+
+    let (request, message) = refusal(
+        serve(
+            &backend,
+            &StoreRequest::ArchiveRepo {
+                project: ids::PROJECT_VULKAN,
+                id: docs,
+                expected: token,
+                successor: Some(core),
+            },
+        )
+        .await,
+    );
+    assert_eq!(request, "archive_repo");
+    assert!(message.contains(&repo_in_use("docs", 1)), "{message}");
+}
+
+/// The first kind of `vulkan-tutorials`.
+async fn vulkan_kind(store: &MemStore) -> ItemKindId {
+    store
+        .item_kinds(ids::PROJECT_VULKAN)
+        .await
+        .expect("the kinds read")
+        .first()
+        .expect("the project has a kind")
+        .id
+}
+
+/// MOD-145 P19: a folder is never walked for: it reports `Folder` and gets no row, even with a
+/// checkout of its name under the root; a git repo beside it is inferred as before.
+#[tokio::test]
+async fn inference_skips_folders() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway workspace root");
+    let core = checkout(root.path(), "core", None);
+    checkout(root.path(), "notes", None);
+    create_repo_of(&backend, "core", Vcs::Git).await;
+    create_repo_of(&backend, "notes", Vcs::Folder).await;
+    set_root(&backend, root.path()).await;
+
+    let (tree, report) = infer(&backend).await;
+
+    assert_eq!(outcome(&report, "notes"), &InferOutcome::Folder);
+    assert_eq!(local_path(&tree, "notes"), None, "no row for the folder");
+    assert_eq!(
+        outcome(&report, "core"),
+        &InferOutcome::Inferred {
+            path: canonical(&core),
+            by: MatchedBy::Name,
+        }
+    );
 }
 
 // -------------------------------------------------------------------------------------------
@@ -2069,8 +2445,9 @@ async fn p_moves_the_primary() {
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
+                vcs: Vcs::Git,
             },
         )
         .await;
@@ -2259,8 +2636,9 @@ async fn tree_with_two_repos(backend: &Backend) -> HierarchySnapshot {
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary,
+                vcs: Vcs::Git,
             },
         )
         .await;
@@ -2468,6 +2846,7 @@ async fn p_is_not_followed_by_an_inference() {
 
 /// An inference reply is a tree plus a notice built from its report (D117). Rendered from a
 /// synthetic reply with fixed paths, so the frame does not move with a tempdir (H-10, D138).
+/// `core` is the project's first repo, so it is the primary (MOD-106) and the frame says so.
 #[tokio::test]
 async fn an_inference_reply_renders_the_tree_and_the_report() {
     let backend = demo();
@@ -3172,6 +3551,8 @@ async fn picking_in_the_shell_lists_the_root_and_keeps_h_and_l() {
     for name in ["alpha", "beta"] {
         fs::create_dir(dir.path().join(name)).expect("the directory is created");
     }
+    // MOD-145 P20: `alpha` is a git repo, so its checkout is a repository; `.git` is hidden.
+    repo_with_one_commit(&dir.path().join("alpha"));
     let root = canonical(dir.path());
     let mut harness = hierarchy_over(rooted_store(&root).await)
         .await
@@ -4553,4 +4934,699 @@ async fn n_on_the_workspace_row_still_creates_a_project() {
     assert_eq!(*workspace, ids::WORKSPACE_GRAPHICS);
     assert_eq!((slug.as_str(), name.as_str()), ("shaders", "Shaders"));
     assert_eq!(description, "");
+}
+
+// ---- MOD-145 T8: the kind row, folder and archived rows, the archive pane (P21) ----
+
+/// A fixed archive stamp, so a frame never carries the day it ran.
+fn archived_on() -> chrono::DateTime<Utc> {
+    chrono::DateTime::parse_from_rfc3339("2026-11-01T09:30:00Z")
+        .expect("a timestamp")
+        .with_timezone(&Utc)
+}
+
+/// `vulkan-tutorials` with `alpha` (primary) and `beta` as [`tree_with_two_repos`] builds them,
+/// the folder `docs` and the git repo `old`, archived (its stamp fixed at [`archived_on`]).
+async fn tree_with_a_folder_and_an_archived_repo(backend: &Backend) -> HierarchySnapshot {
+    let _ = tree_with_two_repos(backend).await;
+    create_repo_of(backend, "docs", Vcs::Folder).await;
+    let old = create_repo_of(backend, "old", Vcs::Git).await;
+    let before = demo_tree(backend, ids::WORKSPACE_GRAPHICS).await;
+    let token = before.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.id == old)
+        .expect("old is listed")
+        .repo
+        .updated_at;
+    let mut after = tree(
+        serve(
+            backend,
+            &StoreRequest::ArchiveRepo {
+                project: ids::PROJECT_VULKAN,
+                id: old,
+                expected: token,
+                successor: None,
+            },
+        )
+        .await,
+    );
+    for entry in &mut after.projects[0].repos {
+        if entry.repo.archived_at.is_some() {
+            entry.repo.archived_at = Some(archived_on());
+        }
+    }
+    after
+}
+
+/// The line of `frame` whose row names `name`, trimmed, or a panic naming the frame.
+#[track_caller]
+fn repo_line(frame: &str, name: &str) -> String {
+    frame
+        .lines()
+        .map(past_gutter)
+        .find(|line| line.trim_start().starts_with(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("the {name} row: {frame}"))
+        .trim()
+        .to_owned()
+}
+
+/// P21: the new-repo form gains a `kind` choice row after its fields, `git` by default, cycled by
+/// the choice keys and named by the choice hint while the cursor is on it.
+#[tokio::test]
+async fn the_new_repo_form_has_a_kind_row() {
+    let bench = SectionBench::new().await;
+    let mut section = bench_over_demo(&bench).await;
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "n");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(
+        field_line(&frame, "kind"),
+        field_line(&frame, "primary (y/n)").map(|line| line + 1),
+        "the kind row follows the fields: {frame}"
+    );
+    assert_eq!(
+        field_value(&frame, "kind").as_deref(),
+        Some("\u{2039} git \u{203a}"),
+        "{frame}"
+    );
+    for _ in 0..4 {
+        assert_eq!(bench.key(&mut section, "down"), Handled::Consumed);
+    }
+    let hint = bench.key_hint(&section);
+    assert!(
+        hint.contains(" kind \u{b7} "),
+        "the kind row's hint: {hint}"
+    );
+    assert!(!hint.contains(" mode "), "not `integrate`'s word: {hint}");
+    for (key, word) in [("right", "folder"), ("right", "git"), ("left", "folder")] {
+        assert_eq!(bench.key(&mut section, key), Handled::Consumed);
+        let frame = bench.render_section(&section, 100);
+        assert_eq!(
+            field_value(&frame, "kind"),
+            Some(format!("\u{2039} {word} \u{203a}")),
+            "after `{key}`: {frame}"
+        );
+    }
+    assert!(bench.drained().is_empty(), "a choice is not a write");
+    insta::assert_snapshot!("editor_repo_folder", bench.render_section(&section, 100));
+}
+
+/// The `CreateRepo` one press emitted, or a panic naming what was emitted instead.
+#[track_caller]
+fn created_repo(emitted: &[Action]) -> (Option<String>, Option<String>, Vcs) {
+    match emitted {
+        [
+            Action::Store(StoreRequest::CreateRepo {
+                remote_url,
+                default_branch,
+                vcs,
+                ..
+            }),
+        ] => (remote_url.clone(), default_branch.clone(), *vcs),
+        other => panic!("one `CreateRepo`: {other:?}"),
+    }
+}
+
+/// The new-repo form on `vulkan-tutorials`, `name` typed, focus on the `kind` row.
+async fn new_repo_on_kind(bench: &SectionBench, name: &str) -> HierarchySection {
+    let mut section = bench_over_demo(bench).await;
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "n");
+    type_at(bench, &mut section, name);
+    for _ in 0..4 {
+        bench.key(&mut section, "down");
+    }
+    section
+}
+
+/// P21: a folder is created with no remote and no branch, whatever the branch field holds; a git
+/// repo keeps its branch.
+#[tokio::test]
+async fn a_folder_is_sent_without_a_remote_or_a_branch() {
+    let bench = SectionBench::new().await;
+    let mut section = new_repo_on_kind(&bench, "notes").await;
+    bench.key(&mut section, "right");
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        created_repo(&bench.drained()),
+        (None, None, Vcs::Folder),
+        "a folder carries no git field"
+    );
+
+    let mut section = new_repo_on_kind(&bench, "core").await;
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        created_repo(&bench.drained()),
+        (None, Some("main".to_owned()), Vcs::Git)
+    );
+}
+
+/// P21: a folder with a typed remote is refused by the form with the store's own sentence, and
+/// nothing is sent.
+#[tokio::test]
+async fn a_folder_with_a_typed_remote_is_refused_by_the_form() {
+    let bench = SectionBench::new().await;
+    let mut section = new_repo_on_kind(&bench, "notes").await;
+    bench.key(&mut section, "right");
+    // Up to the `remote url` field: past `primary (y/n)`; a folder hides `default branch`.
+    for _ in 0..2 {
+        bench.key(&mut section, "up");
+    }
+    type_at(&bench, &mut section, "git@example.com:notes.git");
+    bench.key(&mut section, "enter");
+    assert!(bench.drained().is_empty(), "nothing is written");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        flat(&frame).contains(&folder_has_no_git_fields("notes")),
+        "the refusal is the notice: {frame}"
+    );
+}
+
+/// P21: a folder row reads `<name>  folder  —  <path>` and an archived row
+/// `<name>  archived <date>`, dimmed, after the live ones; the git rows keep `demo_80`'s bytes.
+#[tokio::test]
+async fn folder_and_archived_rows_render() {
+    let bench = SectionBench::new().await;
+    let tree = tree_with_a_folder_and_an_archived_repo(&demo()).await;
+    let section = picker_section(&bench, tree, Some(HOME));
+    let frame = bench.render_section(&section, 80);
+    assert_eq!(
+        repo_line(&frame, "alpha"),
+        "alpha \u{b7} primary  main  \u{2014}  unset"
+    );
+    assert_eq!(repo_line(&frame, "beta"), "beta  main  \u{2014}  unset");
+    assert_eq!(repo_line(&frame, "docs"), "docs  folder  \u{2014}  unset");
+    assert_eq!(repo_line(&frame, "old"), "old  archived 2026-11-01");
+    let demo_80 = include_str!("snapshots/it__hierarchy__demo_80.snap");
+    for name in ["alpha", "beta"] {
+        assert!(
+            demo_80.contains(&format!("     {}  ", repo_line(&frame, name))),
+            "the {name} row keeps demo_80's bytes"
+        );
+    }
+    let buffer = drawn(&bench, &section, 80);
+    let dim = Theme::default().dim.fg;
+    let y = (0..buffer.area.height)
+        .find(|y| row_text(&buffer, *y).contains("old  archived"))
+        .expect("the archived row is drawn");
+    let x = (0..buffer.area.width)
+        .find(|x| buffer[(*x, y)].symbol() == "o")
+        .expect("its name");
+    assert_eq!(buffer[(x, y)].fg, dim.unwrap_or(Color::Reset), "dimmed");
+    insta::assert_snapshot!("folder_and_archived_80", frame);
+}
+
+/// The `ArchiveRepo` one press emitted, or a panic naming what was emitted instead.
+#[track_caller]
+fn archived_request(emitted: &[Action]) -> (RepoId, Option<RepoId>) {
+    match emitted {
+        [Action::Store(StoreRequest::ArchiveRepo { id, successor, .. })] => (*id, *successor),
+        other => panic!("one `ArchiveRepo`: {other:?}"),
+    }
+}
+
+/// The id of `name` in `tree`'s first project.
+#[track_caller]
+fn repo_id(tree: &HierarchySnapshot, name: &str) -> RepoId {
+    tree.projects[0]
+        .repos
+        .iter()
+        .find(|entry| entry.repo.name == name)
+        .unwrap_or_else(|| panic!("{name} is listed"))
+        .repo
+        .id
+}
+
+/// `alpha` (primary), `beta` and `gamma`, created in that order, as a bench section.
+async fn three_repos(bench: &SectionBench) -> (HierarchySection, HierarchySnapshot) {
+    let backend = demo();
+    let _ = tree_with_two_repos(&backend).await;
+    create_repo_of(&backend, "gamma", Vcs::Git).await;
+    let tree = demo_tree(&backend, ids::WORKSPACE_GRAPHICS).await;
+    (picker_section(bench, tree.clone(), Some(HOME)), tree)
+}
+
+/// P21, MOD-106: `a` on the primary of several live repos opens the pane with the others as its
+/// successor choice, oldest first; `j` moves it; `Enter` sends the chosen one.
+#[tokio::test]
+async fn a_on_the_primary_chooses_a_successor() {
+    let bench = SectionBench::new().await;
+    let (mut section, tree) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    assert_eq!(bench.key(&mut section, "a"), Handled::Consumed);
+    assert!(
+        bench.drained().is_empty(),
+        "the pane opens; nothing is sent"
+    );
+    assert!(section.captures_input(), "the pane is a mode");
+    insta::assert_snapshot!("archive_successor", bench.render_section(&section, 100));
+    assert!(
+        bench.key_hint(&section).contains("successor"),
+        "{}",
+        bench.key_hint(&section)
+    );
+
+    bench.key(&mut section, "j");
+    let frame = bench.render_section(&section, 100);
+    let chosen = frame
+        .lines()
+        .find(|line| line.contains('\u{25b8}'))
+        .unwrap_or_else(|| panic!("a chosen successor: {frame}"));
+    assert!(chosen.contains("gamma"), "{frame}");
+
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        archived_request(&bench.drained()),
+        (repo_id(&tree, "alpha"), Some(repo_id(&tree, "gamma")))
+    );
+}
+
+/// P21: `Esc` closes the pane and sends nothing.
+#[tokio::test]
+async fn esc_closes_the_archive_pane() {
+    let bench = SectionBench::new().await;
+    let (mut section, _) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    assert_eq!(bench.key(&mut section, "esc"), Handled::Consumed);
+    assert!(bench.drained().is_empty(), "nothing is sent");
+    assert!(!section.captures_input(), "back in Browse");
+}
+
+/// P21: `a` on a repo that is not the primary, or on the only repo, asks a plain confirm and
+/// sends no successor.
+#[tokio::test]
+async fn a_on_a_non_primary_or_the_only_repo_is_a_plain_confirm() {
+    let bench = SectionBench::new().await;
+    let (mut section, tree) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "a");
+    let frame = bench.render_section(&section, 100);
+    assert!(!frame.contains('\u{25b8}'), "no successor choice: {frame}");
+    assert!(flat(&frame).contains("archive `beta`"), "{frame}");
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        archived_request(&bench.drained()),
+        (repo_id(&tree, "beta"), None)
+    );
+
+    let backend = demo();
+    create_repo_of(&backend, "solo", Vcs::Git).await;
+    let tree = demo_tree(&backend, ids::WORKSPACE_GRAPHICS).await;
+    let mut section = picker_section(&bench, tree.clone(), Some(HOME));
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        !frame.contains('\u{25b8}'),
+        "no successor to choose: {frame}"
+    );
+    insta::assert_snapshot!("archive_confirm", frame);
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        archived_request(&bench.drained()),
+        (repo_id(&tree, "solo"), None)
+    );
+}
+
+/// P21: `a`, `e`, `p` and `b` on an archived row say so and send nothing.
+#[tokio::test]
+async fn keys_on_an_archived_row_are_refused_with_a_notice() {
+    let bench = SectionBench::new().await;
+    let tree = tree_with_a_folder_and_an_archived_repo(&demo()).await;
+    let mut section = picker_section(&bench, tree, Some(HOME));
+    // workspace, project, alpha, beta, docs, old.
+    for _ in 0..5 {
+        bench.key(&mut section, "j");
+    }
+    for key in ["a", "e", "p", "b"] {
+        assert_eq!(bench.key(&mut section, key), Handled::Consumed, "{key}");
+        assert!(bench.drained().is_empty(), "`{key}` sends nothing");
+        assert!(!section.captures_input(), "`{key}` opens nothing");
+        let frame = bench.render_section(&section, 100);
+        assert!(
+            flat(&frame).contains("`old` is archived"),
+            "`{key}`'s notice: {frame}"
+        );
+    }
+}
+
+/// P21: `a` on a project row names the row it wants and opens nothing.
+#[tokio::test]
+async fn a_on_a_project_row_wants_a_repo_row() {
+    let bench = SectionBench::new().await;
+    let (mut section, _) = three_repos(&bench).await;
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "a");
+    assert!(bench.drained().is_empty());
+    assert!(!section.captures_input());
+    let frame = bench.render_section(&section, 100);
+    assert!(flat(&frame).contains("`a` wants a repo row"), "{frame}");
+}
+
+/// P21: the tree that answers the archive closes the pane; a refusal closes it too.
+#[tokio::test]
+async fn the_archive_reply_closes_the_pane() {
+    let bench = SectionBench::new().await;
+    let (mut section, tree) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    bench.key(&mut section, "enter");
+    let _ = bench.drained();
+    assert!(section.captures_input(), "open until the reply");
+    bench.reply(
+        &mut section,
+        &StoreReply::Hierarchy(Some(Box::new(tree.clone()))),
+    );
+    assert!(!section.captures_input(), "the tree closed it");
+
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "a");
+    bench.key(&mut section, "enter");
+    let _ = bench.drained();
+    bench.reply(
+        &mut section,
+        &StoreReply::Failed {
+            request: "archive_repo",
+            message: "in use".to_owned(),
+        },
+    );
+    assert!(!section.captures_input(), "a refusal closed it");
+}
+
+/// P21: the browse hint names `archive` after `memory`, past the 100-column cut-off, so the
+/// `demo` snapshot's hint row does not move.
+#[tokio::test]
+async fn the_browse_hint_names_archive_after_memory() {
+    let bench = SectionBench::new().await;
+    let section = bench_over_demo(&bench).await;
+    let hint = bench.key_hint(&section);
+    assert!(hint.contains("m memory \u{b7} a archive"), "{hint}");
+}
+
+/// P21, C35: a folder's edit form has `name` alone: no remote, no branch, no `integrate` row (so
+/// `push` is never offered); `Enter` sends the name and nothing else.
+#[tokio::test]
+async fn a_folder_edit_form_has_its_name_only() {
+    let bench = SectionBench::new().await;
+    let tree = tree_with_a_folder_and_an_archived_repo(&demo()).await;
+    let mut section = picker_section(&bench, tree, Some(HOME));
+    // workspace, project, alpha, beta, docs.
+    for _ in 0..4 {
+        bench.key(&mut section, "j");
+    }
+    bench.key(&mut section, "e");
+    let frame = bench.render_section(&section, 100);
+    assert!(field_line(&frame, "name").is_some(), "{frame}");
+    for label in ["remote url", "default branch", "integrate"] {
+        assert_eq!(field_line(&frame, label), None, "no `{label}`: {frame}");
+    }
+    assert!(!frame.contains("push"), "{frame}");
+    type_at(&bench, &mut section, "2");
+    bench.key(&mut section, "enter");
+    assert_eq!(
+        repo_patch(&bench.drained()),
+        RepoPatch {
+            name: Some("docs2".to_owned()),
+            ..RepoPatch::default()
+        }
+    );
+}
+
+// ---- MOD-145 F3: review fixes A-L3 to A-L9 ----
+
+/// A git repo named `name` in the demo's `htui` project (another workspace's), created through the
+/// worker; its id.
+async fn repo_of_htui(backend: &Backend, name: &str, remote: Option<&str>) -> RepoId {
+    let _ = serve(
+        backend,
+        &StoreRequest::CreateRepo {
+            project: ids::PROJECT_HTUI,
+            name: name.to_owned(),
+            remote_url: remote.map(str::to_owned),
+            default_branch: Some("main".to_owned()),
+            is_primary: false,
+            vcs: Vcs::Git,
+        },
+    )
+    .await;
+    backend
+        .writer()
+        .expect("a memory backend writes")
+        .repos(ids::PROJECT_HTUI)
+        .await
+        .expect("the repos are read")
+        .into_iter()
+        .find(|repo| repo.name == name)
+        .unwrap_or_else(|| panic!("`{name}` was created"))
+        .id
+}
+
+/// `ArchiveRepo` of `id` in `project`, with no successor, through the worker.
+async fn archive(backend: &Backend, project: ProjectId, id: RepoId) {
+    let token = backend
+        .writer()
+        .expect("a memory backend writes")
+        .repos_with_archived(project)
+        .await
+        .expect("the repos are read")
+        .into_iter()
+        .find(|repo| repo.id == id)
+        .expect("the repo is listed")
+        .updated_at;
+    let _ = tree(
+        serve(
+            backend,
+            &StoreRequest::ArchiveRepo {
+                project,
+                id,
+                expected: token,
+                successor: None,
+            },
+        )
+        .await,
+    );
+}
+
+/// Review A-L3: a repo the request's project does not list is refused as not found, before
+/// anything is written, rather than stored with no registration check.
+#[tokio::test]
+async fn a_repo_of_another_project_is_not_found() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let plain = root.path().join("plain");
+    fs::create_dir(&plain).expect("a plain directory");
+    let other = repo_of_htui(&backend, "elsewhere", None).await;
+
+    let (request, message) = refusal(set_repo_path(&backend, other, &plain).await);
+    assert_eq!(request, "set_repo_path");
+    assert!(
+        message.contains(&format!("repo `{other}` not found")),
+        "{message}"
+    );
+    let rows = backend
+        .repo_paths(ids::BOX)
+        .await
+        .expect("the rows are read");
+    assert!(
+        rows.iter().all(|row| row.repo_id != other),
+        "nothing was stored: {rows:?}"
+    );
+}
+
+/// Review A-L4: a git repo's path whose `.git` does not open is refused with the reason, not with
+/// the `git init` advice meant for a directory holding no `.git`.
+#[tokio::test]
+async fn a_git_path_whose_dot_git_does_not_open_names_the_reason() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let broken = root.path().join("broken");
+    fs::create_dir_all(broken.join(".git")).expect("an empty .git");
+    let core = create_repo_of(&backend, "core", Vcs::Git).await;
+    let typed = broken.display().to_string();
+
+    let (request, message) = refusal(set_repo_path(&backend, core, &broken).await);
+    assert_eq!(request, "set_repo_path");
+    assert!(
+        !message.contains(&htui::hierarchy::not_a_git_repository(&typed)),
+        "not the git-init advice: {message}"
+    );
+    let prefix = htui::hierarchy::git_does_not_open(&typed, "");
+    let at = message
+        .find(&prefix)
+        .unwrap_or_else(|| panic!("the sentence over the typed path: {message}"));
+    assert!(
+        message.len() > at + prefix.len(),
+        "the reason follows: {message}"
+    );
+}
+
+/// Review A-L5: an archived repo's row on this box, in this workspace or another, does not hold
+/// its checkout: a live repo with the same remote is inferred onto it.
+#[tokio::test]
+async fn an_archived_repos_checkout_is_inferred_for_a_live_repo() {
+    const TOOLS_REMOTE: &str = "https://example.com/o/tools.git";
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway workspace root");
+    let core = checkout(root.path(), "core", Some(CORE_CLONE_REMOTE));
+    let tools = checkout(root.path(), "tools", Some(TOOLS_REMOTE));
+    // Here: `old`, archived, still has its row on `core`'s checkout.
+    let old = create_repo(&backend, "old", Some(CORE_REMOTE)).await;
+    let _ = path_set(set_repo_path(&backend, old, &core).await);
+    archive(&backend, ids::PROJECT_VULKAN, old).await;
+    // Another workspace's project: `tools-old`, archived, still has its row on `tools`.
+    let elsewhere = repo_of_htui(&backend, "tools-old", Some(TOOLS_REMOTE)).await;
+    let _ = path_set(
+        serve(
+            &backend,
+            &StoreRequest::SetRepoPath {
+                project: ids::PROJECT_HTUI,
+                repo: elsewhere,
+                path: tools.display().to_string(),
+            },
+        )
+        .await,
+    );
+    archive(&backend, ids::PROJECT_HTUI, elsewhere).await;
+    create_repo(&backend, "core", Some(CORE_REMOTE)).await;
+    create_repo(&backend, "tools", Some(TOOLS_REMOTE)).await;
+    set_root(&backend, root.path()).await;
+
+    let (_, report) = infer(&backend).await;
+
+    assert_eq!(
+        outcome(&report, "core"),
+        &InferOutcome::Inferred {
+            path: canonical(&core),
+            by: MatchedBy::Remote,
+        }
+    );
+    assert_eq!(
+        outcome(&report, "tools"),
+        &InferOutcome::Inferred {
+            path: canonical(&tools),
+            by: MatchedBy::Remote,
+        }
+    );
+}
+
+/// Review A-L6: a project whose repos are all archived offers its next repo as the primary.
+#[tokio::test]
+async fn a_project_with_only_archived_repos_offers_the_primary() {
+    let bench = SectionBench::new().await;
+    let backend = demo();
+    let old = create_repo_of(&backend, "old", Vcs::Git).await;
+    archive(&backend, ids::PROJECT_VULKAN, old).await;
+    let tree = demo_tree(&backend, ids::WORKSPACE_GRAPHICS).await;
+    let mut section = picker_section(&bench, tree, Some(HOME));
+    bench.key(&mut section, "j");
+    bench.key(&mut section, "n");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(
+        field_value(&frame, "primary (y/n)").as_deref(),
+        Some("y"),
+        "{frame}"
+    );
+}
+
+/// Review A-L8: a folder holding a git checkout below it is stored, with a hint naming that.
+#[tokio::test]
+async fn a_folder_holding_a_nested_checkout_is_hinted() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let site = root.path().join("site");
+    checkout(&site, "vendor/lib", None);
+    let id = create_repo_of(&backend, "site", Vcs::Folder).await;
+
+    let (tree, hint) = path_set(set_repo_path(&backend, id, &site).await);
+    assert_eq!(
+        hint,
+        Some(htui::hierarchy::folder_holds_nested_git(
+            &site.display().to_string()
+        ))
+    );
+    assert_eq!(
+        local_path(&tree, "site").map(|row| row.local_path),
+        Some(canonical(&site)),
+        "the hint does not refuse the write"
+    );
+}
+
+/// Review A-L8: a folder holding the path another repo is registered at on this box is stored,
+/// with a hint naming that; the folder's own row is not another repo's.
+#[tokio::test]
+async fn a_folder_holding_another_registered_repo_is_hinted() {
+    let backend = demo();
+    let root = tempfile::tempdir().expect("a throwaway root");
+    let outer = root.path().join("outer");
+    let inner = outer.join("inner");
+    fs::create_dir_all(&inner).expect("the directories");
+    let notes = create_repo_of(&backend, "notes", Vcs::Folder).await;
+    let (_, hint) = path_set(set_repo_path(&backend, notes, &inner).await);
+    assert_eq!(hint, None);
+    let (_, hint) = path_set(set_repo_path(&backend, notes, &inner).await);
+    assert_eq!(hint, None, "its own row is not another repo's");
+
+    let wide = create_repo_of(&backend, "wide", Vcs::Folder).await;
+    let (tree, hint) = path_set(set_repo_path(&backend, wide, &outer).await);
+    assert_eq!(
+        hint,
+        Some(htui::hierarchy::folder_holds_registered_repo(
+            &outer.display().to_string()
+        ))
+    );
+    assert_eq!(
+        local_path(&tree, "wide").map(|row| row.local_path),
+        Some(canonical(&outer)),
+        "the hint does not refuse the write"
+    );
+}
+
+/// Review A-L9: `d` on a repo row points at `a`, which archives it.
+#[tokio::test]
+async fn d_on_a_repo_row_points_at_archive() {
+    let bench = SectionBench::new().await;
+    let (mut section, _) = three_repos(&bench).await;
+    onto_alpha(&bench, &mut section);
+    bench.key(&mut section, "d");
+    assert!(bench.drained().is_empty(), "nothing is sent");
+    assert!(!section.captures_input(), "nothing opens");
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        flat(&frame).contains("repos are not deleted here: `a` archives one"),
+        "{frame}"
+    );
+}
+
+/// Review A-L9: a folder's new-repo form hides `default branch`, which it never sends, and focus
+/// skips it; back on `git` the field returns with what it held.
+#[tokio::test]
+async fn a_new_folder_form_hides_the_branch() {
+    let bench = SectionBench::new().await;
+    let mut section = new_repo_on_kind(&bench, "notes").await;
+    bench.key(&mut section, "right");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(field_line(&frame, "default branch"), None, "{frame}");
+    assert!(field_line(&frame, "remote url").is_some(), "{frame}");
+    // From `kind`: `primary (y/n)`, then `remote url`, past the hidden branch.
+    bench.key(&mut section, "up");
+    bench.key(&mut section, "up");
+    type_at(&bench, &mut section, "x");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(
+        field_value(&frame, "remote url").as_deref(),
+        Some("x"),
+        "{frame}"
+    );
+    bench.key(&mut section, "down");
+    bench.key(&mut section, "down");
+    bench.key(&mut section, "left");
+    let frame = bench.render_section(&section, 100);
+    assert_eq!(
+        field_value(&frame, "default branch").as_deref(),
+        Some("main"),
+        "{frame}"
+    );
 }

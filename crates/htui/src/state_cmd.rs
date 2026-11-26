@@ -14,7 +14,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use htui_core::model::{
     BoxId, DraftId, ItemId, KeyQualifier, ProjectId, ProjectRef, RunId, Scope, StatusRequestId,
-    StepId, WorkspaceId, WorkspaceSummary,
+    StepId, WorkspaceId, WorkspaceSummary, workspace_folder,
 };
 use htui_core::store::{DraftStore, ReadStore as _, StoreError, WriteStore as _};
 use htui_store::pg::CONNECT_TIMEOUT;
@@ -280,10 +280,26 @@ async fn state_target<'w>(
         return project_target(workspaces, project).ok_or_else(unknown);
     }
     if let Some(cwd) = args.cwd.as_deref() {
-        let project = cwd_project(pg, workspaces, cwd, identity).await?;
-        return project_target(workspaces, project).ok_or_else(|| cwd_unmatched(cwd));
+        let target = match cwd_target(pg, workspaces, cwd, identity).await? {
+            CwdTarget::Project(project) => project_target(workspaces, project),
+            CwdTarget::Workspace(ws) => workspaces
+                .iter()
+                .find(|summary| summary.workspace_id == ws)
+                .map(workspace_target),
+        };
+        return target.ok_or_else(|| cwd_unmatched(cwd));
     }
     Ok(first_workspace(workspaces))
+}
+
+/// What `--cwd` names: the project of the deepest registered checkout holding it, else
+/// (MOD-145 OQ-1) the workspace whose folder on this box holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CwdTarget {
+    /// A checkout of this project, registered on this box, holds the path.
+    Project(ProjectId),
+    /// No checkout does; this workspace's folder on this box holds the path.
+    Workspace(WorkspaceId),
 }
 
 /// `--cwd`: the project whose repository, registered on this box, holds `cwd` (the deepest
@@ -291,12 +307,15 @@ async fn state_target<'w>(
 /// through it when they were written ([`checkouts`]), so symlinks, Windows' verbatim prefixes and
 /// its casing compare alike, and only `cwd` is resolved on disk. Shared by `status`, `waiting` and
 /// `--search-items`.
-pub(crate) async fn cwd_project(
+///
+/// MOD-145 OQ-1: with no checkout holding `cwd`, the workspace whose folder on this box holds it
+/// ([`workspace_folders`]); neither is [`cwd_unmatched`] as before.
+pub(crate) async fn cwd_target(
     pg: &PgStore,
     workspaces: &[WorkspaceSummary],
     cwd: &Path,
     identity: Option<&Identity>,
-) -> Result<ProjectId, Failure> {
+) -> Result<CwdTarget, Failure> {
     let Ok(canonical) = std::fs::canonicalize(cwd) else {
         // `R-BOX-4`: the path as typed, never what it resolves to.
         return Err(Failure::refused(
@@ -334,8 +353,15 @@ pub(crate) async fn cwd_project(
         })
         .collect();
     match project_for_cwd(&canonical, &checkouts(rows)) {
-        CwdMatch::None => Err(cwd_unmatched(cwd)),
-        CwdMatch::One(project) => Ok(project),
+        CwdMatch::None => {
+            let folders = workspace_folders(pg, workspaces, identity.box_id, dirs::home_dir())
+                .await
+                .map_err(read)?;
+            workspace_for_cwd(&canonical, &folders)
+                .map(CwdTarget::Workspace)
+                .ok_or_else(|| cwd_unmatched(cwd))
+        }
+        CwdMatch::One(project) => Ok(CwdTarget::Project(project)),
         CwdMatch::Ambiguous(projects) => {
             let slugs = projects
                 .iter()
@@ -360,12 +386,59 @@ pub(crate) async fn cwd_project(
     }
 }
 
-/// `--cwd` inside no checkout of this box.
+/// MOD-145 OQ-1: each workspace's folder on this box: its `workspace_box_path` row's
+/// `folder_path`, compared as stored (canonical when written, as checkouts are), else
+/// `<home>/workspaces/<slug>` ([`workspace_folder`]), canonicalised; a default folder that does
+/// not resolve is left out. Not `htui::hierarchy::workspace_root`, which takes a tree this
+/// command never reads.
+async fn workspace_folders(
+    pg: &PgStore,
+    workspaces: &[WorkspaceSummary],
+    this_box: BoxId,
+    home: Option<PathBuf>,
+) -> Result<Vec<(WorkspaceId, PathBuf)>, StoreError> {
+    let mut folders = Vec::new();
+    for ws in workspaces {
+        let row = pg
+            .workspace_box_paths(ws.workspace_id)
+            .await?
+            .into_iter()
+            .find(|row| row.box_id == this_box);
+        let folder = match (row, home.as_deref()) {
+            (Some(row), _) => Some(PathBuf::from(row.folder_path)),
+            (None, Some(home)) => workspace_folder(&ws.slug, None, home)
+                .and_then(|folder| std::fs::canonicalize(folder).ok()),
+            (None, None) => None,
+        };
+        if let Some(folder) = folder {
+            folders.push((ws.workspace_id, folder));
+        }
+    }
+    Ok(folders)
+}
+
+/// The workspace whose folder holds `cwd`, component-wise; the deepest folder wins, and of two
+/// equally deep the first in `folders` (`workspaces()` order). Pure, as [`project_for_cwd`].
+fn workspace_for_cwd(cwd: &Path, folders: &[(WorkspaceId, PathBuf)]) -> Option<WorkspaceId> {
+    folders
+        .iter()
+        .filter(|(_, folder)| folder.components().count() > 0 && cwd.starts_with(folder))
+        .fold(None::<(usize, WorkspaceId)>, |best, (ws, folder)| {
+            let depth = folder.components().count();
+            match best {
+                Some((deepest, _)) if deepest >= depth => best,
+                _ => Some((depth, *ws)),
+            }
+        })
+        .map(|(_, ws)| ws)
+}
+
+/// `--cwd` inside no checkout and no workspace folder of this box.
 fn cwd_unmatched(cwd: &Path) -> Failure {
     Failure::refused(
         ErrorCode::CwdUnmatched,
         format!(
-            "`{}` is in no repository registered on this box",
+            "`{}` is in no repository registered on this box and no workspace folder on it",
             cwd.display()
         ),
     )
@@ -744,7 +817,7 @@ pub enum ErrorCode {
     NoBox,
     /// `--cwd` cannot be resolved (2).
     CwdUnresolved,
-    /// `--cwd` is in no checkout registered on this box (2).
+    /// `--cwd` is in no checkout registered on this box and no workspace folder on it (2).
     CwdUnmatched,
     /// `--cwd`'s checkout is registered for two projects or more (2, A-9).
     CwdAmbiguous,
@@ -1146,6 +1219,12 @@ fn first_workspace(workspaces: &[WorkspaceSummary]) -> Target<'_> {
             whole_workspace: false,
         };
     };
+    workspace_target(ws)
+}
+
+/// One whole workspace: its projects in position order and its own items (MOD-147 V5); the first
+/// workspace's target, and `--cwd` inside a workspace folder's (MOD-145 OQ-1).
+fn workspace_target(ws: &WorkspaceSummary) -> Target<'_> {
     let scope = Scope::from_workspace(ws);
     let projects = scope
         .project_ids
@@ -2297,6 +2376,23 @@ mod tests {
         assert_eq!(at("/src/mono/other"), CwdMatch::One(a));
         assert_eq!(at("/src/mono2"), CwdMatch::None);
         assert_eq!(at("/elsewhere"), CwdMatch::None);
+    }
+
+    /// MOD-145 OQ-1: the deepest workspace folder holding the path, component-wise; of two equally
+    /// deep, the first listed.
+    #[test]
+    fn cwd_picks_the_deepest_workspace_folder() {
+        let ws = |n: u128| WorkspaceId::from_uuid(Uuid::from_u128(n));
+        let folders = [
+            (ws(1), PathBuf::from("/home/u/workspaces/platform")),
+            (ws(2), PathBuf::from("/home/u/workspaces/platform/inner")),
+            (ws(3), PathBuf::from("/home/u/workspaces/platform/inner")),
+        ];
+        let at = |cwd: &str| workspace_for_cwd(Path::new(cwd), &folders);
+        assert_eq!(at("/home/u/workspaces/platform/notes"), Some(ws(1)));
+        assert_eq!(at("/home/u/workspaces/platform/inner/x"), Some(ws(2)));
+        assert_eq!(at("/home/u/workspaces/platform2"), None);
+        assert_eq!(at("/elsewhere"), None);
     }
 
     #[test]

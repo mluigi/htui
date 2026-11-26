@@ -315,6 +315,11 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
     // -- 9 WriteStore reads
     /// [`WriteStore::repos`].
     fn repos(&self, project: ProjectId) -> impl Future<Output = Result<Vec<Repo>>> + Send;
+    /// [`WriteStore::repos_with_archived`] (MOD-106).
+    fn repos_with_archived(
+        &self,
+        project: ProjectId,
+    ) -> impl Future<Output = Result<Vec<Repo>>> + Send;
     /// [`WriteStore::repo_box_paths`].
     fn repo_box_paths(&self, repo: RepoId)
     -> impl Future<Output = Result<Vec<RepoBoxPath>>> + Send;
@@ -522,6 +527,21 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
         fence: StepFence,
         step: StepId,
         trees: &[RunStepTree],
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// [`WriteStore::set_isolation_path`] (MOD-145 P15).
+    fn set_isolation_path(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        path: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// [`WriteStore::record_folder_sync`] (MOD-145 P8).
+    fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
     ) -> impl Future<Output = Result<()>> + Send;
     /// [`WriteStore::record_commits`].
     fn record_commits(
@@ -1224,6 +1244,9 @@ impl WorkerStore for MemStore {
     async fn repos(&self, project: ProjectId) -> Result<Vec<Repo>> {
         WriteStore::repos(self, project).await
     }
+    async fn repos_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>> {
+        WriteStore::repos_with_archived(self, project).await
+    }
     async fn repo_box_paths(&self, repo: RepoId) -> Result<Vec<RepoBoxPath>> {
         WriteStore::repo_box_paths(self, repo).await
     }
@@ -1419,6 +1442,18 @@ impl WorkerStore for MemStore {
         trees: &[RunStepTree],
     ) -> Result<()> {
         WriteStore::upsert_step_tree(self, fence, step, trees).await
+    }
+    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
+        WriteStore::set_isolation_path(self, fence, step, path).await
+    }
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+    ) -> Result<()> {
+        WriteStore::record_folder_sync(self, fence, step, repo, files_changed).await
     }
     async fn record_commits(
         &self,

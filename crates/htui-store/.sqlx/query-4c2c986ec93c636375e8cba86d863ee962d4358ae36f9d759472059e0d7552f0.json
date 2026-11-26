@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT r.id AS \"id: RepoId\", r.name, r.is_primary, i.touched_paths,\n                   ARRAY(SELECT p.box_id FROM repo_box_path p WHERE p.repo_id = r.id)\n                       AS \"checked_out!\"\n              FROM item i JOIN repo r ON r.project_id = i.project_id\n             WHERE i.id = $1\n            ",
+  "query": "\n            SELECT r.id AS \"id: RepoId\", r.name, r.is_primary, i.touched_paths,\n                   ARRAY(SELECT p.box_id FROM repo_box_path p WHERE p.repo_id = r.id)\n                       AS \"checked_out!\"\n              FROM item i JOIN repo r ON r.project_id = i.project_id\n             WHERE i.id = $1 AND r.archived_at IS NULL\n            ",
   "describe": {
     "columns": [
       {
@@ -67,5 +67,5 @@
       null
     ]
   },
-  "hash": "f3dd43632610c19914cf3039ec59d3de9f6175b693b48d2801098370de10a0e3"
+  "hash": "4c2c986ec93c636375e8cba86d863ee962d4358ae36f9d759472059e0d7552f0"
 }

@@ -3696,7 +3696,8 @@ async fn the_mirror_derives_the_landing_like_postgres() {
         let pool = db.pool.clone();
         async move {
             sqlx::query_scalar::<_, uuid::Uuid>(
-                "INSERT INTO repo (project_id, name, is_primary) VALUES ($1, $2, false) \
+                "INSERT INTO repo (project_id, name, is_primary) \
+                 VALUES ($1, $2, NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) \
                  RETURNING id",
             )
             .bind(project.as_uuid())
@@ -3947,7 +3948,8 @@ async fn the_mirror_derives_close_out_rows_and_checklists_like_postgres() {
         let pool = db.pool.clone();
         async move {
             sqlx::query_scalar::<_, uuid::Uuid>(
-                "INSERT INTO repo (project_id, name, is_primary) VALUES ($1, $2, false) \
+                "INSERT INTO repo (project_id, name, is_primary) \
+                 VALUES ($1, $2, NOT EXISTS (SELECT 1 FROM repo WHERE project_id = $1 AND is_primary)) \
                  RETURNING id",
             )
             .bind(project.as_uuid())
@@ -5493,4 +5495,157 @@ async fn a_deleted_target_leaves_the_mirror() {
     assert_eq!(mirror_count(cache.pool(), "target").await, 1);
 
     teardown(db, &[&cache]).await;
+}
+
+// ------------------------------------------------------------------------------------------------
+// MOD-145 / MOD-106 (cache 0018): the mirror's repo carries vcs, a NULL branch and archived_at
+// ------------------------------------------------------------------------------------------------
+
+/// MOD-145 P6: a folder and an archived repo reach the mirror with their `vcs`, a folder's `NULL`
+/// branch and the archive's `archived_at`; a live git repo keeps its branch and no archive.
+#[tokio::test]
+async fn a_folder_and_an_archived_repo_mirror_their_kind_and_archive() {
+    use htui_core::model::{NewRepo, RepoId, Vcs};
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let store = &db.store;
+    let repo = |name: &str, vcs: Vcs| NewRepo {
+        id: RepoId::new(),
+        project_id: ids::PROJECT_HTUI,
+        name: name.to_owned(),
+        vcs,
+        remote_url: None,
+        default_branch: vcs.is_git().then(|| "main".to_owned()),
+        is_primary: false,
+    };
+    store
+        .create_repo(repo("core", Vcs::Git))
+        .await
+        .expect("core");
+    store
+        .create_repo(repo("notes", Vcs::Folder))
+        .await
+        .expect("notes");
+    let old = store.create_repo(repo("old", Vcs::Git)).await.expect("old");
+    store
+        .archive_repo(old.id, old.updated_at, None)
+        .await
+        .expect("archive old");
+
+    let cache = open_cache(&db).await;
+    run_pass(&db.pool, &cache, &all_projects(), &settings(&db, 20))
+        .await
+        .expect("one pass");
+    type MirroredRepo = (String, String, Option<String>, Option<i64>, i64);
+    let rows: Vec<MirroredRepo> = sqlx::query_as(
+        "SELECT name, vcs, default_branch, archived_at, is_primary FROM repo \
+          WHERE project_id = ? ORDER BY name",
+    )
+    .bind(ids::PROJECT_HTUI.as_uuid().to_string())
+    .fetch_all(cache.pool())
+    .await
+    .expect("read the mirrored repos");
+    let shape: Vec<(&str, &str, Option<&str>, bool, i64)> = rows
+        .iter()
+        .map(|(name, vcs, branch, archived, primary)| {
+            (
+                name.as_str(),
+                vcs.as_str(),
+                branch.as_deref(),
+                archived.is_some(),
+                *primary,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            ("core", "git", Some("main"), false, 1),
+            ("notes", "folder", None, false, 0),
+            ("old", "git", Some("main"), true, 0),
+        ],
+        "vcs, a folder's NULL branch and archived_at are mirrored"
+    );
+
+    teardown(db, &[&cache]).await;
+}
+
+/// MOD-145 P6: `CACHE_MIGRATOR` runs before the `schema_version` check, so cache 0018 applies
+/// on a populated 0017 file: `repo` comes back empty in the new shape (nullable
+/// `default_branch`, `vcs`, `archived_at`, its index) for the rebuild `schema_version` 60
+/// forces to refill. Needs no server and therefore never skips.
+#[tokio::test]
+async fn cache_0018_applies_over_a_populated_0017_mirror() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let dir = tempfile::tempdir().expect("a temp cache dir");
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("cache.sqlite"))
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("open the cache file");
+    htui_store::CACHE_MIGRATOR
+        .run_to(17, &pool)
+        .await
+        .expect("apply cache 0001 through 0017");
+    sqlx::query(
+        "INSERT INTO repo (id, project_id, name, default_branch, is_primary, created_at, \
+                           updated_at) \
+         VALUES ('r1', 'p1', 'core', 'main', 1, 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert a 0017 repo");
+
+    htui_store::CACHE_MIGRATOR
+        .run(&pool)
+        .await
+        .expect("cache 0018 applies over a populated 0017 file");
+
+    let column = |name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (i64, Option<String>)>(
+                "SELECT \"notnull\", dflt_value FROM pragma_table_info('repo') WHERE name = ?1",
+            )
+            .bind(name)
+            .fetch_optional(&pool)
+            .await
+            .unwrap_or_else(|err| panic!("read repo.{name}: {err}"))
+        }
+    };
+    assert_eq!(
+        column("default_branch").await,
+        Some((0, None)),
+        "nullable, no default"
+    );
+    assert_eq!(
+        column("vcs").await,
+        Some((1, Some("'git'".to_owned()))),
+        "vcs is NOT NULL DEFAULT 'git'"
+    );
+    assert_eq!(
+        column("archived_at").await,
+        Some((0, None)),
+        "archived_at is nullable"
+    );
+    let repos: i64 = sqlx::query_scalar("SELECT count(*) FROM repo")
+        .fetch_one(&pool)
+        .await
+        .expect("count repos");
+    assert_eq!(repos, 0, "repo is recreated empty; the rebuild refills it");
+    let index: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cache_repo_project'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("look up the index");
+    assert_eq!(index, 1, "idx_cache_repo_project exists");
+
+    pool.close().await;
 }

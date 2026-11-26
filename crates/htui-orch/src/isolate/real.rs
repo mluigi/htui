@@ -15,18 +15,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use htui_core::model::{
-    BoxId, Isolation, LandOutcome, PartMerge, PartPremerge, PremergeReport, RepoId, RepoPremerge,
-    RunId, RunStepCommit, RunStepTree, StepId,
+    BoxId, FOLDER_LOCAL_BASE, Isolation, LandOutcome, PartMerge, PartPremerge, PremergeReport,
+    RepoId, RepoPremerge, RunId, RunStepCommit, RunStepTree, StepId, Vcs, folder_copy_base,
+    folder_needs_git, is_folder_base,
 };
 use htui_core::prompt::DiffBlock;
 use tokio::sync::OwnedMutexGuard;
 
 use super::copy;
 use super::env_files::{self, EnvFiles};
+use super::folder;
 use super::git::{self, Cli, MergeAttempt, blocking};
 use super::{
-    ChangedPaths, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest, PartTip,
-    PinView, Prepared, PreparedTree, ResetReport, RunBranches,
+    ChangedPaths, FanoutSlot, FolderSync, IsolateError, Isolator, IsolatorFuture, LandRequest,
+    PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
 use crate::{infer, land};
 
@@ -100,6 +102,67 @@ pub fn stale_worktree(path: &Path) -> String {
 pub fn copy_tree_vanished(path: &Path) -> String {
     format!("the copy at {} is gone", path.display())
 }
+
+/// How many conflicting paths [`folder_conflict`] names before it counts the rest.
+const FOLDER_CONFLICT_NAMED: usize = 20;
+
+/// MOD-145 P8: the folder's copy and its source both changed `paths` since the copy was made, each
+/// to something else, so the copy-back refuses and writes nothing. The copy is named (F2 O-M2),
+/// since that is where the agent's version of each path waits; then the first 20 paths, then
+/// `and <n> more`.
+#[must_use]
+pub fn folder_conflict(repo: &str, copy: &Path, paths: &[String]) -> String {
+    let named = paths
+        .iter()
+        .take(FOLDER_CONFLICT_NAMED)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match paths.len().checked_sub(FOLDER_CONFLICT_NAMED) {
+        Some(more) if more > 0 => format!(
+            "folder_conflict: {repo} (copy at {}): {named}, and {more} more",
+            copy.display()
+        ),
+        _ => format!(
+            "folder_conflict: {repo} (copy at {}): {named}",
+            copy.display()
+        ),
+    }
+}
+
+/// MOD-145 F2 O-L1: a copy-back's filesystem failure with the folder's name ahead of its text;
+/// a refusal already names it.
+fn in_folder(repo: &str, err: IsolateError) -> IsolateError {
+    match err {
+        IsolateError::Io(io) => {
+            IsolateError::Io(std::io::Error::new(io.kind(), format!("{repo}: {io}")))
+        }
+        other => other,
+    }
+}
+
+/// MOD-145 F2 O-M1: the copy's manifest is not the one written when the copy was made (its digest
+/// is not the row's base): the agent can reach it from its `cwd`, so nothing is copied back.
+#[must_use]
+pub fn folder_manifest_changed(repo: &str) -> String {
+    format!(
+        "folder_manifest_changed: {repo}: the copy's manifest is not the one written when the \
+         copy was made, so nothing is copied back"
+    )
+}
+
+/// MOD-145 P8: the folder's copy has no manifest, so what the step changed in it is unknown and
+/// nothing is copied back.
+#[must_use]
+pub fn folder_manifest_missing(repo: &str) -> String {
+    format!(
+        "folder_manifest_missing: {repo}: the copy's manifest is gone, so nothing is copied back"
+    )
+}
+
+/// MOD-145 P2: the phase name [`folder_needs_git`] is given here: the isolator is handed a mode,
+/// never the phase (the snapshot refused the phase by name already; this is the defensive half).
+const THIS_PHASE: &str = "this phase";
 
 /// MOD-139 M3 D2: a `copy` part committed in a repository but has no `copy` tree row of it, so
 /// there is no object database its range could be copied out of.
@@ -267,6 +330,9 @@ pub struct RepoCheckout {
     /// `repo.is_primary`: the checkout a `local` session runs in and the one `reconcile` merges
     /// into.
     pub is_primary: bool,
+    /// MOD-145 P7: `repo.vcs`. A folder is copied (`worktree`, `copy`) or worked in place
+    /// (`local`), never read through git.
+    pub vcs: Vcs,
 }
 
 /// Everything [`GixIsolator`] needs that is not a `git` fact (plan D34).
@@ -456,6 +522,17 @@ impl GixIsolator {
             .repos
             .get(&tree.repo_id)
             .ok_or_else(|| IsolateError::Refused(no_checkout_for_repo()))
+    }
+
+    /// MOD-145 P14: whether a row is a folder's — its base is a folder sentinel, or its repo is a
+    /// folder here. Every git-only verb skips such a row without reading its path.
+    fn is_folder_row(&self, tree: &RunStepTree) -> bool {
+        is_folder_base(&tree.base_ref)
+            || self
+                .config
+                .repos
+                .get(&tree.repo_id)
+                .is_some_and(|checkout| !checkout.vcs.is_git())
     }
 
     /// `HEAD` of a checkout, with A-4's refusal reworded in the repository's own name.
@@ -746,9 +823,15 @@ impl GixIsolator {
 
         let mut trees = Vec::with_capacity(checkouts.len());
         for (repo, checkout) in checkouts {
-            let before = self.start_of(slot, *repo, checkout).await?;
-            let path = checkout.local_path.clone();
-            let dirty = blocking(move || git::is_dirty(&path)).await?;
+            // MOD-145 P14: a folder in place has no `HEAD` and no dirt to read (`prepare`
+            // refused it under `shared_serialized` before any guard was taken).
+            let (before, dirty) = if checkout.vcs.is_git() {
+                let before = self.start_of(slot, *repo, checkout).await?;
+                let path = checkout.local_path.clone();
+                (before, blocking(move || git::is_dirty(&path)).await?)
+            } else {
+                (FOLDER_LOCAL_BASE.to_owned(), false)
+            };
             trees.push(PreparedTree {
                 tree: RunStepTree {
                     run_step_id: step,
@@ -757,8 +840,10 @@ impl GixIsolator {
                     path: checkout.local_path.to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty,
+                    files_changed: None,
                 },
                 before_hash: before,
+                vcs: checkout.vcs,
             });
         }
 
@@ -831,8 +916,10 @@ impl GixIsolator {
                     path: path.to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty: false,
+                    files_changed: None,
                 },
                 before_hash: before,
+                vcs: Vcs::Git,
             });
         }
         // D28: every tree of this mode is under one common parent, so the session needs no
@@ -968,8 +1055,10 @@ impl GixIsolator {
                     path: path.to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty: false,
+                    files_changed: None,
                 },
                 before_hash: before,
+                vcs: Vcs::Git,
             });
         }
         Ok(Prepared {
@@ -1019,15 +1108,20 @@ impl GixIsolator {
 
         let (source, owned) = (checkout.local_path.clone(), excludes.to_vec());
         let cap = self.config.copy_max_total_bytes;
-        blocking(move || copy::measure_within_cap(&source, &owned, cap, copies)).await?;
+        blocking(move || {
+            copy::measure_within_cap(&source, &owned, cap, copies, copy::CopySource::Checkout)
+        })
+        .await?;
 
         let (source, owned, destination) = (
             checkout.local_path.clone(),
             excludes.to_vec(),
             path.to_path_buf(),
         );
-        let partial =
-            blocking(move || copy::copy_into_partial(&source, &destination, &owned)).await?;
+        let partial = blocking(move || {
+            copy::copy_into_partial(&source, &destination, &owned, copy::CopySource::Checkout)
+        })
+        .await?;
 
         // D47: the reset is `git reset --hard` and nothing is composed out of `gix` primitives.
         git::with_retry("reset --hard", || git.reset_hard(&partial, source_head)).await?;
@@ -1043,6 +1137,165 @@ impl GixIsolator {
         Ok(source_head.to_owned())
     }
 
+    /// MOD-145 P7, P15: `worktree` and `copy` over a scope partitioned by kind. The git
+    /// checkouts go through [`prepare_worktree`](Self::prepare_worktree) or
+    /// [`prepare_copy`](Self::prepare_copy) **only when there are any** — a folder-only or empty
+    /// scope never asks for `git` — and every folder is copied with its manifest
+    /// ([`prepare_folder_copy`](Self::prepare_folder_copy)), all under the one session directory.
+    /// The trees come back in scope order.
+    async fn prepare_isolated(
+        &self,
+        run: RunId,
+        step: StepId,
+        checkouts: &[(RepoId, RepoCheckout)],
+        isolation: Isolation,
+        slot: Option<FanoutSlot<'_>>,
+    ) -> Result<Prepared, IsolateError> {
+        let (repos, folders): (Vec<_>, Vec<_>) = checkouts
+            .iter()
+            .cloned()
+            .partition(|(_, checkout)| checkout.vcs.is_git());
+        let mut prepared = if repos.is_empty() {
+            let cwd = session_dir(&self.config.scratch_root, run, step);
+            create_directory(&cwd).await?;
+            Prepared {
+                trees: Vec::new(),
+                cwd,
+                extra_dirs: Vec::new(),
+            }
+        } else if isolation == Isolation::Worktree {
+            self.prepare_worktree(run, step, &repos, slot).await?
+        } else {
+            self.prepare_copy(run, step, &repos, slot).await?
+        };
+        for (repo, checkout) in &folders {
+            let tree = self
+                .prepare_folder_copy(step, &prepared.cwd, *repo, checkout)
+                .await?;
+            prepared.trees.push(tree);
+        }
+        prepared.trees.sort_by_key(|tree| {
+            checkouts
+                .iter()
+                .position(|(repo, _)| *repo == tree.tree.repo_id)
+        });
+        Ok(prepared)
+    }
+
+    /// MOD-145 P8: a folder's copy at `<cwd>/<name>`, with its manifest written beside the run's
+    /// trees ([`folder::manifest_path_for`]) before the copy is renamed into place. The base is
+    /// [`folder_copy_base`] of the manifest's sha256; the copy is never dirty.
+    ///
+    /// D38: a copy found with its manifest is reused and answers the same base; one without is
+    /// rebuilt. The manifest is taken over the partial copy itself, so it is exactly what the copy
+    /// started with even when the source changes while it is copied.
+    async fn prepare_folder_copy(
+        &self,
+        step: StepId,
+        cwd: &Path,
+        repo: RepoId,
+        checkout: &RepoCheckout,
+    ) -> Result<PreparedTree, IsolateError> {
+        let path = cwd.join(&checkout.name);
+        let manifest = folder::manifest_path_for(&path)
+            .ok_or_else(|| IsolateError::Refused(folder_manifest_missing(&checkout.name)))?;
+        let excludes = copy::excludes_for(&self.config.copy_exclude, copy::CopySource::Folder);
+
+        let found = if path.exists() {
+            let read = manifest.clone();
+            match blocking(move || folder::read_manifest(&read)).await {
+                Ok(Some((_, hex))) => Some(hex),
+                Ok(None) | Err(_) => {
+                    remove_directory(&path).await?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let hex = match found {
+            Some(hex) => hex,
+            None => {
+                let (source, owned, destination, cap) = (
+                    checkout.local_path.clone(),
+                    excludes.clone(),
+                    path.clone(),
+                    self.config.copy_max_total_bytes,
+                );
+                let manifest = manifest.clone();
+                blocking(move || {
+                    copy::measure_within_cap(&source, &owned, cap, 1, copy::CopySource::Folder)?;
+                    let partial = copy::copy_into_partial(
+                        &source,
+                        &destination,
+                        &owned,
+                        copy::CopySource::Folder,
+                    )?;
+                    let taken = folder::manifest_of(&partial, &owned)?;
+                    let hex = folder::write_manifest(&manifest, &taken)?;
+                    copy::finish_partial(&destination)?;
+                    Ok(hex)
+                })
+                .await?
+            }
+        };
+        let base = folder_copy_base(&hex);
+        Ok(PreparedTree {
+            tree: RunStepTree {
+                run_step_id: step,
+                repo_id: repo,
+                mode: Isolation::Copy,
+                path: path.to_string_lossy().into_owned(),
+                base_ref: base.clone(),
+                dirty: false,
+                files_changed: None,
+            },
+            before_hash: base,
+            vcs: Vcs::Folder,
+        })
+    }
+
+    /// MOD-145 P8: one folder `copy` row's plan, read on the blocking pool: its manifest, the
+    /// copy now and the source now. A missing copy or manifest refuses, and so does a manifest
+    /// whose digest is not the row's base (F2 O-M1): it sits one `..` from the agent's `cwd`.
+    async fn folder_plan(
+        &self,
+        tree: &RunStepTree,
+        checkout: &RepoCheckout,
+    ) -> Result<folder::SyncPlan, IsolateError> {
+        let copy_path = PathBuf::from(&tree.path);
+        if !copy_path.is_dir() {
+            return Err(IsolateError::Refused(copy_tree_vanished(&copy_path)));
+        }
+        let manifest = folder::manifest_path_for(&copy_path)
+            .ok_or_else(|| IsolateError::Refused(folder_manifest_missing(&checkout.name)))?;
+        let (source_root, owned) = (
+            checkout.local_path.clone(),
+            copy::excludes_for(&self.config.copy_exclude, copy::CopySource::Folder),
+        );
+        let (repo, base) = (checkout.name.clone(), tree.base_ref.clone());
+        blocking(move || {
+            let Some((manifest, hex)) = folder::read_manifest(&manifest)? else {
+                return Err(IsolateError::Refused(folder_manifest_missing(&repo)));
+            };
+            if folder_copy_base(&hex) != base {
+                return Err(IsolateError::Refused(folder_manifest_changed(&repo)));
+            }
+            let copy = folder::manifest_of(&copy_path, &owned)?;
+            let source = folder::manifest_of(&source_root, &owned)?;
+            let mut plan = folder::plan_sync(&manifest, &copy, &source);
+            // A write the source cannot take inside the folder refuses like a conflict, so it
+            // too is caught before any folder of the step is written.
+            let blocked = folder::blocked_writes(&plan, &source_root)?;
+            if !blocked.is_empty() {
+                plan.conflicts.extend(blocked);
+                plan.conflicts.sort();
+            }
+            Ok(plan)
+        })
+        .await
+    }
+
     /// `capture` for one row, without the guard release the caller owns.
     async fn capture_rows(
         &self,
@@ -1051,6 +1304,10 @@ impl GixIsolator {
     ) -> Result<Vec<RunStepCommit>, IsolateError> {
         let mut commits = Vec::with_capacity(trees.len());
         for tree in trees {
+            // MOD-145 P8: a folder has no commits; its changes go back through `sync_folders`.
+            if self.is_folder_row(tree) {
+                continue;
+            }
             let checkout = self.checkout_of(tree)?.clone();
             let after = match tree.mode {
                 Isolation::Local | Isolation::SharedSerialized => {
@@ -2029,6 +2286,16 @@ impl Isolator for GixIsolator {
     ) -> IsolatorFuture<'a, Prepared> {
         Box::pin(async move {
             let checkouts = self.resolve_scope(scope)?;
+            // MOD-145 P2: `shared_serialized` needs git. The snapshot refused the phase already;
+            // this refuses before any guard is taken or anything is made.
+            if isolation == Isolation::SharedSerialized
+                && let Some((_, folder)) = checkouts.iter().find(|(_, c)| !c.vcs.is_git())
+            {
+                return Err(IsolateError::Refused(folder_needs_git(
+                    &folder.name,
+                    THIS_PHASE,
+                )));
+            }
             match isolation {
                 Isolation::Local | Isolation::SharedSerialized => {
                     let prepared = self
@@ -2043,9 +2310,11 @@ impl Isolator for GixIsolator {
                     prepared
                 }
                 // D40: the two modes that shell out answer with the probe's own sentence before
-                // they touch a filesystem.
-                Isolation::Worktree => self.prepare_worktree(run, step, &checkouts, slot).await,
-                Isolation::Copy => self.prepare_copy(run, step, &checkouts, slot).await,
+                // they touch a filesystem — when the scope holds a git repo at all (P15).
+                Isolation::Worktree | Isolation::Copy => {
+                    self.prepare_isolated(run, step, &checkouts, isolation, slot)
+                        .await
+                }
             }
         })
     }
@@ -2073,6 +2342,10 @@ impl Isolator for GixIsolator {
         Box::pin(async move {
             let mut base = BTreeMap::new();
             for (repo, checkout) in self.resolve_scope(scope)? {
+                // MOD-145 P14: a folder has no `HEAD`, so no entry.
+                if !checkout.vcs.is_git() {
+                    continue;
+                }
                 base.insert(repo, self.head_of(&checkout).await?);
             }
             Ok(base)
@@ -2093,6 +2366,10 @@ impl Isolator for GixIsolator {
                     .repos
                     .get(repo)
                     .ok_or_else(|| IsolateError::Refused(no_checkout_for_repo()))?;
+                // MOD-145 P14: a folder integrates locally and is never named a run branch.
+                if !checkout.vcs.is_git() {
+                    continue;
+                }
                 tips.insert(
                     *repo,
                     self.ensure_run_branch(*repo, checkout, branch).await?,
@@ -2213,7 +2490,7 @@ impl Isolator for GixIsolator {
         paths: &'a [String],
     ) -> IsolatorFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let Some(checkout) = self.config.repos.get(&repo) else {
+            let Some(checkout) = self.config.repos.get(&repo).filter(|c| c.vcs.is_git()) else {
                 return Ok(Vec::new());
             };
             let (local, commit, paths) = (
@@ -2235,7 +2512,7 @@ impl Isolator for GixIsolator {
         paths: &'a [String],
     ) -> IsolatorFuture<'a, Option<PinView>> {
         Box::pin(async move {
-            let Some(checkout) = self.config.repos.get(&repo) else {
+            let Some(checkout) = self.config.repos.get(&repo).filter(|c| c.vcs.is_git()) else {
                 return Ok(None);
             };
             git::pin_view(
@@ -2267,6 +2544,11 @@ impl Isolator for GixIsolator {
                         .map(|branch| (onto.run, branch.as_str()))
                 })
             };
+            // MOD-145 P14: a folder has no commits to land.
+            let trees: Vec<&RunStepTree> = trees
+                .iter()
+                .filter(|tree| !self.is_folder_row(tree))
+                .collect();
             if trees.iter().any(|tree| {
                 matches!(tree.mode, Isolation::Local | Isolation::SharedSerialized)
                     && branch_of(tree).is_some()
@@ -2309,6 +2591,11 @@ impl Isolator for GixIsolator {
     ) -> IsolatorFuture<'a, PremergeReport> {
         Box::pin(async move {
             let _ = step;
+            // MOD-145 P14: a folder has no part ranges to merge.
+            let trees: Vec<&RunStepTree> = trees
+                .iter()
+                .filter(|tree| !self.is_folder_row(tree))
+                .collect();
             // D40's rule: a repo-less run needs no `git`.
             if trees.is_empty() {
                 return Ok(PremergeReport::default());
@@ -2334,10 +2621,16 @@ impl Isolator for GixIsolator {
             if heads.is_empty() {
                 return Ok(Vec::new());
             }
+            // MOD-145 P14: a folder row is never read for a range.
+            let trees: Vec<RunStepTree> = trees
+                .iter()
+                .filter(|tree| !self.is_folder_row(tree))
+                .cloned()
+                .collect();
             let git = self.cli()?.clone();
             let mut failing = BTreeSet::new();
             for head in heads {
-                self.unmerged_in(&git, trees, head, parts, &mut failing)
+                self.unmerged_in(&git, &trees, head, parts, &mut failing)
                     .await?;
             }
             Ok(parts
@@ -2393,6 +2686,11 @@ impl Isolator for GixIsolator {
             // removed (`worktree remove` tolerates the missing directory).
             let landing = run_dir.join("landing");
             for (repo, checkout) in &self.config.repos {
+                // MOD-145 P14: a folder never has a landing tree, and `worktree_by_path` on a
+                // plain folder would push a failure every run.
+                if !checkout.vcs.is_git() {
+                    continue;
+                }
                 let path = landing.join(&checkout.name);
                 let present = if path.exists() {
                     Ok(true)
@@ -2470,6 +2768,10 @@ impl Isolator for GixIsolator {
                     // OQ-8: the path is not even read, so a vanished tree is not an error.
                     continue;
                 }
+                // MOD-145 P14: a folder in place has no `HEAD` to put back; it is never read.
+                if self.is_folder_row(tree) {
+                    continue;
+                }
                 let path = PathBuf::from(&tree.path);
                 let read = path.clone();
                 if blocking(move || git::is_dirty(&read)).await? {
@@ -2538,6 +2840,58 @@ impl Isolator for GixIsolator {
         })
     }
 
+    /// MOD-145 P8: every folder `copy` row planned first (manifest, copy now, source now); any
+    /// conflict refuses with every conflicting folder named and nothing written; then each plan
+    /// is applied. A row of another mode or kind is ignored; no `git` is involved. A row whose
+    /// `files_changed` is set was copied back already (F2 O-L6: recovery re-runs reconcile) and is
+    /// skipped. A filesystem failure names the folder (F2 O-L1).
+    fn sync_folders<'a>(
+        &'a self,
+        step: StepId,
+        trees: &'a [RunStepTree],
+    ) -> IsolatorFuture<'a, Vec<FolderSync>> {
+        Box::pin(async move {
+            let _ = step;
+            let mut planned = Vec::new();
+            let mut conflicts = Vec::new();
+            for tree in trees.iter().filter(|tree| {
+                tree.mode == Isolation::Copy
+                    && tree.files_changed.is_none()
+                    && self.is_folder_row(tree)
+            }) {
+                let checkout = self.checkout_of(tree)?.clone();
+                let plan = self
+                    .folder_plan(tree, &checkout)
+                    .await
+                    .map_err(|err| in_folder(&checkout.name, err))?;
+                if !plan.conflicts.is_empty() {
+                    conflicts.push(folder_conflict(
+                        &checkout.name,
+                        Path::new(&tree.path),
+                        &plan.conflicts,
+                    ));
+                }
+                planned.push((tree, checkout, plan));
+            }
+            if !conflicts.is_empty() {
+                return Err(IsolateError::Refused(conflicts.join("; ")));
+            }
+            let mut synced = Vec::with_capacity(planned.len());
+            for (tree, checkout, plan) in planned {
+                let files_changed = u32::try_from(plan.changed.len()).unwrap_or(u32::MAX);
+                let (copy_path, source) = (PathBuf::from(&tree.path), checkout.local_path);
+                blocking(move || folder::apply_sync(&plan, &copy_path, &source))
+                    .await
+                    .map_err(|err| in_folder(&checkout.name, err))?;
+                synced.push(FolderSync {
+                    repo: tree.repo_id,
+                    files_changed,
+                });
+            }
+            Ok(synced)
+        })
+    }
+
     /// D99: `release_run` alone — no tree is touched.
     fn release<'a>(&'a self, run: RunId) -> IsolatorFuture<'a, ()> {
         Box::pin(async move {
@@ -2560,7 +2914,9 @@ impl Isolator for GixIsolator {
         Box::pin(async move {
             let shared: Vec<&RunStepTree> = trees
                 .iter()
-                .filter(|tree| tree.mode == Isolation::SharedSerialized)
+                .filter(|tree| {
+                    tree.mode == Isolation::SharedSerialized && !self.is_folder_row(tree)
+                })
                 .collect();
             if shared.is_empty() {
                 return Ok(());
@@ -2773,6 +3129,7 @@ mod tests {
                 name: name.to_owned(),
                 local_path,
                 is_primary,
+                vcs: htui_core::model::Vcs::Git,
             },
             head,
         )
@@ -3058,6 +3415,7 @@ mod tests {
             name: "unborn".to_owned(),
             local_path: unborn_path,
             is_primary: false,
+            vcs: htui_core::model::Vcs::Git,
         };
         let isolator = GixIsolator::new(config(
             &dir.path().join("trees"),
@@ -3178,6 +3536,7 @@ mod tests {
             name: "core".to_owned(),
             local_path,
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         };
         let isolator = GixIsolator::new(config(&dir.path().join("trees"), &[(id, checkout)]))
             .expect("the config validates");
@@ -3912,6 +4271,7 @@ mod tests {
             name: "core".to_owned(),
             local_path,
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         };
         let mut config = config(&dir.path().join("trees"), &[(core, checkout)]);
         config.copy_max_total_bytes = 1;
@@ -5000,6 +5360,7 @@ mod tests {
             path: dir.path().join("nowhere").to_string_lossy().into_owned(),
             base_ref: head.clone(),
             dirty: false,
+            files_changed: None,
         }];
         let committed = vec![RunStepCommit {
             run_step_id: rows[0].run_step_id,
@@ -6091,6 +6452,7 @@ mod tests {
                 .into_owned(),
             base_ref: "0".repeat(40),
             dirty: false,
+            files_changed: None,
         });
 
         let report = isolator.reset(step, &trees).await.expect("reset answers");
@@ -6513,6 +6875,7 @@ mod tests {
                     .into_owned(),
                 base_ref: "0".repeat(40),
                 dirty: false,
+                files_changed: None,
             }
         }));
 

@@ -75,7 +75,9 @@ pub struct SearchOptions {
     pub decisions: bool,
     /// Most hits printed.
     pub limit: u64,
-    /// `--cwd`: only the project whose repository, registered on this box, holds this path (MOD-92).
+    /// `--cwd`: only the project whose repository, registered on this box, holds this path
+    /// (MOD-92); a path in no repository but inside a workspace folder of this box searches that
+    /// workspace (MOD-145 OQ-1).
     pub cwd: Option<PathBuf>,
     /// `--json`: one versioned document instead of lines (MOD-92).
     pub json: bool,
@@ -1634,7 +1636,21 @@ async fn search_projects(
             .workspaces()
             .await
             .map_err(|err| Failure::from_read(&err))?;
-        let project = state_cmd::cwd_project(pg, &workspaces, cwd, identity).await?;
+        let project = match state_cmd::cwd_target(pg, &workspaces, cwd, identity).await? {
+            state_cmd::CwdTarget::Project(project) => project,
+            // MOD-145 OQ-1: a workspace folder holding no checkout searches that workspace as a
+            // search with no scope does, its own items and documents included.
+            state_cmd::CwdTarget::Workspace(id) => {
+                let mut targets = Vec::new();
+                for ws in workspaces.iter().filter(|ws| ws.workspace_id == id) {
+                    targets.push(SearchTarget {
+                        slug: ws.slug.clone(),
+                        scope: workspace_search_scope(pg, &Scope::from_workspace(ws)).await,
+                    });
+                }
+                return Ok(targets);
+            }
+        };
         return Ok(workspaces
             .iter()
             .filter(|ws| ws.projects.iter().any(|p| p.project_id == project))
@@ -2301,8 +2317,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "d9-cwd".into(),
                 remote_url: None,
-                default_branch: "main".into(),
+                default_branch: Some("main".into()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("a repo");
@@ -2356,6 +2373,65 @@ mod tests {
             .collect();
         assert!(holding.len() >= 2, "{holding:?}");
         assert_eq!(targets, std::mem::take(&mut holding));
+        pg.close().await;
+        db.drop_db().await;
+    }
+
+    /// MOD-145 OQ-1 (review A-L9): `--cwd` inside this box's folder of a workspace, in no
+    /// registered checkout, searches that workspace as a search with no scope does.
+    #[tokio::test]
+    async fn a_cwd_search_inside_a_workspace_folder_reads_that_workspace() {
+        use htui_core::fixtures::ids;
+        use htui_core::model::WorkspaceBoxPath;
+        use htui_core::store::WriteStore;
+        let Some(db) = htui_store::testkit::demo_db().await else {
+            return;
+        };
+        let folder = tempfile::tempdir().expect("a workspace folder");
+        let deep = folder.path().join("notes").join("deep");
+        std::fs::create_dir_all(&deep).expect("the directories");
+        db.store
+            .upsert_workspace_box_path(&WorkspaceBoxPath {
+                workspace_id: ids::WORKSPACE_GRAPHICS,
+                box_id: ids::BOX,
+                folder_path: std::fs::canonicalize(folder.path())
+                    .expect("canonical")
+                    .display()
+                    .to_string(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("this box's folder of graphics");
+        let pg = PgStore::connect_read_only(&db.url, Some(ids::BOX), CONNECT_TIMEOUT)
+            .await
+            .expect("connect read-only");
+        let identity = Identity {
+            box_id: ids::BOX,
+            hostname: "DESKTOP-HTUI".into(),
+        };
+        let unscoped = SearchOptions {
+            query: "closed items".into(),
+            project: None,
+            decisions: false,
+            limit: DEFAULT_LIMIT,
+            cwd: None,
+            json: true,
+        };
+        let expected: Vec<SearchTarget> = search_projects(&pg, &unscoped, None)
+            .await
+            .expect("every workspace")
+            .into_iter()
+            .filter(|target| target.scope.workspace_id == ids::WORKSPACE_GRAPHICS)
+            .collect();
+        assert_eq!(expected.len(), 1, "{expected:?}");
+        let options = SearchOptions {
+            cwd: Some(deep),
+            ..unscoped
+        };
+        let targets = search_projects(&pg, &options, Some(&identity))
+            .await
+            .expect("the folder's workspace");
+        assert_eq!(targets, expected);
         pg.close().await;
         db.drop_db().await;
     }

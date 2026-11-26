@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::model::ids::{BoxId, ProjectId, RepoId, UserId, WorkspaceId};
 use crate::model::integration::IntegrateMode;
+use crate::model::kind::Isolation;
 use crate::secret::SecretScope;
 
 /// A row of `workspace` (§5.3): the scope the TUI is always inside (plan D10).
@@ -175,6 +176,87 @@ pub struct WorkspaceProject {
     pub position: i32,
 }
 
+str_enum!(
+    /// `repo.vcs` (MOD-145 P2): what a repository is. A folder has no remote, no branch and no
+    /// commits; it integrates locally only (`chk_repo_git_fields`). Never changes once written: a
+    /// kind change is archive and register again.
+    #[derive(Default)]
+    Vcs {
+        /// A git repository: worktrees, commits, a branch.
+        #[default]
+        Git => "git",
+        /// A plain folder: copied or worked in place, never committed.
+        Folder => "folder",
+    }
+);
+
+/// Why a repository kind cannot take a phase's isolation ([`Vcs::isolation_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VcsRefusal {
+    /// A folder under `shared_serialized`, which needs git ([`folder_needs_git`]).
+    SharedSerializedNeedsGit,
+}
+
+impl Vcs {
+    /// Whether this is [`Vcs::Git`]; also the serde skip of [`Repo::vcs`], so a git row keeps the
+    /// JSON bytes it had before MOD-145.
+    #[must_use]
+    pub const fn is_git(&self) -> bool {
+        matches!(self, Self::Git)
+    }
+
+    /// MOD-145 P2: the isolation a repository of this kind gets under a phase's `step`
+    /// isolation. Git takes `step` as it is; a folder copies for `worktree` and `copy` (it has
+    /// no worktrees) and works in place for `local`.
+    ///
+    /// # Errors
+    /// [`VcsRefusal::SharedSerializedNeedsGit`] for a folder under `shared_serialized`.
+    pub const fn isolation_for(self, step: Isolation) -> Result<Isolation, VcsRefusal> {
+        match (self, step) {
+            (Self::Git, step) => Ok(step),
+            (Self::Folder, Isolation::Worktree | Isolation::Copy) => Ok(Isolation::Copy),
+            (Self::Folder, Isolation::Local) => Ok(Isolation::Local),
+            (Self::Folder, Isolation::SharedSerialized) => {
+                Err(VcsRefusal::SharedSerializedNeedsGit)
+            }
+        }
+    }
+}
+
+/// MOD-145 P2: the refusal of a folder under a `shared_serialized` phase.
+#[must_use]
+pub fn folder_needs_git(repo: &str, phase: &str) -> String {
+    format!(
+        "`{repo}` is a plain folder: `shared_serialized` needs git; set `{phase}` to `copy` or `local`"
+    )
+}
+
+/// MOD-145 P19: the refusal of cloning a folder onto another box (MOD-108 calls it).
+#[must_use]
+pub fn folder_not_cloneable(repo: &str) -> String {
+    format!("`{repo}` is a plain folder: it runs on the box that holds it and cannot be cloned")
+}
+
+/// MOD-145 P2: the `run_step_tree.base_ref` of a folder worked in place (P10: the column stays
+/// `NOT NULL`, so a folder row carries a sentinel).
+pub const FOLDER_LOCAL_BASE: &str = "folder:local";
+
+/// The prefix every folder base-ref sentinel starts with.
+const FOLDER_BASE_PREFIX: &str = "folder:";
+
+/// MOD-145 P2: the `run_step_tree.base_ref` of a folder copy: the sha256 hex of its manifest.
+#[must_use]
+pub fn folder_copy_base(hex: &str) -> String {
+    format!("{FOLDER_BASE_PREFIX}sha256:{hex}")
+}
+
+/// MOD-145 P2: whether `base` is a folder sentinel ([`FOLDER_LOCAL_BASE`], [`folder_copy_base`])
+/// rather than a git commit.
+#[must_use]
+pub fn is_folder_base(base: &str) -> bool {
+    base.starts_with(FOLDER_BASE_PREFIX)
+}
+
 /// A row of `repo` (§5.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Repo {
@@ -182,14 +264,22 @@ pub struct Repo {
     pub id: RepoId,
     /// `repo.project_id`.
     pub project_id: ProjectId,
-    /// `repo.name`, unique within the project.
+    /// `repo.name`, unique among the project's live repos (`uq_repo_live_name`).
     pub name: String,
-    /// `repo.remote_url`.
+    /// `repo.vcs` (MOD-145 P3): absent from the JSON for git, so a git row keeps its bytes.
+    #[serde(default, skip_serializing_if = "Vcs::is_git")]
+    pub vcs: Vcs,
+    /// `repo.remote_url`; always `None` on a folder.
     pub remote_url: Option<String>,
-    /// `repo.default_branch`.
-    pub default_branch: String,
+    /// `repo.default_branch`: `Some` on every git row, `None` on every folder
+    /// (`chk_repo_git_fields`).
+    pub default_branch: Option<String>,
     /// `repo.is_primary`: at most one primary repository per project.
     pub is_primary: bool,
+    /// `repo.archived_at` (MOD-106): when the repo was archived; `None` is live. Absent from the
+    /// JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<DateTime<Utc>>,
     /// MOD-133 D2: `repo.integrate`, how a finished run's work reaches the remote; `None` is the
     /// project's default ([`IntegrateMode::project_default`]). Absent from the JSON when `None`,
     /// so a repo row serialised before MOD-133 keeps its bytes.
@@ -199,6 +289,14 @@ pub struct Repo {
     pub created_at: DateTime<Utc>,
     /// `repo.updated_at`.
     pub updated_at: DateTime<Utc>,
+}
+
+impl Repo {
+    /// Whether the repo is live: not archived (MOD-106).
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        self.archived_at.is_none()
+    }
 }
 
 /// Arguments of [`crate::store::WriteStore::create_repo`].
@@ -212,12 +310,15 @@ pub struct NewRepo {
     pub id: RepoId,
     /// `repo.project_id`.
     pub project_id: ProjectId,
-    /// `repo.name`, unique within the project.
+    /// `repo.name`, unique among the project's live repos.
     pub name: String,
-    /// `repo.remote_url`.
+    /// `repo.vcs` (MOD-145 P3); never changed afterwards.
+    #[serde(default)]
+    pub vcs: Vcs,
+    /// `repo.remote_url`; `None` for a folder.
     pub remote_url: Option<String>,
-    /// `repo.default_branch`.
-    pub default_branch: String,
+    /// `repo.default_branch`: `Some` for git, `None` for a folder.
+    pub default_branch: Option<String>,
     /// `repo.is_primary`.
     pub is_primary: bool,
 }
@@ -493,6 +594,134 @@ mod tests {
         }
     }
 
+    /// MOD-145 P3: a git repo serialises byte for byte as it did before `vcs`, `archived_at` and
+    /// the optional `default_branch` (golden string).
+    #[test]
+    fn git_repo_json_keeps_its_bytes() {
+        let repo = Repo {
+            id: RepoId::default(),
+            project_id: ProjectId::default(),
+            name: "core".to_owned(),
+            vcs: Vcs::Git,
+            remote_url: Some("git@example.com:core.git".to_owned()),
+            default_branch: Some("main".to_owned()),
+            is_primary: true,
+            archived_at: None,
+            integrate: None,
+            created_at: DateTime::<Utc>::UNIX_EPOCH,
+            updated_at: DateTime::<Utc>::UNIX_EPOCH,
+        };
+        let text = serde_json::to_string(&repo).expect("a repo serialises");
+        assert_eq!(
+            text,
+            "{\"id\":\"00000000-0000-0000-0000-000000000000\",\"project_id\":\"00000000-0000-0000-0000-000000000000\",\"name\":\"core\",\"remote_url\":\"git@example.com:core.git\",\"default_branch\":\"main\",\"is_primary\":true,\"created_at\":\"1970-01-01T00:00:00Z\",\"updated_at\":\"1970-01-01T00:00:00Z\"}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Repo>(&text).expect("it decodes"),
+            repo
+        );
+    }
+
+    /// MOD-145 P3: a folder carries `"vcs":"folder"` and a null `default_branch`, and decodes back;
+    /// an archived row carries its `archived_at` and is not live.
+    #[test]
+    fn folder_repo_json_names_its_kind() {
+        let mut repo = Repo {
+            id: RepoId::default(),
+            project_id: ProjectId::default(),
+            name: "notes".to_owned(),
+            vcs: Vcs::Folder,
+            remote_url: None,
+            default_branch: None,
+            is_primary: false,
+            archived_at: None,
+            integrate: None,
+            created_at: DateTime::<Utc>::UNIX_EPOCH,
+            updated_at: DateTime::<Utc>::UNIX_EPOCH,
+        };
+        assert!(repo.is_live());
+        let text = serde_json::to_string(&repo).expect("a repo serialises");
+        assert!(text.contains(r#""vcs":"folder""#), "{text}");
+        assert!(text.contains(r#""default_branch":null"#), "{text}");
+        assert!(!text.contains("archived_at"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<Repo>(&text).expect("it decodes"),
+            repo
+        );
+        repo.archived_at = Some(DateTime::<Utc>::UNIX_EPOCH);
+        assert!(!repo.is_live());
+        let text = serde_json::to_string(&repo).expect("a repo serialises");
+        assert!(
+            text.contains(r#""archived_at":"1970-01-01T00:00:00Z""#),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Repo>(&text).expect("it decodes"),
+            repo
+        );
+    }
+
+    /// MOD-145 P2: `Vcs`'s wire strings and default.
+    #[test]
+    fn vcs_wire_strings() {
+        assert_eq!(Vcs::ALL, &[Vcs::Git, Vcs::Folder]);
+        assert_eq!(Vcs::Git.as_str(), "git");
+        assert_eq!(Vcs::Folder.as_str(), "folder");
+        assert_eq!("folder".parse::<Vcs>(), Ok(Vcs::Folder));
+        assert!("svn".parse::<Vcs>().is_err());
+        assert_eq!(Vcs::default(), Vcs::Git);
+        assert!(Vcs::Git.is_git());
+        assert!(!Vcs::Folder.is_git());
+        assert_eq!(
+            serde_json::to_string(&Vcs::Folder).expect("serialises"),
+            r#""folder""#
+        );
+    }
+
+    /// MOD-145 P2: git takes the phase's isolation as it is; a folder copies for `worktree` and
+    /// `copy`, works in place for `local` and refuses `shared_serialized`.
+    #[test]
+    fn vcs_isolation_for_each_row() {
+        for step in Isolation::ALL.iter().copied() {
+            assert_eq!(Vcs::Git.isolation_for(step), Ok(step), "git {step}");
+        }
+        assert_eq!(
+            Vcs::Folder.isolation_for(Isolation::Worktree),
+            Ok(Isolation::Copy)
+        );
+        assert_eq!(
+            Vcs::Folder.isolation_for(Isolation::Copy),
+            Ok(Isolation::Copy)
+        );
+        assert_eq!(
+            Vcs::Folder.isolation_for(Isolation::Local),
+            Ok(Isolation::Local)
+        );
+        assert_eq!(
+            Vcs::Folder.isolation_for(Isolation::SharedSerialized),
+            Err(VcsRefusal::SharedSerializedNeedsGit)
+        );
+    }
+
+    /// MOD-145 P2: the folder base-ref sentinels, and the sentences beside `Vcs`.
+    #[test]
+    fn folder_bases_and_sentences() {
+        assert!(is_folder_base(FOLDER_LOCAL_BASE));
+        let copy = folder_copy_base("ab12");
+        assert_eq!(copy, "folder:sha256:ab12");
+        assert!(is_folder_base(&copy));
+        assert!(!is_folder_base("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_folder_base(""));
+        assert_eq!(
+            folder_needs_git("notes", "implement"),
+            "`notes` is a plain folder: `shared_serialized` needs git; set `implement` to `copy` or `local`"
+        );
+        assert_eq!(
+            folder_not_cloneable("notes"),
+            "`notes` is a plain folder: it runs on the box that holds it and cannot be cloned"
+        );
+    }
+
     /// MOD-133 D2: a repo on its project's default serialises without the key, so JSON written
     /// before MOD-133 keeps its bytes and still decodes.
     #[test]
@@ -501,9 +730,11 @@ mod tests {
             id: RepoId::default(),
             project_id: ProjectId::default(),
             name: "core".to_owned(),
+            vcs: Vcs::Git,
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            archived_at: None,
             integrate: None,
             created_at: DateTime::<Utc>::UNIX_EPOCH,
             updated_at: DateTime::<Utc>::UNIX_EPOCH,

@@ -1,4 +1,4 @@
-//! The hierarchy the Settings tab edits: one worker-assembled snapshot per read, thirteen served
+//! The hierarchy the Settings tab edits: one worker-assembled snapshot per read, fourteen served
 //! requests (plus MOD-10 M4's project scope write, which answers under its own name), identity
 //! filled here and never on the render side (MOD-15 milestone 3, D5/D6/D10).
 //!
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use htui_core::model::{
     BoxId, NewProject, NewRepo, NewWorkspace, Project, ProjectId, ProjectPatch, ProjectRef, Repo,
-    RepoBoxPath, RepoId, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspaceProject,
+    RepoBoxPath, RepoId, Vcs, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspaceProject,
     WorkspaceSummary, workspace_folder,
 };
 use htui_core::root_path::canonical_root;
@@ -58,7 +58,7 @@ pub struct ProjectEntry {
     pub link: WorkspaceProject,
     /// The project row; `updated_at` is its CAS token.
     pub project: Project,
-    /// The project's repos, ordered by name.
+    /// The project's repos: the live ones by name, then the archived ones (MOD-106), by name.
     pub repos: Vec<RepoEntry>,
 }
 
@@ -145,6 +145,8 @@ pub enum InferOutcome {
     Refused(String),
     /// The scan was cut short, so nothing was inferred.
     ScanTruncated,
+    /// A plain folder (MOD-145 P19): never walked for, its path is set by hand.
+    Folder,
 }
 
 impl HierarchySnapshot {
@@ -212,8 +214,12 @@ pub async fn snapshot<S: ReadStore + WriteStore + ?Sized>(
         let Some(project) = store.project(link.project_id).await? else {
             continue;
         };
+        // MOD-106: Settings names archived repos too, after the live ones; the stable sort keeps
+        // the store's name order inside each half.
+        let mut rows = store.repos_with_archived(project.id).await?;
+        rows.sort_by_key(|repo| !repo.is_live());
         let mut repos = Vec::new();
-        for repo in store.repos(project.id).await? {
+        for repo in rows {
             let local_path = store
                 .repo_box_paths(repo.id)
                 .await?
@@ -398,6 +404,7 @@ pub async fn serve_with_home(
             remote_url,
             default_branch,
             is_primary,
+            vcs,
         } => {
             let ws = workspace_of(backend, *project).await?;
             writer
@@ -408,6 +415,7 @@ pub async fn serve_with_home(
                     remote_url: remote_url.clone(),
                     default_branch: default_branch.clone(),
                     is_primary: *is_primary,
+                    vcs: *vcs,
                 })
                 .await?;
             reread(&writer, ws, this_box).await
@@ -432,6 +440,31 @@ pub async fn serve_with_home(
             let box_id = box_id(this_box)?;
             let ws = workspace_of(backend, *project).await?;
             let local_path = canonical(path).await?;
+            // MOD-145 P20: what the path holds must match the repo's kind. Review A-L3: a repo the
+            // project does not list is not found, rather than written with no check.
+            let vcs = writer
+                .repos_with_archived(*project)
+                .await?
+                .into_iter()
+                .find(|row| row.id == *repo)
+                .map(|row| row.vcs)
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "repo",
+                    id: repo.to_string(),
+                })?;
+            // Review A-L8: a folder is told when it holds another repo's path on this box.
+            let others = if vcs.is_git() {
+                Vec::new()
+            } else {
+                backend
+                    .repo_paths(box_id)
+                    .await?
+                    .into_iter()
+                    .filter(|row| row.repo_id != *repo)
+                    .map(|row| PathBuf::from(row.local_path))
+                    .collect()
+            };
+            let hint = registration_check(vcs, path, &local_path, others).await?;
             writer
                 .upsert_repo_box_path(&RepoBoxPath {
                     repo_id: *repo,
@@ -440,7 +473,21 @@ pub async fn serve_with_home(
                     updated_at: Utc::now(),
                 })
                 .await?;
-            reread(&writer, ws, this_box).await
+            Ok(StoreReply::HierarchyPathSet {
+                tree: Box::new(fresh_tree(&writer, ws, this_box).await?),
+                hint,
+            })
+        }
+        StoreRequest::ArchiveRepo {
+            project,
+            id,
+            expected,
+            successor,
+        } => {
+            // Before the write, for `UpdateProject`'s reason above.
+            let ws = workspace_of(backend, *project).await?;
+            let outcome = writer.archive_repo(*id, *expected, *successor).await?;
+            cas(&writer, ws, this_box, &outcome).await
         }
         StoreRequest::DeleteReach(target) => Ok(StoreReply::DeleteReach(
             writer.delete_reach(*target).await?.map(Box::new),
@@ -607,6 +654,102 @@ pub(crate) async fn canonical(path: &str) -> Result<String> {
     })
 }
 
+/// MOD-145 P20: a git repo's path that does not open as a repository; names the path as typed.
+#[must_use]
+pub fn not_a_git_repository(typed: &str) -> String {
+    format!("`{typed}` is not a git repository: run `git init` there or register it as a folder")
+}
+
+/// MOD-145 review A-L4: a git repo's path holding a `.git` that does not open; names the path as
+/// typed, then why it does not open.
+#[must_use]
+pub fn git_does_not_open(typed: &str, reason: &str) -> String {
+    format!("`{typed}` holds `.git` but does not open as a git repository: {reason}")
+}
+
+/// MOD-145 P20: the hint a folder whose path holds `.git` is stored with; names the path as typed.
+#[must_use]
+pub fn folder_holds_git(typed: &str) -> String {
+    format!("`{typed}` holds `.git`: register it as a git repo to get worktrees and commits")
+}
+
+/// MOD-145 review A-L8: the hint a folder holding a git checkout below its top is stored with;
+/// names the path as typed.
+#[must_use]
+pub fn folder_holds_nested_git(typed: &str) -> String {
+    format!(
+        "`{typed}` holds a git checkout below it: register that checkout as a git repo of its own"
+    )
+}
+
+/// MOD-145 review A-L8: the hint a folder holding the path another repo is registered at on this
+/// box is stored with; names the path as typed.
+#[must_use]
+pub fn folder_holds_registered_repo(typed: &str) -> String {
+    format!(
+        "`{typed}` holds the path another repo is registered at on this box: a run here can change its files"
+    )
+}
+
+/// What [`registration_check`] found on disk.
+enum Registration {
+    /// A git repo's path opens, or a folder's holds nothing to say about.
+    Fine,
+    /// A git repo's path holds no `.git`.
+    NotGit,
+    /// A git repo's path holds a `.git` that does not open; why, as `gix` says it.
+    Unopenable(String),
+    /// A folder's hint.
+    Hint(fn(&str) -> String),
+}
+
+/// MOD-145 P20, off the async task (`gix::open`, a stat and a walk are `std::fs`): a git repo's
+/// canonical `path` must open as a repository, else [`not_a_git_repository`] (no `.git`) or
+/// [`git_does_not_open`] (review A-L4) as a [`StoreError::Constraint`]. A folder's is accepted,
+/// with [`folder_holds_git`] when it holds `.git`, else [`folder_holds_registered_repo`] when one
+/// of `others` (the other repos' paths on this box, canonical) is inside it, else
+/// [`folder_holds_nested_git`] when a checkout is below it (review A-L8). `typed` is what the
+/// sentences name (`R-BOX-4`).
+async fn registration_check(
+    vcs: Vcs,
+    typed: &str,
+    path: &str,
+    others: Vec<PathBuf>,
+) -> Result<Option<String>> {
+    let canonical = path.to_owned();
+    let path = PathBuf::from(path);
+    let found = tokio::task::spawn_blocking(move || match vcs {
+        Vcs::Git => match htui_orch::isolate::git::open(&path) {
+            Ok(_) => Registration::Fine,
+            Err(_) if !path.join(".git").exists() => Registration::NotGit,
+            Err(err) => Registration::Unopenable(err.to_string()),
+        },
+        Vcs::Folder => {
+            if path.join(".git").exists() {
+                Registration::Hint(folder_holds_git)
+            } else if others.iter().any(|other| other.starts_with(&path)) {
+                Registration::Hint(folder_holds_registered_repo)
+            } else if !htui_orch::infer::find_checkouts(&path).checkouts.is_empty() {
+                Registration::Hint(folder_holds_nested_git)
+            } else {
+                Registration::Fine
+            }
+        }
+    })
+    .await
+    .map_err(|err| StoreError::Backend(err.to_string()))?;
+    match found {
+        Registration::Fine => Ok(None),
+        Registration::NotGit => Err(StoreError::Constraint(not_a_git_repository(typed))),
+        // The reason names the canonical path; the sentence names only what was typed.
+        Registration::Unopenable(reason) => Err(StoreError::Constraint(git_does_not_open(
+            typed,
+            &reason.replace(&canonical, typed),
+        ))),
+        Registration::Hint(hint) => Ok(Some(hint(typed))),
+    }
+}
+
 /// Rebuilds the mirror after a delete whose rows the refresher cannot drop (D10).
 ///
 /// The rows are gone before this runs, so a failed rebuild is reported *inside* a successful
@@ -702,19 +845,26 @@ async fn infer(
         }
     };
 
+    // MOD-106: an archived repo is out of every scope, so it is neither walked for nor reported.
     let entries: Vec<&RepoEntry> = tree
         .projects
         .iter()
         .flat_map(|entry| entry.repos.iter())
+        .filter(|entry| entry.repo.is_live())
         .collect();
-    // Walk only when some repo has no row here: a workspace whose repos are all set answers
-    // without touching the disk.
-    let mut walk = if entries.iter().all(|entry| entry.local_path.is_some()) {
+    // Walk only when some git repo has no row here: a workspace whose repos are all set answers
+    // without touching the disk, and a folder is never walked for (MOD-145 P19).
+    let mut walk = if entries
+        .iter()
+        .all(|entry| entry.local_path.is_some() || !entry.repo.vcs.is_git())
+    {
         None
     } else {
-        // Every repo's row on this box, not only this workspace's: a checkout another repo already
-        // owns is never a candidate.
-        let rows = backend.repo_paths(box_id).await?;
+        // Every live repo's row on this box, not only this workspace's: a checkout another repo
+        // already owns is never a candidate. Review A-L5: an archived repo owns nothing.
+        let mut rows = backend.repo_paths(box_id).await?;
+        let archived = archived_repos(backend, writer, &tree, &rows).await?;
+        rows.retain(|row| !archived.contains(&row.repo_id));
         let (scan, held) = tokio::task::spawn_blocking({
             let root = PathBuf::from(&root);
             move || {
@@ -740,6 +890,8 @@ async fn infer(
     let mut repos = Vec::with_capacity(entries.len());
     for entry in entries {
         let outcome = match &mut walk {
+            // MOD-145 P19: a folder without a row here is set by hand.
+            _ if entry.local_path.is_none() && !entry.repo.vcs.is_git() => InferOutcome::Folder,
             // D134: sequentially, in tree order, so a path written for one repo is held for the
             // next. A truncated scan writes nothing.
             Some((scan, held)) if entry.local_path.is_none() => {
@@ -768,6 +920,45 @@ async fn infer(
             repos,
         },
     })
+}
+
+/// Review A-L5: the archived repos among `rows`' owners. The tree answers for its own workspace's;
+/// only a row it does not know sends a read of every other project's repos (the seam has no
+/// `repo(id)`), and a row whose repo no workspace lists counts as live.
+async fn archived_repos(
+    backend: &Backend,
+    writer: &Writer,
+    tree: &HierarchySnapshot,
+    rows: &[RepoBoxPath],
+) -> Result<BTreeSet<RepoId>> {
+    let mut archived: BTreeSet<RepoId> = BTreeSet::new();
+    let mut known: BTreeSet<RepoId> = BTreeSet::new();
+    let mut read: BTreeSet<ProjectId> = BTreeSet::new();
+    for entry in &tree.projects {
+        read.insert(entry.project.id);
+        for repo in &entry.repos {
+            known.insert(repo.repo.id);
+            if !repo.repo.is_live() {
+                archived.insert(repo.repo.id);
+            }
+        }
+    }
+    if rows.iter().all(|row| known.contains(&row.repo_id)) {
+        return Ok(archived);
+    }
+    for summary in backend.workspaces().await? {
+        for project in summary.projects {
+            if !read.insert(project.project_id) {
+                continue;
+            }
+            for repo in writer.repos_with_archived(project.project_id).await? {
+                if !repo.is_live() {
+                    archived.insert(repo.id);
+                }
+            }
+        }
+    }
+    Ok(archived)
 }
 
 /// One repo without a row on this box: `choose`, `canonical` of the chosen path, then the
@@ -822,12 +1013,12 @@ async fn infer_one(
     }
 }
 
-/// The thirteen request names, in [`StoreRequest`] order.
+/// The fourteen request names, in [`StoreRequest`] order.
 ///
 /// [`StoreRequest::name`]'s arms and the section's
 /// `Failed` match both read from here, so a
-/// fourteenth request cannot be named in one place and matched in the other.
-pub const REQUEST_NAMES: [&str; 13] = [
+/// fifteenth request cannot be named in one place and matched in the other.
+pub const REQUEST_NAMES: [&str; 14] = [
     "hierarchy",
     "create_workspace",
     "update_workspace",
@@ -841,6 +1032,7 @@ pub const REQUEST_NAMES: [&str; 13] = [
     "delete_workspace",
     "delete_project",
     "infer_repo_paths",
+    "archive_repo",
 ];
 
 /// Every count of a [`DeleteReach`] with the words the warning pane uses for one and for any
@@ -1045,8 +1237,9 @@ mod tests {
                 project: ids::PROJECT_VULKAN,
                 name: "core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             },
         )
         .await;

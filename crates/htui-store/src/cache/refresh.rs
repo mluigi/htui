@@ -830,10 +830,14 @@ const REPO_COLUMNS: &[&str] = &[
     "remote_url",
     "default_branch",
     "is_primary",
+    "vcs",
+    "archived_at",
     "created_at",
     "updated_at",
 ];
 
+/// MOD-145 / MOD-106 (cache `0018`): `vcs` and `archived_at` ride along, so the mirror keeps a
+/// folder's `NULL` branch and an archived repo's name; `integrate` stays unmirrored (C65).
 async fn refresh_repo(
     pool: &PgPool,
     sqlite: &SqlitePool,
@@ -842,8 +846,8 @@ async fn refresh_repo(
     hw: i64,
 ) -> Result<Batch> {
     let rows = sqlx::query!(
-        "SELECT id, project_id, name, remote_url, default_branch, is_primary, created_at, \
-                updated_at \
+        "SELECT id, project_id, name, remote_url, default_branch, is_primary, vcs, archived_at, \
+                created_at, updated_at \
            FROM repo WHERE project_id = $1 AND updated_at > $2 ORDER BY updated_at",
         project.as_uuid(),
         since,
@@ -860,8 +864,10 @@ async fn refresh_repo(
             .bind(row.project_id.to_string())
             .bind(&row.name)
             .bind(row.remote_url.as_deref())
-            .bind(&row.default_branch)
+            .bind(row.default_branch.as_deref())
             .bind(i64::from(row.is_primary))
+            .bind(&row.vcs)
+            .bind(row.archived_at.map(ts_bind))
             .bind(ts_bind(row.created_at))
             .bind(ts_bind(row.updated_at))
             .execute(&mut *tx)

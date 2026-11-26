@@ -61,8 +61,9 @@ async fn repo(
             project_id: ids::PROJECT_HTUI,
             name: "htui".to_owned(),
             remote_url: remote.map(str::to_owned),
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");
@@ -396,8 +397,9 @@ async fn an_isolator_error_skips_the_passs_other_records_for_that_remote() {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: Some(remote.to_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the repo is fresh");
@@ -711,6 +713,7 @@ async fn call_log_of(orch: &FakeOrchestrator, run: RunId) -> Vec<String> {
             IsolatorCall::Unmerged(step) => format!("unmerged {}", name(step)),
             IsolatorCall::Reacquire(step) => format!("reacquire {}", name(step)),
             IsolatorCall::Land(_) => "land".to_owned(),
+            IsolatorCall::SyncFolders(step) => format!("sync_folders {}", name(step)),
             IsolatorCall::RunBranches => "run_branches".to_owned(),
             IsolatorCall::Cleanup(id) => format!("cleanup {}", if id == run { "run" } else { "?" }),
             IsolatorCall::Release(id) => format!("release {}", if id == run { "run" } else { "?" }),

@@ -3,6 +3,8 @@
 A **docker target** runs a run's work in a container on this box instead of in a worktree of your
 checkout. The run gets a clone of its repositories inside its own container, its agents, commands
 and verification run there, and its branch comes back to your checkout only when you collect it.
+A plain folder is never cloned: a run whose repositories include one is refused at prepare, since
+a folder runs only on the box that holds it.
 Your checkout, your home directory and your agents' settings on this box are out of the agents'
 reach. This is MOD-44. A machine reached by ssh is an ssh target instead, and a container on
 such a machine's docker an ssh_docker target: see [`htui-ssh.md`](htui-ssh.md) and its [ssh_docker
@@ -208,7 +210,8 @@ mode, and is walked by this box's executor. The Runs pane shows its stages as st
    `/home/htui`, and this box's `htui`, MCP relay socket and run directory under `/opt/htui`. It
    then seeds a clone of each repository of the run from a git bundle made from your checkout on
    this box: the container needs no git credentials and no network for it, and the clone cannot
-   push.
+   push. A run with a plain folder among its repositories is refused here, before the container is
+   made: a folder runs on the box that holds it only.
 2. **The steps.** Each step's agent runs in the container, through `docker exec`, in a worktree of
    that clone, and so do its `command_run` calls and the step's verification. The command queue,
    its class limits and its rows stay this box's: the container shares this box's CPU. A step's
@@ -349,6 +352,10 @@ else created or loosened that directory on this box. Remove it and retry the ste
 **`repo <repo> has no clone on this run's target`.** The run's clone is missing from its container
 (for example, its volume was removed by hand). Cancel the run and start a new one.
 
+**`` prepare could not reach target `<target>`: `<repo>` is a plain folder: it runs on this box only ``.**
+The run's scope holds a plain folder, which is never cloned onto a target; the run fails at its
+`prepare` step and no container is made. Run the item on this box's own target instead.
+
 **`the tree <path> is gone from the target`.** A step's worktree was removed from the container
 while the run was live, so its command never ran. Cancel the run and start a new one.
 
@@ -356,7 +363,9 @@ while the run was live, so its command never ran. Cancel the run and start a new
 the step's files from (for excerpts) could not be made; the why says how.
 
 **`copy isolation runs as a worktree on a target: the clone is the run's own`.** Not an error: a
-`copy` phase works in a worktree of the run's clone, and its step notes it.
+`copy` phase works in a worktree of the run's clone, and its step notes it. Only git repositories
+reach a target: a plain folder's `copy` (its manifest and copy-back, see
+[`htui-worker.md`](htui-worker.md#a-folders-copy-and-its-manifest)) happens on this box only.
 
 **`step <step> ran in its run's container on the target, not on this box; a chat with it is not
 supported yet`.** `p` (`backlog.runs.promote`) on a step of a container run. Approve, reject or retry it instead.

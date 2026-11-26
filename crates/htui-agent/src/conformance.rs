@@ -1088,6 +1088,17 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
     async fn repos(&self, project: ProjectId) -> StoreResult<Vec<Repo>> {
         self.inner.repos(project).await
     }
+    async fn archive_repo(
+        &self,
+        id: RepoId,
+        expected: DateTime<Utc>,
+        successor: Option<RepoId>,
+    ) -> StoreResult<CasOutcome<Repo>> {
+        self.inner.archive_repo(id, expected, successor).await
+    }
+    async fn repos_with_archived(&self, project: ProjectId) -> StoreResult<Vec<Repo>> {
+        self.inner.repos_with_archived(project).await
+    }
     async fn upsert_repo_box_path(&self, path: &RepoBoxPath) -> StoreResult<()> {
         self.inner.upsert_repo_box_path(path).await
     }
@@ -1556,6 +1567,25 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
         trees: &[RunStepTree],
     ) -> StoreResult<()> {
         self.inner.upsert_step_tree(fence, step, trees).await
+    }
+    async fn set_isolation_path(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        path: &str,
+    ) -> StoreResult<()> {
+        self.inner.set_isolation_path(fence, step, path).await
+    }
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+    ) -> StoreResult<()> {
+        self.inner
+            .record_folder_sync(fence, step, repo, files_changed)
+            .await
     }
     async fn record_commits(
         &self,

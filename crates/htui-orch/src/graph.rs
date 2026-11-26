@@ -19,10 +19,10 @@ use htui_core::model::{
     BindingRef, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId, CapError, EdgeId, Gate,
     GraphBody, GraphSnapshot, Isolation, Item, ItemId, ItemPatch, McpPick, NewStepGraph, NodeBody,
     PhaseAgent, PhaseId, PhasePart, Project, ProjectCaps, ProjectId, ProjectSettings,
-    PromptTemplate, RepoId, ResolveScope, ResolvedGraph, ResolvedPhase, RunMode, RuntimeChanges,
-    SnapshotCandidate, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPersona,
-    SnapshotPhase, SnapshotSettings, SnapshotTemplate, SnapshotToolbox, StepGraph, StepGraphEdge,
-    StepGraphId, StepGraphPhase,
+    PromptTemplate, Repo, RepoId, ResolveScope, ResolvedGraph, ResolvedPhase, RunMode,
+    RuntimeChanges, SnapshotCandidate, SnapshotGraph, SnapshotJudge, SnapshotMcpServer,
+    SnapshotPersona, SnapshotPhase, SnapshotSettings, SnapshotTemplate, SnapshotToolbox, StepGraph,
+    StepGraphEdge, StepGraphId, StepGraphPhase, Vcs,
 };
 use htui_core::model::{
     EdgeKind, GraphScope, ItemFilter, NodeRole, PLAN_SUFFIX, Scope, SnapshotDivide, SnapshotEdge,
@@ -397,6 +397,48 @@ pub enum ResolveError {
         /// The sentence.
         reason: String,
     },
+    /// MOD-145 P11: the project has no live repo and a phase of the graph needs one
+    /// (`step_graph_phase.needs_repo`; palette and subgraph rows are exempt).
+    #[error("`{phase}` needs a repo and this project has none")]
+    NeedsRepo {
+        /// `step_graph_phase.name`.
+        phase: String,
+    },
+    /// MOD-145 P11: a plain folder of the run's scope under a `shared_serialized` phase, which
+    /// needs git ([`htui_core::model::folder_needs_git`]).
+    #[error("{}", htui_core::model::folder_needs_git(.repo, .phase))]
+    FolderNeedsGit {
+        /// The phase's name.
+        phase: String,
+        /// `repo.name` of the folder.
+        repo: String,
+    },
+    /// MOD-145 P11: a phase fans out over a plain folder of the run's scope that it copies; only
+    /// one copy could be copied back, so the candidates' work could not be compared and kept.
+    #[error(
+        "`{repo}` is a plain folder: phase `{phase}` fans out {fan_out}, and only one copy of a \
+         folder can be copied back; set its fan_out to 1"
+    )]
+    FolderFanOut {
+        /// The phase's name.
+        phase: String,
+        /// `repo.name` of the folder.
+        repo: String,
+        /// `step_graph_phase.fan_out`.
+        fan_out: i32,
+    },
+    /// MOD-145 P11: a `divide` phase over a plain folder of the run's scope: its premerge and
+    /// its parts are git ranges.
+    #[error(
+        "`{repo}` is a plain folder: divide phase `{phase}` merges its parts with git; take \
+         `{repo}` out of the item's touched paths or stop dividing `{phase}`"
+    )]
+    FolderDivide {
+        /// The divided node's name.
+        phase: String,
+        /// `repo.name` of the folder.
+        repo: String,
+    },
     /// The store said no.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -406,6 +448,23 @@ pub enum ResolveError {
 #[must_use]
 pub fn integrate_default_unreadable(value: &str) -> String {
     format!("project setting `integrate` is {value}, not one of local, push, pull_request")
+}
+
+/// F2 O-L2: a git repo row with no `default_branch` (`chk_repo_git_fields` forbids it).
+#[must_use]
+pub fn integrate_without_default_branch(repo: &str) -> String {
+    format!("`{repo}` is a git repo with no default branch: set one in Settings › Hierarchy")
+}
+
+/// F2 O-L2: the branch a git repo's work lands on, its `default_branch`; a row without one (which
+/// `chk_repo_git_fields` forbids) refuses the resolve naming the repo.
+fn target_branch(repo: &Repo) -> std::result::Result<String, ResolveError> {
+    repo.default_branch
+        .clone()
+        .ok_or_else(|| ResolveError::IntegrateRefused {
+            repo: repo.name.clone(),
+            reason: integrate_without_default_branch(&repo.name),
+        })
 }
 
 /// MOD-133 D3: a non-`local` repo with no `remote_url` has nowhere to land.
@@ -835,8 +894,9 @@ async fn freeze_subgraphs<S: htui_core::store::WorkerStore, G: GraphSource>(
 /// `now`.
 ///
 /// # Errors
-/// What [`crate::overlap::resolve`] and the `integrate` freeze refuse for the child (an unknown
-/// touched repo, a repo that cannot integrate); the store's own failures.
+/// What [`crate::overlap::resolve`], [`repo_refusal`] and the `integrate` freeze refuse for the
+/// child (an unknown touched repo, a repo-less project under a `needs_repo` phase, a folder a
+/// phase cannot run over, a repo that cannot integrate); the store's own failures.
 pub(crate) async fn child_run<S: htui_core::store::WorkerStore>(
     store: &S,
     frozen: &GraphSnapshot,
@@ -847,6 +907,12 @@ pub(crate) async fn child_run<S: htui_core::store::WorkerStore>(
 ) -> std::result::Result<htui_core::model::NewRun, ResolveError> {
     let repos = store.repos(child.project_id).await?;
     let (repo_scope, scope) = crate::overlap::resolve(child, &repos, &frozen.phases, None)?;
+    // MOD-145 P11 (C29): the child graph's rows (for `needs_repo`, which the snapshot does not
+    // carry) against the child's own scope; a graph gone since the freeze has no rows to read.
+    let rows = store.phases(frozen.graph.id).await?;
+    if let Some(refusal) = repo_refusal(rows.iter(), &frozen.phases, &repos, &repo_scope) {
+        return Err(refusal);
+    }
     let mut snapshot = frozen.clone();
     snapshot.scope = Some(scope);
     snapshot.integrate = Box::pin(frozen_integrate(
@@ -1055,9 +1121,12 @@ async fn frozen_integrate<S: htui_core::store::WorkerStore>(
     }
     let repos = store.repos(project).await?;
     let mut default: Option<std::result::Result<IntegrateMode, String>> = None;
+    // MOD-145 P12: a folder integrates locally only (`chk_repo_git_fields`): no record, no run
+    // branch, whatever the project's default says.
     for repo in scope
         .iter()
         .filter_map(|id| repos.iter().find(|repo| repo.id == *id))
+        .filter(|repo| repo.vcs.is_git())
     {
         let mode = match repo.integrate {
             Some(mode) => mode,
@@ -1130,7 +1199,7 @@ async fn frozen_integrate<S: htui_core::store::WorkerStore>(
             IntegrateSnapshot {
                 mode,
                 remote: remote.to_owned(),
-                target_branch: repo.default_branch.clone(),
+                target_branch: target_branch(repo)?,
                 run_branch,
             },
         );
@@ -1397,6 +1466,15 @@ pub(crate) async fn resolve_or_refused_with<S: htui_core::store::WorkerStore, G:
     // resolved from the same `touched_paths` as `repo_scope`, so the two cannot disagree.
     let repos = store.repos(item.project_id).await?;
     let (repo_scope, scope) = crate::overlap::resolve(item, &repos, &phases, requested_scope)?;
+    // MOD-145 P11: what the scope's repos cannot carry, before the snapshot is built.
+    if let Some(refusal) = repo_refusal(
+        rows.iter().map(|row| &row.phase),
+        &phases,
+        &repos,
+        &repo_scope,
+    ) {
+        return Err(refusal);
+    }
 
     let snapshot = GraphSnapshot {
         v: GraphSnapshot::V,
@@ -1536,6 +1614,74 @@ fn not_yet_runnable(phases: &[SnapshotPhase]) -> std::result::Result<(), Resolve
         return refuse(&phase.name, NotRunnable::Palette);
     }
     Ok(())
+}
+
+/// MOD-145 P11: what the run's repos refuse, first refusal wins. With no live repo (`repos` is
+/// `store.repos`, live only), the first graph row (`rows`) in position order with `needs_repo` set, palette
+/// and subgraph rows exempt, and only a row the snapshot still carries (a child graph's rows are
+/// read live, C29), is [`ResolveError::NeedsRepo`]. Otherwise each phase of `phases` in
+/// position order (subgraph nodes run no tree), against each plain folder of `scope` in scope
+/// order: a `shared_serialized` phase is [`ResolveError::FolderNeedsGit`], a `divide` node
+/// (planner and integrate rows alike) [`ResolveError::FolderDivide`] named by the divided node,
+/// and a phase that fans out over a folder it copies [`ResolveError::FolderFanOut`]. A `local`
+/// phase that fans out never gets here: [`ResolveError::LocalFanOut`] refused it first.
+fn repo_refusal<'a>(
+    rows: impl Iterator<Item = &'a StepGraphPhase>,
+    phases: &[SnapshotPhase],
+    repos: &[Repo],
+    scope: &[RepoId],
+) -> Option<ResolveError> {
+    if repos.is_empty() {
+        let mut needs: Vec<&StepGraphPhase> = rows
+            .filter(|phase| {
+                phase.needs_repo
+                    && !phase.palette
+                    && phase.subgraph_graph_id.is_none()
+                    && phases.iter().any(|node| node.name == phase.name)
+            })
+            .collect();
+        needs.sort_by_key(|phase| phase.position);
+        return needs.first().map(|phase| ResolveError::NeedsRepo {
+            phase: phase.name.clone(),
+        });
+    }
+    let folders: Vec<&Repo> = scope
+        .iter()
+        .filter_map(|id| repos.iter().find(|repo| repo.id == *id))
+        .filter(|repo| repo.vcs == Vcs::Folder)
+        .collect();
+    if folders.is_empty() {
+        return None;
+    }
+    let mut nodes: Vec<&SnapshotPhase> = phases
+        .iter()
+        .filter(|phase| phase.role != NodeRole::Subgraph)
+        .collect();
+    nodes.sort_by_key(|phase| phase.position);
+    for phase in nodes {
+        for repo in &folders {
+            let Ok(mode) = repo.vcs.isolation_for(phase.isolation) else {
+                return Some(ResolveError::FolderNeedsGit {
+                    phase: phase.name.clone(),
+                    repo: repo.name.clone(),
+                });
+            };
+            if phase.divide.is_some() {
+                return Some(ResolveError::FolderDivide {
+                    phase: crate::divide::divided_name(phase).to_owned(),
+                    repo: repo.name.clone(),
+                });
+            }
+            if phase.fan_out > 1 && mode == Isolation::Copy {
+                return Some(ResolveError::FolderFanOut {
+                    phase: phase.name.clone(),
+                    repo: repo.name.clone(),
+                    fan_out: phase.fan_out,
+                });
+            }
+        }
+    }
+    None
 }
 
 /// MOD-139 M3 D10 (blueprint P-11): the first planner node, in position order, whose default
@@ -3811,8 +3957,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: Some("https://forge.example/o/core.git".to_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -3883,6 +4030,40 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 },
             )])
         );
+    }
+
+    /// F2 O-L2: a git repo row with no `default_branch` (which `chk_repo_git_fields` forbids)
+    /// refuses naming the repo instead of panicking the resolve.
+    #[test]
+    fn a_git_repo_without_a_default_branch_refuses_naming_it() {
+        let now = chrono::Utc::now();
+        let mut repo = super::Repo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "core".to_owned(),
+            vcs: super::Vcs::Git,
+            remote_url: Some("https://forge.example/o/core.git".to_owned()),
+            default_branch: None,
+            is_primary: true,
+            archived_at: None,
+            integrate: Some(IntegrateMode::Push),
+            created_at: now,
+            updated_at: now,
+        };
+        let error = super::target_branch(&repo).expect_err("no branch to land on");
+        assert_eq!(
+            error,
+            ResolveError::IntegrateRefused {
+                repo: "core".to_owned(),
+                reason: super::integrate_without_default_branch("core"),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "`core` is a git repo with no default branch: set one in Settings › Hierarchy"
+        );
+        repo.default_branch = Some("main".to_owned());
+        assert_eq!(super::target_branch(&repo), Ok("main".to_owned()));
     }
 
     /// MOD-133 M3 D4: a `pull_request` repo refuses a phase that runs in place, naming the first
@@ -3992,8 +4173,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -4046,8 +4228,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -4567,8 +4750,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -5239,8 +5423,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                 project_id: ids::PROJECT_HTUI,
                 name: "core".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the fixture project takes a repo");
@@ -9404,8 +9589,9 @@ question and not a test fix. Decide the version bump first, then paste the new d
                     project_id: ids::PROJECT_HTUI,
                     name: "web".to_owned(),
                     remote_url: None,
-                    default_branch: "main".to_owned(),
+                    default_branch: Some("main".to_owned()),
                     is_primary: false,
+                    vcs: htui_core::model::Vcs::Git,
                 })
                 .await
                 .expect("the fixture project takes a second repo");
@@ -9477,6 +9663,346 @@ question and not a test fix. Decide the version bump first, then paste the new d
                     item: stray.id,
                     name: "docs".to_owned(),
                 })
+            );
+        }
+
+        /// RUN_1 as a parent whose target box drives, and its first step.
+        async fn parent_and_step(
+            store: &MemStore,
+        ) -> (htui_core::model::Run, htui_core::model::RunStep) {
+            let mut parent = store
+                .run(ids::RUN_1)
+                .await
+                .expect("MemStore never fails a read")
+                .expect("the fixture run");
+            parent.executing_box_id = Some(parent.target_box_id);
+            let step = store
+                .run_steps(ids::RUN_1)
+                .await
+                .expect("MemStore never fails a read")
+                .into_iter()
+                .next()
+                .expect("the fixture run has a step");
+            (parent, step)
+        }
+
+        /// MOD-145 P11 (C29): `child_run` checks the child graph's rows against the child's own
+        /// scope. A repo-less project under a `needs_repo` child phase is the child's refusal.
+        #[tokio::test]
+        async fn child_run_refuses_a_needs_repo_phase_on_a_repo_less_project() {
+            let store = MemStore::demo();
+            let child = child_graph(&store, "needs", &["implement"]).await;
+            let frozen = resolve_alone(&store, child).await.snapshot;
+            rewrite(&store, child, |body| body.nodes[0].phase.needs_repo = true).await;
+            let (parent, step) = parent_and_step(&store).await;
+            let item = feat_1(&store).await;
+            assert_eq!(
+                child_run(&store, &frozen, &parent, &step, &item, chrono::Utc::now()).await,
+                Err(ResolveError::NeedsRepo {
+                    phase: "implement".to_owned(),
+                })
+            );
+        }
+
+        /// MOD-145 P11 (C29): a plain folder of the child's scope under a `shared_serialized`
+        /// child phase is the child's refusal.
+        #[tokio::test]
+        async fn child_run_refuses_a_folder_under_a_shared_serialized_phase() {
+            let store = MemStore::demo();
+            let child = child_graph(&store, "shared", &["implement"]).await;
+            rewrite(&store, child, |body| {
+                body.nodes[0].phase.isolation = Some(htui_core::model::Isolation::SharedSerialized);
+            })
+            .await;
+            let frozen = resolve_alone(&store, child).await.snapshot;
+            store
+                .create_repo(NewRepo {
+                    id: RepoId::new(),
+                    project_id: ids::PROJECT_HTUI,
+                    name: "notes".to_owned(),
+                    remote_url: None,
+                    default_branch: None,
+                    is_primary: true,
+                    vcs: htui_core::model::Vcs::Folder,
+                })
+                .await
+                .expect("the fixture project takes a folder");
+            let (parent, step) = parent_and_step(&store).await;
+            let item = feat_1(&store).await;
+            assert_eq!(
+                child_run(&store, &frozen, &parent, &step, &item, chrono::Utc::now()).await,
+                Err(ResolveError::FolderNeedsGit {
+                    phase: "implement".to_owned(),
+                    repo: "notes".to_owned(),
+                })
+            );
+        }
+    }
+
+    /// MOD-145 P11, P12: the resolve-time rules of repo-less projects and plain folders.
+    mod repo_kinds {
+        use htui_core::fixtures::ids;
+        use htui_core::model::{
+            IntegrateMode, Isolation, NewRepo, PhasePart, RepoId, Split, StepGraphPhase, Vcs,
+        };
+        use htui_core::store::MemStore;
+        use serde_json::json;
+
+        use super::super::{ResolveError, RunMode, WriteStore, resolve};
+        use super::{
+            BTreeMap, TestSource, feat_1, integrating_repo, replace_feature, resolve_feat,
+            store_with, store_with_settings,
+        };
+
+        /// A repo of the HTUI project; a folder takes no remote and no branch.
+        async fn add_repo(
+            store: &MemStore,
+            name: &str,
+            vcs: Vcs,
+            primary: bool,
+            remote: Option<&str>,
+        ) -> RepoId {
+            store
+                .create_repo(NewRepo {
+                    id: RepoId::new(),
+                    project_id: ids::PROJECT_HTUI,
+                    name: name.to_owned(),
+                    remote_url: remote.map(str::to_owned),
+                    default_branch: vcs.is_git().then(|| "main".to_owned()),
+                    is_primary: primary,
+                    vcs,
+                })
+                .await
+                .expect("the fixture project takes the repo")
+                .id
+        }
+
+        /// The demo fixture with the feature graph's `implement` row edited.
+        fn with_implement(edit: impl Fn(&mut StepGraphPhase)) -> MemStore {
+            store_with(|data| {
+                for phase in &mut data.phases {
+                    if phase.graph_id == ids::GRAPH_HTUI_FEAT && phase.name == "implement" {
+                        edit(phase);
+                    }
+                }
+            })
+        }
+
+        /// A repo-less project refuses a graph with a `needs_repo` phase, and resolves the same
+        /// graph with an empty scope when no phase needs one; a project with a repo runs it.
+        #[tokio::test]
+        async fn a_needs_repo_phase_is_refused_on_a_repo_less_project() {
+            let store = with_implement(|phase| phase.needs_repo = true);
+            let error = resolve_feat(&store, &TestSource::claude(&store))
+                .await
+                .expect_err("the project has no repo");
+            assert_eq!(
+                error,
+                ResolveError::NeedsRepo {
+                    phase: "implement".to_owned(),
+                }
+            );
+            assert_eq!(
+                error.to_string(),
+                "`implement` needs a repo and this project has none"
+            );
+
+            let store = with_implement(|phase| phase.needs_repo = false);
+            let resolved = resolve_feat(&store, &TestSource::claude(&store))
+                .await
+                .expect("no phase needs a repo");
+            assert!(resolved.repo_scope.is_empty(), "{:?}", resolved.repo_scope);
+
+            let store = with_implement(|phase| phase.needs_repo = true);
+            let primary = add_repo(&store, "htui", Vcs::Git, true, None).await;
+            let resolved = resolve_feat(&store, &TestSource::claude(&store))
+                .await
+                .expect("the project has a repo");
+            assert_eq!(resolved.repo_scope, vec![primary]);
+        }
+
+        /// A plain folder in scope: `shared_serialized` needs git; a phase that copies the
+        /// folder cannot fan out; `local` fanning out stays `LocalFanOut`; one session in any
+        /// other isolation resolves.
+        #[tokio::test]
+        async fn a_folder_in_scope_refuses_what_it_cannot_carry() {
+            let phase = || "implement".to_owned();
+            let repo = || "notes".to_owned();
+            for (isolation, fan_out, expected) in [
+                (
+                    Isolation::SharedSerialized,
+                    1,
+                    Some(ResolveError::FolderNeedsGit {
+                        phase: phase(),
+                        repo: repo(),
+                    }),
+                ),
+                (
+                    Isolation::Worktree,
+                    2,
+                    Some(ResolveError::FolderFanOut {
+                        phase: phase(),
+                        repo: repo(),
+                        fan_out: 2,
+                    }),
+                ),
+                (
+                    Isolation::Copy,
+                    2,
+                    Some(ResolveError::FolderFanOut {
+                        phase: phase(),
+                        repo: repo(),
+                        fan_out: 2,
+                    }),
+                ),
+                (
+                    Isolation::Local,
+                    2,
+                    Some(ResolveError::LocalFanOut {
+                        phase: phase(),
+                        fan_out: 2,
+                    }),
+                ),
+                (Isolation::Worktree, 1, None),
+                (Isolation::Copy, 1, None),
+                (Isolation::Local, 1, None),
+            ] {
+                let store = with_implement(|row| {
+                    row.isolation = Some(isolation);
+                    row.fan_out = fan_out;
+                    row.split = if fan_out > 1 {
+                        Split::Compete
+                    } else {
+                        Split::None
+                    };
+                });
+                let notes = add_repo(&store, "notes", Vcs::Folder, true, None).await;
+                let resolved = resolve_feat(&store, &TestSource::claude(&store)).await;
+                match expected {
+                    Some(refusal) => assert_eq!(
+                        resolved.map(|_| ()),
+                        Err(refusal),
+                        "{isolation} fan_out {fan_out}"
+                    ),
+                    None => assert_eq!(
+                        resolved
+                            .unwrap_or_else(|err| panic!("{isolation} resolves: {err}"))
+                            .repo_scope,
+                        vec![notes],
+                        "{isolation}"
+                    ),
+                }
+            }
+            assert_eq!(
+                ResolveError::FolderNeedsGit {
+                    phase: phase(),
+                    repo: repo(),
+                }
+                .to_string(),
+                htui_core::model::folder_needs_git("notes", "implement")
+            );
+        }
+
+        /// A `divide` node over a folder: its premerge and parts are git ranges.
+        #[tokio::test]
+        async fn a_divide_node_over_a_folder_is_refused() {
+            let store = MemStore::demo();
+            replace_feature(&store, |body| {
+                let node = body
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.phase.name == "implement")
+                    .expect("the feature graph has `implement`");
+                node.phase.split = Split::Divide;
+                node.phase.fan_out = 1;
+                node.phase.max_parts = Some(2);
+                node.parts = vec![PhasePart {
+                    phase_id: node.phase.id,
+                    position: 0,
+                    key: "api".to_owned(),
+                    title: "The API".to_owned(),
+                    brief: String::new(),
+                    owned_paths: vec!["src/api".to_owned()],
+                    acceptance: None,
+                    agent_id: None,
+                    model: None,
+                    persona_id: None,
+                }];
+            })
+            .await;
+            add_repo(&store, "notes", Vcs::Folder, true, None).await;
+            assert_eq!(
+                resolve_feat(&store, &TestSource::claude(&store))
+                    .await
+                    .map(|_| ()),
+                Err(ResolveError::FolderDivide {
+                    phase: "implement".to_owned(),
+                    repo: "notes".to_owned(),
+                })
+            );
+        }
+
+        /// `FEAT-1` touching the primary and `notes`, resolved.
+        async fn resolve_both(store: &MemStore) -> super::Resolved {
+            let mut item = feat_1(store).await;
+            item.touched_paths = vec!["src/**".to_owned(), "notes:docs/**".to_owned()];
+            resolve(
+                store,
+                &TestSource::claude(store),
+                &item,
+                RunMode::Manual,
+                &BTreeMap::new(),
+                None,
+                ids::BOX,
+                None,
+            )
+            .await
+            .expect("a git repo beside a folder resolves")
+        }
+
+        /// P12: under a project default of `push` the git repo is frozen and the folder is not;
+        /// a `pull_request` git repo beside a folder that copies resolves.
+        #[tokio::test]
+        async fn a_folder_beside_a_git_repo_is_never_frozen_for_integration() {
+            let store = store_with_settings(json!({ "integrate": "push" }));
+            let core = add_repo(
+                &store,
+                "core",
+                Vcs::Git,
+                true,
+                Some("https://forge.example/o/core.git"),
+            )
+            .await;
+            let notes = add_repo(&store, "notes", Vcs::Folder, false, None).await;
+            let resolved = resolve_both(&store).await;
+            let mut scope = resolved.repo_scope.clone();
+            scope.sort_unstable();
+            let mut both = vec![core, notes];
+            both.sort_unstable();
+            assert_eq!(scope, both);
+            assert_eq!(
+                resolved
+                    .snapshot
+                    .integrate
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![core],
+                "the folder writes no record"
+            );
+
+            let store = MemStore::demo();
+            let core = integrating_repo(&store, IntegrateMode::PullRequest).await;
+            add_repo(&store, "notes", Vcs::Folder, false, None).await;
+            let resolved = resolve_both(&store).await;
+            assert_eq!(
+                resolved
+                    .snapshot
+                    .integrate
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![core]
             );
         }
     }

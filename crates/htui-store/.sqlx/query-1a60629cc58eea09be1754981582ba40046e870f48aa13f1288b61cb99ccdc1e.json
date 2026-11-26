@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT scoped.id AS \"id!: RepoId\"\n                 FROM unnest($1::uuid[]) AS scoped(id)\n                WHERE NOT EXISTS (SELECT 1 FROM repo\n                                   WHERE repo.id = scoped.id AND repo.archived_at IS NULL)\n                LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: RepoId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1a60629cc58eea09be1754981582ba40046e870f48aa13f1288b61cb99ccdc1e"
+}

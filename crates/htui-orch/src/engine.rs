@@ -2782,10 +2782,17 @@ where
             .unwrap_or_default();
         let trees = self.parts.store.step_trees(step.id).await?;
         let repos = self.parts.store.repos(run.project_id).await?;
-        let (cwd, extra_dirs) = chat_dirs(&trees, &repos).ok_or_else(|| EngineError::Snapshot {
-            run: run.id,
-            reason: "the step has no tree to chat in".to_owned(),
-        })?;
+        // MOD-145 P15: a repo-less step chats in the session folder its walk recorded.
+        let (cwd, extra_dirs) = chat_dirs(&trees, &repos)
+            .or_else(|| {
+                step.isolation_path
+                    .as_ref()
+                    .map(|path| (PathBuf::from(path), Vec::new()))
+            })
+            .ok_or_else(|| EngineError::Snapshot {
+                run: run.id,
+                reason: "the step has no tree to chat in".to_owned(),
+            })?;
 
         let caps = htui_agent::registry::caps_for(&agent);
         // MOD-37 M5: the handoff is built for both openings. A `Resume` carries it as the fallback
@@ -3301,7 +3308,8 @@ where
                     })?,
             ),
         };
-        let repos = self.parts.store.repos(reads.item.project_id).await?;
+        // MOD-106, MOD-145 P17: names from every repo, archived ones included, and the folder trees.
+        let repos = &reads.repos;
         // MOD-133 D11: every run's integration records, for the summary's section.
         let mut integrations = Vec::new();
         for run in &reads.summaries {
@@ -3311,7 +3319,8 @@ where
             &reads.item,
             &reads.summaries,
             &reads.commits,
-            &repos,
+            &reads.folders,
+            repos,
             DocumentId::new(),
             self.parts.user,
             self.now(),
@@ -4249,6 +4258,7 @@ where
                 checklist,
                 &reads.summaries,
                 &reads.commits,
+                &reads.folders,
                 &heads,
                 &links,
             )
@@ -4336,12 +4346,36 @@ where
     async fn close_out_reads(&self, item: ItemId) -> Result<CloseOutReads, EngineError> {
         let row = self.item(item).await?;
         let summaries = self.parts.store.runs(item).await?;
+        let repos = self.parts.store.repos_with_archived(row.project_id).await?;
+        let is_folder = |repo: RepoId| {
+            repos
+                .iter()
+                .any(|row| row.id == repo && row.vcs == htui_core::model::Vcs::Folder)
+        };
+        let any_folder = repos
+            .iter()
+            .any(|repo| repo.vcs == htui_core::model::Vcs::Folder);
         let mut runs = Vec::with_capacity(summaries.len());
         let mut commits = Vec::new();
+        let mut folders = Vec::new();
         for summary in &summaries {
             runs.push(self.run(summary.id).await?);
             for step in &summary.steps {
                 commits.push((step.id, self.parts.store.step_commits(step.id).await?));
+                // MOD-145 P17: only a project with a folder pays for the tree reads.
+                if any_folder {
+                    let trees: Vec<RunStepTree> = self
+                        .parts
+                        .store
+                        .step_trees(step.id)
+                        .await?
+                        .into_iter()
+                        .filter(|tree| is_folder(tree.repo_id))
+                        .collect();
+                    if !trees.is_empty() {
+                        folders.push((step.id, trees));
+                    }
+                }
             }
         }
         Ok(CloseOutReads {
@@ -4349,6 +4383,8 @@ where
             summaries,
             runs,
             commits,
+            folders,
+            repos,
         })
     }
 
@@ -4472,7 +4508,13 @@ where
             };
             if let std::collections::btree_map::Entry::Vacant(slot) = repos.entry(record.project_id)
             {
-                slot.insert(self.parts.store.repos(record.project_id).await?);
+                // C73: an archived repo still prints its name.
+                slot.insert(
+                    self.parts
+                        .store
+                        .repos_with_archived(record.project_id)
+                        .await?,
+                );
             }
             let repo = repos
                 .get(&record.project_id)
@@ -4782,10 +4824,27 @@ where
         let commits = self.parts.store.step_commits(step.id).await?;
         let output = self.output_of(item, phase, step.id).await?;
         let command_runs = self.parts.store.command_runs(step.id).await?;
+        // MOD-145 P16: a folder writes no commit row, so only the scope's git repos can prove a
+        // capture landed; a folder-only scope is vacuous, as an empty one is.
+        let folders: BTreeSet<RepoId> = self
+            .parts
+            .store
+            .repos_with_archived(run.project_id)
+            .await?
+            .into_iter()
+            .filter(|repo| !repo.vcs.is_git())
+            .map(|repo| repo.id)
+            .collect();
+        let git_scope: Vec<RepoId> = run
+            .repo_scope
+            .iter()
+            .filter(|repo| !folders.contains(repo))
+            .copied()
+            .collect();
         let (_, adjudication) = recover::classify(
             step,
             phase,
-            &run.repo_scope,
+            &git_scope,
             &trees,
             &commits,
             output.is_some(),
@@ -6310,7 +6369,11 @@ where
                 | ResolveError::LocalFanOut { .. }
                 | ResolveError::NoCandidate { .. }
                 | ResolveError::UnknownTouchedRepo { .. }
-                | ResolveError::DivideRefused { .. }),
+                | ResolveError::DivideRefused { .. }
+                | ResolveError::NeedsRepo { .. }
+                | ResolveError::FolderNeedsGit { .. }
+                | ResolveError::FolderFanOut { .. }
+                | ResolveError::FolderDivide { .. }),
             ) => {
                 let body = format!(
                     "live graph not comparable: run {run} walks its snapshot `{lifted}` \
@@ -6861,15 +6924,29 @@ where
             .store
             .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &trees)
             .await?;
+        // MOD-145 P15: a repo-less step has no tree to name its folder, so the session's own is
+        // recorded: a promoted chat and the Runs pane open it.
+        if trees.is_empty() {
+            self.parts
+                .store
+                .set_isolation_path(
+                    StepFence::Lease(self.parts.owner),
+                    step.id,
+                    &prepared.cwd.to_string_lossy(),
+                )
+                .await?;
+        }
         // MOD-139 M3 D3, D4: the deterministic pre-merge of the done parts, after the tree rows and
         // before the commits are recorded (P-21); its report is the item note and stage 3's.
         let premerge = match &integrate {
             Some(stage) => Some(Box::pin(self.premerge(run, step, phase, stage, &trees)).await?),
             None => None,
         };
+        // MOD-145 P7: a folder has no commit to start from, so it has no commit row.
         let before: Vec<RunStepCommit> = prepared
             .trees
             .iter()
+            .filter(|tree| tree.vcs.is_git())
             .map(|tree| RunStepCommit {
                 run_step_id: step.id,
                 repo_id: tree.tree.repo_id,
@@ -7578,7 +7655,11 @@ where
             .verify
             .run(VerifyRequest {
                 command: phase.verify_command.clone(),
-                cwd: primary.map(|tree| PathBuf::from(&tree.path)),
+                // MOD-145 P15: a repo-less step verifies in its session folder.
+                cwd: primary.map_or_else(
+                    || trees.is_empty().then(|| session_cwd.to_path_buf()),
+                    |tree| Some(PathBuf::from(&tree.path)),
+                ),
                 remaining: if deadline_cut {
                     Some(std::time::Duration::ZERO)
                 } else {
@@ -8326,9 +8407,23 @@ where
                 .store
                 .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &rows)
                 .await?;
+            // MOD-145 P15 (F2 O-L3): a repo-less candidate records its session folder, as
+            // `walk_live_step` does.
+            if rows.is_empty() {
+                self.parts
+                    .store
+                    .set_isolation_path(
+                        StepFence::Lease(self.parts.owner),
+                        step.id,
+                        &prepared.cwd.to_string_lossy(),
+                    )
+                    .await?;
+            }
+            // MOD-145 P7: a folder has no commit row.
             let before: Vec<RunStepCommit> = prepared
                 .trees
                 .iter()
+                .filter(|tree| tree.vcs.is_git())
                 .map(|tree| RunStepCommit {
                     run_step_id: step.id,
                     repo_id: tree.tree.repo_id,
@@ -9084,9 +9179,23 @@ where
                 .store
                 .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &rows)
                 .await?;
+            // MOD-145 P15 (F2 O-L3): a repo-less part records its session folder, as
+            // `walk_live_step` does.
+            if rows.is_empty() {
+                self.parts
+                    .store
+                    .set_isolation_path(
+                        StepFence::Lease(self.parts.owner),
+                        step.id,
+                        &prepared.cwd.to_string_lossy(),
+                    )
+                    .await?;
+            }
+            // MOD-145 P7: a folder has no commit row.
             let before: Vec<RunStepCommit> = prepared
                 .trees
                 .iter()
+                .filter(|tree| tree.vcs.is_git())
                 .map(|tree| RunStepCommit {
                     run_step_id: step.id,
                     repo_id: tree.tree.repo_id,
@@ -10440,7 +10549,7 @@ where
                     .store
                     .record_commits(StepFence::Lease(self.parts.owner), step.id, &after)
                     .await?;
-                Ok(None)
+                Box::pin(self.sync_folders(run, step, &trees)).await
             }
             Err(err) => {
                 let bases = trees
@@ -10456,6 +10565,44 @@ where
                 Ok(Some(self.park_run(run, step, &reason).await?))
             }
         }
+    }
+
+    /// MOD-145 P8, P13: a `done` step's folder copies go back to their sources once its git trees
+    /// are merged ([`Isolator::sync_folders`], which answers nothing for a step without one), and
+    /// each count is recorded on its tree row. A refusal (`folder_conflict`) writes nothing in any
+    /// folder and parks the run with its sentence, the git merge already recorded; `Unblock`
+    /// retries the reconcile, and with it the copy-back.
+    async fn sync_folders(
+        &self,
+        run: &Run,
+        step: &RunStep,
+        trees: &[RunStepTree],
+    ) -> Result<Option<Rest>, EngineError> {
+        let synced = match self
+            .place_of(run)
+            .await?
+            .trees
+            .sync_folders(step.id, trees)
+            .await
+        {
+            Ok(synced) => synced,
+            Err(IsolateError::Refused(reason)) => {
+                return Ok(Some(self.park_run(run, step, &reason).await?));
+            }
+            Err(err) => return Ok(Some(self.park_run(run, step, &err.to_string()).await?)),
+        };
+        for folder in synced {
+            self.parts
+                .store
+                .record_folder_sync(
+                    StepFence::Lease(self.parts.owner),
+                    step.id,
+                    folder.repo,
+                    i32::try_from(folder.files_changed).unwrap_or(i32::MAX),
+                )
+                .await?;
+        }
+        Ok(None)
     }
 
     /// Parks a run whose step is already `done`: run, then the note.
@@ -12557,6 +12704,11 @@ struct CloseOutReads {
     runs: Vec<Run>,
     /// Every step's `run_step_commit` rows.
     commits: Vec<(StepId, Vec<RunStepCommit>)>,
+    /// MOD-145 P17: every step's `run_step_tree` rows whose repo is a plain folder.
+    folders: Vec<(StepId, Vec<RunStepTree>)>,
+    /// MOD-106: the project's repos, archived ones included, so a repo archived since its run
+    /// still names its rows.
+    repos: Vec<Repo>,
 }
 
 /// What landing reads of one run (MOD-133 D9), once for all of its records.
@@ -13729,8 +13881,9 @@ mod tests {
                     project_id: ids::PROJECT_HTUI,
                     name: "htui".to_owned(),
                     remote_url: None,
-                    default_branch: "main".to_owned(),
+                    default_branch: Some("main".to_owned()),
                     is_primary: true,
+                    vcs: htui_core::model::Vcs::Git,
                 })
                 .await
                 .expect("the demo project has no repo yet");
@@ -13748,8 +13901,9 @@ mod tests {
                     project_id: ids::PROJECT_HTUI,
                     name: name.to_owned(),
                     remote_url: None,
-                    default_branch: "main".to_owned(),
+                    default_branch: Some("main".to_owned()),
                     is_primary: true,
+                    vcs: htui_core::model::Vcs::Git,
                 })
                 .await
                 .expect("the demo project has no repo yet");
@@ -13968,6 +14122,150 @@ mod tests {
             [0],
             "a `fan_out = 1` phase asks once, for index 0"
         );
+    }
+
+    /// F2 O-L3: a repo-less fan-out group's candidates have no tree row, so each records its
+    /// session folder as `isolation_path`, as a single step does (MOD-145 P15): the Runs pane
+    /// opens it. (`PromoteStep` refuses every candidate, `PromoteCandidate`, so a candidate never
+    /// opens a chat from it.)
+    #[tokio::test]
+    async fn a_repo_less_candidate_records_its_session_folder() {
+        let harness = Harness::new().await;
+        harness.free_feat_3().await;
+        harness
+            .repoint(ids::HTUI_FEAT_3, |phase| {
+                if phase.name == "prd" {
+                    phase.fan_out = 2;
+                }
+            })
+            .await;
+
+        let CommandOutcome::Started { run, .. } = harness
+            .dispatch(Command::StartRun {
+                item: ids::HTUI_FEAT_3,
+                mode: RunMode::Manual,
+                repo_scope: None,
+                workspace: None,
+                on: None,
+            })
+            .await
+            .expect("the walk starts")
+        else {
+            panic!("`StartRun` answers `Started`");
+        };
+        let candidates: Vec<_> = harness
+            .orch
+            .steps(run)
+            .await
+            .into_iter()
+            .filter(|step| step.phase_name == "prd")
+            .collect();
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        for step in &candidates {
+            assert!(
+                harness
+                    .orch
+                    .store
+                    .step_trees(step.id)
+                    .await
+                    .expect("MemStore never fails a read")
+                    .is_empty(),
+                "no repo, no tree"
+            );
+            assert_eq!(
+                step.isolation_path.as_deref(),
+                Some(format!("/fake/trees/{run}/{}", step.id).as_str()),
+                "candidate {}",
+                step.fanout_index
+            );
+        }
+    }
+
+    /// F2 O-L3: a repo-less divided node's parts have no tree row either, so each records its
+    /// session folder as `isolation_path`.
+    #[tokio::test]
+    async fn a_repo_less_part_records_its_session_folder() {
+        let harness = Harness::new().await;
+        harness.free_feat_3().await;
+        harness
+            .repoint(ids::HTUI_FEAT_3, |phase| {
+                phase.gate = Gate::Never;
+                phase.input_kinds.clear();
+            })
+            .await;
+        let store = &harness.orch.store;
+        let graph = store
+            .resolve_graph(ids::HTUI_FEAT_3)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the item resolves to a graph")
+            .graph
+            .id;
+        let mut body = store
+            .graph_body(graph)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("the item's graph is there");
+        let node = body
+            .nodes
+            .iter_mut()
+            .find(|node| node.phase.name == "implement")
+            .expect("FEAT-3's graph has `implement`");
+        node.phase.split = htui_core::model::Split::Divide;
+        node.phase.fan_out = 1;
+        let phase = node.phase.id;
+        node.parts = ["api", "ui"]
+            .into_iter()
+            .enumerate()
+            .map(|(position, key)| htui_core::model::PhasePart {
+                phase_id: phase,
+                position: i32::try_from(position).expect("two parts"),
+                key: key.to_owned(),
+                title: format!("The {key}"),
+                brief: format!("Build the {key} part."),
+                owned_paths: vec![format!("src/{key}/**")],
+                acceptance: None,
+                agent_id: None,
+                model: None,
+                persona_id: None,
+            })
+            .collect();
+        let revision = body.graph.revision;
+        let outcome = store
+            .replace_graph(graph, revision, body)
+            .await
+            .expect("the store takes the divided graph");
+        assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+
+        let CommandOutcome::Started { run, .. } = harness
+            .dispatch(Command::StartRun {
+                item: ids::HTUI_FEAT_3,
+                mode: RunMode::Manual,
+                repo_scope: None,
+                workspace: None,
+                on: None,
+            })
+            .await
+            .expect("the divided walk starts")
+        else {
+            panic!("`StartRun` answers `Started`");
+        };
+        let parts: Vec<_> = harness
+            .orch
+            .steps(run)
+            .await
+            .into_iter()
+            .filter(|step| step.role == StepRole::Part)
+            .collect();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        for part in &parts {
+            assert_eq!(
+                part.isolation_path.as_deref(),
+                Some(format!("/fake/trees/{run}/{}", part.id).as_str()),
+                "part {}",
+                part.id
+            );
+        }
     }
 
     /// Plan D71 across a group: the selector is asked once per `fanout_index`, every index before
@@ -14195,8 +14493,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the project has no repo yet");
@@ -15327,8 +15626,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the project has no repo yet");
@@ -18295,6 +18595,104 @@ mod tests {
         );
     }
 
+    /// `FEAT-3`'s live `implement` phase, edited through `replace_graph`.
+    async fn edit_live_implement(harness: &Harness, edit: impl FnOnce(&mut StepGraphPhase)) {
+        let store = &harness.orch.store;
+        let graph = store
+            .resolve_graph(ids::HTUI_FEAT_3)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("FEAT-3 resolves")
+            .graph
+            .id;
+        let mut body = store
+            .graph_body(graph)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("FEAT-3's graph is there");
+        edit(
+            &mut body
+                .nodes
+                .iter_mut()
+                .find(|node| node.phase.name == "implement")
+                .expect("the graph has an `implement` phase")
+                .phase,
+        );
+        let revision = body.graph.revision;
+        let outcome = store
+            .replace_graph(graph, revision, body)
+            .await
+            .expect("the store takes the edited phase");
+        assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+    }
+
+    /// The `live graph not comparable` note of `FEAT-3` holding `needle`, after `run` resumed
+    /// `Walked`.
+    async fn assert_walked_with_note(
+        harness: &Harness,
+        run: htui_core::model::RunId,
+        needle: &str,
+    ) {
+        let resumed = harness
+            .resume(run)
+            .await
+            .expect("the run walks its snapshot");
+        assert!(matches!(resumed, Resume::Walked(_)), "{resumed:?}");
+        let notes = harness
+            .orch
+            .store
+            .notes(ids::HTUI_FEAT_3)
+            .await
+            .expect("MemStore never fails a read");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.body.contains("live graph not comparable")
+                    && note.body.contains(needle)),
+            "{needle}: {notes:?}"
+        );
+    }
+
+    /// MOD-145 P11 (C30) on the resume path: a v1 run whose live graph now has a `needs_repo`
+    /// phase on a repo-less project is a run-start rule, so it walks its snapshot with a note
+    /// instead of failing the resume.
+    #[tokio::test]
+    async fn resume_window_walks_a_v1_run_whose_live_graph_needs_a_repo() {
+        let harness = Harness::new().await;
+        let (run, _) = started(&harness).await;
+        crate::fake::rewrite_as_v1(&harness.orch.store, run).await;
+        edit_live_implement(&harness, |phase| phase.needs_repo = true).await;
+        assert_walked_with_note(&harness, run, "`implement` needs a repo").await;
+    }
+
+    /// MOD-145 P11 (C30): the folder refusals are run-start rules too; a v1 run over a folder
+    /// whose live `implement` turned `shared_serialized` walks its snapshot with a note.
+    #[tokio::test]
+    async fn resume_window_walks_a_v1_run_whose_live_graph_cannot_run_over_its_folder() {
+        let harness = Harness::new().await;
+        harness
+            .orch
+            .store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: "notes".to_owned(),
+                remote_url: None,
+                default_branch: None,
+                is_primary: true,
+                vcs: htui_core::model::Vcs::Folder,
+            })
+            .await
+            .expect("the demo project has no repo yet");
+        let (run, _) = started(&harness).await;
+        crate::fake::rewrite_as_v1(&harness.orch.store, run).await;
+        edit_live_implement(&harness, |phase| {
+            phase.isolation = Some(htui_core::model::Isolation::SharedSerialized);
+        })
+        .await;
+        assert_walked_with_note(&harness, run, "`notes` is a plain folder").await;
+    }
+
     /// Plan D130 (review L3): a lease that cannot be taken is `LeaseHeld` only when another
     /// orchestrator's lease is live. A `queued` run (never claimed) and a finished one are not
     /// held by anyone; `resume` names their status instead, as every other status refusal does.
@@ -20289,8 +20687,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "docs".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no `docs` repo yet");
@@ -23761,8 +24160,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no repo yet");
@@ -23944,8 +24344,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: Some("https://forge.example/o/htui.git".to_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no repo yet");
@@ -24439,8 +24840,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: Some("https://forge.example/o/htui.git".to_owned()),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the demo project has no repo yet");
@@ -25300,14 +25702,17 @@ mod tests {
         assert!(prompt.trim.excerpts.files.is_empty());
     }
 
-    /// Plan D119 and the overlap rule (blueprint P-3, D133): with no primary repo a bare glob
-    /// names no repo, so nothing is selected **as touched**. Tier 5 may still pick the file.
+    /// Plan D119 and the overlap rule (blueprint P-3, D133): a bare glob names the primary repo
+    /// only, so a non-primary repo's file is never selected **as touched**. Tier 5 may still pick
+    /// the file. Since MOD-106 a project with live repos always has a primary, so the case plants
+    /// one (`docs`) outside the run's scope instead of leaving the project without one.
     #[tokio::test]
-    async fn a_bare_glob_without_a_primary_matches_no_repo() {
+    async fn a_bare_glob_matches_no_repo_but_the_primary() {
         use htui_core::prompt::excerpt::{ExcerptReason, RootSource};
 
         let harness = Harness::new().await;
         let dir = tempfile::tempdir().expect("a throwaway root");
+        harness.add_primary_repo_named("docs").await;
         let repo = RepoId::new();
         harness
             .orch
@@ -25317,11 +25722,12 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "htui".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
-            .expect("the demo project has no repo yet");
+            .expect("a second, non-primary repo");
         write_tree(dir.path(), repo, "src/lib.rs", "pub fn marker() {}\n");
         harness.orch.isolator.root_trees_at(dir.path());
         touch_feat_3(&harness, &["src/lib.rs"]).await;
@@ -25547,8 +25953,9 @@ mod tests {
                     project_id: project,
                     name: name.clone(),
                     remote_url: None,
-                    default_branch: "main".to_owned(),
+                    default_branch: Some("main".to_owned()),
                     is_primary: idx == 0,
+                    vcs: htui_core::model::Vcs::Git,
                 })
                 .await
                 .expect("create repo");

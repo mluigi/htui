@@ -36,8 +36,8 @@ use crate::command::{
 use crate::components::components_not_on_target;
 use crate::isolate::Clock;
 use crate::isolate::{
-    ChangedPaths, EnvFiles, FanoutSlot, IsolateError, IsolatorFuture, LandRequest, PartTip,
-    PinView, Prepared, ResetReport, RunBranches,
+    ChangedPaths, EnvFiles, FanoutSlot, FolderSync, IsolateError, IsolatorFuture, LandRequest,
+    PartTip, PinView, Prepared, ResetReport, RunBranches,
 };
 use crate::land::short_hash;
 use crate::target::collect::{CollectOutcome, Consent};
@@ -89,6 +89,12 @@ pub fn prepare_failed_unnoted() -> String {
 #[must_use]
 pub fn target_gone() -> String {
     "the run's target is gone".to_owned()
+}
+
+/// MOD-145 P19: a driven run's scope holds a plain folder, which never leaves this box.
+#[must_use]
+pub fn folder_not_on_target(repo: &str) -> String {
+    format!("`{repo}` is a plain folder: it runs on this box only")
 }
 
 /// A repo of the run's scope is no longer one of its project's.
@@ -300,6 +306,18 @@ where
             let failure = components_not_on_target(binding.target.kind);
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);
         }
+        // MOD-145 P19: a plain folder is never cloned, so a driven run over one is refused before
+        // its target opens or anything is seeded.
+        let every_repo = self.parts.store.repos_with_archived(row.project_id).await?;
+        if let Some(folder) = row.repo_scope.iter().find_map(|id| {
+            every_repo
+                .iter()
+                .find(|repo| repo.id == *id && !repo.vcs.is_git())
+        }) {
+            let failure =
+                prepare_refused(&binding.target.name, &folder_not_on_target(&folder.name));
+            return self.prepare_refusal(&row, stage, &failure).await.map(Some);
+        }
         let Some(targets) = self.parts.targets else {
             let failure = prepare_refused(&binding.target.name, &no_target_ops());
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);
@@ -370,11 +388,15 @@ where
         repo: &Repo,
         local_branch: &str,
     ) -> Result<Result<(), String>, EngineError> {
+        // MOD-145: a folder has no branch to seed a target from; it never leaves its box.
+        let Some(base_branch) = repo.default_branch.clone() else {
+            return Ok(Err(htui_core::model::folder_not_cloneable(&repo.name)));
+        };
         let dir = target_dir(run.id, repo.id);
         let request = PrepareRepo {
             run: run.id,
             repo: repo.id,
-            base_branch: repo.default_branch.clone(),
+            base_branch,
             remote_url: repo.remote_url.clone(),
             target_dir: dir.clone(),
             run_branch: run_branch(run.id),
@@ -1088,6 +1110,14 @@ impl<I: Isolator + ?Sized> Isolator for RunTrees<'_, I> {
 
     fn land<'a>(&'a self, request: &'a LandRequest) -> IsolatorFuture<'a, LandOutcome> {
         delegate!(self, RunTrees, |inner| inner.land(request))
+    }
+
+    fn sync_folders<'a>(
+        &'a self,
+        step: StepId,
+        trees: &'a [RunStepTree],
+    ) -> IsolatorFuture<'a, Vec<FolderSync>> {
+        delegate!(self, RunTrees, |inner| inner.sync_folders(step, trees))
     }
 }
 

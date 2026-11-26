@@ -54,7 +54,8 @@ Claude Code session.
   printed as text (see [Text output](#text-output)) and the exit codes are the same.
 - **`--project <SLUG>`** scopes the command to one project.
 - **`--cwd <PATH>`** scopes the command to the project whose repository, registered on this box,
-  contains `PATH`. `--cwd .` means the current directory.
+  contains `PATH`, else to the workspace whose folder on this box contains it. `--cwd .` means
+  the current directory.
 - `--project` and `--cwd` cannot be given together.
 - **`--decisions`** (search only) keeps decisions only: items closed as `done`, `concluded` or
   `rejected`, and their documents.
@@ -88,8 +89,12 @@ the top level need `--search-items`; `htui --json` alone is a usage error.
   - Containment is per path component: `/src/htui2` is not inside `/src/htui`.
   - The deepest checkout wins, so a checkout nested inside another one is found.
   - A registered path that no longer exists on disk cannot contain `PATH`, so it never matches.
+  - `PATH` in no registered checkout but inside a workspace's folder on this box reads that whole
+    workspace, as the default does for the first one (its projects and its own items). The folder
+    is the one **Workspaces** sets for this box, else `~/workspaces/<slug>`. A checkout inside
+    the folder still wins, and of two folders holding `PATH` the deeper one does.
   - `PATH` that cannot be resolved is refused with `cwd_unresolved`; `PATH` in no registered
-    checkout with `cwd_unmatched`.
+    checkout and no workspace folder with `cwd_unmatched`.
   - When the deepest checkout is registered for two or more projects, htui does not pick one: it
     refuses with `cwd_ambiguous`. Name the project with `--project` instead.
   - `--cwd` needs this box's `box.toml`, because the box id decides which checkouts are "this
@@ -98,7 +103,8 @@ the top level need `--search-items`; `htui --json` alone is a usage error.
 
 `--search-items` keeps its own default: **every workspace**, each workspace's own items and
 documents (its `WS` items and its `goals` document) included, before its projects.
-`--project` and `--cwd` narrow it to one project, with the same rules as above, and
+`--project` and `--cwd` narrow it to one project, with the same rules as above (`--cwd` inside
+a workspace folder and no checkout narrows it to that workspace, its own items included), and
 `--project @<workspace>` (a workspace's slug after `@`, such as `@platform`) narrows it to that
 workspace's own items and documents alone. `--index-items` covers the same scopes.
 
@@ -438,7 +444,7 @@ Every `error.code`, with the `store` it comes with and the exit code:
 | `unknown_project` | `refused` | 2 | all | `--project` names no project (or, as `@<workspace>` on `--search-items`, no workspace). |
 | `cwd_unresolved` | `refused` | 2 | all | `--cwd`'s path cannot be resolved on this machine. |
 | `no_box` | `refused` | 2 | all | `--cwd` was given, but this machine has no `box.toml`. |
-| `cwd_unmatched` | `refused` | 2 | all | `--cwd`'s path is in no repository registered on this box. |
+| `cwd_unmatched` | `refused` | 2 | all | `--cwd`'s path is in no repository registered on this box and no workspace folder on it. |
 | `cwd_ambiguous` | `refused` | 2 | all | `--cwd`'s deepest checkout is registered for two or more projects. |
 | `read_failed` | `error` | 1 | all | A read failed after the connect, with something other than an unreachable store. |
 | `no_qdrant_url` | `refused` | 2 | search | No Qdrant URL is set: no `HTUI_QDRANT_URL` in the environment and no `qdrant_url` setting in Postgres. Set one in **Settings › Qdrant** or with `htui --set-qdrant-url`. |

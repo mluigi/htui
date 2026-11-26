@@ -70,7 +70,7 @@ use crate::model::{
     PREPARE_KEY, PREPARE_POSITION, RequestCollect, RunCollect, collect_column_is_blank,
     collect_hash_refused,
 };
-use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog};
+use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog, Vcs};
 use crate::model::{
     ENV_PRESET_NAME_MAX, EnvPreset, EnvPresetId, EnvPresetPatch, NewEnvPreset,
     env_preset_patch_refusal, new_env_preset_refusal,
@@ -165,6 +165,11 @@ use crate::store::traits::{
     reserved_phase_name, retry_limit_negative, split_fan_out_mismatch,
 };
 use crate::store::traits::{document_already_pinned, document_outside_reach};
+use crate::store::traits::{
+    files_changed_negative, folder_has_no_git_fields, folder_integrates_locally, git_needs_branch,
+    no_folder_copy, primary_required, repo_archived, repo_in_use, step_has_trees,
+    successor_not_live,
+};
 use crate::store::traits::{invalid_prefix, scope_row_run_workspace, workspace_prefix_taken};
 use crate::store::traits::{
     part_of_another_planner, part_of_another_run, plan_admission_refusal, plan_not_proposed,
@@ -612,6 +617,30 @@ pub const CASES: &[&str] = &[
     "settle_integration_lands_or_refuses_once",
     "an_unlanded_integration_holds_its_dependents",
     "update_repo_sets_and_clears_integrate",
+    "a_first_repo_is_primary_whatever_the_flag",
+    "a_second_repo_keeps_the_flag",
+    "unflagging_the_primary_is_refused",
+    "archive_promotes_the_named_successor",
+    "archive_promotes_the_oldest_live_without_one",
+    "archiving_the_last_repo_leaves_the_project_repo_less",
+    "archive_refuses_a_successor_that_is_not_live",
+    "archive_refuses_a_repo_a_live_run_scopes",
+    "archive_is_a_cas",
+    "an_archived_repo_refuses_updates",
+    "repos_lists_live_repos_only",
+    "repos_with_archived_lists_both",
+    "an_archived_name_registers_again",
+    "a_folder_refuses_git_fields",
+    "a_git_repo_needs_a_branch",
+    "a_folder_integrates_locally",
+    "a_requested_scope_naming_an_archived_repo_is_refused",
+    "set_isolation_path_writes_the_session_folder",
+    "record_folder_sync_sets_files_changed",
+    "record_folder_sync_refuses_a_row_that_is_not_a_copy",
+    // MOD-145 F1: the fix round's store and model findings (S-L3, S-L4)
+    "upsert_step_tree_leaves_files_changed_alone",
+    "record_folder_sync_refuses_a_git_repos_copy",
+    "set_isolation_path_refuses_a_step_with_trees",
     // MOD-133 M2: the landing state, the refused waiting row and the retry (E1-E5)
     "the_latest_done_runs_landing_derives_the_item_state",
     "waiting_candidates_hold_an_open_item_over_a_refused_landing",
@@ -2026,6 +2055,75 @@ async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         }
         "update_repo_sets_and_clears_integrate" => {
             boxed(update_repo_sets_and_clears_integrate, store).await;
+        }
+        "a_first_repo_is_primary_whatever_the_flag" => {
+            boxed(a_first_repo_is_primary_whatever_the_flag, store).await;
+        }
+        "a_second_repo_keeps_the_flag" => {
+            boxed(a_second_repo_keeps_the_flag, store).await;
+        }
+        "unflagging_the_primary_is_refused" => {
+            boxed(unflagging_the_primary_is_refused, store).await;
+        }
+        "archive_promotes_the_named_successor" => {
+            boxed(archive_promotes_the_named_successor, store).await;
+        }
+        "archive_promotes_the_oldest_live_without_one" => {
+            boxed(archive_promotes_the_oldest_live_without_one, store).await;
+        }
+        "archiving_the_last_repo_leaves_the_project_repo_less" => {
+            boxed(archiving_the_last_repo_leaves_the_project_repo_less, store).await;
+        }
+        "archive_refuses_a_successor_that_is_not_live" => {
+            boxed(archive_refuses_a_successor_that_is_not_live, store).await;
+        }
+        "archive_refuses_a_repo_a_live_run_scopes" => {
+            boxed(archive_refuses_a_repo_a_live_run_scopes, store).await;
+        }
+        "archive_is_a_cas" => {
+            boxed(archive_is_a_cas, store).await;
+        }
+        "an_archived_repo_refuses_updates" => {
+            boxed(an_archived_repo_refuses_updates, store).await;
+        }
+        "repos_lists_live_repos_only" => {
+            boxed(repos_lists_live_repos_only, store).await;
+        }
+        "repos_with_archived_lists_both" => {
+            boxed(repos_with_archived_lists_both, store).await;
+        }
+        "an_archived_name_registers_again" => {
+            boxed(an_archived_name_registers_again, store).await;
+        }
+        "a_folder_refuses_git_fields" => {
+            boxed(a_folder_refuses_git_fields, store).await;
+        }
+        "a_git_repo_needs_a_branch" => {
+            boxed(a_git_repo_needs_a_branch, store).await;
+        }
+        "a_folder_integrates_locally" => {
+            boxed(a_folder_integrates_locally, store).await;
+        }
+        "a_requested_scope_naming_an_archived_repo_is_refused" => {
+            boxed(a_requested_scope_naming_an_archived_repo_is_refused, store).await;
+        }
+        "set_isolation_path_writes_the_session_folder" => {
+            boxed(set_isolation_path_writes_the_session_folder, store).await;
+        }
+        "record_folder_sync_sets_files_changed" => {
+            boxed(record_folder_sync_sets_files_changed, store).await;
+        }
+        "record_folder_sync_refuses_a_row_that_is_not_a_copy" => {
+            boxed(record_folder_sync_refuses_a_row_that_is_not_a_copy, store).await;
+        }
+        "upsert_step_tree_leaves_files_changed_alone" => {
+            boxed(upsert_step_tree_leaves_files_changed_alone, store).await;
+        }
+        "record_folder_sync_refuses_a_git_repos_copy" => {
+            boxed(record_folder_sync_refuses_a_git_repos_copy, store).await;
+        }
+        "set_isolation_path_refuses_a_step_with_trees" => {
+            boxed(set_isolation_path_refuses_a_step_with_trees, store).await;
         }
         "the_latest_done_runs_landing_derives_the_item_state" => {
             boxed(the_latest_done_runs_landing_derives_the_item_state, store).await;
@@ -7966,8 +8064,9 @@ fn new_repo(project: ProjectId, name: &str, is_primary: bool) -> NewRepo {
         project_id: project,
         name: name.to_owned(),
         remote_url: Some(format!("git@example.invalid:{name}.git")),
-        default_branch: "main".to_owned(),
+        default_branch: Some("main".to_owned()),
         is_primary,
+        vcs: Vcs::Git,
     }
 }
 
@@ -8021,6 +8120,7 @@ fn new_phase(graph: StepGraphId, position: i32, name: &str) -> StepGraphPhase {
         subgraph_graph_id: None,
         subgraph_source: None,
         updated_at: Utc::now(),
+        needs_repo: false,
     }
 }
 
@@ -9066,6 +9166,40 @@ async fn repo_round_trip_and_primary_flag<S: WriteStore>(store: &S) {
             .collect::<Vec<_>>(),
         vec![(ids::BOX, "/src/two".to_owned())],
         "{CASE}: the per-box checkout path is replaced in place (R-BOX-4)"
+    );
+
+    // MOD-145 P3: a folder round-trips its kind, with no remote and no branch; a git row reads
+    // back as git, live.
+    let notes = store
+        .create_repo(NewRepo {
+            vcs: Vcs::Folder,
+            remote_url: None,
+            default_branch: None,
+            ..new_repo(ids::PROJECT_HTUI, "notes", false)
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (
+            notes.vcs,
+            notes.remote_url.as_deref(),
+            notes.default_branch.as_deref(),
+            notes.archived_at,
+        ),
+        (Vcs::Folder, None, None, None),
+        "{CASE}: the create answers the folder as written"
+    );
+    let rows = store.repos(ids::PROJECT_HTUI).await.expect(CASE);
+    assert_eq!(
+        rows.iter().find(|row| row.id == notes.id),
+        Some(&notes),
+        "{CASE}: the folder reads back as it was created"
+    );
+    assert!(
+        rows.iter()
+            .filter(|row| row.id != notes.id)
+            .all(|row| row.vcs == Vcs::Git && row.default_branch.is_some() && row.is_live()),
+        "{CASE}: every other row is a live git repo with its branch, got {rows:?}"
     );
 }
 
@@ -16635,6 +16769,7 @@ fn step_rows(step: StepId, repo: RepoId, label: &str) -> (RunStepTree, RunStepCo
             path: format!("/srv/trees/{label}/core"),
             base_ref: "main".to_owned(),
             dirty: false,
+            files_changed: None,
         },
         RunStepCommit {
             run_step_id: step,
@@ -23395,6 +23530,7 @@ async fn trees_and_commits_round_trip<S: WriteStore>(store: &S) {
         ),
         base_ref: "main".to_owned(),
         dirty,
+        files_changed: None,
     };
     // `STEP_R2_PRD` belongs to the fixture's `RUN_2`; `run_steps` is the only read that carries
     // `run_step.isolation_path` through the seam.
@@ -23457,6 +23593,10 @@ async fn trees_and_commits_round_trip<S: WriteStore>(store: &S) {
     assert!(
         trees.first().is_some_and(|row| row.dirty),
         "{CASE}: and it replaced on the key"
+    );
+    assert!(
+        trees.iter().all(|row| row.files_changed.is_none()),
+        "{CASE}: no folder was synced, so `files_changed` reads back None (MOD-145 P3)"
     );
 
     let stray = RunStepTree {
@@ -27496,7 +27636,10 @@ fn integrate_entry(repo: &Repo, mode: IntegrateMode) -> (RepoId, IntegrateSnapsh
                 .remote_url
                 .clone()
                 .expect("new_repo gives every repo a remote"),
-            target_branch: repo.default_branch.clone(),
+            target_branch: repo
+                .default_branch
+                .clone()
+                .expect("new_repo gives every repo a branch"),
             run_branch: None,
         },
     )
@@ -28222,6 +28365,1073 @@ async fn update_repo_sets_and_clears_integrate<S: WriteStore>(store: &S) {
     );
 }
 
+// ---- MOD-106 / MOD-145 T3: the repo law (plan P4) ------------------------------------------
+//
+// A project with live repos has exactly one live primary: the first live repo is primary whatever
+// its flag says, the primary cannot be unflagged, and archiving it promotes a successor. Archived
+// repos leave `repos`, box choices and requested scopes, free their name and keep their history.
+// A folder has no remote and no branch and integrates locally only; a git repo needs a branch.
+
+/// MOD-145: a folder request with a fresh id: no remote, no branch.
+fn new_folder(project: ProjectId, name: &str, is_primary: bool) -> NewRepo {
+    NewRepo {
+        vcs: Vcs::Folder,
+        remote_url: None,
+        default_branch: None,
+        ..new_repo(project, name, is_primary)
+    }
+}
+
+/// MOD-106: `project`'s live repos as `(name, is_primary)`, in `repos` order.
+async fn repo_flags<S: WriteStore>(
+    case: &str,
+    store: &S,
+    project: ProjectId,
+) -> Vec<(String, bool)> {
+    store
+        .repos(project)
+        .await
+        .expect(case)
+        .into_iter()
+        .map(|row| (row.name, row.is_primary))
+        .collect()
+}
+
+/// MOD-106: `name` created in `project`, or a panic naming the case.
+async fn created_repo<S: WriteStore>(case: &str, store: &S, new: NewRepo) -> Repo {
+    let name = new.name.clone();
+    store
+        .create_repo(new)
+        .await
+        .unwrap_or_else(|error| panic!("{case}: repo `{name}` is created: {error}"))
+}
+
+/// MOD-106 P4: the project's first live repo is primary whatever `is_primary` says, a git repo
+/// and a folder alike, and so is the first live repo after the last one was archived.
+async fn a_first_repo_is_primary_whatever_the_flag<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_first_repo_is_primary_whatever_the_flag";
+    let git = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", false)).await;
+    assert!(git.is_primary, "{CASE}: the first git repo is primary");
+
+    let other = store
+        .create_project(new_project("t3-first-folder"))
+        .await
+        .expect(CASE);
+    let folder = created_repo(CASE, store, new_folder(other.id, "notes", false)).await;
+    assert!(folder.is_primary, "{CASE}: the first folder is primary");
+
+    let archived = applied(
+        CASE,
+        store
+            .archive_repo(git.id, git.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    assert!(
+        archived.archived_at.is_some(),
+        "{CASE}: the repo is archived"
+    );
+    let again = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "web", false)).await;
+    assert!(
+        again.is_primary,
+        "{CASE}: the first live repo after the last was archived is primary"
+    );
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await,
+        vec![("web".to_owned(), true)],
+        "{CASE}: one live primary"
+    );
+}
+
+/// MOD-106 P4: a second repo keeps its flag: `false` stays a plain repo, `true` demotes the
+/// primary in the same write.
+async fn a_second_repo_keeps_the_flag<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_second_repo_keeps_the_flag";
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", false)).await;
+    let docs = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    assert!(
+        !docs.is_primary,
+        "{CASE}: a second repo asked plain stays plain"
+    );
+    let notes = created_repo(CASE, store, new_folder(ids::PROJECT_HTUI, "notes", true)).await;
+    assert!(notes.is_primary, "{CASE}: a repo asked primary is primary");
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await,
+        vec![
+            ("core".to_owned(), false),
+            ("docs".to_owned(), false),
+            ("notes".to_owned(), true),
+        ],
+        "{CASE}: promoting demoted the first primary"
+    );
+}
+
+/// MOD-106 P4: `is_primary: Some(false)` on the primary is `primary_required` and writes
+/// nothing; `Some(false)` on a plain repo is a no-op that applies.
+async fn unflagging_the_primary_is_refused<S: WriteStore>(store: &S) {
+    const CASE: &str = "unflagging_the_primary_is_refused";
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let docs = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    refused_with(
+        CASE,
+        store
+            .update_repo(
+                core.id,
+                core.updated_at,
+                RepoPatch {
+                    is_primary: Some(false),
+                    name: Some("renamed".to_owned()),
+                    ..RepoPatch::default()
+                },
+            )
+            .await,
+        &primary_required("core"),
+        "unflagging the primary",
+    );
+    let rows = store.repos(ids::PROJECT_HTUI).await.expect(CASE);
+    assert_eq!(
+        rows.iter().find(|row| row.id == core.id),
+        Some(&core),
+        "{CASE}: the refusal wrote nothing"
+    );
+    let plain = applied(
+        CASE,
+        store
+            .update_repo(
+                docs.id,
+                docs.updated_at,
+                RepoPatch {
+                    is_primary: Some(false),
+                    ..RepoPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert!(!plain.is_primary, "{CASE}: a plain repo stays plain");
+}
+
+/// MOD-106 P4: archiving the primary with a named successor promotes that successor, and the
+/// archived row is neither primary nor live.
+async fn archive_promotes_the_named_successor<S: WriteStore>(store: &S) {
+    const CASE: &str = "archive_promotes_the_named_successor";
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    let web = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "web", false)).await;
+    let archived = applied(
+        CASE,
+        store
+            .archive_repo(core.id, core.updated_at, Some(web.id))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            archived.id,
+            archived.is_primary,
+            archived.archived_at.is_some()
+        ),
+        (core.id, false, true),
+        "{CASE}: the archived row is answered, not primary, archived"
+    );
+    assert!(
+        archived.updated_at > core.updated_at,
+        "{CASE}: the archive moved the token"
+    );
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await,
+        vec![("docs".to_owned(), false), ("web".to_owned(), true)],
+        "{CASE}: the named successor is primary"
+    );
+}
+
+/// MOD-106 P4: archiving the primary with no successor promotes the oldest live repo by
+/// `(created_at, id)`; on equal `created_at` the lower id.
+async fn archive_promotes_the_oldest_live_without_one<S: WriteStore>(store: &S) {
+    const CASE: &str = "archive_promotes_the_oldest_live_without_one";
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let (low, high) = {
+        let (left, right) = (RepoId::new(), RepoId::new());
+        if left < right {
+            (left, right)
+        } else {
+            (right, left)
+        }
+    };
+    // `omega` is created first, with the lower id: oldest on both keys, and last by name, so a
+    // store that promoted by name would pick `alpha`.
+    created_repo(
+        CASE,
+        store,
+        NewRepo {
+            id: low,
+            ..new_repo(ids::PROJECT_HTUI, "omega", false)
+        },
+    )
+    .await;
+    created_repo(
+        CASE,
+        store,
+        NewRepo {
+            id: high,
+            ..new_repo(ids::PROJECT_HTUI, "alpha", false)
+        },
+    )
+    .await;
+    applied(
+        CASE,
+        store
+            .archive_repo(core.id, core.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await,
+        vec![("alpha".to_owned(), false), ("omega".to_owned(), true)],
+        "{CASE}: the oldest live repo is primary"
+    );
+}
+
+/// MOD-106 P4: archiving the last live repo leaves the project repo-less; the row stays in
+/// `repos_with_archived` with its `repo_box_path` rows.
+async fn archiving_the_last_repo_leaves_the_project_repo_less<S: WriteStore>(store: &S) {
+    const CASE: &str = "archiving_the_last_repo_leaves_the_project_repo_less";
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    store
+        .upsert_repo_box_path(&RepoBoxPath {
+            repo_id: core.id,
+            box_id: ids::BOX,
+            local_path: "/src/core".to_owned(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect(CASE);
+    let archived = applied(
+        CASE,
+        store
+            .archive_repo(core.id, core.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        store.repos(ids::PROJECT_HTUI).await.expect(CASE),
+        Vec::<Repo>::new(),
+        "{CASE}: no live repo"
+    );
+    assert_eq!(
+        store
+            .repos_with_archived(ids::PROJECT_HTUI)
+            .await
+            .expect(CASE),
+        vec![archived],
+        "{CASE}: the archived row keeps its history"
+    );
+    assert_eq!(
+        store
+            .repo_box_paths(core.id)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .map(|row| row.local_path)
+            .collect::<Vec<_>>(),
+        vec!["/src/core".to_owned()],
+        "{CASE}: its box paths stay"
+    );
+}
+
+/// MOD-106 P4: a successor that is archived, of another project, unknown or the archived repo
+/// itself is `successor_not_live`, and nothing is written.
+async fn archive_refuses_a_successor_that_is_not_live<S: WriteStore>(store: &S) {
+    const CASE: &str = "archive_refuses_a_successor_that_is_not_live";
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    let gone = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "gone", false)).await;
+    applied(
+        CASE,
+        store
+            .archive_repo(gone.id, gone.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    let other = store
+        .create_project(new_project("t3-successor"))
+        .await
+        .expect(CASE);
+    let foreign = created_repo(CASE, store, new_repo(other.id, "foreign", false)).await;
+    let before = store
+        .repos_with_archived(ids::PROJECT_HTUI)
+        .await
+        .expect(CASE);
+    let unknown = RepoId::new();
+    for (successor, what) in [
+        (gone.id, "an archived successor"),
+        (foreign.id, "another project's repo"),
+        (core.id, "the archived repo itself"),
+        (unknown, "an unknown repo"),
+    ] {
+        refused_with(
+            CASE,
+            store
+                .archive_repo(core.id, core.updated_at, Some(successor))
+                .await,
+            &successor_not_live(successor),
+            what,
+        );
+    }
+    assert_eq!(
+        store
+            .repos_with_archived(ids::PROJECT_HTUI)
+            .await
+            .expect(CASE),
+        before,
+        "{CASE}: every refusal wrote nothing"
+    );
+}
+
+/// MOD-106 P4 (C15): a live run (`queued`, `running`, `awaiting_approval`, `stopped`,
+/// `waiting`) holding the repo in its `repo_scope` refuses the archive with `repo_in_use`; a
+/// `done` one does not.
+async fn archive_refuses_a_repo_a_live_run_scopes<S: WriteStore>(store: &S) {
+    use crate::model::RunStatus;
+
+    const CASE: &str = "archive_refuses_a_repo_a_live_run_scopes";
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let docs = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    let item = minted(CASE, store, "holds docs").await;
+    let at = seam_clock();
+    let run = store
+        .create_run(new_run(ids::PROJECT_HTUI, item, vec![docs.id]))
+        .await
+        .expect(CASE)
+        .id;
+    let refused = async |status: RunStatus| {
+        refused_with(
+            CASE,
+            store.archive_repo(docs.id, docs.updated_at, None).await,
+            &repo_in_use("docs", 1),
+            &format!("a {status} run"),
+        );
+    };
+    refused(RunStatus::Queued).await;
+    for (from, to) in [
+        (RunStatus::Queued, RunStatus::Running),
+        (RunStatus::Running, RunStatus::AwaitingApproval),
+        (RunStatus::AwaitingApproval, RunStatus::Running),
+        (RunStatus::Running, RunStatus::Stopped),
+        (RunStatus::Stopped, RunStatus::Running),
+        (RunStatus::Running, RunStatus::Waiting),
+        (RunStatus::Waiting, RunStatus::Running),
+    ] {
+        assert!(
+            store.transition_run(run, from, to, at).await.expect(CASE),
+            "{CASE}: the run moves {from} -> {to}"
+        );
+        refused(to).await;
+    }
+    assert_eq!(
+        store.repos(ids::PROJECT_HTUI).await.expect(CASE).len(),
+        2,
+        "{CASE}: every refusal wrote nothing"
+    );
+    // The primary is not in the run's scope: archiving it is not refused.
+    let other = store
+        .create_project(new_project("t3-in-use"))
+        .await
+        .expect(CASE);
+    let elsewhere = created_repo(CASE, store, new_repo(other.id, "docs", false)).await;
+    applied(
+        CASE,
+        store
+            .archive_repo(elsewhere.id, elsewhere.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    store
+        .finish_run(run, RunStatus::Done, None, at)
+        .await
+        .expect(CASE);
+    let archived = applied(
+        CASE,
+        store
+            .archive_repo(docs.id, docs.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    assert!(
+        archived.archived_at.is_some(),
+        "{CASE}: a done run does not hold the repo"
+    );
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await,
+        vec![("core".to_owned(), true)],
+        "{CASE}: the primary stays"
+    );
+}
+
+/// MOD-106 P4: `archive_repo` is a compare-and-set: a spent token is `Stale` with the row as it
+/// is, and nothing is written.
+async fn archive_is_a_cas<S: WriteStore>(store: &S) {
+    const CASE: &str = "archive_is_a_cas";
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    let renamed = applied(
+        CASE,
+        store
+            .update_repo(
+                core.id,
+                core.updated_at,
+                RepoPatch {
+                    name: Some("kernel".to_owned()),
+                    ..RepoPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    let spent = stale(
+        CASE,
+        store
+            .archive_repo(core.id, core.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(spent, renamed, "{CASE}: Stale carries the row as it is now");
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await,
+        vec![("docs".to_owned(), false), ("kernel".to_owned(), true)],
+        "{CASE}: a stale archive wrote nothing"
+    );
+    let unknown = store
+        .archive_repo(RepoId::new(), core.updated_at, None)
+        .await;
+    assert!(
+        matches!(unknown, Err(StoreError::NotFound { entity: "repo", .. })),
+        "{CASE}: an unknown id is NotFound, got {unknown:?}"
+    );
+}
+
+/// MOD-106 P4: an archived repo refuses an edit and a second archive with `repo_archived`.
+async fn an_archived_repo_refuses_updates<S: WriteStore>(store: &S) {
+    const CASE: &str = "an_archived_repo_refuses_updates";
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let docs = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    let archived = applied(
+        CASE,
+        store
+            .archive_repo(docs.id, docs.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    for (patch, what) in [
+        (
+            RepoPatch {
+                name: Some("documents".to_owned()),
+                ..RepoPatch::default()
+            },
+            "a rename",
+        ),
+        (
+            RepoPatch {
+                is_primary: Some(true),
+                ..RepoPatch::default()
+            },
+            "a promotion",
+        ),
+    ] {
+        refused_with(
+            CASE,
+            store.update_repo(docs.id, archived.updated_at, patch).await,
+            &repo_archived("docs"),
+            what,
+        );
+    }
+    refused_with(
+        CASE,
+        store.archive_repo(docs.id, archived.updated_at, None).await,
+        &repo_archived("docs"),
+        "a second archive",
+    );
+    assert_eq!(
+        store
+            .repos_with_archived(ids::PROJECT_HTUI)
+            .await
+            .expect(CASE)
+            .last(),
+        Some(&archived),
+        "{CASE}: every refusal wrote nothing"
+    );
+}
+
+/// MOD-106 P4: `repos` answers live rows only, by name bytes.
+async fn repos_lists_live_repos_only<S: WriteStore>(store: &S) {
+    const CASE: &str = "repos_lists_live_repos_only";
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let beta = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "beta", false)).await;
+    created_repo(CASE, store, new_folder(ids::PROJECT_HTUI, "alpha", false)).await;
+    applied(
+        CASE,
+        store
+            .archive_repo(beta.id, beta.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await,
+        vec![("alpha".to_owned(), false), ("core".to_owned(), true)],
+        "{CASE}: the archived repo is not listed"
+    );
+}
+
+/// MOD-106 P4: `repos_with_archived` answers live and archived rows by name bytes, then
+/// `archived_at` (the live row of a name after its archived ones).
+async fn repos_with_archived_lists_both<S: WriteStore>(store: &S) {
+    const CASE: &str = "repos_with_archived_lists_both";
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let first = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "beta", false)).await;
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "alpha", false)).await;
+    applied(
+        CASE,
+        store
+            .archive_repo(first.id, first.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    let second = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "beta", false)).await;
+    let rows = store
+        .repos_with_archived(ids::PROJECT_HTUI)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.name.as_str(), row.id, row.archived_at.is_some()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("alpha", rows[0].id, false),
+            ("beta", first.id, true),
+            ("beta", second.id, false),
+            ("core", rows[3].id, false),
+        ],
+        "{CASE}: by name, the archived row before the live one"
+    );
+    assert_eq!(
+        repo_flags(CASE, store, ids::PROJECT_HTUI).await.len(),
+        3,
+        "{CASE}: repos still answers the live three"
+    );
+}
+
+/// MOD-106 P4: an archived repo's name is free: a new repo takes it, primary when it is the only
+/// live one.
+async fn an_archived_name_registers_again<S: WriteStore>(store: &S) {
+    const CASE: &str = "an_archived_name_registers_again";
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let duplicate = store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "core", false))
+        .await;
+    assert!(
+        matches!(duplicate, Err(StoreError::Constraint(_))),
+        "{CASE}: a live name is taken, got {duplicate:?}"
+    );
+    applied(
+        CASE,
+        store
+            .archive_repo(core.id, core.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    let again = created_repo(CASE, store, new_folder(ids::PROJECT_HTUI, "core", false)).await;
+    assert_ne!(again.id, core.id, "{CASE}: a new row");
+    assert!(again.is_primary, "{CASE}: the only live repo is primary");
+    assert_eq!(
+        store
+            .repos_with_archived(ids::PROJECT_HTUI)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .map(|row| (row.id, row.vcs))
+            .collect::<Vec<_>>(),
+        vec![(core.id, Vcs::Git), (again.id, Vcs::Folder)],
+        "{CASE}: both rows are kept"
+    );
+}
+
+/// MOD-145 P4: a folder with a remote or a branch is refused on create and on update; clearing a
+/// folder's (absent) remote applies.
+async fn a_folder_refuses_git_fields<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_folder_refuses_git_fields";
+    for (new, what) in [
+        (
+            NewRepo {
+                remote_url: Some("git@example.invalid:notes.git".to_owned()),
+                ..new_folder(ids::PROJECT_HTUI, "notes", false)
+            },
+            "a folder with a remote",
+        ),
+        (
+            NewRepo {
+                default_branch: Some("main".to_owned()),
+                ..new_folder(ids::PROJECT_HTUI, "notes", false)
+            },
+            "a folder with a branch",
+        ),
+    ] {
+        refused_with(
+            CASE,
+            store.create_repo(new).await,
+            &folder_has_no_git_fields("notes"),
+            what,
+        );
+    }
+    assert_eq!(
+        store.repos(ids::PROJECT_HTUI).await.expect(CASE),
+        Vec::<Repo>::new(),
+        "{CASE}: no refused create wrote a row"
+    );
+    let notes = created_repo(CASE, store, new_folder(ids::PROJECT_HTUI, "notes", false)).await;
+    for (patch, what) in [
+        (
+            RepoPatch {
+                default_branch: Some("main".to_owned()),
+                ..RepoPatch::default()
+            },
+            "a branch on a folder",
+        ),
+        (
+            RepoPatch {
+                remote_url: Some(Some("git@example.invalid:notes.git".to_owned())),
+                ..RepoPatch::default()
+            },
+            "a remote on a folder",
+        ),
+    ] {
+        refused_with(
+            CASE,
+            store.update_repo(notes.id, notes.updated_at, patch).await,
+            &folder_has_no_git_fields("notes"),
+            what,
+        );
+    }
+    let cleared = applied(
+        CASE,
+        store
+            .update_repo(
+                notes.id,
+                notes.updated_at,
+                RepoPatch {
+                    remote_url: Some(None),
+                    name: Some("journal".to_owned()),
+                    ..RepoPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        (
+            cleared.name.as_str(),
+            cleared.remote_url,
+            cleared.default_branch
+        ),
+        ("journal", None, None),
+        "{CASE}: a rename and a remote clear apply"
+    );
+}
+
+/// MOD-145 P4: a git repo without a default branch is `git_needs_branch`.
+async fn a_git_repo_needs_a_branch<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_git_repo_needs_a_branch";
+    refused_with(
+        CASE,
+        store
+            .create_repo(NewRepo {
+                default_branch: None,
+                ..new_repo(ids::PROJECT_HTUI, "core", false)
+            })
+            .await,
+        &git_needs_branch("core"),
+        "a git repo with no branch",
+    );
+    assert_eq!(
+        store.repos(ids::PROJECT_HTUI).await.expect(CASE),
+        Vec::<Repo>::new(),
+        "{CASE}: nothing written"
+    );
+}
+
+/// MOD-145 P4: a folder's `integrate` takes `local` or the project default, never `push` or
+/// `pull_request`.
+async fn a_folder_integrates_locally<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_folder_integrates_locally";
+    let notes = created_repo(CASE, store, new_folder(ids::PROJECT_HTUI, "notes", false)).await;
+    for mode in [IntegrateMode::Push, IntegrateMode::PullRequest] {
+        refused_with(
+            CASE,
+            store
+                .update_repo(
+                    notes.id,
+                    notes.updated_at,
+                    RepoPatch {
+                        integrate: Some(Some(mode)),
+                        ..RepoPatch::default()
+                    },
+                )
+                .await,
+            &folder_integrates_locally("notes"),
+            &format!("a folder integrating {mode}"),
+        );
+    }
+    let local = applied(
+        CASE,
+        store
+            .update_repo(
+                notes.id,
+                notes.updated_at,
+                RepoPatch {
+                    integrate: Some(Some(IntegrateMode::Local)),
+                    ..RepoPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        local.integrate,
+        Some(IntegrateMode::Local),
+        "{CASE}: local applies"
+    );
+    let cleared = applied(
+        CASE,
+        store
+            .update_repo(
+                notes.id,
+                local.updated_at,
+                RepoPatch {
+                    integrate: Some(None),
+                    ..RepoPatch::default()
+                },
+            )
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(cleared.integrate, None, "{CASE}: clearing applies");
+}
+
+/// MOD-106 P4: a run's requested scope naming an archived repo is refused as an unknown one
+/// (`references_no_row`), and no run is written.
+async fn a_requested_scope_naming_an_archived_repo_is_refused<S: WriteStore>(store: &S) {
+    const CASE: &str = "a_requested_scope_naming_an_archived_repo_is_refused";
+    created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let docs = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "docs", false)).await;
+    applied(
+        CASE,
+        store
+            .archive_repo(docs.id, docs.updated_at, None)
+            .await
+            .expect(CASE),
+    );
+    let item = minted(CASE, store, "asks for an archived repo").await;
+    refused_with(
+        CASE,
+        store
+            .create_run(new_run(ids::PROJECT_HTUI, item, vec![docs.id]))
+            .await,
+        &references_no_row("run.repo_scope", docs.id, "repo"),
+        "a scope naming an archived repo",
+    );
+    assert_eq!(
+        store.runs(item).await.expect(CASE).len(),
+        0,
+        "{CASE}: no run was written"
+    );
+}
+
+/// MOD-145 P15: `set_isolation_path` writes the step's session folder under its fence: a wrong
+/// lease is `Fenced`, an unknown step `NotFound`.
+async fn set_isolation_path_writes_the_session_folder<S: WriteStore>(store: &S) {
+    const CASE: &str = "set_isolation_path_writes_the_session_folder";
+    let owner = Uuid::now_v7();
+    let (run, step) = leased_step(CASE, store, owner, seam_clock()).await;
+    let path_of = async || {
+        store
+            .run_steps(run)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .find(|row| row.id == step)
+            .unwrap_or_else(|| panic!("{CASE}: the step is listed"))
+    };
+    let before = path_of().await;
+    assert_eq!(before.isolation_path, None, "{CASE}: no path yet");
+    let fenced = store
+        .set_isolation_path(StepFence::Lease(Uuid::now_v7()), step, "/scratch/elsewhere")
+        .await;
+    assert!(
+        matches!(fenced, Err(StoreError::Fenced { step: s }) if s == step),
+        "{CASE}: another lease is Fenced, got {fenced:?}"
+    );
+    assert_eq!(
+        path_of().await,
+        before,
+        "{CASE}: the fenced write wrote nothing"
+    );
+    store
+        .set_isolation_path(StepFence::Lease(owner), step, "/scratch/run/session")
+        .await
+        .expect(CASE);
+    let after = path_of().await;
+    assert_eq!(
+        after.isolation_path.as_deref(),
+        Some("/scratch/run/session"),
+        "{CASE}: the session folder is written"
+    );
+    not_found_on(
+        CASE,
+        store
+            .set_isolation_path(StepFence::Lease(owner), StepId::new(), "/x")
+            .await,
+        "run_step",
+        "an unknown step",
+    );
+}
+
+/// MOD-145 P8: a folder copy's row of the step, under `owner`'s lease.
+async fn folder_copy_step<S: WriteStore>(
+    case: &str,
+    store: &S,
+    owner: Uuid,
+    mode: Isolation,
+) -> (RunId, StepId, Repo) {
+    let notes = created_repo(case, store, new_folder(ids::PROJECT_HTUI, "notes", false)).await;
+    let (run, step) = leased_step(case, store, owner, seam_clock()).await;
+    store
+        .upsert_step_tree(
+            StepFence::Lease(owner),
+            step,
+            &[RunStepTree {
+                run_step_id: step,
+                repo_id: notes.id,
+                mode,
+                path: "/scratch/run/notes".to_owned(),
+                base_ref: crate::model::folder_copy_base(&"ab".repeat(32)),
+                dirty: false,
+                files_changed: None,
+            }],
+        )
+        .await
+        .expect(case);
+    (run, step, notes)
+}
+
+/// MOD-145 P8: `record_folder_sync` sets a `copy` row's `files_changed` under the fence and
+/// moves the step's `updated_at`.
+async fn record_folder_sync_sets_files_changed<S: WriteStore>(store: &S) {
+    const CASE: &str = "record_folder_sync_sets_files_changed";
+    let owner = Uuid::now_v7();
+    let (run, step, notes) = folder_copy_step(CASE, store, owner, Isolation::Copy).await;
+    let step_row = async || {
+        store
+            .run_steps(run)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .find(|row| row.id == step)
+            .unwrap_or_else(|| panic!("{CASE}: the step is listed"))
+    };
+    let before = step_row().await;
+    let fenced = store
+        .record_folder_sync(StepFence::Lease(Uuid::now_v7()), step, notes.id, 3)
+        .await;
+    assert!(
+        matches!(fenced, Err(StoreError::Fenced { step: s }) if s == step),
+        "{CASE}: another lease is Fenced, got {fenced:?}"
+    );
+    store
+        .record_folder_sync(StepFence::Lease(owner), step, notes.id, 3)
+        .await
+        .expect(CASE);
+    let trees = store.step_trees(step).await.expect(CASE);
+    assert_eq!(
+        trees
+            .iter()
+            .map(|row| row.files_changed)
+            .collect::<Vec<_>>(),
+        vec![Some(3)],
+        "{CASE}: the count is written"
+    );
+    assert!(
+        step_row().await.updated_at > before.updated_at,
+        "{CASE}: the step's updated_at moved, so the mirror's cursor does"
+    );
+    store
+        .record_folder_sync(StepFence::Lease(owner), step, notes.id, 0)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store.step_trees(step).await.expect(CASE)[0].files_changed,
+        Some(0),
+        "{CASE}: a second sync replaces it"
+    );
+}
+
+/// MOD-145 P8: `record_folder_sync` refuses a `local` row, a repo with no row and a negative
+/// count, writing nothing.
+async fn record_folder_sync_refuses_a_row_that_is_not_a_copy<S: WriteStore>(store: &S) {
+    const CASE: &str = "record_folder_sync_refuses_a_row_that_is_not_a_copy";
+    let owner = Uuid::now_v7();
+    let (_, step, notes) = folder_copy_step(CASE, store, owner, Isolation::Local).await;
+    refused_with(
+        CASE,
+        store
+            .record_folder_sync(StepFence::Lease(owner), step, notes.id, 2)
+            .await,
+        &no_folder_copy(step, notes.id),
+        "a local row",
+    );
+    let unknown = RepoId::new();
+    refused_with(
+        CASE,
+        store
+            .record_folder_sync(StepFence::Lease(owner), step, unknown, 2)
+            .await,
+        &no_folder_copy(step, unknown),
+        "a repo with no row",
+    );
+    refused_with(
+        CASE,
+        store
+            .record_folder_sync(StepFence::Lease(owner), step, notes.id, -1)
+            .await,
+        &files_changed_negative(-1),
+        "a negative count",
+    );
+    assert_eq!(
+        store.step_trees(step).await.expect(CASE)[0].files_changed,
+        None,
+        "{CASE}: every refusal wrote nothing"
+    );
+    not_found_on(
+        CASE,
+        store
+            .record_folder_sync(StepFence::Lease(owner), StepId::new(), notes.id, 2)
+            .await,
+        "run_step",
+        "an unknown step",
+    );
+}
+
+/// MOD-145 F1 S-L3: `upsert_step_tree` never writes `files_changed`: a new row has none
+/// whatever the caller's row carries, and a re-upsert keeps the count `record_folder_sync` wrote.
+async fn upsert_step_tree_leaves_files_changed_alone<S: WriteStore>(store: &S) {
+    const CASE: &str = "upsert_step_tree_leaves_files_changed_alone";
+    let owner = Uuid::now_v7();
+    let notes = created_repo(CASE, store, new_folder(ids::PROJECT_HTUI, "notes", false)).await;
+    let (_, step) = leased_step(CASE, store, owner, seam_clock()).await;
+    let tree = |files_changed| RunStepTree {
+        run_step_id: step,
+        repo_id: notes.id,
+        mode: Isolation::Copy,
+        path: "/scratch/run/notes".to_owned(),
+        base_ref: crate::model::folder_copy_base(&"ab".repeat(32)),
+        dirty: false,
+        files_changed,
+    };
+    let count = async || store.step_trees(step).await.expect(CASE)[0].files_changed;
+    store
+        .upsert_step_tree(StepFence::Lease(owner), step, &[tree(Some(7))])
+        .await
+        .expect(CASE);
+    assert_eq!(count().await, None, "{CASE}: a new row has no count");
+    store
+        .record_folder_sync(StepFence::Lease(owner), step, notes.id, 3)
+        .await
+        .expect(CASE);
+    for carried in [None, Some(9)] {
+        store
+            .upsert_step_tree(StepFence::Lease(owner), step, &[tree(carried)])
+            .await
+            .expect(CASE);
+        assert_eq!(
+            count().await,
+            Some(3),
+            "{CASE}: a re-upsert carrying {carried:?} keeps the synced count"
+        );
+    }
+}
+
+/// MOD-145 F1 S-L4: `record_folder_sync` refuses the `copy` row of a git repo, writing nothing:
+/// only a folder has a copy-back to count.
+async fn record_folder_sync_refuses_a_git_repos_copy<S: WriteStore>(store: &S) {
+    const CASE: &str = "record_folder_sync_refuses_a_git_repos_copy";
+    let owner = Uuid::now_v7();
+    let core = created_repo(CASE, store, new_repo(ids::PROJECT_HTUI, "core", true)).await;
+    let (_, step) = leased_step(CASE, store, owner, seam_clock()).await;
+    store
+        .upsert_step_tree(
+            StepFence::Lease(owner),
+            step,
+            &[RunStepTree {
+                run_step_id: step,
+                repo_id: core.id,
+                mode: Isolation::Copy,
+                path: "/scratch/run/core".to_owned(),
+                base_ref: "main".to_owned(),
+                dirty: false,
+                files_changed: None,
+            }],
+        )
+        .await
+        .expect(CASE);
+    refused_with(
+        CASE,
+        store
+            .record_folder_sync(StepFence::Lease(owner), step, core.id, 2)
+            .await,
+        &no_folder_copy(step, core.id),
+        "a git repo's copy row",
+    );
+    assert_eq!(
+        store.step_trees(step).await.expect(CASE)[0].files_changed,
+        None,
+        "{CASE}: the refusal wrote nothing"
+    );
+}
+
+/// MOD-145 F1 S-L4: `set_isolation_path` refuses a step that has trees (its path is the
+/// primary tree's, `upsert_step_tree`'s choice), writing nothing.
+async fn set_isolation_path_refuses_a_step_with_trees<S: WriteStore>(store: &S) {
+    const CASE: &str = "set_isolation_path_refuses_a_step_with_trees";
+    let owner = Uuid::now_v7();
+    let (run, step, _) = folder_copy_step(CASE, store, owner, Isolation::Copy).await;
+    let path_of = async || {
+        store
+            .run_steps(run)
+            .await
+            .expect(CASE)
+            .into_iter()
+            .find(|row| row.id == step)
+            .unwrap_or_else(|| panic!("{CASE}: the step is listed"))
+            .isolation_path
+    };
+    assert_eq!(
+        path_of().await.as_deref(),
+        Some("/scratch/run/notes"),
+        "{CASE}: the tree named the path"
+    );
+    refused_with(
+        CASE,
+        store
+            .set_isolation_path(StepFence::Lease(owner), step, "/scratch/run/session")
+            .await,
+        &step_has_trees(step),
+        "a step with trees",
+    );
+    assert_eq!(
+        path_of().await.as_deref(),
+        Some("/scratch/run/notes"),
+        "{CASE}: the refusal wrote nothing"
+    );
+}
+
 // ---- MOD-133 M2: the landing state, the refused waiting row and the retry (E1-E5) ---------
 //
 // An item whose latest graph run is `done` reads `landing` while a record of **that run** is not
@@ -28634,7 +29844,10 @@ async fn waiting_candidates_hold_an_open_item_over_a_refused_landing<S: WriteSto
                 repo: repo.id,
                 repo_name: repo.name.clone(),
                 mode: IntegrateMode::Push,
-                target_branch: repo.default_branch.clone(),
+                target_branch: repo
+                    .default_branch
+                    .clone()
+                    .expect("new_repo gives every repo a branch"),
                 refusal: record
                     .refusal
                     .clone()
@@ -39493,6 +40706,8 @@ async fn replace_graph_round_trips_every_node_field<S: WriteStore>(store: &S) {
         // bound in the planner's or the integrator's place reads back wrong.
         row.judge_agent_id = Some(ids::AGENT_CLAUDE_CLI);
         row.judge_model = Some("haiku".to_owned());
+        // MOD-145 P9: written by the replace, read back by every phase read.
+        row.needs_repo = true;
         row
     };
     let mut body = body_now(CASE, store, graph).await;
@@ -39534,6 +40749,22 @@ async fn replace_graph_round_trips_every_node_field<S: WriteStore>(store: &S) {
         body_now(CASE, store, graph).await,
         answer,
         "{CASE}: graph_body reads the same"
+    );
+    let needs_repo: Vec<(String, bool)> = store
+        .phases(graph)
+        .await
+        .expect(CASE)
+        .into_iter()
+        .map(|phase| (phase.name, phase.needs_repo))
+        .collect();
+    assert_eq!(
+        needs_repo,
+        vec![
+            ("plan".to_owned(), false),
+            ("split".to_owned(), true),
+            ("merge".to_owned(), true),
+        ],
+        "{CASE}: `needs_repo` round-trips on a kept node and a new one (MOD-145 P9)"
     );
 
     // Review R1 B-L1: a JSON `null` predicate is no predicate. An `if` edge carrying one is

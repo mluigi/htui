@@ -879,6 +879,25 @@ impl WriteStore for Writer {
         }
     }
 
+    async fn archive_repo(
+        &self,
+        id: RepoId,
+        expected: DateTime<Utc>,
+        successor: Option<RepoId>,
+    ) -> Result<CasOutcome<Repo>> {
+        match self {
+            Self::Memory(store) => store.archive_repo(id, expected, successor).await,
+            Self::Online(pg) => pg.archive_repo(id, expected, successor).await,
+        }
+    }
+
+    async fn repos_with_archived(&self, project: ProjectId) -> Result<Vec<Repo>> {
+        match self {
+            Self::Memory(store) => store.repos_with_archived(project).await,
+            Self::Online(pg) => pg.repos_with_archived(project).await,
+        }
+    }
+
     async fn upsert_repo_box_path(&self, path: &RepoBoxPath) -> Result<()> {
         match self {
             Self::Memory(store) => store.upsert_repo_box_path(path).await,
@@ -1659,6 +1678,33 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.upsert_step_tree(fence, step, trees).await,
             Self::Online(pg) => pg.upsert_step_tree(fence, step, trees).await,
+        }
+    }
+
+    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
+        match self {
+            Self::Memory(store) => store.set_isolation_path(fence, step, path).await,
+            Self::Online(pg) => pg.set_isolation_path(fence, step, path).await,
+        }
+    }
+
+    async fn record_folder_sync(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        repo: RepoId,
+        files_changed: i32,
+    ) -> Result<()> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .record_folder_sync(fence, step, repo, files_changed)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.record_folder_sync(fence, step, repo, files_changed)
+                    .await
+            }
         }
     }
 

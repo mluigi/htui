@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use htui::hierarchy::{HierarchySnapshot, InferOutcome, InferReport, MirrorAfterDelete};
 use htui::store_worker::{StoreReply, StoreRequest, serve};
 use htui_core::fixtures::ids;
-use htui_core::model::RepoId;
+use htui_core::model::{RepoId, Vcs};
 use htui_core::store::{DeleteTarget, ReadStore as _, WriteStore as _};
 use htui_orch::infer::MatchedBy;
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
@@ -68,7 +68,7 @@ fn canonical(path: &Path) -> String {
 #[track_caller]
 fn tree(reply: StoreReply) -> HierarchySnapshot {
     match reply {
-        StoreReply::Hierarchy(Some(tree)) => *tree,
+        StoreReply::Hierarchy(Some(tree)) | StoreReply::HierarchyPathSet { tree, .. } => *tree,
         other => panic!("expected a tree: {other:?}"),
     }
 }
@@ -102,8 +102,9 @@ async fn create_repo(backend: &Backend, name: &str, remote: Option<&str>) -> Rep
                 project: ids::PROJECT_VULKAN,
                 name: name.to_owned(),
                 remote_url: remote.map(str::to_owned),
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: false,
+                vcs: Vcs::Git,
             },
         )
         .await,
@@ -136,8 +137,10 @@ async fn inference_writes_one_row_and_keeps_a_manual_one_on_postgres() {
     let root = tempfile::tempdir().expect("a throwaway workspace root");
     let core_dir = checkout(root.path(), "core", Some("git@example.com:o/core"));
     checkout(root.path(), "docs", None);
+    // MOD-145 P20: a git repo's manual path is a repository too.
     let manual = root.path().join("manual");
     fs::create_dir(&manual).expect("the manual path exists");
+    repo_with_one_commit(&manual);
 
     let core = create_repo(&backend, "core", Some("https://example.com/o/core.git")).await;
     let docs = create_repo(&backend, "docs", None).await;
@@ -331,6 +334,91 @@ async fn a_workspace_delete_rebuilds_the_mirror_its_scope_row_was_in() {
             .expect("the mirror answers"),
         None,
         "nor names it the deleted workspace's scope row"
+    );
+
+    cache.close().await;
+    db.drop_db().await;
+}
+/// MOD-106 on Postgres: `ArchiveRepo` through the worker archives the primary, the oldest live
+/// repo takes the flag (the deferred trigger holds at commit), and the tree lists the archived
+/// repo after the live ones; a folder with a remote is the store's refusal.
+#[tokio::test]
+async fn an_archived_repo_follows_the_live_ones_on_postgres() {
+    let Some(db) = testkit::demo_db().await else {
+        return;
+    };
+    let mirror = tempfile::tempdir().expect("a throwaway config root");
+    let cache = CacheStore::open(mirror.path(), "hierarchy-pg", PgStore::schema_version())
+        .await
+        .expect("a fresh mirror");
+    let backend = Backend::Online {
+        pg: db.store.clone(),
+        cache: cache.clone(),
+    };
+    let alpha = create_repo(&backend, "alpha", None).await;
+    create_repo(&backend, "beta", None).await;
+    create_repo(&backend, "gamma", None).await;
+    let token = db
+        .store
+        .repos(ids::PROJECT_VULKAN)
+        .await
+        .expect("the server answers")
+        .into_iter()
+        .find(|repo| repo.id == alpha)
+        .expect("alpha")
+        .updated_at;
+
+    let after = tree(
+        serve(
+            &backend,
+            &StoreRequest::ArchiveRepo {
+                project: ids::PROJECT_VULKAN,
+                id: alpha,
+                expected: token,
+                successor: None,
+            },
+        )
+        .await,
+    );
+    let rows: Vec<(&str, bool, bool)> = after.projects[0]
+        .repos
+        .iter()
+        .map(|entry| {
+            (
+                entry.repo.name.as_str(),
+                entry.repo.is_primary,
+                entry.repo.archived_at.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("beta", true, false),
+            ("gamma", false, false),
+            ("alpha", false, true),
+        ]
+    );
+
+    let reply = serve(
+        &backend,
+        &StoreRequest::CreateRepo {
+            project: ids::PROJECT_VULKAN,
+            name: "notes".to_owned(),
+            remote_url: Some("https://example.com/o/notes.git".to_owned()),
+            default_branch: None,
+            is_primary: false,
+            vcs: Vcs::Folder,
+        },
+    )
+    .await;
+    let StoreReply::Failed { request, message } = reply else {
+        panic!("a folder with a remote is refused: {reply:?}");
+    };
+    assert_eq!(request, "create_repo");
+    assert!(
+        message.contains(&htui_core::store::folder_has_no_git_fields("notes")),
+        "{message}"
     );
 
     cache.close().await;

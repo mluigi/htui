@@ -447,6 +447,7 @@ async fn crash_child() {
                 name: TREE.to_owned(),
                 local_path: var(CHECKOUT_VAR).into(),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             },
         )]),
         scratch_root: var(SCRATCH_VAR).into(),
@@ -529,8 +530,9 @@ async fn seed(store: &PgStore) -> RepoId {
             project_id: ids::PROJECT_HTUI,
             name: TREE.to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
         })
         .await
         .expect("the demo project has no repo yet");

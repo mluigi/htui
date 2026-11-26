@@ -20,6 +20,9 @@
 //! the same bytes for LF input and the correct bytes for CRLF input, which is the whole point of a
 //! rule `R-NF-1` put Windows first for.
 
+use std::io::Read as _;
+use std::path::Path;
+
 use sha2::{Digest, Sha256};
 
 /// §4.7 steps 5 and 6, in the order [P-2](self) fixes.
@@ -74,7 +77,34 @@ pub fn canonical(text: &str) -> String {
 /// `trim_record.undigested` names (MOD-33 D271).
 #[must_use]
 pub fn sha256_hex(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    sha256_hex_bytes(text.as_bytes())
+}
+
+/// MOD-145 P8 (C37): [`sha256_hex`] over raw bytes, which need not be UTF-8: the one hasher of
+/// the workspace, so a folder copy's manifest is digested by the same call as a prompt.
+#[must_use]
+pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// MOD-145 P8: [`sha256_hex_bytes`] of a file's contents, read in bounded chunks so a large
+/// file is never held in memory whole.
+///
+/// # Errors
+/// The `io::Error` of opening or reading `path`.
+pub fn sha256_hex_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -147,6 +177,47 @@ mod tests {
             digest,
             format!("{:x}", Sha256::digest("htui".as_bytes())),
             "the recorder's recomputation must be an identity"
+        );
+    }
+
+    /// MOD-145 P8 (C37): the bytes form is the one hasher; the `&str` form delegates to it.
+    #[test]
+    fn sha256_hex_bytes_is_the_str_form_over_its_bytes() {
+        for text in ["", "htui", "a folder's file\n", "ünïcödé"] {
+            assert_eq!(
+                sha256_hex_bytes(text.as_bytes()),
+                sha256_hex(text),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            sha256_hex_bytes(&[0xff, 0x00, 0xfe]),
+            format!("{:x}", Sha256::digest([0xff, 0x00, 0xfe])),
+            "bytes that are not UTF-8 hash too"
+        );
+    }
+
+    /// MOD-145 P8: the streaming file form equals the bytes form, on a file larger than one read
+    /// buffer, and on an empty one.
+    #[test]
+    fn sha256_hex_file_streams_to_the_bytes_digest() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let big: Vec<u8> = (0..(3 * 64 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        let path = dir.path().join("big.bin");
+        std::fs::write(&path, &big).expect("the file is written");
+        assert_eq!(
+            sha256_hex_file(&path).expect("the file reads"),
+            sha256_hex_bytes(&big)
+        );
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").expect("the file is written");
+        assert_eq!(
+            sha256_hex_file(&empty).expect("the file reads"),
+            sha256_hex("")
+        );
+        assert!(
+            sha256_hex_file(&dir.path().join("missing")).is_err(),
+            "a missing file is an io error"
         );
     }
 }

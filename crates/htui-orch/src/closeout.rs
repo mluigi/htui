@@ -10,8 +10,9 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     CloseOutChecklist, DocumentHead, DocumentId, Draft, IntegrateMode, Integration,
-    IntegrationState, Item, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId, Resolution,
-    RunId, RunStepCommit, RunSummary, Status, StatusRequestId, StepId, UserId, run_branch_name,
+    IntegrationState, Isolation, Item, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId,
+    Resolution, RunId, RunStepCommit, RunStepTree, RunSummary, Status, StatusRequestId, StepId,
+    StepStatus, UserId, run_branch_name,
 };
 
 use crate::infer::redact_remote;
@@ -37,7 +38,8 @@ pub struct Preview {
     pub resolution: Resolution,
     /// Runs of the item the summary lists.
     pub runs: usize,
-    /// `(repo, step)` rows with an `after_hash`: the commit table's length.
+    /// `(repo, step)` rows with an `after_hash`, and (MOD-145 P17) the folder trees of `done`
+    /// steps: the commit table's length.
     pub rows: usize,
     /// The `summary` document's version once written: `max(existing) + 1`, or 1.
     pub version: i32,
@@ -139,13 +141,15 @@ impl FollowUp {
 /// are `checklist.proposed` and `checklist.finished` (MOD-135 M2 D1), and the checklist rides
 /// along whole.
 /// `links` is the item's one-hop link graph: its live `duplicates` edge from the item and its
-/// live `supersedes` edges to it are the standing close-out links (MOD-150 M2 D7).
+/// live `supersedes` edges to it are the standing close-out links (MOD-150 M2 D7). `folders` are
+/// the folder trees [`summary`] takes (MOD-145 P17), counted the same way.
 #[must_use]
 pub fn preview(
     item: &Item,
     checklist: CloseOutChecklist,
     runs: &[RunSummary],
     commits: &[(StepId, Vec<RunStepCommit>)],
+    folders: &[(StepId, Vec<RunStepTree>)],
     heads: &[DocumentHead],
     links: &LinkGraph,
 ) -> Preview {
@@ -162,7 +166,7 @@ pub fn preview(
         finished: checklist.finished,
         resolution: checklist.proposed,
         runs: runs.len(),
-        rows: rows(runs, commits, &[]).len(),
+        rows: rows(runs, commits, folders, &[]).len(),
         version,
         duplicate_of: links
             .edges
@@ -217,16 +221,23 @@ fn label(item: &Item, links: &LinkGraph, id: ItemId) -> String {
 /// item's. MOD-133 M3 D6: a `pull_request` record keeps `{remote} {target}` (the pull request's
 /// base) as its target, and one `pending` with a `landed_hash` reads `` pushed `htui/item/<key>` at
 /// <short>; pull request not opened (MOD-134) ``.
+///
+/// MOD-145 P17: `folders` are the item's folder trees by step (rows whose repo is a plain
+/// folder). Each tree of a `done` step is one more table row, sorted as the commit rows are, its
+/// `commits` cell `folder: <n> files changed` (`1 file changed`; a `copy` read back),
+/// `folder: not copied back` (a `copy` with no count) or `in place` (`local`). No folder tree, the body's bytes are the
+/// ones written before MOD-145.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
-    reason = "MOD-133 D11: the integration records are the eighth input of one pure formatter, \
-              each a separate read of the engine's"
+    reason = "MOD-133 D11, MOD-145 P17: the integration records and the folder trees are inputs of \
+              one pure formatter, each a separate read of the engine's"
 )]
 pub fn summary(
     item: &Item,
     runs: &[RunSummary],
     commits: &[(StepId, Vec<RunStepCommit>)],
+    folders: &[(StepId, Vec<RunStepTree>)],
     repos: &[Repo],
     id: DocumentId,
     user: UserId,
@@ -235,7 +246,7 @@ pub fn summary(
 ) -> NewDocument {
     let mut body = format!("# Close-out {} — {}\n\n", item.key, item.title);
     body.push_str("| repo | position | phase | attempt | commits |\n|---|---|---|---|---|\n");
-    for row in rows(runs, commits, repos) {
+    for row in rows(runs, commits, folders, repos) {
         body.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
             cell(&row.repo),
@@ -367,29 +378,76 @@ struct Row {
     phase: String,
     /// `run_step.attempt`, or `-`.
     attempt: String,
-    /// `before_hash..after_hash`, as stored.
+    /// `before_hash..after_hash`, as stored; a folder tree's copy-back (MOD-145 P17).
     commits: String,
 }
 
-/// Every `(step, repo)` with an `after_hash`, in blueprint D208's order. `repos` only names the
-/// rows, so [`preview`] passes none and counts the same rows [`summary`] renders.
-fn rows(runs: &[RunSummary], commits: &[(StepId, Vec<RunStepCommit>)], repos: &[Repo]) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for (step_id, list) in commits {
-        let step = runs.iter().find_map(|run| {
+/// MOD-145 P17: a folder tree's `commits` cell.
+fn folder_cell(tree: &RunStepTree) -> String {
+    match (tree.mode, tree.files_changed) {
+        (Isolation::Local, _) => "in place".to_owned(),
+        (_, Some(1)) => "folder: 1 file changed".to_owned(),
+        (_, Some(changed)) => format!("folder: {changed} files changed"),
+        (_, None) => "folder: not copied back".to_owned(),
+    }
+}
+
+/// Every `(step, repo)` with an `after_hash`, and (MOD-145 P17) every folder tree of a `done`
+/// step, in blueprint D208's order. `repos` only names the rows, so [`preview`] passes none and
+/// counts the same rows [`summary`] renders.
+fn rows(
+    runs: &[RunSummary],
+    commits: &[(StepId, Vec<RunStepCommit>)],
+    folders: &[(StepId, Vec<RunStepTree>)],
+    repos: &[Repo],
+) -> Vec<Row> {
+    let step_of = |step_id: &StepId| {
+        runs.iter().find_map(|run| {
             run.steps
                 .iter()
                 .find(|step| step.id == *step_id)
                 .map(|step| (run, step))
-        });
+        })
+    };
+    let name_of = |repo_id: RepoId| {
+        repos
+            .iter()
+            .find(|repo| repo.id == repo_id)
+            .map_or_else(|| repo_id.to_string(), |repo| repo.name.clone())
+    };
+    let mut rows = Vec::new();
+    for (step_id, list) in folders {
+        let Some((run, step)) =
+            step_of(step_id).filter(|(_, step)| step.status == StepStatus::Done)
+        else {
+            continue;
+        };
+        for tree in list {
+            rows.push(Row {
+                key: Some((
+                    run.queued_at,
+                    run.id,
+                    step.position,
+                    step.attempt,
+                    step.fanout_index,
+                )),
+                step: *step_id,
+                repo: name_of(tree.repo_id),
+                repo_id: tree.repo_id,
+                position: step.position.to_string(),
+                phase: step.phase_name.clone(),
+                attempt: step.attempt.to_string(),
+                commits: folder_cell(tree),
+            });
+        }
+    }
+    for (step_id, list) in commits {
+        let step = step_of(step_id);
         for commit in list {
             let Some(after) = &commit.after_hash else {
                 continue;
             };
-            let repo = repos
-                .iter()
-                .find(|repo| repo.id == commit.repo_id)
-                .map_or_else(|| commit.repo_id.to_string(), |repo| repo.name.clone());
+            let repo = name_of(commit.repo_id);
             rows.push(Row {
                 key: step.map(|(run, step)| {
                     (
@@ -434,8 +492,9 @@ mod tests {
     use super::*;
     use chrono::TimeZone as _;
     use htui_core::model::{
-        BoxId, CloseOutChecklist, CloseOutFacts, CloseOutRecord, IntegrationState, ItemKindId,
-        LinkEdge, LinkNode, ProjectId, RunKind, RunMode, RunStatus, RunStepSummary, StepStatus,
+        BoxId, CloseOutChecklist, CloseOutFacts, CloseOutRecord, FOLDER_LOCAL_BASE,
+        IntegrationState, Isolation, ItemKindId, LinkEdge, LinkNode, ProjectId, RunKind, RunMode,
+        RunStatus, RunStepSummary, StepStatus, folder_copy_base,
     };
     use serde_json::json;
     use uuid::Uuid;
@@ -559,11 +618,13 @@ mod tests {
             project_id: project(),
             name: name.to_owned(),
             remote_url: None,
-            default_branch: "main".to_owned(),
+            default_branch: Some("main".to_owned()),
             is_primary: n == 1,
             created_at: at(1, 9),
             updated_at: at(1, 9),
             integrate: None,
+            archived_at: None,
+            vcs: htui_core::model::Vcs::Git,
         }
     }
 
@@ -603,10 +664,21 @@ mod tests {
         repos: &[Repo],
         integrations: &[Integration],
     ) -> NewDocument {
+        write_folders(runs, commits, &[], repos, integrations)
+    }
+
+    fn write_folders(
+        runs: &[RunSummary],
+        commits: &[(StepId, Vec<RunStepCommit>)],
+        folders: &[(StepId, Vec<RunStepTree>)],
+        repos: &[Repo],
+        integrations: &[Integration],
+    ) -> NewDocument {
         summary(
             &item(),
             runs,
             commits,
+            folders,
             repos,
             DocumentId::from_uuid(Uuid::from_u128(0x600)),
             user(),
@@ -676,7 +748,7 @@ mod tests {
     #[test]
     fn the_preview_starts_on_the_checklists_proposal() {
         let checklist = checklist(Some((RunStatus::Done, &[IntegrationState::Pending])));
-        let shown = preview(&item(), checklist.clone(), &[], &[], &[], &unlinked());
+        let shown = preview(&item(), checklist.clone(), &[], &[], &[], &[], &unlinked());
         assert_eq!(
             (shown.resolution, shown.finished),
             (Resolution::Withdrawn, true)
@@ -887,6 +959,128 @@ mod tests {
                     run_id(1)
                 ),
             ]
+        );
+    }
+
+    /// A folder's `run_step_tree` row of step `step` in repo `repo`.
+    fn folder_tree(
+        step: u128,
+        repo: u128,
+        mode: Isolation,
+        files_changed: Option<i32>,
+    ) -> RunStepTree {
+        RunStepTree {
+            run_step_id: step_id(step),
+            repo_id: repo_id(repo),
+            mode,
+            path: format!("/scratch/{step}/{repo}"),
+            base_ref: if mode == Isolation::Local {
+                FOLDER_LOCAL_BASE.to_owned()
+            } else {
+                folder_copy_base("00ff")
+            },
+            dirty: false,
+            files_changed,
+        }
+    }
+
+    /// MOD-145 P17: a folder tree of a `done` step is one row of the commit table: a copy read
+    /// back reads its count, one never read back `not copied back`, one worked in place `in
+    /// place`; a folder of a step that is not `done` has no row, and the git rows keep theirs.
+    /// The preview counts the same rows.
+    #[test]
+    fn a_folder_tree_of_a_done_step_is_one_row() {
+        let mut failed = step(4, 4, 1, 0, "review");
+        failed.status = StepStatus::Failed;
+        let runs = [run(
+            1,
+            at(2, 10),
+            RunStatus::Done,
+            Some(at(2, 12)),
+            vec![
+                step(1, 1, 1, 0, "plan"),
+                step(2, 2, 1, 0, "implement"),
+                step(3, 3, 1, 0, "fix"),
+                failed,
+            ],
+        )];
+        let commits = [(step_id(2), vec![commit(2, 1, "aaa0001", Some("bbb0001"))])];
+        let folders = [
+            (
+                step_id(1),
+                vec![folder_tree(1, 2, Isolation::Copy, Some(2))],
+            ),
+            (step_id(2), vec![folder_tree(2, 2, Isolation::Copy, None)]),
+            (step_id(3), vec![folder_tree(3, 2, Isolation::Local, None)]),
+            (
+                step_id(4),
+                vec![folder_tree(4, 2, Isolation::Copy, Some(5))],
+            ),
+        ];
+        let repos = [repo(1, "htui"), repo(2, "notes")];
+
+        let doc = write_folders(&runs, &commits, &folders, &repos, &[]);
+
+        assert_eq!(
+            table_rows(&doc.body),
+            [
+                "| notes | 1 | plan | 1 | folder: 2 files changed |",
+                "| htui | 2 | implement | 1 | aaa0001..bbb0001 |",
+                "| notes | 2 | implement | 1 | folder: not copied back |",
+                "| notes | 3 | fix | 1 | in place |",
+            ],
+            "{}",
+            doc.body
+        );
+        let shown = preview(
+            &item(),
+            checklist(Some((RunStatus::Done, &[]))),
+            &runs,
+            &commits,
+            &folders,
+            &[],
+            &unlinked(),
+        );
+        assert_eq!(shown.rows, 4);
+    }
+
+    /// MOD-145 F2 O-L7: one file is singular, every other count plural.
+    #[test]
+    fn a_folder_cell_counts_files_in_the_singular_and_the_plural() {
+        let cell = |changed| folder_cell(&folder_tree(1, 2, Isolation::Copy, Some(changed)));
+        assert_eq!(cell(1), "folder: 1 file changed");
+        assert_eq!(cell(0), "folder: 0 files changed");
+        assert_eq!(cell(2), "folder: 2 files changed");
+    }
+
+    /// MOD-145 P17 (MOD-133 D11's rule): no folder tree, the body's bytes are today's.
+    #[test]
+    fn no_folder_tree_keeps_the_summary_byte_identical() {
+        let runs = [run(
+            1,
+            at(2, 10),
+            RunStatus::Done,
+            Some(at(2, 12)),
+            vec![step(1, 1, 1, 0, "implement")],
+        )];
+        let commits = [(step_id(1), vec![commit(1, 1, "0a1b2c3", Some("9f8e7d6"))])];
+        let repos = [repo(1, "htui")];
+        assert_eq!(
+            write_folders(&runs, &commits, &[(step_id(1), Vec::new())], &repos, &[]).body,
+            write(&runs, &commits, &repos).body
+        );
+        assert_eq!(
+            write(&runs, &commits, &repos).body,
+            format!(
+                "# Close-out FEAT-1 — Close me\n\
+                 \n\
+                 | repo | position | phase | attempt | commits |\n\
+                 |---|---|---|---|---|\n\
+                 | htui | 1 | implement | 1 | 0a1b2c3..9f8e7d6 |\n\
+                 \n\
+                 - graph run {}: done, finished 2026-09-02 12:00 UTC\n",
+                run_id(1)
+            )
         );
     }
 
@@ -1117,7 +1311,15 @@ mod tests {
         let doc = write(&runs, &commits, &repos);
 
         let done = checklist(Some((RunStatus::Done, &[])));
-        let first = preview(&item(), done.clone(), &runs, &commits, &[], &unlinked());
+        let first = preview(
+            &item(),
+            done.clone(),
+            &runs,
+            &commits,
+            &[],
+            &[],
+            &unlinked(),
+        );
         assert_eq!(
             first,
             Preview {
@@ -1141,7 +1343,7 @@ mod tests {
         // Another kind's versions are not the summary's.
         let heads = [head(1, "summary"), head(2, "summary"), head(7, "plan")];
         assert_eq!(
-            preview(&item(), done, &runs, &commits, &heads, &unlinked()).version,
+            preview(&item(), done, &runs, &commits, &[], &heads, &unlinked()).version,
             3
         );
     }
@@ -1211,7 +1413,7 @@ mod tests {
             ],
             documents: vec![],
         };
-        let shown = preview(&item(), checklist(None), &[], &[], &[], &graph);
+        let shown = preview(&item(), checklist(None), &[], &[], &[], &[], &graph);
         assert_eq!(
             (shown.duplicate_of.as_deref(), shown.superseded_by),
             (
@@ -1221,7 +1423,7 @@ mod tests {
             "the canonical outside the project is qualified; the supersessors sort"
         );
         assert_eq!(
-            preview(&item(), checklist(None), &[], &[], &[], &unlinked()),
+            preview(&item(), checklist(None), &[], &[], &[], &[], &unlinked()),
             Preview {
                 key: "FEAT-1".to_owned(),
                 title: "Close me".to_owned(),

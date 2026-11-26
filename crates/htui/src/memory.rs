@@ -607,10 +607,14 @@ async fn pin_move(
     else {
         return kept(PIN_REPO_GONE);
     };
+    // MOD-145: a folder has no branch, so it has no head to hold the pin.
+    let Some(branch) = repo.default_branch else {
+        return kept(PIN_NO_HEAD);
+    };
     let Some(path) = checkout(writer, repo.id, here).await? else {
         return kept(PIN_NOT_CHECKED_OUT);
     };
-    match head_holding(path, repo.default_branch, pin.paths.clone()).await {
+    match head_holding(path, branch, pin.paths.clone()).await {
         // Review L7: a pin already at the head is not "moved" to the same commit.
         Ok(Some(head)) if head.held.len() == pin.paths.len() && head.commit == pin.commit => {
             Ok((PinMove::Unchanged, None))
@@ -664,25 +668,30 @@ async fn person_pin(
         return Err(StoreError::Constraint(PINS_NEED_A_REPO.to_owned()));
     }
     repos.sort_by_key(|repo| (!repo.is_primary, repo.id));
-    let mut best: Option<(Repo, Head)> = None;
+    // Review A-L7: with the branch it was read on, so the refusal below names it without a lookup.
+    let mut best: Option<(Repo, String, Head)> = None;
     let mut problem: Option<String> = None;
     // Review L6: the repos read here without an answer, named when a path is missing.
     let mut unread: Vec<String> = Vec::new();
     for repo in repos {
+        // MOD-145: a folder has no branch and holds no pin.
+        let Some(branch) = repo.default_branch.clone() else {
+            continue;
+        };
         let Some(path) = checkout(writer, repo.id, here).await? else {
             continue;
         };
-        match head_holding(path, repo.default_branch.clone(), paths.clone()).await {
+        match head_holding(path, branch.clone(), paths.clone()).await {
             Ok(Some(head)) => {
                 if best
                     .as_ref()
-                    .is_none_or(|(_, kept)| head.held.len() > kept.held.len())
+                    .is_none_or(|(_, _, kept)| head.held.len() > kept.held.len())
                 {
-                    best = Some((repo, head));
+                    best = Some((repo, branch, head));
                 }
             }
             Ok(None) => {
-                problem.get_or_insert_with(|| no_head_here(&repo.name, &repo.default_branch));
+                problem.get_or_insert_with(|| no_head_here(&repo.name, &branch));
                 unread.push(repo.name);
             }
             Err(err) => {
@@ -691,7 +700,7 @@ async fn person_pin(
             }
         }
     }
-    let Some((repo, head)) = best else {
+    let Some((repo, branch, head)) = best else {
         return Err(StoreError::Constraint(
             problem.unwrap_or_else(|| NO_CHECKOUT_HERE.to_owned()),
         ));
@@ -703,10 +712,7 @@ async fn person_pin(
             .cloned()
             .collect();
         return Err(StoreError::Constraint(not_at_head(
-            &repo.name,
-            &repo.default_branch,
-            &missing,
-            &unread,
+            &repo.name, &branch, &missing, &unread,
         )));
     }
     Ok(NewMemoryPin {
@@ -925,8 +931,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: branch,
+                default_branch: Some(branch),
                 is_primary: primary,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the repo lands");
@@ -944,9 +951,12 @@ mod tests {
 
     /// The head of `repo`'s default branch in `dir`.
     fn head_of(dir: &TempDir, repo: &Repo) -> String {
-        branch_target(dir.path(), &repo.default_branch)
-            .expect("the branch reads")
-            .expect("the branch has a head")
+        branch_target(
+            dir.path(),
+            repo.default_branch.as_deref().expect("a git repo"),
+        )
+        .expect("the branch reads")
+        .expect("the branch has a head")
     }
 
     /// The entry `id` in every state, as the store holds it now.
@@ -1763,7 +1773,7 @@ mod tests {
             refusal,
             not_at_head(
                 "core",
-                &repo.default_branch,
+                repo.default_branch.as_deref().expect("a git repo"),
                 &["nope".to_owned(), "gone/x".to_owned()],
                 &[]
             )
@@ -1791,8 +1801,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: "elsewhere".to_owned(),
                 remote_url: None,
-                default_branch: "main".to_owned(),
+                default_branch: Some("main".to_owned()),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the repo lands");
@@ -1847,8 +1858,9 @@ mod tests {
                 project_id: ids::PROJECT_HTUI,
                 name: name.to_owned(),
                 remote_url: None,
-                default_branch: branch.to_owned(),
+                default_branch: Some(branch.to_owned()),
                 is_primary: false,
+                vcs: htui_core::model::Vcs::Git,
             })
             .await
             .expect("the repo lands");
@@ -2068,7 +2080,7 @@ mod tests {
             refusal,
             not_at_head(
                 "core",
-                &repo.default_branch,
+                repo.default_branch.as_deref().expect("a git repo"),
                 &["nope".to_owned()],
                 &["headless".to_owned()]
             )

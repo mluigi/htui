@@ -35,7 +35,7 @@ use htui_agent::target_channel::{
 };
 use htui_core::model::{
     Isolation, LandOutcome, PartMerge, PartPremerge, PremergeReport, RepoId, RepoPremerge, RunId,
-    RunStepCommit, RunStepTree, StepId,
+    RunStepCommit, RunStepTree, StepId, Vcs,
 };
 use htui_core::prompt::DiffBlock;
 use tokio::sync::OwnedMutexGuard;
@@ -578,8 +578,11 @@ impl ChannelIsolator {
                     path: self.root.join(&tree).to_string_lossy().into_owned(),
                     base_ref: base.clone(),
                     dirty: false,
+                    files_changed: None,
                 },
                 before_hash: base,
+                // MOD-145 P19: a driven run never holds a folder.
+                vcs: Vcs::Git,
             });
         }
         Ok(Prepared {
@@ -1435,8 +1438,11 @@ impl ChannelIsolator {
                     path: self.root.join(&place.clone).to_string_lossy().into_owned(),
                     base_ref: before.clone(),
                     dirty,
+                    files_changed: None,
                 },
                 before_hash: before,
+                // MOD-145 P19: a driven run never holds a folder.
+                vcs: Vcs::Git,
             });
         }
 

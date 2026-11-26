@@ -1704,6 +1704,7 @@ impl SettingsSection for SecretsSection {
             | StoreReply::SecretsTree(Some(tree))
             | StoreReply::HierarchyStale(tree)
             | StoreReply::HierarchyJoined { tree, .. }
+            | StoreReply::HierarchyPathSet { tree, .. }
             | StoreReply::RepoPathsInferred { tree, .. } => self.adopt_passive(tree, ctx),
             StoreReply::Hierarchy(None) | StoreReply::SecretsTree(None) => self.on_tree_gone(),
             StoreReply::SecretScopeWritten {
