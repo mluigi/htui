@@ -59516,11 +59516,10 @@ mod tests {
     /// (a test in the named file). A file the table below does not know is a failure, not a skip:
     /// an unchecked reference is exactly the hole this test exists to close. Besides this module,
     /// the table reads `mem.rs` together with every `.rs` file under `src/store/mem/` (where the
-    /// `MemStore` unit tests live, one file per topic), and two `htui-store` integration tests,
-    /// all at run time: `pg_criteria.rs` and, for MOD-7 milestone 2's box editor,
-    /// `box_identity.rs`. Spans that are not
-    /// plain snake_case are skipped, which is what keeps this test's own message templates -
-    /// compiled into the source it scans - from being read as references.
+    /// `MemStore` unit tests live, one file per topic), and two `htui-store` integration tests, all
+    /// at run time: `pg_criteria.rs` and, for MOD-7 milestone 2's box editor, `box_identity.rs`.
+    /// Spans that are not plain snake_case are skipped, which is what keeps this test's own message
+    /// templates - compiled into the source it scans - from being read as references.
     ///
     /// A third shape is a failure rather than either: `<file>::<name>`, two snake_case halves
     /// joined by `::` where the right one reads like a test name. It is the near-miss of the
@@ -59651,8 +59650,8 @@ mod tests {
             } else if snake_case(token) && token.matches('_').count() >= 4 {
                 assert!(
                     defines(SELF, token) || defines(&mem, token),
-                    "a doc comment names the test `{token}`, but neither `conformance.rs` nor \
-                     `mem.rs` or a file under `mem/` defines a fn by that name"
+                    "a doc comment names the test `{token}`, but neither `conformance.rs`, \
+                     `mem.rs` nor a file under `mem/` defines a fn by that name"
                 );
                 checked += 1;
             }
