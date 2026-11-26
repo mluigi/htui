@@ -831,3 +831,212 @@ fn files_in_container_holding(program: &Path, run: RunId, values: &[&str]) -> St
     );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
+
+/// MOD-131 M4 T8 (plan P64): an in-app install on an ssh_docker target over a real `sshd` and
+/// the real docker daemon behind it, the twin of `install`'s `on_target` ssh_docker case over
+/// the fakes, sharing `ssh_live`'s install kit. The tree lands in the target's home volume
+/// through an install container; the case reads and marks it through a throwaway container over
+/// that volume, as the login's user. The guard removes the target's install and probe
+/// containers, its home volume and the helper's upload, even when the case fails.
+mod installs {
+    use std::path::{Path, PathBuf};
+    use std::process::Command as Process;
+    use std::time::Duration;
+
+    use htui_agent::docker::{HOME_DIR, home_volume, install_name, probe_name};
+    use htui_agent::probe::ProbeStatus;
+    use htui_agent::ssh::host::HelperBinary;
+    use htui_agent::ssh::testkit::Sshd;
+    use htui_core::fixtures::ids;
+    use htui_core::model::{NewTarget, TargetId, TargetKind};
+    use htui_core::store::{MemStore, ReadStore, WriteStore};
+    use htui_store::Backend;
+    use serde_json::json;
+
+    use super::{
+        DEFAULT_IMAGE, HTUI, IMAGE_VAR, ONE_AT_A_TIME, docker, docker_or_skip, docker_quiet,
+        image_id, made_dirs, remote_home,
+    };
+    use crate::ssh_live::install_kit::{self, MARKER, Registry, TOOL};
+
+    /// Removes, when dropped, what the case left on the daemon and in this user's home.
+    struct Leftovers {
+        program: PathBuf,
+        target: TargetId,
+        helper_dirs: Vec<PathBuf>,
+    }
+
+    impl Drop for Leftovers {
+        fn drop(&mut self) {
+            for prefix in [install_name(self.target), probe_name(self.target)] {
+                let out = docker(
+                    &self.program,
+                    &["ps", "-aq", "--filter", &format!("name={prefix}")],
+                );
+                for id in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                    docker_quiet(&self.program, &["rm", "-f", id]);
+                }
+            }
+            docker_quiet(
+                &self.program,
+                &["volume", "rm", "-f", &home_volume(self.target)],
+            );
+            if let Some(first) = self.helper_dirs.first() {
+                let _ = std::fs::remove_dir_all(first);
+            }
+            for dir in self.helper_dirs.iter().skip(1) {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+
+    /// This user's `id -u`:`id -g`, the login's on the remote and so the containers' user.
+    fn this_user() -> String {
+        let id = |flag: &str| {
+            let out = Process::new("id").arg(flag).output().expect("id runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        format!("{}:{}", id("-u"), id("-g"))
+    }
+
+    /// `sh -c script _ path` in a throwaway container of `image` over the target's home volume
+    /// at [`HOME_DIR`], as this user: whether it exited 0.
+    fn in_home(program: &Path, image: &str, target: TargetId, script: &str, path: &Path) -> bool {
+        let volume = format!("{}:{HOME_DIR}", home_volume(target));
+        let path = path.to_string_lossy();
+        docker(
+            program,
+            &[
+                "run",
+                "--rm",
+                "--user",
+                &this_user(),
+                "-v",
+                &volume,
+                "--entrypoint",
+                "sh",
+                image,
+                "-c",
+                script,
+                "sh",
+                &path,
+            ],
+        )
+        .status
+        .success()
+    }
+
+    /// P51, P53, P57 to P59 through a real daemon and docker: the plan's root is in the home
+    /// volume, the install runs this build's `target-install` in an install container, the
+    /// re-probe's image probe finds the tree and records the row `ready` from this box; the same
+    /// plan confirmed again installs the same version over it, the first tree replaced.
+    #[tokio::test]
+    #[ignore = "needs ssh, sshd and docker; run with HTUI_TEST_SSHD or sshd on PATH"]
+    async fn an_install_lands_in_the_home_volume_and_a_second_of_the_same_version_replaces_it() {
+        const CASE: &str =
+            "an_install_lands_in_the_home_volume_and_a_second_of_the_same_version_replaces_it";
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let Some(program) = docker_or_skip(CASE) else {
+            return;
+        };
+        let scratch = tempfile::tempdir().expect("scratch");
+        let sshd = match Sshd::start(scratch.path().join("sshd")) {
+            Ok(sshd) => sshd,
+            Err(why) => {
+                eprintln!("{CASE}: skipped: {why}");
+                return;
+            }
+        };
+        let image = std::env::var(IMAGE_VAR)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_IMAGE.to_owned());
+        image_id(&program, &image);
+        let home = remote_home(&sshd).await;
+        let helper = HelperBinary::at(HTUI)
+            .await
+            .expect("this build's htui hashes");
+
+        let registry = Registry::start().await;
+        let store = MemStore::demo();
+        let agent = install_kit::only_row(&store).await;
+        let backend = Backend::memory(store.clone());
+        let target = store
+            .create_target(NewTarget {
+                id: TargetId::new(),
+                name: "live ssh docker".to_owned(),
+                kind: TargetKind::SshDocker,
+                locator: json!({ "host": sshd.dest().host, "image": image }),
+            })
+            .await
+            .expect("a target")
+            .id;
+        let _leftovers = Leftovers {
+            program: program.clone(),
+            target,
+            helper_dirs: made_dirs(&home, &home.join(helper.remote_path())),
+        };
+        let mut runtime = install_kit::runtime(&registry, scratch.path(), sshd.cli());
+        install_kit::bind(&mut runtime, &backend, target, || sshd.log()).await;
+
+        let plan = install_kit::plan(&mut runtime, &backend, target, agent).await;
+        assert_eq!(plan.home, Path::new(HOME_DIR), "the container's home");
+        assert!(
+            plan.plan.root.starts_with(HOME_DIR),
+            "the root is in the home volume: {}",
+            plan.plan.root.display()
+        );
+        assert_eq!(plan.place, format!("image {image} on {}", sshd.dest().host));
+
+        let first = install_kit::confirm(&mut runtime, &backend, &plan).await;
+        let (dir, _) = install_kit::installed(&first);
+        assert!(dir.starts_with(&plan.plan.root), "{}", dir.display());
+        let tool = dir.join(TOOL);
+        assert!(
+            in_home(&program, &image, target, "test -f \"$1\"", &tool),
+            "the tree is in the home volume: {}",
+            tool.display()
+        );
+        assert_eq!(
+            install_kit::stored_status(&store, target, agent).await,
+            Some(ProbeStatus::Ready)
+        );
+        let written = store.target(target).await.expect("the target");
+        assert_eq!(written.probed_by, Some(ids::BOX), "this box re-probed it");
+        assert_eq!(written.probe_error, None);
+
+        let marker = dir.join(MARKER);
+        assert!(
+            in_home(&program, &image, target, ": >\"$1\"", &marker),
+            "the marker is written"
+        );
+        let second = install_kit::confirm(&mut runtime, &backend, &plan).await;
+        let (again, digest_changed) = install_kit::installed(&second);
+        assert_eq!(again, dir, "the same version's directory");
+        assert!(!digest_changed, "the same archive");
+        assert!(
+            in_home(&program, &image, target, "test -f \"$1\"", &tool),
+            "the new tree is in place"
+        );
+        assert!(
+            in_home(&program, &image, target, "test ! -e \"$1\"", &marker),
+            "the first tree was replaced"
+        );
+        assert_eq!(
+            install_kit::stored_status(&store, target, agent).await,
+            Some(ProbeStatus::Ready)
+        );
+        runtime.shutdown(Duration::ZERO).await;
+        // Every install and probe container went with its site.
+        for prefix in [install_name(target), probe_name(target)] {
+            let out = docker(
+                &program,
+                &["ps", "-aq", "--filter", &format!("name={prefix}")],
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+                "a {prefix} container is left"
+            );
+        }
+    }
+}

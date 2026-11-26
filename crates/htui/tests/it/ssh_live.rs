@@ -130,6 +130,117 @@ async fn a_full_probe_of_localhost_binds_a_box_with_git() {
     );
 }
 
+/// MOD-131 M4 T8 (plan P64): an in-app install on an ssh target over a real `sshd`, the twin of
+/// `install`'s `on_target` cases over the fake ssh. The bytes come from a loopback registry
+/// here, the remote is this box and this user, and the daemon's `SetEnv` points the login's
+/// install root into the case's scratch directory (asserted before anything is confirmed), so the
+/// user's own `~/.local/share/htui/agents` is never written. `SetEnv` in `sshd_config` needs
+/// OpenSSH 8.7 or later.
+mod installs {
+    use std::time::Duration;
+
+    use htui::store_worker::{StoreReply, StoreRequest, serve};
+    use htui_agent::INSTALL_ROOT_VAR;
+    use htui_agent::ssh::host::HelperBinary;
+    use htui_agent::ssh::testkit::Sshd;
+    use htui_core::fixtures::ids;
+    use htui_core::store::{MemStore, ReadStore};
+    use htui_store::Backend;
+
+    use super::install_kit::{self, MARKER, Registry, TOOL};
+    use super::{HTUI, ONE_AT_A_TIME, RemoveOnDrop, remote_home};
+
+    /// P51, P58, P59 through a real daemon: the plan's root is the login's, the install uploads
+    /// and runs this build's `target-install` there, the re-probe finds the tree and records the
+    /// row `ready` from this box; the same plan confirmed again (the consent already given)
+    /// installs the same version over it, the first tree replaced, nothing left in `.staging/`.
+    #[tokio::test]
+    #[ignore = "needs ssh and sshd; run with HTUI_TEST_SSHD or sshd on PATH"]
+    async fn an_install_lands_on_localhost_and_a_second_of_the_same_version_replaces_it() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let remote_root = scratch.path().join("remote-agents");
+        let set_env = format!("SetEnv {INSTALL_ROOT_VAR}={}", remote_root.display());
+        let sshd = match Sshd::start_with(scratch.path().join("sshd"), &[set_env.as_str()]) {
+            Ok(sshd) => sshd,
+            Err(why) => {
+                eprintln!(
+                    "an_install_lands_on_localhost_and_a_second_of_the_same_version_replaces_it: \
+                     skipped: {why}"
+                );
+                return;
+            }
+        };
+        let home = remote_home(&sshd).await;
+        let helper = HelperBinary::at(HTUI)
+            .await
+            .expect("this build's htui hashes");
+        let _helper_gone = RemoveOnDrop::new(&home, &helper);
+
+        let registry = Registry::start().await;
+        let store = MemStore::demo();
+        let agent = install_kit::only_row(&store).await;
+        let backend = Backend::memory(store.clone());
+        let added = serve(
+            &backend,
+            &StoreRequest::AddSshTarget {
+                name: "live".to_owned(),
+                host: sshd.dest().host,
+                user: None,
+                port: None,
+            },
+        )
+        .await;
+        let StoreReply::Targets(snapshot) = added else {
+            panic!("the add applies: {added:?}");
+        };
+        let target = snapshot.added.expect("the new row");
+        let mut runtime = install_kit::runtime(&registry, scratch.path(), sshd.cli());
+        install_kit::bind(&mut runtime, &backend, target, || sshd.log()).await;
+
+        let plan = install_kit::plan(&mut runtime, &backend, target, agent).await;
+        assert_eq!(
+            plan.plan.root, remote_root,
+            "the login's root is the one the daemon set, never this user's own"
+        );
+        assert_eq!(plan.target, target);
+        assert_eq!(plan.place, sshd.dest().host);
+
+        let first = install_kit::confirm(&mut runtime, &backend, &plan).await;
+        let (dir, _) = install_kit::installed(&first);
+        assert!(dir.starts_with(&remote_root), "{}", dir.display());
+        assert!(dir.join(TOOL).is_file(), "the tree is on the remote");
+        assert_eq!(
+            install_kit::stored_status(&store, target, agent).await,
+            Some(htui_agent::probe::ProbeStatus::Ready)
+        );
+        let written = store.target(target).await.expect("the target");
+        assert_eq!(written.probed_by, Some(ids::BOX), "this box re-probed it");
+        assert_eq!(written.probe_error, None);
+        assert!(
+            !remote_root.join(".registry").exists(),
+            "the registry cache is this box's, never the remote's"
+        );
+
+        std::fs::write(dir.join(MARKER), "").expect("the marker");
+        let second = install_kit::confirm(&mut runtime, &backend, &plan).await;
+        let (again, digest_changed) = install_kit::installed(&second);
+        assert_eq!(again, dir, "the same version's directory");
+        assert!(!digest_changed, "the same archive");
+        assert!(dir.join(TOOL).is_file(), "the new tree is in place");
+        assert!(!dir.join(MARKER).exists(), "the first tree was replaced");
+        let staged = std::fs::read_dir(remote_root.join(".staging"))
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(staged, 0, "nothing left in .staging/");
+        assert_eq!(
+            install_kit::stored_status(&store, target, agent).await,
+            Some(htui_agent::probe::ProbeStatus::Ready)
+        );
+        runtime.shutdown(Duration::ZERO).await;
+    }
+}
+
 fn envelope(seq: u64, id: TargetId) -> RequestEnvelope {
     RequestEnvelope {
         seq,
@@ -840,5 +951,424 @@ mod sessions {
             .filter(|path| !path.is_empty())
             .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
             .collect()
+    }
+}
+
+/// MOD-131 M4 T8 (plan P64): what the live install cases here and in `ssh_docker_live` share,
+/// the twin of `install`'s `on_target` rig over a real `sshd`: a loopback registry serving one
+/// made-up entry (`R-AGT-5`), a store whose only enabled row installs it, and the agent runtime's
+/// `TargetInstallPlan`/`TargetInstallConfirm` streams read to their last frame.
+///
+/// The row declares no handshake, so every probe resolves the promoted tree by its glob and never
+/// runs it: the archive's one file is a shell text.
+pub(crate) mod install_kit {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use htui::agent_worker::{AgentRuntime, Served};
+    use htui::store_worker::{
+        InstallFrame, Origin, ReplyEnvelope, RequestEnvelope, StoreReply, StoreRequest,
+    };
+    use htui_agent::install::target::{RemoteInstallOutcome, TargetInstallDone, TargetInstallPlan};
+    use htui_agent::probe::ProbeStatus;
+    use htui_agent::registry::DriverFactory;
+    use htui_agent::ssh::cli::SshCli;
+    use htui_agent::{INSTALL_ROOT_VAR, InstallConfig, platform_key};
+    use htui_core::model::{Agent, AgentId, Billing, TargetId, Transport};
+    use htui_core::store::{MemStore, ReadStore, WriteStore};
+    use htui_store::Backend;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    /// The registry entry installed: a made-up id, never an agent's.
+    pub(crate) const ENTRY_ID: &str = "live-demo-acp";
+
+    /// The version the registry serves.
+    pub(crate) const ENTRY_VERSION: &str = "1.0.0";
+
+    /// The `discovery.tools` key, and the archive's one file its glob resolves.
+    pub(crate) const TOOL: &str = "demo_server";
+
+    /// The registry row's name.
+    pub(crate) const ROW: &str = "live-demo";
+
+    /// The file a case leaves in the first install's tree: a second install that replaces the
+    /// tree takes it away.
+    pub(crate) const MARKER: &str = "left-by-the-first-install";
+
+    /// Long enough for the helper's upload, a real probe and an install on a loaded box.
+    const LIMIT: Duration = Duration::from_secs(600);
+
+    /// The archive's one file.
+    const BODY: &[u8] = b"#!/bin/sh\necho demo\n";
+
+    /// A loopback HTTP/1.1 server answering `/registry.json` and `/archive.zip` (`GET` and
+    /// `HEAD`), every other path `404`. It serves until the runtime ends.
+    pub(crate) struct Registry {
+        addr: std::net::SocketAddr,
+    }
+
+    impl Registry {
+        /// Binds an ephemeral port and starts answering.
+        pub(crate) async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("an ephemeral loopback port");
+            let addr = listener.local_addr().expect("the bound address");
+            let document = serde_json::to_vec(&document(&format!("http://{addr}/archive.zip")))
+                .expect("the document serialises");
+            let archive = stored_zip(TOOL, BODY);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (document, archive) = (document.clone(), archive.clone());
+                    tokio::spawn(answer(stream, document, archive));
+                }
+            });
+            Self { addr }
+        }
+
+        /// `http://127.0.0.1:<port>`, `InstallConfig::registry_base`.
+        pub(crate) fn base(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+    }
+
+    /// Reads one request head and writes its answer.
+    async fn answer(mut stream: tokio::net::TcpStream, document: Vec<u8>, archive: Vec<u8>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() <= 16 * 1024 {
+            match stream.read(&mut byte).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => head.push(byte[0]),
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let mut parts = head.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default();
+        let path = path.split(['?', '#']).next().unwrap_or(path);
+        let body = match path {
+            "/registry.json" => document,
+            "/archive.zip" => archive,
+            _ => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+                return;
+            }
+        };
+        let status = format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(status.as_bytes()).await;
+        if method != "HEAD" {
+            let _ = stream.write_all(&body).await;
+        }
+        let _ = stream.flush().await;
+    }
+
+    /// A one-entry registry document for this box's platform, no digest published.
+    fn document(archive_url: &str) -> Value {
+        json!({
+            "version": "1.0.0",
+            "agents": [{
+                "id": ENTRY_ID,
+                "name": "Live demo",
+                "version": ENTRY_VERSION,
+                "license": "proprietary",
+                "license_url": "https://example.invalid/terms",
+                "distribution": {
+                    "binary": {
+                        platform_key(): {
+                            "archive": archive_url,
+                            "cmd": format!("./{TOOL}"),
+                            "args": [],
+                        },
+                    },
+                },
+            }],
+            "extensions": [],
+        })
+    }
+
+    /// A one-entry `.zip` holding `body` at `entry`, stored (method 0), no unix mode.
+    fn stored_zip(entry: &str, body: &[u8]) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    let carry = crc & 1;
+                    crc >>= 1;
+                    if carry == 1 {
+                        crc ^= 0xEDB8_8320;
+                    }
+                }
+            }
+            !crc
+        }
+
+        let name = entry.as_bytes();
+        let crc = crc32(body);
+        let size = u32::try_from(body.len()).expect("the archive is tiny");
+        let name_len = u16::try_from(name.len()).expect("the entry name is short");
+        // The fields a local header and a central entry share, from the method on.
+        let common = |zip: &mut Vec<u8>| {
+            zip.extend_from_slice(&0_u16.to_le_bytes()); // method: stored
+            zip.extend_from_slice(&0_u16.to_le_bytes()); // modification time
+            zip.extend_from_slice(&0x21_u16.to_le_bytes()); // modification date: 1980-01-01
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&size.to_le_bytes()); // compressed
+            zip.extend_from_slice(&size.to_le_bytes()); // uncompressed
+            zip.extend_from_slice(&name_len.to_le_bytes());
+            zip.extend_from_slice(&0_u16.to_le_bytes()); // extra field length
+        };
+        let mut zip = Vec::new();
+        zip.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+        zip.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // flags
+        common(&mut zip);
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(body);
+
+        let directory_at = u32::try_from(zip.len()).expect("the archive is tiny");
+        zip.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+        zip.extend_from_slice(&20_u16.to_le_bytes()); // version made by
+        zip.extend_from_slice(&20_u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // flags
+        common(&mut zip);
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // comment length
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // disk number
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // internal attributes
+        zip.extend_from_slice(&0_u32.to_le_bytes()); // external attributes: no unix mode
+        zip.extend_from_slice(&0_u32.to_le_bytes()); // offset of the local header
+        zip.extend_from_slice(name);
+        let directory_len = u32::try_from(zip.len()).expect("the archive is tiny") - directory_at;
+
+        zip.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // this disk
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // the directory's disk
+        zip.extend_from_slice(&1_u16.to_le_bytes()); // entries on this disk
+        zip.extend_from_slice(&1_u16.to_le_bytes()); // entries in all
+        zip.extend_from_slice(&directory_len.to_le_bytes());
+        zip.extend_from_slice(&directory_at.to_le_bytes());
+        zip.extend_from_slice(&0_u16.to_le_bytes()); // comment length
+        zip
+    }
+
+    /// Switches every seeded row of `store` off and adds the one row that installs [`ENTRY_ID`]:
+    /// a glob under the install root, a declared source, no handshake. Answers its id.
+    pub(crate) async fn only_row(store: &MemStore) -> AgentId {
+        for summary in store.agents().await.expect("the memory store never fails") {
+            let mut agent = summary.agent;
+            if agent.enabled {
+                let at = agent.updated_at;
+                agent.enabled = false;
+                store
+                    .upsert_agent(&agent, Some(at))
+                    .await
+                    .expect("a seeded row is switched off");
+            }
+        }
+        let id = AgentId::new();
+        let now = chrono::Utc::now();
+        let pattern = format!("%{INSTALL_ROOT_VAR}%/{ENTRY_ID}/*/{TOOL}");
+        let row = Agent {
+            id,
+            name: ROW.to_owned(),
+            transport: Transport::Acp,
+            billing: Billing::Subscription,
+            models: Vec::new(),
+            default_model: None,
+            launch: json!({
+                "command": format!("${{{TOOL}}}"),
+                "args": [],
+                "env": {},
+                "discovery": {
+                    "tools": { TOOL: { "kind": "glob", "patterns": [pattern] } },
+                    "handshake": false,
+                    "install": { "source": "acp_registry", "id": ENTRY_ID, "tool": TOOL },
+                },
+            }),
+            settings: json!({}),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_agent(&row, None).await.expect("the row lands");
+        id
+    }
+
+    /// A runtime installing from `registry` (its registry cache under `scratch`, this box's),
+    /// over `cli`, with this build's `htui` as the helper.
+    pub(crate) fn runtime(registry: &Registry, scratch: &Path, cli: SshCli) -> AgentRuntime {
+        AgentRuntime::new(DriverFactory::new())
+            .with_installer(InstallConfig::new(
+                registry.base(),
+                Some(scratch.join("local-agents")),
+            ))
+            .with_ssh_cli(cli)
+            .with_ssh_helper(Path::new(super::HTUI))
+    }
+
+    /// Every frame `request` streams up to the one that ends it; then every task is awaited, so
+    /// the claim is free for the next request.
+    async fn stream(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        request: StoreRequest,
+    ) -> Vec<StoreReply> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ReplyEnvelope>();
+        let envelope = RequestEnvelope {
+            seq: 1,
+            origin: Origin::App,
+            request,
+        };
+        let served = runtime.serve(backend, &tx, &envelope).await;
+        assert!(
+            matches!(served, Served::Deferred),
+            "served from a task: {served:?}"
+        );
+        let mut out = Vec::new();
+        loop {
+            let reply = tokio::time::timeout(LIMIT, rx.recv())
+                .await
+                .expect("a frame in time")
+                .expect("the stream is open")
+                .reply;
+            let end = matches!(
+                reply,
+                StoreReply::Install(
+                    InstallFrame::TargetPlan(_)
+                        | InstallFrame::TargetDone(_)
+                        | InstallFrame::Cancelled
+                        | InstallFrame::Failed { .. }
+                ) | StoreReply::Failed { .. }
+                    | StoreReply::TargetProbed(_)
+            );
+            out.push(reply);
+            if end {
+                break;
+            }
+        }
+        runtime.finish_background(LIMIT).await;
+        out
+    }
+
+    /// Binds `target` with a first probe; `log` (the daemon's) goes into a failure.
+    pub(crate) async fn bind(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        target: TargetId,
+        log: impl Fn() -> String,
+    ) {
+        let replies = stream(runtime, backend, StoreRequest::ProbeTarget(target)).await;
+        match replies.last() {
+            Some(StoreReply::TargetProbed(report)) => assert!(
+                report.outcome.is_ok(),
+                "the first probe binds: {report:?}\nsshd said:\n{}",
+                log()
+            ),
+            other => panic!("a target probe report: {other:?}"),
+        }
+    }
+
+    /// The plan `TargetInstallPlan` answers for `agent` on `target`.
+    pub(crate) async fn plan(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        target: TargetId,
+        agent: AgentId,
+    ) -> TargetInstallPlan {
+        let replies = stream(
+            runtime,
+            backend,
+            StoreRequest::TargetInstallPlan {
+                target,
+                agent_id: agent,
+            },
+        )
+        .await;
+        match replies.last() {
+            Some(StoreReply::Install(InstallFrame::TargetPlan(plan))) => (**plan).clone(),
+            other => panic!("a target plan: {other:?}"),
+        }
+    }
+
+    /// `plan` confirmed: it streams its phases in order and ends `TargetDone`.
+    pub(crate) async fn confirm(
+        runtime: &mut AgentRuntime,
+        backend: &Backend,
+        plan: &TargetInstallPlan,
+    ) -> TargetInstallDone {
+        let replies = stream(
+            runtime,
+            backend,
+            StoreRequest::TargetInstallConfirm {
+                plan: Box::new(plan.clone()),
+            },
+        )
+        .await;
+        let mut phases: Vec<String> = Vec::new();
+        for reply in &replies {
+            if let StoreReply::Install(InstallFrame::Progress { phase, .. }) = reply {
+                let phase = phase.to_string();
+                if phases.last() != Some(&phase) {
+                    phases.push(phase);
+                }
+            }
+        }
+        assert_eq!(
+            phases,
+            ["downloading", "verifying", "uploading", "probing"],
+            "{replies:?}"
+        );
+        match replies.last() {
+            Some(StoreReply::Install(InstallFrame::TargetDone(done))) => (**done).clone(),
+            other => panic!("the install ends TargetDone: {other:?}"),
+        }
+    }
+
+    /// The remote's version directory of a `done` that installed [`ENTRY_VERSION`], probed
+    /// `ready` there and by the re-probe; `digest_changed` as the verb said it.
+    pub(crate) fn installed(done: &TargetInstallDone) -> (PathBuf, bool) {
+        assert_eq!(done.agent_name, ROW);
+        assert_eq!(done.verdict, Ok(Some(ProbeStatus::Ready)), "{done:?}");
+        match &done.remote {
+            RemoteInstallOutcome::Installed {
+                version,
+                dir,
+                status: ProbeStatus::Ready,
+                digest_changed,
+                ..
+            } if version == ENTRY_VERSION => (dir.clone(), *digest_changed),
+            other => panic!("installed and ready on the remote: {other:?}"),
+        }
+    }
+
+    /// The agent's status on `target`'s bound box, as the store holds it.
+    pub(crate) async fn stored_status(
+        store: &MemStore,
+        target: TargetId,
+        agent: AgentId,
+    ) -> Option<ProbeStatus> {
+        let bound = store
+            .target(target)
+            .await
+            .expect("the target")
+            .box_id
+            .expect("bound");
+        store
+            .agent_boxes(bound)
+            .await
+            .expect("the bound box's rows")
+            .into_iter()
+            .find(|row| row.agent_id == agent)
+            .and_then(|row| row.probe?.get("status").cloned())
+            .and_then(|status| serde_json::from_value(status).ok())
     }
 }
