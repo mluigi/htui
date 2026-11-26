@@ -631,6 +631,8 @@ items it follows are done.
   `uv` and `pipx` to (1)'s managers; MOD-179 installs the code-context tools through them. **MOD-179 M1
   (2026-11-17):** the box-probe seed now has `brew`, `scoop`, `mise` and `pipx` (`uv` was there), so (1)'s
   managers are done; runtimes, disk and reachability remain.
+  **From MOD-131 M2 (2026-11-26, `docs/decisions/mod/mod-131.md`):** ssh and ssh_docker targets run with agent
+  forwarding off; the per-target opt-in (ANA-42 §7.6) and git credentials on a remote box are this item's.
 - [ ] **MOD-182 - Register a worker-only box's checkouts without a TUI on it** (from MOD-43, M1 Q1,
   `docs/decisions/mod/mod-43.md`). `R-ORCH-12`, `R-BOX-4`, `R-STO-1`. A run sent to another machine is refused at run
   start when that box has no `repo_box_path` row for a repo in scope (`TargetRefusal::NoCheckout`), and only a TUI on
