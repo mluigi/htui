@@ -442,25 +442,24 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                 None => None,
             };
             let accepted = writer.accept_status_request(*id, me).await?;
-            let item = existing(&writer, accepted.item_id).await?;
-            let moved = before.is_some_and(|prior| prior.status != accepted.requested_status);
-            Ok(StoreReply::StatusRequestAccepted {
-                id: accepted.id,
-                item: accepted.item_id,
-                item_key: item.key,
-                status: accepted.requested_status,
-                moved,
-            })
+            let after = match before {
+                Some(_) => None,
+                None => Some(writer.item(accepted.item_id).await),
+            };
+            Ok(accepted_status_request_reply(
+                &accepted,
+                before.as_ref(),
+                after,
+            ))
         }
         StoreRequest::RejectStatusRequest { id } => {
             let writer = write_access(backend)?;
             let me = backend.this_user().await?;
             let rejected = writer.reject_status_request(*id, me, None).await?;
-            let item = existing(&writer, rejected.item_id).await?;
-            Ok(StoreReply::StatusRequestRejected {
-                id: rejected.id,
-                item_key: item.key,
-            })
+            Ok(rejected_status_request_reply(
+                rejected.id,
+                writer.item(rejected.item_id).await,
+            ))
         }
         other => Err(StoreError::Backend(format!(
             "not an item request: {}",
@@ -490,6 +489,39 @@ async fn existing(writer: &Writer, id: ItemId) -> Result<Item> {
         entity: "item",
         id: id.to_string(),
     })
+}
+
+/// Builds [`StoreReply::StatusRequestAccepted`] after `accept_status_request` committed: uses
+/// `before` when present (avoiding a post-commit read), and never fails if a fallback lookup
+/// errors or returns `None`.
+fn accepted_status_request_reply(
+    accepted: &StatusRequest,
+    before: Option<&Item>,
+    after: Option<Result<Option<Item>>>,
+) -> StoreReply {
+    let item_key = before
+        .map(|prior| prior.key.clone())
+        .or_else(|| after.and_then(|res| res.ok().flatten()).map(|item| item.key))
+        .unwrap_or_else(|| "item".to_owned());
+    let moved = before.is_some_and(|prior| prior.status != accepted.requested_status);
+    StoreReply::StatusRequestAccepted {
+        id: accepted.id,
+        item: accepted.item_id,
+        item_key,
+        status: accepted.requested_status,
+        moved,
+    }
+}
+
+/// Builds [`StoreReply::StatusRequestRejected`] after `reject_status_request` committed: a
+/// post-commit item read that errors or misses falls back to `"item"` instead of turning a landed
+/// write into `Failed`.
+fn rejected_status_request_reply(id: StatusRequestId, item: Result<Option<Item>>) -> StoreReply {
+    let item_key = item
+        .ok()
+        .flatten()
+        .map_or_else(|| "item".to_owned(), |item| item.key);
+    StoreReply::StatusRequestRejected { id, item_key }
 }
 
 /// MOD-112 M5 D12: the draft, pending; `NotFound { entity: "item_draft" }` for an unknown one,
@@ -583,7 +615,8 @@ mod tests {
         ACCEPT_NAME, ACCEPT_STATUS_REQUEST_NAME, DRAFT_FORM_NAME, EDIT_NAME, FORM_NAME,
         ItemDivergence, ItemFormContext, ItemWrite, MINT_NAME, REJECT_NAME,
         REJECT_STATUS_REQUEST_NAME, REQUEST_NAMES, STATUS_REQUEST_FORM_NAME, accept_refused,
-        is_item_request, item_not_in_project, mint_refused, serve,
+        accepted_status_request_reply, is_item_request, item_not_in_project, mint_refused,
+        rejected_status_request_reply, serve,
     };
     use crate::catalogue::{WorkspaceName, WorkspaceNames};
     use crate::store_worker::{self, StoreReply, StoreRequest};
@@ -2179,5 +2212,69 @@ mod tests {
         assert_eq!(stored.status, DraftStatus::Rejected);
         assert_eq!(stored.decided_by, Some(ids::USER));
         assert_eq!(stored.decision_reason, None);
+    }
+
+    /// MOD-154 R1 M1: a post-commit read failure (or missing row) after `accept_status_request` /
+    /// `reject_status_request` landed never turns the reply into `Err` / `StoreReply::Failed`.
+    #[tokio::test]
+    async fn post_commit_read_failure_never_fails_status_request_reply() {
+        let (store, _backend) = demo();
+        let sr = proposed_status_request(&store, Status::Blocked, None, "block it").await;
+        let prior = row(&store, ids::HTUI_FEAT_1).await;
+
+        let accepted_from_prior = accepted_status_request_reply(&sr, Some(&prior), None);
+        assert!(
+            matches!(
+                accepted_from_prior,
+                StoreReply::StatusRequestAccepted {
+                    id,
+                    item,
+                    ref item_key,
+                    status: Status::Blocked,
+                    moved: true,
+                } if id == sr.id && item == ids::HTUI_FEAT_1 && item_key == "FEAT-1"
+            ),
+            "{accepted_from_prior:?}"
+        );
+
+        let accepted_on_err = accepted_status_request_reply(
+            &sr,
+            None,
+            Some(Err(StoreError::Unreachable("gone".to_owned()))),
+        );
+        assert!(
+            matches!(
+                accepted_on_err,
+                StoreReply::StatusRequestAccepted {
+                    id,
+                    item,
+                    ref item_key,
+                    status: Status::Blocked,
+                    moved: false,
+                } if id == sr.id && item == ids::HTUI_FEAT_1 && item_key == "item"
+            ),
+            "{accepted_on_err:?}"
+        );
+
+        let rejected_on_err =
+            rejected_status_request_reply(sr.id, Err(StoreError::Unreachable("gone".to_owned())));
+        assert!(
+            matches!(
+                rejected_on_err,
+                StoreReply::StatusRequestRejected { id, ref item_key }
+                    if id == sr.id && item_key == "item"
+            ),
+            "{rejected_on_err:?}"
+        );
+
+        let rejected_on_none = rejected_status_request_reply(sr.id, Ok(None));
+        assert!(
+            matches!(
+                rejected_on_none,
+                StoreReply::StatusRequestRejected { id, ref item_key }
+                    if id == sr.id && item_key == "item"
+            ),
+            "{rejected_on_none:?}"
+        );
     }
 }
