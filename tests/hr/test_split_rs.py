@@ -1829,7 +1829,7 @@ class SplitImplTest(Tmp):
         self.assertEqual(code, 0, err)
         child = self.read("engine/reading.rs")
         self.assertEqual(child.count("impl<'a, S> Engine<'a, S>"), 1)
-        self.assertTrue(child.endswith("    }\n\n    const LIMIT: u32 = 3;\n}\n"), child[-80:])
+        self.assertTrue(child.endswith("    }\n\n    pub(super) const LIMIT: u32 = 3;\n}\n"), child[-80:])
         self.assertEqual(self.read("engine.rs").count("mod reading;"), 1)
 
     def test_append_adds_a_second_block_when_no_header_matches(self):
@@ -2299,7 +2299,7 @@ class DelegateTest(Tmp):
     def test_a_long_signature_wraps_at_100_columns(self):
         member = (
             "    async fn long_name_here(&self, first_argument: &[u8], second_argument: Option<HashMap<String, Vec<u8>>>) -> Result<usize, String> {\n"
-            + LONG_BODY
+            + LONG_BODY * 3
             + "    }\n"
         )
         path, (code, out, err) = self.delegate("--item", "long_name_here", text=store_with(member))
@@ -2622,7 +2622,7 @@ impl Store for Mem {
 }
 
 fn helper() -> usize {
-    let a = 1;
+    let a = Mem::new(1).n as usize;
     a + 1
 }
 
@@ -2692,7 +2692,7 @@ class M3EndToEndTest(Tmp):
         code, out, err = run("verify", "--base", base, "--crate", "splitm3", lib)
         self.assertEqual(code, 0, out + err)
         self.assertIn("verify ok", out)
-        self.assertIn("delegated 4", out)
+        self.assertIn("delegated 3", out)  # `kind` is short once rustfmt has put its if/else on one line
         self.assertIn("cargo 2/2", out)
 
 

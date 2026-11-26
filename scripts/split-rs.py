@@ -2,9 +2,14 @@
 """Move Rust modules between files without retyping them (CLEAN-13).
 
   python3 -I scripts/split-rs.py outline FILE [--module tests[::nested]]
+  python3 -I scripts/split-rs.py outline FILE --impl IMPL
   python3 -I scripts/split-rs.py extract FILE --module NAME [--mod-rs] [--doc TEXT] [--inner-cfg] [--dry-run]
   python3 -I scripts/split-rs.py split FILE --into TOPIC (--span FIRST..LAST)... (--item NAME)... \\
+                                 [--doc TEXT] [--append] [--vis] [--dry-run]
+  python3 -I scripts/split-rs.py split FILE --into AREA --impl IMPL (--span FIRST..LAST)... (--item NAME)... \\
                                  [--doc TEXT] [--append] [--dry-run]
+  python3 -I scripts/split-rs.py delegate FILE --impl IMPL --into AREA (--span FIRST..LAST)... (--item NAME)... \\
+                                 [--suffix _impl] [--doc TEXT] [--append] [--dry-run]
   python3 -I scripts/split-rs.py hoist FILE --item NAME... [--dry-run]
   python3 -I scripts/split-rs.py verify [--base REV] [--crate PKG] [--no-cargo] [--allow-use] FILE...
   python3 -I scripts/split-rs.py selfcheck FILE...
@@ -19,6 +24,16 @@ working tree, the module headers, and the static and `cargo test -- --list` test
 module too (its own, or its own with one new module inserted); `use` lines, inner attributes and cfgs may change only
 as D4 allows (`--allow-use` admits more `use` lines in the new modules); a name that moved into a new module must not
 be left used bare in a file that neither defines nor imports it.
+
+Production code (CLEAN-13 M3): `split --vis` moves visible items too and keeps their reach (a private item
+becomes `pub(super)`, `pub(super)` becomes `pub(in crate::<parent>)`, ...), leaves structs, unions and their impls
+in the parent, and adds `mod AREA;` plus a `<vis> use AREA::*;` that gives the parent's code and the other children
+the bare names back. `split --impl` moves members of an inherent `impl` block into a block of the same header in
+the child. `delegate` moves the bodies of a trait impl's members into an inherent block of the child as
+`pub(super) fn <name>_impl` and leaves in the trait impl a delegate that returns the body's future unawaited. All
+three rewrite `super::` paths one level down and a path-leading `self::` to `super::`. `verify` proves it: impl
+members are compared one by one, a moved item must keep its visibility scope, a delegate must be what the
+generator makes from its body, and a moved item wider than its parent's private scope needs a glob at least as wide.
 
 Names: an item is named by its identifier (`fn`/type/const/module/macro names), `impl X` or
 `impl Trait for X` (`#2` on a repeat), `use <path>`, `<path>!` for a macro call. `L<a>-<b>` names the item
@@ -283,6 +298,8 @@ class Source:
         self.pair = {}
         self._match_brackets()
         self._interior = None
+        self._tstarts = None
+        self._down = None
 
     def line_of(self, off):
         """1-based line of a character offset."""
@@ -297,6 +314,12 @@ class Source:
     def tx(self, i):
         t = self.toks[i]
         return self.text[t.start : t.end]
+
+    def tok_at(self, off):
+        """Index of the first token that starts at or after the character offset `off`."""
+        if self._tstarts is None:
+            self._tstarts = [t.start for t in self.toks]
+        return bisect.bisect_left(self._tstarts, off)
 
     def next_sig(self, i):
         """Index of the first significant token after token index i, or None."""
@@ -826,15 +849,23 @@ def _apply(text, edits):
     return "".join(out)
 
 
-def rewrite_down(text):
-    """D6, moving one level down: each path-leading `super` gets one more `super::` in front."""
-    chains, sig, toks = path_chains(text)
+def down_edits(text, toks=None):
+    """D6 and M3-D7, moving one level down: each path-leading `super` gets one more `super::` in front and each
+    path-leading `self` becomes `super`. (start, end, replacement) edits."""
+    chains, sig, toks = path_chains(text, toks)
     edits = []
     for chain in chains:
         t = toks[sig[chain[0]]]
         if text[t.start : t.end] == "super":
             edits.append((t.start, t.start, "super::"))
-    return _apply(text, edits)
+        else:
+            edits.append((t.start, t.end, "super"))
+    return edits
+
+
+def rewrite_down(text):
+    """D6 and M3-D7, moving one level down (see down_edits)."""
+    return _apply(text, down_edits(text))
 
 
 def rewrite_up(text):
@@ -857,12 +888,6 @@ def rewrite_up(text):
         else:
             edits.append((first.start, first.end, "self"))
     return _apply(text, edits)
-
-
-def self_paths(text):
-    """How many path-leading `self::` chains the text has (they stop resolving when code moves down)."""
-    chains, sig, toks = path_chains(text)
-    return sum(1 for c in chains if text[toks[sig[c[0]]].start : toks[sig[c[0]]].end] == "self")
 
 
 def placeholder_rewrite(text, modpath):
@@ -1025,8 +1050,9 @@ def item_text(src, it):
     return text if text.endswith("\n") else text + src.eol
 
 
-def remove_spans(src, spans):
-    """The file text without the line spans (sorted, disjoint): blank lines left at a seam collapse to one."""
+def remove_spans(src, spans, tight=False):
+    """The file text without the line spans (sorted, disjoint): blank lines left at a seam collapse to one.
+    `tight` leaves none after a line ending in `{` nor before one starting with `}` (members of a block)."""
     segs = []
     prev = 1
     for a, b in spans:
@@ -1042,7 +1068,8 @@ def remove_spans(src, spans):
             while chunk and not chunk[0].strip():
                 chunk.pop(0)
             if out and chunk:
-                out.append(src.eol)
+                if not (tight and (out[-1].rstrip().endswith("{") or chunk[0].lstrip().startswith("}"))):
+                    out.append(src.eol)
         out.extend(chunk)
     text = "".join(out)
     if text and not text.endswith("\n"):
@@ -1222,7 +1249,39 @@ def module_items(src, module):
     return inner, node, lines
 
 
+def outline_line(src, it):
+    kind = "mod;" if it.kind == "modfile" else it.kind
+    flags = ""
+    if it.kind == "mod":
+        h, n, _m = count_tests(src, body_items(src, it))
+        flags += " [%d tests]" % (h + n)
+    if it.is_test:
+        flags += " [test]"
+    for c in it.cfgs:
+        flags += " [%s]" % c
+    if it.vis:
+        flags += " [%s]" % it.vis
+    name = it.name if it.name.startswith(kind) else "%s %s" % (kind, it.name)
+    if len(name) > 110:
+        name = name[:109] + "…"
+    return "L%d-%d %s%s" % (it.first, it.last, name, flags)
+
+
+def outline_impl(args):
+    src = read_source(args.file)
+    items = parse_items(src, 0, len(src.toks))
+    blk = items[resolve_impl(items, args.impl, args.file)]
+    info = impl_info(src, blk, args.file)
+    print("# %s %s (L%d-L%d): %d members" % (args.file, blk.name, blk.first, blk.last, len(info.real)))
+    print("# header: %s" % collapse(" ".join(info.attrs + [info.head_core])))
+    for m in info.real:
+        print(outline_line(src, m))
+    return 0
+
+
 def cmd_outline(args):
+    if args.impl:
+        return outline_impl(args)
     src = read_source(args.file)
     items, node, lines = module_items(src, args.module)
     here, nested, mods = count_tests(src, items)
@@ -1232,21 +1291,7 @@ def cmd_outline(args):
         % (label, lines, here + nested, here, nested, mods, len(items))
     )
     for it in items:
-        kind = "mod;" if it.kind == "modfile" else it.kind
-        flags = ""
-        if it.kind == "mod":
-            h, n, _m = count_tests(src, body_items(src, it))
-            flags += " [%d tests]" % (h + n)
-        if it.is_test:
-            flags += " [test]"
-        for c in it.cfgs:
-            flags += " [%s]" % c
-        if it.vis:
-            flags += " [%s]" % it.vis
-        name = it.name if it.name.startswith(kind) else "%s %s" % (kind, it.name)
-        if len(name) > 110:
-            name = name[:109] + "…"
-        print("L%d-%d %s%s" % (it.first, it.last, name, flags))
+        print(outline_line(src, it))
     return 0
 
 
@@ -1349,8 +1394,26 @@ def cmd_extract(args):
 # ---------------------------------------------------------------------------------------------------------
 
 
+def movable_prod(src, items, it, path):
+    """May the item move by span under --vis (M3-D3)? Structs, unions, the impls of those of this file, `use`,
+    `mod`, macros and `extern` stay."""
+    if it.kind in ("fn", "enum", "trait", "type", "const", "static"):
+        return True
+    if it.kind == "impl":
+        info = impl_info(src, it, path, strict=False)
+        return info.self_name not in {i.ident for i in items if i.kind in ("struct", "union")}
+    return False
+
+
 def cmd_split(args):
+    if args.impl:
+        return split_impl_members(args)
+    return split_items(args)
+
+
+def split_items(args):
     path = args.file
+    prod = args.vis
     src = read_source(path)
     items = parse_items(src, 0, len(src.toks))
     topic = args.into
@@ -1370,6 +1433,10 @@ def cmd_split(args):
         it = items[k]
         if it.kind in ("use", "macro_rules", "mod", "modfile", "inner_attr", "inner_doc", "trailing", "extern_crate"):
             raise SplitError("%s %s cannot move (D3: it stays in the parent)" % (it.kind, it.name), path, it.first)
+        if prod and it.kind in ("struct", "union", "macro_call", "extern_block"):
+            raise SplitError(
+                "%s %s cannot move under --vis (M3-D3: it stays in the parent)" % (it.kind, it.name), path, it.first
+            )
         explicit.add(k)
         chosen.add(k)
     if not chosen:
@@ -1377,7 +1444,7 @@ def cmd_split(args):
     moved, kept = [], []
     for k in sorted(chosen):
         it = items[k]
-        if k in explicit or movable(it):
+        if k in explicit or (movable_prod(src, items, it, path) if prod else movable(it)):
             moved.append(it)
         else:
             kept.append(it)
@@ -1391,11 +1458,18 @@ def cmd_split(args):
     target = existing[0] if existing else child_file(path, topic)
     eol = src.eol
     texts = []
-    self_uses = 0
+    base_path = module_path_for(path) if prod else None
     for it in moved:
-        t = item_text(src, it)
-        self_uses += self_paths(t)
-        texts.append(rewrite_down(t))
+        if prod:
+            texts.append(moved_text(src, it.first, it.last, vis_items_of(src, it, path), base_path))
+        else:
+            texts.append(rewrite_down(item_text(src, it)))
+    glob_line = None
+    if prod:
+        free = [it for it in moved if it.kind in _VIS_KINDS]
+        if free:
+            v = widest_vis([it.vis for it in free], base_path, path)
+            glob_line = ("%s use %s::*;" % (v, topic)) if v else "use %s::*;" % topic
     chunk = eol.join(texts)
     if existing:
         old = read_source(target).text
@@ -1405,7 +1479,8 @@ def cmd_split(args):
     else:
         doc = args.doc or "The `%s` topic of `%s`." % (topic, module_name_of(path))
         new_topic = doc_lines(doc, eol) + eol + "use super::*;" + eol + eol + chunk
-    new_parent = add_mod_line(remove_spans(src, spans_of(moved)), path, topic)
+    removed = remove_spans(src, spans_of(moved))
+    new_parent = add_mod_decl(removed, path, topic, glob_line) if prod else add_mod_line(removed, path, topic)
     w = Writes()
     w.put(target, new_topic, new=not existing)
     w.put(path, new_parent)
@@ -1414,13 +1489,12 @@ def cmd_split(args):
     for it in moved:
         print("  moved %s %s%s" % (it.kind, it.name, " [test]" if it.is_test else ""))
     if kept:
-        print("  kept in %s (use, macro_rules!, mod and visible items stay, D3):" % path)
+        if prod:
+            print("  kept in %s (use, mod, macros, structs, unions and their impls stay, M3-D3):" % path)
+        else:
+            print("  kept in %s (use, macro_rules!, mod and visible items stay, D3):" % path)
         for it in kept:
             print("    %s %s" % (it.kind, it.name))
-    if self_uses:
-        print(
-            "  note: %d `self::` path(s) in the moved items now name the topic, not the parent" % self_uses
-        )
     w.apply(args.dry_run)
     return 0
 
@@ -1462,6 +1536,783 @@ def cmd_hoist(args):
 
 
 # ---------------------------------------------------------------------------------------------------------
+# Visibility, scopes and impl blocks (CLEAN-13 M3)
+# ---------------------------------------------------------------------------------------------------------
+
+_VIS_KINDS = ("fn", "struct", "enum", "union", "trait", "type", "const", "static")
+_NO_MOVE_ITEM = ("use", "macro_rules", "mod", "modfile", "inner_attr", "inner_doc", "trailing", "extern_crate")
+
+
+def vis_down(vis, base_path):
+    """M3-D2: the visibility that keeps an item's reach when it moves one module down, into a child of its
+    module. `base_path` is the module path (from the crate root) of the module it leaves, or None."""
+    if vis in ("", "pub(self)"):
+        return "pub(super)"
+    if vis == "pub(super)":
+        if base_path is None:
+            return "pub(in super::super)"
+        if not base_path:
+            raise SplitError("`pub(super)` in the crate root has no module to name")
+        parent = base_path[:-1]
+        return "pub(in crate::%s)" % "::".join(parent) if parent else "pub(crate)"
+    m = re.fullmatch(r"pub\(in (self|super)\)", vis)
+    if m:
+        return "pub(in super)" if m.group(1) == "self" else "pub(in super::super)"
+    if re.match(r"pub\(in (?:self|super)::", vis):
+        return rewrite_down(vis)
+    return vis
+
+
+def scope_of(vis, mp, base):
+    """The reach of `vis` declared in the module `mp` (a path below the file's module): ("pub",); ("abs", parts)
+    when `base`, the file's module path from the crate root, is known; ("rel", ups, parts) from the file's module
+    when it is not; ("crate",) and ("cpath", parts) for `crate` paths then."""
+    if vis == "pub":
+        return ("pub",)
+    if vis == "pub(crate)":
+        return ("abs", ()) if base is not None else ("crate",)
+    if vis in ("", "pub(self)"):
+        segs = ["self"]
+    elif vis == "pub(super)":
+        segs = ["super"]
+    else:
+        m = re.fullmatch(r"pub\(in ([^)]*)\)", vis)
+        if not m:
+            return ("odd", vis)
+        segs = [s.strip() for s in m.group(1).split("::")]
+    if segs[0] == "crate":
+        rest = tuple(segs[1:])
+        if base is not None:
+            return ("abs", rest)
+        return ("cpath", rest) if rest else ("crate",)
+    parts, ups = list(mp), 0
+    for seg in segs:
+        if seg == "self":
+            continue
+        if seg == "super":
+            if parts:
+                parts.pop()
+            else:
+                ups += 1
+        else:
+            parts.append(seg)
+    if base is not None:
+        if ups > len(base):
+            return ("odd", vis)
+        return ("abs", tuple(base[: len(base) - ups]) + tuple(parts))
+    return ("rel", ups, tuple(parts))
+
+
+def _anchor(scope, top):
+    return tuple("^%d" % k for k in range(top - 1, scope[1] - 1, -1)) + scope[2]
+
+
+def scope_covers(a, b):
+    """Is the scope `a` as wide as `b` (every module that sees `b` sees through `a`)?"""
+    if a == b or a == ("pub",):
+        return True
+    if b == ("pub",):
+        return False
+    if a[0] == "abs" and b[0] == "abs":
+        return b[1][: len(a[1])] == a[1]
+    if a[0] == "rel" and b[0] == "rel":
+        top = max(a[1], b[1])
+        wide = _anchor(a, top)
+        return _anchor(b, top)[: len(wide)] == wide
+    if a == ("crate",):
+        return b[0] in ("rel", "cpath", "crate")
+    return False
+
+
+def widest_vis(vises, base_path, path):
+    """The one of `vises` (as seen from the module they were written in) whose scope covers all the others."""
+    best = None
+    for v in vises:
+        v = "" if v == "pub(self)" else v
+        s = scope_of(v, (), base_path)
+        if best is None or scope_covers(s, best[1]):
+            best = (v, s)
+        elif not scope_covers(best[1], s):
+            raise SplitError(
+                "the moved items' visibilities `%s` and `%s` have no widest one; move them in two commands"
+                % (best[0] or "private", v or "private"),
+                path,
+            )
+    return best[0] if best else ""
+
+
+def module_path_for(path):
+    """The module path of the module file `path` from its crate root, or None without a `src/` directory."""
+    p = os.path.abspath(path)
+    d = os.path.dirname(p)
+    while True:
+        if os.path.isfile(os.path.join(d, "Cargo.toml")):
+            return module_path_of(os.path.relpath(p, d).replace(os.sep, "/"))
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return module_path_of(p.replace(os.sep, "/"))
+
+
+def crate_src_dir(path):
+    """The `src` directory of the crate that holds `path` (its own directory when there is none)."""
+    d = os.path.dirname(os.path.abspath(path))
+    cur = d
+    while True:
+        if os.path.isfile(os.path.join(cur, "Cargo.toml")):
+            s = os.path.join(cur, "src")
+            return s if os.path.isdir(s) else cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    cur = d
+    while True:
+        if os.path.basename(cur) == "src":
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return d
+        cur = parent
+
+
+def find_defined_fns(root_dir, names):
+    """name -> (file, line) of the first `fn name` text found under `root_dir` for each of `names`."""
+    found = {}
+    if not names:
+        return found
+    pat = re.compile(r"\bfn\s+(%s)\b" % "|".join(re.escape(n) for n in names))
+    for d, _dirs, files in os.walk(root_dir):
+        for f in sorted(files):
+            if not f.endswith(".rs"):
+                continue
+            p = os.path.join(d, f)
+            try:
+                with open(p, encoding="utf-8", newline="") as fh:
+                    text = fh.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            for m in pat.finditer(text):
+                found.setdefault(m.group(1), (p, text.count("\n", 0, m.start()) + 1))
+    return found
+
+
+def norm_tokens(text):
+    """The significant tokens of `text` as one string: formatting, comments and trailing commas do not count."""
+    toks = lex(text)
+    sig = [t for t in toks if t.kind not in ("ws", "line", "block")]
+    out = []
+    for k, t in enumerate(sig):
+        w = text[t.start : t.end]
+        if w == ",":
+            if k + 1 == len(sig) or text[sig[k + 1].start : sig[k + 1].end] in (")", "]", "}", "{"):
+                continue
+        out.append(w)
+    return " ".join(out)
+
+
+def vis_span(src, it):
+    """The character span of the item's visibility tokens; an empty one before its first keyword without any."""
+    t0 = src.toks[it.head_tok]
+    if not it.vis:
+        return t0.start, t0.start
+    if it.vis == "pub":
+        return t0.start, t0.end
+    q = bisect.bisect_left(src.sig, it.head_tok)
+    return t0.start, src.toks[src.pair[src.sig[q + 1]]].end
+
+
+def src_down_edits(src):
+    """The M3-D7 path edits of the whole file, sorted, with their start offsets."""
+    if getattr(src, "_down", None) is None:
+        src._down = sorted(down_edits(src.text, src.toks))
+        src._down_starts = [e[0] for e in src._down]
+    return src._down, src._down_starts
+
+
+def moved_text(src, first, last, vis_items, base_path, extra=()):
+    """Lines first..last of src as they read one module down: paths by M3-D7, the visibility of each of
+    `vis_items` (items inside the lines) by M3-D2, plus `extra` (start, end, text) edits in file offsets."""
+    a, b = src.bounds[first - 1], src.bounds[last]
+    edits, starts = src_down_edits(src)
+    sel = list(edits[bisect.bisect_left(starts, a) : bisect.bisect_left(starts, b)])
+    for it in vis_items:
+        if it.kind not in _VIS_KINDS:
+            continue
+        new = vis_down(it.vis, base_path)
+        if new == rewrite_down(it.vis):
+            continue
+        s, e = vis_span(src, it)
+        if e > s:
+            sel = [x for x in sel if not (s <= x[0] < e)]
+            sel.append((s, e, new))
+        else:
+            sel.append((s, s, new + " "))
+    sel.extend(extra)
+    text = _apply(src.text[a:b], [(s - a, e - a, r) for s, e, r in sel])
+    return text if text.endswith("\n") else text + src.eol
+
+
+class ImplInfo:
+    """The parts of an `impl` item: header bytes, attributes, members."""
+
+    pass
+
+
+def _is_arrow(src, k):
+    """Is the `>` at significant position k the tail of `->` or `=>`?"""
+    if k == 0:
+        return False
+    prev, cur = src.sig[k - 1], src.sig[k]
+    return src.tx(prev) in ("-", "=") and src.toks[prev].end == src.toks[cur].start
+
+
+def impl_info(src, it, path=None, strict=True):
+    """Parse the `impl` item `it`: its qualifiers, header, attributes and members (an Item each, via
+    parse_items). `info.aligned` says whether the block can be cut by lines (its `{` ends a line and its `}`
+    starts one, or it is empty); a block that cannot is refused when `strict`. A member that does not parse is
+    `info.error` (raised when `strict`)."""
+    path = path or src.path
+    sig, toks, text = src.sig, src.toks, src.text
+    nsig = len(sig)
+    q = bisect.bisect_left(sig, it.head_tok)
+    quals = []
+    while src.tx(sig[q]) != "impl":
+        quals.append(src.tx(sig[q]))
+        q += 1
+    impl_q = q
+    generic = src.tx(sig[impl_q + 1]) == "<"
+    r = impl_q + 1
+    depth, for_q, gen_end_q, where_seen = 0, None, None, False
+    while r < nsig:
+        ti = sig[r]
+        w = src.tx(ti)
+        if toks[ti].kind == "punct" and w in ("(", "["):
+            r = bisect.bisect_right(sig, src.pair[ti])
+            continue
+        if w == "{":
+            break
+        if w == "<":
+            depth += 1
+        elif w == ">" and not _is_arrow(src, r):
+            depth -= 1
+            if depth == 0 and generic and gen_end_q is None:
+                gen_end_q = r
+        elif w == "where" and toks[ti].kind == "ident":
+            where_seen = True
+        elif w == "for" and toks[ti].kind == "ident" and depth == 0 and not where_seen and for_q is None:
+            for_q = r
+        r += 1
+    open_tok = sig[r]
+    close_tok = src.pair[open_tok]
+    info = ImplInfo()
+    info.it, info.open_tok, info.close_tok = it, open_tok, close_tok
+    info.quals, info.generic, info.trait = quals, generic, for_q is not None
+    head_start = toks[it.head_tok].start
+    info.head_core = text[head_start : toks[open_tok].start].rstrip()
+    info.header = text[head_start : toks[open_tok].end]
+    if for_q is not None:
+        tail = toks[sig[for_q + 1]].start
+        info.derived = "impl " + text[tail : toks[open_tok].end]
+        info.derived_core = "impl " + text[tail : toks[open_tok].start].rstrip()
+        self_q = for_q + 1
+    else:
+        info.derived = info.derived_core = None
+        self_q = gen_end_q + 1 if gen_end_q is not None else impl_q + 1
+    # the name of the type the impl is for: the last segment of its path
+    name, k = None, self_q
+    while k < nsig and sig[k] < open_tok:
+        w = src.tx(sig[k])
+        if w in ("&", "mut", "dyn") or toks[sig[k]].kind == "life":
+            k += 1
+        elif toks[sig[k]].kind == "ident" and w != "where":
+            name = w
+            if k + 1 < nsig and src.tx(sig[k + 1]) == "::":
+                k += 2
+                continue
+            break
+        else:
+            name = None
+            break
+    info.self_name = name
+    # attributes and docs on the lines before the head
+    attrs, docs = [], False
+    k = src.tok_at(src.bounds[it.first - 1])
+    while k < it.head_tok:
+        t = toks[k]
+        if t.kind in ("line", "block"):
+            if comment_doc(text[t.start : t.end]) == "outer":
+                docs = True
+        elif t.kind == "punct" and text[t.start] == "#":
+            lb = src.next_sig(k)
+            rb = src.pair[lb]
+            if re.match(r"\s*doc\b", text[toks[lb].end : toks[rb].start]):
+                docs = True
+            else:
+                attrs.append(text[t.start : toks[rb].end])
+            k = rb
+        k += 1
+    info.attrs, info.docs = attrs, docs
+    info.key = (tuple(squash(a) for a in attrs), norm_tokens(info.head_core))
+    info.dkey = (info.key[0], norm_tokens(info.derived_core)) if info.derived_core else None
+    info.error, info.problem, info.aligned = None, None, False
+    info.members, info.real = [], []
+    info.open_line, info.close_line = src.line_of(toks[open_tok].start), src.line_of(toks[close_tok].start)
+    try:
+        members = parse_items(src, open_tok + 1, close_tok)
+        for m in members:
+            if m.kind in ("inner_attr", "inner_doc"):
+                raise SplitError(
+                    "%s: inner attributes and docs inside an impl are not supported" % it.name, path, m.first
+                )
+    except SplitError as e:
+        info.error = e
+        if strict:
+            raise
+        return info
+    info.members = members
+    info.real = [m for m in members if m.kind != "trailing"]
+    oline, cline = info.open_line, info.close_line
+    empty = not members and not text[toks[open_tok].end : toks[close_tok].start].strip()
+    nxt = toks[open_tok + 1]
+    opens = oline < cline and nxt.kind == "ws" and "\n" in text[nxt.start : nxt.end]
+    closes = not text[src.bounds[cline - 1] : toks[close_tok].start].strip()
+    info.aligned = empty or (opens and closes)
+    if not info.aligned:
+        info.problem = SplitError(
+            "%s is not line-aligned (its `{` must end a line and its `}` start one)" % it.name,
+            path,
+            oline if not opens else cline,
+        )
+        if strict:
+            raise info.problem
+    return info
+
+
+def resolve_impl(items, ref, path):
+    k = resolve_item(items, ref, path)
+    it = items[k]
+    if it.kind != "impl":
+        raise SplitError("%s is not an impl block (it is a %s)" % (it.name, it.kind), path, it.first)
+    return k
+
+
+def select_members(info, args, path):
+    """Indexes into info.real chosen by --span and --item."""
+    real = info.real
+    chosen = set()
+    for span in args.span or []:
+        parts = span.split("..")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise SplitError("--span wants FIRST..LAST, got %r" % span, path)
+        a, b = resolve_item(real, parts[0], path), resolve_item(real, parts[1], path)
+        if a > b:
+            raise SplitError("span %s is reversed: %s comes after %s" % (span, parts[0], parts[1]), path, real[a].first)
+        chosen.update(range(a, b + 1))
+    for ref in args.item or []:
+        chosen.add(resolve_item(real, ref, path))
+    if not chosen:
+        raise SplitError("nothing selected: give --span and/or --item", path)
+    return sorted(chosen)
+
+
+def vis_items_of(src, it, path):
+    """The items inside `it` whose visibility M3-D2 rewrites when it moves: itself, or an inherent impl's members."""
+    if it.kind == "impl":
+        info = impl_info(src, it, path, strict=False)
+        if info.trait:
+            return []
+        if info.error or not info.aligned:
+            raise info.error or info.problem
+        return info.real
+    return [it] if it.kind in _VIS_KINDS else []
+
+
+def replace_spans(src, repl):
+    """The file text with the line spans (first, last, text) replaced."""
+    out, prev = [], 1
+    for a, b, text in sorted(repl):
+        out.append(src.line_slice(prev, a - 1))
+        out.append(text.replace("\n", src.eol) if src.eol != "\n" else text)
+        prev = b + 1
+    out.append(src.line_slice(prev, src.nlines))
+    return "".join(out)
+
+
+def add_mod_decl(text, path, topic, glob_line=None):
+    """M3-D4: `mod topic;` after the last `mod x;` without #[cfg(test)], else before the trailing group of `mod x;`
+    lines, else at the end; `glob_line` (a `use topic::*;` line) follows it."""
+    src = Source(text, path)
+    items = parse_items(src, 0, len(src.toks))
+    real = [i for i in items if i.kind != "trailing"]
+    eol = src.eol
+    mods = [i for i in real if i.kind == "modfile"]
+    have_mod = any(i.ident == topic for i in mods)
+    glob_re = re.compile(r"use (?:self::)?%s::\*" % re.escape(topic))
+    have_glob = any(i.kind == "use" and glob_re.fullmatch(i.name) for i in real)
+    chunk = "" if have_mod else "mod %s;%s" % (topic, eol)
+    if glob_line and not have_glob:
+        chunk += glob_line + eol
+    if not chunk:
+        return text
+    nontest = [i for i in mods if not any(squash(c) == "cfg(test)" for c in i.cfgs)]
+    if nontest:
+        last = nontest[-1]
+        head = src.line_slice(1, last.last)
+        if not head.endswith("\n"):
+            head += eol
+        return head + chunk + src.line_slice(last.last + 1, src.nlines)
+    return insert_before_mod_group(text, path, chunk)
+
+
+def merge_into_child(child, key, texts, eol):
+    """The child file text with `texts` (member texts ending in newlines) added to its first impl block with
+    the header `key`; None when it has none."""
+    items = parse_items(child, 0, len(child.toks))
+    for it in items:
+        if it.kind != "impl":
+            continue
+        ci = impl_info(child, it, strict=False)
+        if ci.error or not ci.aligned or ci.key != key:
+            continue
+        before = child.line_slice(1, ci.close_line - 1)
+        if not before.endswith("\n"):
+            before += eol
+        return before + (eol if ci.real else "") + eol.join(texts) + child.line_slice(ci.close_line, child.nlines)
+    return None
+
+
+def block_head(info, eol, derived=False):
+    """The header of a new block built from `info`'s non-doc attributes and header bytes (through the `{`)."""
+    return "".join(a + eol for a in info.attrs) + (info.derived if derived else info.header) + eol
+
+
+def check_child_target(path, topic, args, src, items):
+    existing = [p for p in (child_file(path, topic), child_file(path, topic, True)) if os.path.exists(p)]
+    if existing and not args.append:
+        raise SplitError("%s already exists (use --append to add to it)" % existing[0], path)
+    if not existing:
+        check_topic(src, items, topic, path)
+    return existing[0] if existing else child_file(path, topic)
+
+
+def write_child(path, topic, args, existing_target, key, texts, whole_block, eol):
+    """The text of the child file with members `texts` (a block `whole_block` when none matches `key`)."""
+    if existing_target:
+        child = read_source(existing_target)
+        merged = merge_into_child(child, key, texts, eol) if key is not None else None
+        if merged is not None:
+            return merged
+        old = child.text
+        if old and not old.endswith("\n"):
+            old += eol
+        return old + eol + whole_block
+    doc = args.doc or "The `%s` topic of `%s`." % (topic, module_name_of(path))
+    return doc_lines(doc, eol) + eol + "use super::*;" + eol + eol + whole_block
+
+
+def split_impl_members(args):
+    """`split --impl`: members of an inherent impl block move into a new block of the child (M3-D5)."""
+    path = args.file
+    src = read_source(path)
+    items = parse_items(src, 0, len(src.toks))
+    topic = args.into
+    blk = items[resolve_impl(items, args.impl, path)]
+    info = impl_info(src, blk, path)
+    if info.trait:
+        raise SplitError(
+            "%s is a trait impl: use `delegate` to move its members, or move the whole impl with `split --vis --item`"
+            % blk.name,
+            path,
+            blk.first,
+        )
+    chosen = select_members(info, args, path)
+    members = [info.real[i] for i in chosen]
+    whole = len(chosen) == len(info.real)
+    base_path = module_path_for(path)
+    eol = src.eol
+    existing = os.path.exists(child_file(path, topic)) or os.path.exists(child_file(path, topic, True))
+    target = check_child_target(path, topic, args, src, items)
+    texts = [moved_text(src, m.first, m.last, [m], base_path) for m in members]
+    if whole:
+        whole_block = moved_text(src, blk.first, blk.last, info.real, base_path)
+        if existing and info.docs and merge_into_child(read_source(target), info.key, [""], eol) is not None:
+            raise SplitError(
+                "%s carries docs and the child holds a block with its header: it cannot be merged" % blk.name, path, blk.first
+            )
+        key = None if info.docs else info.key
+        removed = [blk]
+    else:
+        whole_block = block_head(info, eol) + eol.join(texts) + "}" + eol
+        key = info.key
+        removed = members
+    new_child = write_child(path, topic, args, target if existing else None, key, texts, whole_block, eol)
+    new_parent = add_mod_decl(remove_spans(src, spans_of(removed), tight=True), path, topic)
+    w = Writes()
+    w.put(target, new_child, new=not existing)
+    w.put(path, new_parent)
+    print("split: %d members of %s -> %s%s" % (len(members), blk.name, target, " (the whole block)" if whole else ""))
+    for m in members:
+        print("  moved %s %s" % (m.kind, m.name))
+    w.apply(args.dry_run)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------
+# delegate
+# ---------------------------------------------------------------------------------------------------------
+
+
+class Param:
+    __slots__ = ("recv", "name", "decl")
+
+
+class Sig:
+    __slots__ = ("name", "name_tok", "is_async", "generics", "params", "ret", "where")
+
+
+def _angle_end(src, q, fail):
+    """Significant position of the `>` that closes the `<` at position q."""
+    sig, depth, k = src.sig, 0, q
+    while k < len(sig):
+        ti = sig[k]
+        w = src.tx(ti)
+        if w in ("(", "[", "{") and src.toks[ti].kind == "punct":
+            k = bisect.bisect_right(sig, src.pair[ti])
+            continue
+        if w == "<":
+            depth += 1
+        elif w == ">" and not _is_arrow(src, k):
+            depth -= 1
+            if depth == 0:
+                return k
+        k += 1
+    fail("unclosed `<`", q)
+
+
+def _split_params(src, lp, rp):
+    sig = src.sig
+    k, k1 = bisect.bisect_right(sig, lp), bisect.bisect_left(sig, rp)
+    groups, cur, depth = [], [], 0
+    while k < k1:
+        ti = sig[k]
+        w = src.tx(ti)
+        if w in ("(", "[", "{") and src.toks[ti].kind == "punct":
+            e = bisect.bisect_right(sig, src.pair[ti])
+            cur.extend(sig[k:e])
+            k = e
+            continue
+        if w == "<":
+            depth += 1
+        elif w == ">" and not _is_arrow(src, k):
+            depth = max(0, depth - 1)
+        elif w == "," and depth == 0:
+            groups.append(cur)
+            cur = []
+            k += 1
+            continue
+        cur.append(ti)
+        k += 1
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def parse_sig(src, it, path):
+    """A member fn's signature from its tokens (M3-D6): qualifiers, name, generics, the parameters split at
+    depth-0 commas, the return type and the where clause."""
+    sig, toks, text = src.sig, src.toks, src.text
+    nsig = len(sig)
+
+    def tx(k):
+        return src.tx(sig[k]) if 0 <= k < nsig else ""
+
+    def fail(msg, k=None):
+        t = toks[sig[k]] if k is not None and k < nsig else toks[it.head_tok]
+        raise SplitError(msg, path, src.line_of(t.start))
+
+    q = bisect.bisect_left(sig, it.head_tok)
+    if tx(q) == "pub":
+        q += 1
+        if tx(q) == "(":
+            q = bisect.bisect_right(sig, src.pair[sig[q]])
+    is_async = False
+    while tx(q) in ("async", "unsafe", "const", "extern", "default", "safe"):
+        w = tx(q)
+        if w != "async":
+            fail("member %s is a `%s` fn: it cannot be delegated" % (it.name, w), q)
+        is_async = True
+        q += 1
+    if tx(q) != "fn":
+        fail("member %s is not a fn" % it.name, q)
+    name_q = q + 1
+    if toks[sig[name_q]].kind != "ident":
+        fail("member %s has no name" % it.name, name_q)
+    s = Sig()
+    s.name, s.name_tok, s.is_async = tx(name_q), sig[name_q], is_async
+    q = name_q + 1
+    s.generics = ""
+    if tx(q) == "<":
+        j = _angle_end(src, q, fail)
+        s.generics = collapse(text[toks[sig[q]].start : toks[sig[j]].end])
+        q = j + 1
+    if tx(q) != "(":
+        fail("member %s has no parameter list" % it.name, q)
+    lp = sig[q]
+    rp = src.pair[lp]
+    s.params = []
+    for n, g in enumerate(_split_params(src, lp, rp), start=1):
+        texts = [src.tx(ti) for ti in g]
+        p = Param()
+        k = 0
+        if texts[0] == "&":
+            k = 1
+            if k < len(texts) and toks[g[k]].kind == "life":
+                k += 1
+            if k < len(texts) and texts[k] == "mut":
+                k += 1
+        elif texts[0] == "mut":
+            k = 1
+        if k < len(texts) and texts[k] == "self" and (k + 1 == len(texts) or texts[k + 1] == ":"):
+            first = g[1] if texts[0] == "mut" else g[0]
+            p.recv, p.name = True, None
+            p.decl = collapse(text[toks[first].start : toks[g[-1]].end])
+        else:
+            k = 1 if texts[0] == "mut" else 0
+            ok = (
+                len(texts) > k + 2
+                and toks[g[k]].kind == "ident"
+                and texts[k] not in ("_", "ref", "self")
+                and texts[k + 1] == ":"
+            )
+            if not ok:
+                fail("parameter %d of %s is a pattern (a delegate forwards plain `name: Type` parameters)" % (n, it.name), q)
+            p.recv, p.name = False, texts[k]
+            p.decl = "%s: %s" % (p.name, collapse(text[toks[g[k + 2]].start : toks[g[-1]].end]))
+        s.params.append(p)
+    q = bisect.bisect_right(sig, rp)
+    s.ret = s.where = None
+    if tx(q) == "-" and tx(q + 1) == ">" and toks[sig[q]].end == toks[sig[q + 1]].start:
+        q += 2
+        start = q
+        while q < nsig and tx(q) not in ("where", "{"):
+            q = bisect.bisect_right(sig, src.pair[sig[q]]) if tx(q) in ("(", "[") else q + 1
+        if q == start:
+            fail("member %s has an empty return type" % it.name, q)
+        s.ret = collapse(text[toks[sig[start]].start : toks[sig[q - 1]].end])
+    if tx(q) == "where":
+        start = q + 1
+        while q < nsig and tx(q) != "{":
+            q = bisect.bisect_right(sig, src.pair[sig[q]]) if tx(q) in ("(", "[") else q + 1
+        s.where = collapse(text[toks[sig[start]].start : toks[sig[q - 1]].end])
+    return s
+
+
+def make_delegate(sig, name, callee, indent="    ", width=100):
+    """The delegate of M3-D6: `fn name(<params>) -> impl Future<Output = R> { self.callee(<args>) }`."""
+    params = [p.decl for p in sig.params]
+    args = ", ".join(p.name for p in sig.params if not p.recv)
+    if any(p.recv for p in sig.params):
+        call = "self.%s(%s)" % (callee, args)
+    else:
+        call = "Self::%s(%s)" % (callee, args)
+    ret = "impl Future<Output = %s>" % (sig.ret or "()") if sig.is_async else sig.ret
+    tail = " -> " + ret if ret else ""
+    one = "%sfn %s%s(%s)%s" % (indent, name, sig.generics, ", ".join(params), tail)
+    if len(one) + 2 <= width:
+        head = one
+    else:
+        head = "%sfn %s%s(\n%s%s)%s" % (
+            indent,
+            name,
+            sig.generics,
+            "".join("%s%s,\n" % (indent * 2, p) for p in params),
+            indent,
+            tail,
+        )
+    if sig.where:
+        clause = sig.where if sig.where.endswith(",") else sig.where + ","
+        head += "\n%swhere\n%s%s\n%s{" % (indent, indent * 2, clause, indent)
+    else:
+        head += " {"
+    return "%s\n%s%s\n%s}\n" % (head, indent * 2, call, indent)
+
+
+def cmd_delegate(args):
+    path = args.file
+    src = read_source(path)
+    items = parse_items(src, 0, len(src.toks))
+    topic, suffix = args.into, args.suffix
+    if not re.fullmatch(r"\w+", suffix):
+        raise SplitError("--suffix %r is not an identifier tail" % suffix, path)
+    blk = items[resolve_impl(items, args.impl, path)]
+    info = impl_info(src, blk, path)
+    if not info.trait:
+        raise SplitError("%s is an inherent impl: use `split --impl` to move its members" % blk.name, path, blk.first)
+    if info.generic:
+        raise SplitError("%s is a generic impl (`impl<...>`): delegate does not support it" % blk.name, path, blk.first)
+    if info.quals:
+        raise SplitError("%s is `%s`: delegate does not support it" % (blk.name, " ".join(info.quals)), path, blk.first)
+    chosen = select_members(info, args, path)
+    base_path = module_path_for(path)
+    eol = src.eol
+    delegated, kept = [], []
+    for i in chosen:
+        m = info.real[i]
+        if m.kind != "fn":
+            raise SplitError("member %s is not a fn (a %s stays in the trait impl)" % (m.name, m.kind), path, m.first)
+        if m.cfgs:
+            raise SplitError("member %s carries #[%s]: it cannot be delegated" % (m.name, m.cfgs[0]), path, m.first)
+        sig = parse_sig(src, m, path)
+        text = make_delegate(sig, sig.name, sig.name + suffix)
+        if m.last - m.first + 1 <= len(text.splitlines()) + 2:
+            kept.append(m)
+        else:
+            delegated.append((m, sig, text))
+    if not delegated:
+        raise SplitError(
+            "every selected member is short (%s): none is longer than its delegate plus two lines"
+            % ", ".join(m.name for m in kept),
+            path,
+        )
+    found = find_defined_fns(crate_src_dir(path), [s.name + suffix for _m, s, _t in delegated])
+    for _m, sig, _t in delegated:
+        hit = found.get(sig.name + suffix)
+        if hit:
+            raise SplitError(
+                "the derived name `%s%s` is already defined at %s:%d" % (sig.name, suffix, hit[0], hit[1]), path
+            )
+    existing = os.path.exists(child_file(path, topic)) or os.path.exists(child_file(path, topic, True))
+    target = check_child_target(path, topic, args, src, items)
+    bodies = []
+    for m, sig, _t in delegated:
+        nt = src.toks[sig.name_tok]
+        bodies.append(moved_text(src, m.first, m.last, [m], base_path, [(nt.start, nt.end, sig.name + suffix)]))
+    whole_block = block_head(info, eol, derived=True) + eol.join(bodies) + "}" + eol
+    new_child = write_child(path, topic, args, target if existing else None, info.dkey, bodies, whole_block, eol)
+    new_parent = add_mod_decl(replace_spans(src, [(m.first, m.last, t) for m, _s, t in delegated]), path, topic)
+    w = Writes()
+    w.put(target, new_child, new=not existing)
+    w.put(path, new_parent)
+    print("delegate: %d members of %s -> %s (delegated %d, kept %d)" % (len(chosen), blk.name, target, len(delegated), len(kept)))
+    for m, _s, _t in delegated:
+        print("  delegated fn %s" % m.name)
+    if kept:
+        print("  kept whole in %s (no longer than their delegate plus two lines):" % path)
+        for m in kept:
+            print("    fn %s" % m.name)
+    if args.dry_run:
+        for (m, _s, t), body in zip(delegated, bodies):
+            print("--- %s: delegate" % m.name)
+            print(t, end="")
+            print("--- %s: body" % m.name)
+            print(body, end="")
+    w.apply(args.dry_run)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------
 # selfcheck
 # ---------------------------------------------------------------------------------------------------------
 
@@ -1483,8 +2334,35 @@ def _check_coverage(src, items, first_line, last_line, errors, where):
             break
 
 
+def _selfcheck_impl(src, it, stats, errors):
+    """The members of an impl body cover it and re-join to it byte for byte."""
+    info = impl_info(src, it, strict=False)
+    if info.error:
+        errors.append(info.error)
+        return
+    if not info.aligned:
+        stats["impl_skipped"] += 1
+        return
+    stats["impl_bodies"] += 1
+    stats["impl_members"] += len(info.real)
+    o, c = info.open_line, info.close_line
+    if o < c:
+        _check_coverage(src, info.members, o + 1, c - 1, errors, "impl %s" % it.name)
+    body = src.line_slice(o + 1, c - 1) if o + 1 <= c - 1 else ""
+    cursor, parts = o + 1, []
+    for m in info.members:
+        parts.append(src.line_slice(cursor, m.first - 1))
+        parts.append(src.line_slice(m.first, m.last))
+        cursor = m.last + 1
+    parts.append(src.line_slice(cursor, c - 1) if cursor <= c - 1 else "")
+    if "".join(parts) != body:
+        errors.append(SplitError("the members of impl %s do not re-join to its body" % it.name, src.path, o + 1))
+
+
 def _selfcheck_module(src, items, stats, errors, where):
     for it in items:
+        if it.kind == "impl":
+            _selfcheck_impl(src, it, stats, errors)
         if it.kind != "mod":
             continue
         stats["inline"] += 1
@@ -1546,8 +2424,18 @@ def cmd_selfcheck(args):
             print("%s: FAILED (%d problems)" % (f, len(errors)))
         else:
             print(
-                "%s: ok (%d tokens, %d items, %d inline modules, %d round-tripped, %d one-line skipped)"
-                % (f, len(src.toks), stats["items"], stats["inline"], stats["roundtrip"], stats["skipped"])
+                "%s: ok (%d tokens, %d items, %d inline modules, %d round-tripped, %d one-line skipped, "
+                "%d impl bodies with %d members)"
+                % (
+                    f,
+                    len(src.toks),
+                    stats["items"],
+                    stats["inline"],
+                    stats["roundtrip"],
+                    stats["skipped"],
+                    stats["impl_bodies"],
+                    stats["impl_members"],
+                )
             )
     return 1 if bad else 0
 
@@ -1607,7 +2495,16 @@ def norm_use(text):
 
 
 class Leaf:
-    __slots__ = ("kind", "name", "ident", "mod", "text", "canon", "is_test", "conditional", "file", "line", "last")
+    __slots__ = (
+        "kind", "name", "ident", "mod", "text", "canon", "is_test", "conditional", "file", "line", "last",
+        "vis", "block", "bkey", "delegated",
+    )  # fmt: skip
+
+
+class Block:
+    """An impl block that has members: they are leaves of their own, keyed by the block's header."""
+
+    __slots__ = ("mod", "key", "dkey", "lead", "docs", "file", "line", "last", "trait", "name")
 
 
 class Collected:
@@ -1621,6 +2518,41 @@ class Collected:
         self.inner_attrs = collections.defaultdict(list)  # module path -> its inner attributes but `#![cfg(..)]`
         self.files = []  # (label, Source) of every file of the split
         self.file_uses = collections.defaultdict(list)  # file label -> its normalised use lines
+        self.blocks = []  # the impl blocks that have members
+        self.spans = []  # one pseudo leaf per block header: the lines a bare name in a header sits on
+        self.delegated = 0  # trait members paired with the delegate and the body they became
+
+
+def leaf_lines(src, it, indent, strip):
+    """The item's lines de-indented by `indent`, its visibility tokens cut out when `strip`."""
+    lines = deindent_lines(src, it.first, it.last, indent)
+    if strip:
+        a, b = vis_span(src, it)
+        hl = src.line_of(src.toks[it.head_tok].start)
+        ls = src.bounds[hl - 1]
+        raw = src.line_slice(hl, hl)
+        cut = raw[: a - ls] + raw[b - ls :].lstrip(" \t")
+        body = cut.rstrip("\r\n")
+        lines[hl - it.first] = (body[indent:] if body.startswith(" " * indent) else body) + cut[len(body) :]
+    return lines
+
+
+def make_leaf(src, it, modpath, indent, label, cfgs, block=None, name=None):
+    leaf = Leaf()
+    leaf.kind, leaf.name, leaf.ident = it.kind, name or it.name, it.ident
+    leaf.mod = modpath
+    strip = it.kind in _VIS_KINDS and bool(it.vis)
+    text = "".join(leaf_lines(src, it, indent, strip))
+    if not text.endswith("\n"):
+        text += "\n"
+    leaf.text = placeholder_rewrite(text, modpath)
+    leaf.canon = None
+    leaf.is_test = it.is_test
+    leaf.conditional = any(is_conditional(c) for c in cfgs + it.cfgs)
+    leaf.file, leaf.line, leaf.last = label, it.first, it.last
+    leaf.vis = it.vis if it.kind in _VIS_KINDS else ""
+    leaf.block, leaf.bkey, leaf.delegated = block, (block.key if block else None), False
+    return leaf
 
 
 def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
@@ -1661,30 +2593,44 @@ def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
                 else:
                     out.opaque.append(mp)
             continue
-        leaf = Leaf()
-        leaf.kind, leaf.name, leaf.ident = k, it.name, it.ident
-        leaf.mod = modpath
-        text = "".join(deindent_lines(src, it.first, it.last, 4 * depth))
-        if not text.endswith("\n"):
-            text += "\n"
-        leaf.text = placeholder_rewrite(text, modpath)
-        leaf.canon = None
-        leaf.is_test = it.is_test
-        leaf.conditional = any(is_conditional(c) for c in cfgs + it.cfgs)
-        leaf.file = label
-        leaf.line = it.first
-        leaf.last = it.last
-        out.leaves.append(leaf)
+        if k == "impl":
+            info = impl_info(src, it, strict=False)
+            if info.aligned and info.real:
+                blk = Block()
+                blk.mod, blk.key, blk.dkey, blk.lead, blk.docs = modpath, info.key, info.dkey, it.lead_text, info.docs
+                blk.file, blk.line, blk.last, blk.trait, blk.name = label, it.first, it.last, info.trait, it.name
+                out.blocks.append(blk)
+                head = Leaf()
+                head.kind, head.name, head.ident, head.mod = "impl_header", it.name, "", modpath
+                head.file, head.line, head.last = label, it.first, info.open_line
+                out.spans.append(head)
+                for m in info.real:
+                    out.leaves.append(
+                        make_leaf(src, m, modpath, 4 * (depth + 1), label, cfgs, blk, "%s :: %s" % (it.name, m.name))
+                    )
+                continue
+        out.leaves.append(make_leaf(src, it, modpath, 4 * depth, label, cfgs))
 
 
 def canonicalize(root, leaves, tag):
-    """Format all leaf texts in one file with the repo's rustfmt; fill `leaf.canon`."""
+    """Format all leaf texts in one file with the repo's rustfmt; fill `leaf.canon`. The members of an impl block
+    go through rustfmt inside a wrapper block (`impl __Frame { ... }`), so that it sees methods."""
     if not leaves:
         return
+    units = []
+    for l in leaves:
+        if l.block is not None and units and units[-1][0].block is l.block:
+            units[-1].append(l)
+        else:
+            units.append([l])
+    texts = [
+        u[0].text if u[0].block is None else "impl __Frame {\n" + "\n".join(reindent_text(l.text, 4) for l in u) + "}\n"
+        for u in units
+    ]
     with tempfile.TemporaryDirectory(prefix="split-rs-") as d:
         path = os.path.join(d, tag + ".rs")
         with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write("\n".join(l.text for l in leaves))
+            f.write("\n".join(texts))
         cmd = ["rustfmt", "--edition", "2024"]
         cfg = os.path.join(root, "rustfmt.toml")
         if os.path.isfile(cfg):
@@ -1696,16 +2642,23 @@ def canonicalize(root, leaves, tag):
         fsrc = read_source(path)
         fitems = parse_items(fsrc, 0, len(fsrc.toks))
         fitems = [i for i in fitems if i.kind != "trailing"]
-        if len(fitems) != len(leaves):
+        if len(fitems) != len(units):
             raise SplitError(
-                "rustfmt changed the number of %s items (%d -> %d)" % (tag, len(leaves), len(fitems))
+                "rustfmt changed the number of %s items (%d -> %d)" % (tag, len(units), len(fitems))
             )
-        for leaf, it in zip(leaves, fitems):
-            leaf.canon = fsrc.line_slice(it.first, it.last).rstrip() + "\n"
+        for u, it in zip(units, fitems):
+            if u[0].block is None:
+                u[0].canon = fsrc.line_slice(it.first, it.last).rstrip() + "\n"
+                continue
+            info = impl_info(fsrc, it, strict=False)
+            if info.error or len(info.real) != len(u):
+                raise SplitError("rustfmt changed the number of members of a %s block (%s)" % (tag, u[0].name))
+            for l, m in zip(u, info.real):
+                l.canon = "".join(deindent_lines(fsrc, m.first, m.last, 4)).rstrip() + "\n"
 
 
 def module_path_of(rel):
-    m = re.search(r"(?:^|/)src/(.+)\.rs$", rel)
+    m = re.search(r"^(?:.*/)?src/(.+)\.rs$", rel)
     if not m:
         return None
     parts = m.group(1).split("/")
@@ -1767,17 +2720,17 @@ def _augment(i, seen, bs, as_, match, new_mods):
     return False
 
 
-def match_keyed(before, after, new_mods):
+def match_pairs(before, after, new_mods):
     """One-to-one pairing of before entries to after entries of the same key whose modules are `_compatible`.
 
-    Both are lists of (module path, key). Returns (indexes of the unmatched before entries, of the unmatched
-    after entries)."""
+    Both are lists of (module path, key). Returns (the (before index, after index) pairs, the indexes of the
+    unmatched before entries, of the unmatched after entries)."""
     groups = collections.defaultdict(lambda: ([], []))
     for n, (_mp, key) in enumerate(before):
         groups[key][0].append(n)
     for n, (_mp, key) in enumerate(after):
         groups[key][1].append(n)
-    ub, ua = [], []
+    pairs, ub, ua = [], [], []
     for bi, ai in groups.values():
         bs = [before[n][0] for n in bi]
         as_ = [after[n][0] for n in ai]
@@ -1785,9 +2738,16 @@ def match_keyed(before, after, new_mods):
         for i in range(len(bs)):
             _augment(i, set(), bs, as_, match, new_mods)
         matched_b = set(match.values())
+        pairs += [(bi[i], ai[j]) for j, i in match.items()]
         ub += [bi[i] for i in range(len(bs)) if i not in matched_b]
         ua += [ai[j] for j in range(len(as_)) if j not in match]
-    return sorted(ub), sorted(ua)
+    return sorted(pairs), sorted(ub), sorted(ua)
+
+
+def match_keyed(before, after, new_mods):
+    """match_pairs without the pairs: (indexes of the unmatched before entries, of the unmatched after ones)."""
+    _pairs, ub, ua = match_pairs(before, after, new_mods)
+    return ub, ua
 
 
 def match_tests(before, after, new_mods):
@@ -1912,7 +2872,7 @@ def check_uses(before, after, new_mods, allow_use):
             continue
         add, drop = a - b, b - a
         for u in list(add):
-            m = re.match(r"use (?:self::)?(\w+)::\*;$", u)
+            m = re.match(r"(?:pub(?:\([^)]*\))?\s+)?use (?:self::)?(\w+)::\*;$", u)
             if m and mp + (m.group(1),) in new_mods:
                 del add[u]
         if add or drop:
@@ -1937,7 +2897,7 @@ def _reexported(after, at, home):
     parent = home[:-1]
     if at[: len(parent)] != parent:
         return False
-    pattern = re.compile(r"use (?:self::)?%s::\*;$" % re.escape(home[-1]))
+    pattern = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?use (?:self::)?%s::\*;$" % re.escape(home[-1]))
     return any(pattern.match(u) for u in after.uses.get(parent, []))
 
 
@@ -1947,12 +2907,12 @@ def check_bare_uses(after, new_mods):
     brings, and compile. So every such caller outside the item's file reaches it through a path or an import."""
     moved = collections.defaultdict(list)
     for l in after.leaves:
-        if l.mod in new_mods and not l.is_test and l.kind in _MOVABLE and l.ident:
+        if l.mod in new_mods and not l.is_test and l.kind in _MOVABLE and l.ident and l.block is None:
             moved[l.ident].append(l)
     if not moved:
         return []
     by_file = collections.defaultdict(list)
-    for l in after.leaves:
+    for l in after.leaves + after.spans:
         by_file[l.file].append(l)
     problems = []
     for label, src in after.files:
@@ -1981,6 +2941,172 @@ def check_bare_uses(after, new_mods):
                 "`%s` moved into %s but %s:%d uses it without a path, and that file neither defines nor imports it"
                 " (a glob import there may resolve a same-named item)"
                 % (name, ", ".join(sorted({fmt_mod(l.mod) + " (" + l.file + ")" for l in moved[name]})), label, line)
+            )
+    return problems
+
+
+# ---------------------------------------------------------------------------------------------------------
+# verify: impl members, visibility scopes, delegates and globs (CLEAN-13 M3-D8)
+# ---------------------------------------------------------------------------------------------------------
+
+
+def rename_fn(text, old, new):
+    """`text` with the first `fn old` renamed `fn new`."""
+    src = Source(text)
+    sig = src.sig
+    for k in range(len(sig) - 1):
+        if src.tx(sig[k]) == "fn" and src.tx(sig[k + 1]) == old:
+            t = src.toks[sig[k + 1]]
+            return text[: t.start] + new + text[t.end :]
+    raise SplitError("no `fn %s` in the member" % old)
+
+
+def delegate_shape(text):
+    """(name, callee) when `text` is one fn whose whole body is `self.callee(..)` or `Self::callee(..)`, else None."""
+    try:
+        src = Source(text)
+        its = [i for i in parse_items(src, 0, len(src.toks)) if i.kind != "trailing"]
+        if len(its) != 1 or its[0].kind != "fn":
+            return None
+        it = its[0]
+        sig = parse_sig(src, it, "<member>")
+    except SplitError:
+        return None
+    close = it.end_tok
+    opened = src.pair[close]
+    inner = [i for i in src.sig if opened < i < close]
+    words = [src.tx(i) for i in inner]
+    if len(words) < 5 or words[3] != "(" or src.pair[inner[3]] != inner[-1]:
+        return None
+    if (words[0], words[1]) not in (("self", "."), ("Self", "::")):
+        return None
+    return sig.name, words[2]
+
+
+def pair_delegations(after, new_mods):
+    """M3-D8 (c): a trait member of the after side that equals the generator's delegate for an inherent member
+    `<name><suffix>` of its derived block is paired with it. The body is renamed back (and counted as a member of
+    the trait block, vis dropped) and the delegate is consumed. Returns problems."""
+    problems = []
+    inherent = collections.defaultdict(list)
+    for l in after.leaves:
+        if l.block is not None and not l.block.trait and l.kind == "fn":
+            inherent[(l.bkey, l.ident)].append(l)
+    drop = set()
+    for d in after.leaves:
+        if d.block is None or not d.block.trait or d.kind != "fn" or d.vis or d.last - d.line > 40:
+            continue
+        if d.block.dkey is None:
+            continue
+        shape = delegate_shape(d.text)
+        if shape is None:
+            continue
+        name, callee = shape
+        if callee == name or not callee.startswith(name):
+            continue
+        for i in inherent.get((d.block.dkey, callee), []):
+            if i.delegated or i.mod[:-1] != d.mod or i.mod not in new_mods:
+                continue
+            try:
+                isrc = Source(i.text)
+                isig = parse_sig(isrc, [x for x in parse_items(isrc, 0, len(isrc.toks)) if x.kind != "trailing"][0], i.file)
+            except SplitError:
+                continue
+            if norm_tokens(make_delegate(isig, name, callee)) != norm_tokens(d.text):
+                continue
+            i.delegated = True
+            if i.vis != "pub(super)":
+                problems.append(
+                    "the body %s (%s:%d) of a delegate must be `pub(super)`, it is `%s`"
+                    % (callee, i.file, i.line, i.vis or "private")
+                )
+            i.text = rename_fn(i.text, callee, name)
+            i.ident, i.name, i.bkey, i.vis, i.block = name, "%s :: %s" % (d.block.name, name), d.bkey, "", d.block
+            drop.add(id(d))
+            after.delegated += 1
+            break
+    after.leaves = [l for l in after.leaves if id(l) not in drop]
+    return problems
+
+
+def check_scopes(before, after, pairs, base_path):
+    """M3-D8 (b): a paired item or member keeps its visibility scope. Private items that stayed private only
+    moved down (a plain split without --vis), which the compiler checks."""
+    problems = []
+    for bi, aj in pairs:
+        b, a = before.leaves[bi], after.leaves[aj]
+        if b.vis == "" and a.vis == "":
+            continue
+        sb, sa = scope_of(b.vis, b.mod, base_path), scope_of(a.vis, a.mod, base_path)
+        if sb != sa:
+            problems.append(
+                "visibility of %s %s changed: `%s` in %s before (reach %s), `%s` in %s after (reach %s) (%s:%d)"
+                % (a.kind, a.name, b.vis or "private", fmt_mod(b.mod), sb, a.vis or "private", fmt_mod(a.mod), sa, a.file, a.line)
+            )
+    return problems
+
+
+def check_blocks(before, after, new_mods):
+    """M3-D8 (a): the blocks the base had keep their docs and attributes (and their members: an emptied block is
+    an item of its own that the base does not have); a block new in a child carries no docs and a header the base
+    had, or the derived header of a delegated trait impl."""
+    problems = []
+    ub, ua = match_keyed(
+        [(b.mod, (b.key, b.lead)) for b in before.blocks], [(b.mod, (b.key, b.lead)) for b in after.blocks], new_mods
+    )
+    for i in ub:
+        b = before.blocks[i]
+        problems.append(
+            "impl block %s (%s:%d) is missing, or lost its docs or attributes, or sits in a module that is not its own"
+            % (b.name, b.file, b.line)
+        )
+    for j in ua:
+        a = after.blocks[j]
+        if a.mod not in new_mods:
+            problems.append("new impl block %s in %s, a module the base had (%s:%d)" % (a.name, fmt_mod(a.mod), a.file, a.line))
+        elif a.docs:
+            problems.append("new impl block %s carries docs (%s:%d)" % (a.name, a.file, a.line))
+        elif not any(
+            a.key in (b.key, b.dkey) and _compatible(b.mod, a.mod, new_mods) for b in before.blocks
+        ):
+            problems.append("new impl block %s has a header the base does not have (%s:%d)" % (a.name, a.file, a.line))
+    return problems
+
+
+_GLOB_USE = re.compile(r"(pub(?:\([^)]*\))?\s+)?use (?:self::)?(\w+)::\*;$")
+
+
+def check_globs(after, new_mods, base_path):
+    """M3-D8 (d): a free item that moved from the file's own module into a new child and is wider than the file's
+    private scope needs a glob `<vis> use <area>::*;` there at least that wide, so that paths into the file's
+    module keep resolving. (Items that move between modules below the file's own, like the tests of an M1 split,
+    are not reached from outside.)"""
+    globs = collections.defaultdict(list)  # (parent, area) -> vis texts
+    for mp, lines in after.uses.items():
+        for u in lines:
+            m = _GLOB_USE.match(u)
+            if m:
+                globs[(mp, m.group(2))].append(re.sub(r"\s+", "", m.group(1) or ""))
+    problems = []
+    for l in after.leaves:
+        if l.block is not None or l.mod not in new_mods or l.is_test or l.kind not in _MOVABLE or not l.ident:
+            continue
+        parent, area = l.mod[:-1], l.mod[-1]
+        if parent:
+            continue
+        reach = scope_of(l.vis, l.mod, base_path)
+        if scope_covers(scope_of("", parent, base_path), reach):
+            continue
+        seen = globs.get((parent, area))
+        if not seen:
+            problems.append(
+                "%s %s (%s:%d) is wider than %s's private scope but %s has no `use %s::*;` glob"
+                % (l.kind, l.ident, l.file, l.line, fmt_mod(parent), fmt_mod(parent), area)
+            )
+        elif not any(scope_covers(scope_of(v, parent, base_path), reach) for v in seen):
+            problems.append(
+                "%s %s (%s:%d) reaches %s but the glob `use %s::*;` of %s is narrower than that"
+                % (l.kind, l.ident, l.file, l.line, reach, area, fmt_mod(parent))
             )
     return problems
 
@@ -2027,15 +3153,15 @@ def verify_file(path, args, root, rev):
     mdir = child_dir(path)
     collect(before_src, parse_items(before_src, 0, len(before_src.toks)), (), mdir, 0, rel, [], before, None)
     collect(after_src, parse_items(after_src, 0, len(after_src.toks)), (), mdir, 0, rel, [], after, expand)
+    new_mods = {mp for mp in after.mods if mp not in before.mods}
+    problems = pair_delegations(after, new_mods)
     canonicalize(root, before.leaves, "before")
     canonicalize(root, after.leaves, "after")
 
-    problems = []
-    # 1-3: items and modules. An item is paired by its text and its module: the same module, or that module
-    # with one module the split adds inserted (the rule the tests follow, below).
-    new_mods = {mp for mp in after.mods if mp not in before.mods}
-    ub, ua = match_keyed(
-        [(l.mod, l.canon) for l in before.leaves], [(l.mod, l.canon) for l in after.leaves], new_mods
+    # 1-3: items and modules. An item is paired by its text, its impl block's header and its module: the same
+    # module, or that module with one module the split adds inserted (the rule the tests follow, below).
+    pairs, ub, ua = match_pairs(
+        [(l.mod, (l.bkey, l.canon)) for l in before.leaves], [(l.mod, (l.bkey, l.canon)) for l in after.leaves], new_mods
     )
     only_before = [before.leaves[i] for i in ub]
     only_after = [after.leaves[j] for j in ua]
@@ -2074,6 +3200,10 @@ def verify_file(path, args, root, rev):
     use_problems, admitted = check_uses(before, after, new_mods, getattr(args, "allow_use", False))
     problems += use_problems
     problems += check_bare_uses(after, new_mods)
+    base_path = module_path_for(path)
+    problems += check_scopes(before, after, pairs, base_path)
+    problems += check_blocks(before, after, new_mods)
+    problems += check_globs(after, new_mods, base_path)
 
     # 4: static test lists
     tb = [(l.mod, l.ident) for l in before.leaves if l.is_test]
@@ -2122,12 +3252,18 @@ def verify_file(path, args, root, rev):
     print("verify %s against %s" % (rel, rev[:12]))
     dests = collections.OrderedDict()
     for l in after.leaves:
-        d = dests.setdefault(l.file, [0, 0])
+        d = dests.setdefault(l.file, [0, 0, 0])
         d[0] += 1
         d[1] += 1 if l.is_test else 0
+        d[2] += 1 if l.block is not None else 0
     print("  items per file after (before: %d items in %s):" % (len(before.leaves), rel))
-    for f, (n, t) in dests.items():
-        print("    %s: %d items, %d tests%s" % (f, n, t, "  (kept in place)" if f == rel else ""))
+    for f, (n, t, mem) in dests.items():
+        print(
+            "    %s: %d items, %d tests%s%s"
+            % (f, n, t, ", %d members" % mem if mem else "", "  (kept in place)" if f == rel else "")
+        )
+    if after.delegated:
+        print("  delegated %d trait members: each delegate is the generator's, each body matches its base member" % after.delegated)
     kept = [l.name for l in after.leaves if l.file == rel]
     if kept and len(kept) <= 12:
         print("  kept in %s: %s" % (rel, ", ".join(kept)))
@@ -2153,9 +3289,11 @@ def verify_file(path, args, root, rev):
             print("FAIL %s: %s" % (rel, p))
         print("verify FAILED %s: %d problems" % (rel, len(problems)))
         return False
+    members = sum(1 for l in after.leaves if l.block is not None)
+    shape = " (%d members, delegated %d)" % (members, after.delegated) if members or after.delegated else ""
     print(
-        "verify ok %s: %d items identical, tests %d/%d (%s), base %s"
-        % (rel, len(after.leaves), len(ta), len(tb), cargo_note, rev[:12])
+        "verify ok %s: %d items identical%s, tests %d/%d (%s), base %s"
+        % (rel, len(after.leaves), shape, len(ta), len(tb), cargo_note, rev[:12])
     )
     return True
 
@@ -2195,6 +3333,7 @@ def build_parser():
     o = sub.add_parser("outline", help="one line per item of a file or an inline module")
     o.add_argument("file")
     o.add_argument("--module", help="inline module path inside FILE, e.g. tests or tests::relay")
+    o.add_argument("--impl", metavar="IMPL", help="list the members of one impl block of FILE: its name as outline prints it, or L<first>")
     o.set_defaults(fn=cmd_outline)
 
     e = sub.add_parser("extract", help="turn an inline module into a file")
@@ -2213,8 +3352,22 @@ def build_parser():
     s.add_argument("--item", action="append", metavar="NAME")
     s.add_argument("--doc")
     s.add_argument("--append", action="store_true")
+    s.add_argument("--vis", action="store_true", help="production mode: keep every item's reach (M3-D2) and add the glob (M3-D4)")
+    s.add_argument("--impl", metavar="IMPL", help="--span/--item name members of this inherent impl block; they move into a block of the child")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(fn=cmd_split)
+
+    g = sub.add_parser("delegate", help="move the bodies of a trait impl's members into an inherent block of a child")
+    g.add_argument("file")
+    g.add_argument("--impl", required=True, metavar="IMPL")
+    g.add_argument("--into", required=True, metavar="AREA")
+    g.add_argument("--span", action="append", metavar="FIRST..LAST")
+    g.add_argument("--item", action="append", metavar="NAME")
+    g.add_argument("--suffix", default="_impl", help="appended to the name of each moved body (default _impl)")
+    g.add_argument("--doc")
+    g.add_argument("--append", action="store_true")
+    g.add_argument("--dry-run", action="store_true", help="print the delegates and the bodies as well")
+    g.set_defaults(fn=cmd_delegate)
 
     h = sub.add_parser("hoist", help="move items of a child module file back into its parent")
     h.add_argument("file")
