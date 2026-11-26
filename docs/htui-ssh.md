@@ -93,7 +93,8 @@ and the box it was probed from, the agents found there and how to log each in.
 
 A probe that fails before the target has a remote box (the remote cannot be reached, or its
 platform is refused) is reported and not recorded. Once the target has a box, a failed probe
-records its error, shown as the detail's `probe error`. A failure of this box itself (no `ssh`
+records its error, whose first line is the detail's `why` (off Linux, where the kind reads
+`planned`, its `probe error` row). A failure of this box itself (no `ssh`
 client, not Linux, its own `htui` executable unreadable) is only reported, never recorded: the
 target is shared by every box, and another box may reach it fine. When two boxes probe a new
 target at once, the second finds it bound by the first and probes that remote box. The outcome is
@@ -239,10 +240,13 @@ reads `no box yet · p probes it`; a target whose remote machine has no `docker`
 1. **The machine.** A target probed for the first time is bound to two new boxes: the remote
    machine, named by the remote's `uname -n` and listed in Settings › Boxes as `machine · remote ·
    ssh_docker target <name>`, and its container box, named after the target (`<name> (container)`
-   when that is the machine's own name). Then the machine is probed as an ssh target's remote is
+   when that is the machine's own name); the machine's box takes the remote's `uname -m` as its
+   architecture. Then the machine is probed as an ssh target's remote is
    ([Probing](#probing), steps 1 and 3 to 6, with no agents): its platform, the login shell's
    quoting, the helper uploaded to `~/.cache/htui/helper/` and run, the forwarding check, and the
-   machine's tools and tags. Its outcome is recorded on the remote machine's box.
+   machine's tools and tags. Its outcome is recorded on the remote machine's box once the whole
+   probe has succeeded, the image step included: a failure in either step is recorded on the
+   target alone, and the machine's box keeps what its last good probe found.
 2. **The image.** htui reads the login's user and group ids and its home (`id -u`, `id -g`,
    `$HOME`), then asks the daemon `docker info --format '{{json .SecurityOptions}}'` and refuses
    one that runs rootless or with `userns-remap`; a failed `docker info`, or an answer that is not
@@ -256,7 +260,8 @@ reads `no box yet · p probes it`; a target whose remote machine has no `docker`
 
 As for an ssh target, a failure of this box's own (no `ssh` client, not Linux, its own `htui`
 unreadable), or one before the target has its boxes, is reported and not recorded; once the target
-is bound, a failed probe records its error, the detail's `probe error`.
+is bound, a failed probe records its error, whose first line is the detail's `why` (off Linux,
+its `probe error` row).
 
 ### Logging in
 
@@ -308,12 +313,16 @@ volume, `~/htui-runs/<run>` on the remote and its directory on this box are remo
 that fails, or a run whose driving process crashed, is left to the run sweep: once a run opens on
 the same target, the sweep of any box of the same database (`htui.server`) lists the run
 containers on the remote's docker and removes those whose run has ended or is gone, whichever box
-made them. A live run's container is kept. The logins volume stays.
+made them. A live run's container is kept. The logins volume stays. So a run cancelled after
+htui restarted, before any run on an ssh_docker target opened in the new process, keeps its
+container and volume on the remote until a later open on the same target finds them.
 
 **Retiring** is an ssh target's ([Retiring](#retiring)): its boxes stay listed, the store refuses
 a delete of a bound target, and nothing is removed on the remote. Besides what an ssh target
-leaves, the logins volume `htui-home-<target id>` stays on the remote's docker; remove it by hand
-(`ssh <host> docker volume rm htui-home-<target id>`) once no box uses the target.
+leaves, the logins volume `htui-home-<target id>` stays on the remote's docker: the question of a
+bound target names it, and once the retire applied the notice gives the command that removes it,
+`ssh [-p <port>] [-l <user>] -- <host> docker volume rm htui-home-<target id>`; run it once no box
+uses the target.
 
 ### ssh_docker sentences
 
