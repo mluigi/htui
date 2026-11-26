@@ -1523,8 +1523,20 @@ _NONCONDITIONAL = re.compile(r"all|any|test|feature|\"[^\"]*\"|[(),=\s]")
 
 
 def is_conditional(cfg):
-    """A cfg that may differ between platforms (anything but test/feature combinations)."""
+    """A cfg that may differ between platforms (anything but test/feature combinations), or is never true."""
+    if re.search(r"\bany\s*\(\s*\)", cfg):
+        return True
     return _NONCONDITIONAL.sub("", cfg) != "cfg"
+
+
+def inner_cfg(it):
+    """`cfg(...)` of an inner `#![cfg(...)]` attribute item, else None."""
+    m = re.match(r"#!\[\s*(cfg\s*\(.*\))\s*\]$", it.name, re.S)
+    return m.group(1) if m else None
+
+
+def squash(cfg):
+    return re.sub(r"\s+", "", cfg)
 
 
 def norm_use(text):
@@ -1543,10 +1555,16 @@ class Collected:
         self.leaves = []
         self.mods = collections.defaultdict(list)  # module path -> headers
         self.uses = collections.defaultdict(list)  # module path -> normalised use lines
+        self.modcfgs = {}  # module path -> cfgs of its declaration
+        self.inner_cfgs = collections.defaultdict(list)  # module path -> cfgs of its inner `#![cfg(..)]`
         self.opaque = []  # `mod x;` whose file is not part of the split: their tests are not listed
 
 
 def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
+    inner = [c for c in (inner_cfg(it) for it in items if it.kind == "inner_attr") if c]
+    if inner:
+        out.inner_cfgs[modpath].extend(inner)
+        cfgs = cfgs + inner
     for it in items:
         k = it.kind
         if k in ("inner_attr", "inner_doc", "trailing"):
@@ -1557,6 +1575,7 @@ def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
         if k in ("mod", "modfile"):
             mp = modpath + (it.ident,)
             out.mods[mp].append((it.lead_text, it.vis, it.ident))
+            out.modcfgs[mp] = list(it.cfgs)
             if k == "mod":
                 collect(src, body_items(src, it), mp, os.path.join(mod_dir, it.ident), depth + 1, label,
                         cfgs + it.cfgs, out, expand)  # fmt: skip
@@ -1786,6 +1805,18 @@ def verify_file(path, args, root, rev):
         if mp not in before.mods and mp[:-1] and mp[:-1] not in before.mods:
             problems.append("new module %s is not a child of an existing module" % fmt_mod(mp))
     new_mods = {mp for mp in after.mods if mp not in before.mods}
+    # A cfg the host may not satisfy takes a module's tests out of the build while the static lists still
+    # match, so the cargo check exempts only what the base already conditioned: a module the split adds, and
+    # an inner `#![cfg]` the base module did not have (on its declaration or inside), may carry none.
+    for mp in sorted(new_mods):
+        for c in after.modcfgs.get(mp, []):
+            if is_conditional(c):
+                problems.append("new module %s is declared under #[%s], which the base does not have" % (fmt_mod(mp), c))
+    for mp, cfgs in sorted(after.inner_cfgs.items()):
+        had = {squash(c) for c in before.modcfgs.get(mp, []) + before.inner_cfgs.get(mp, [])}
+        for c in cfgs:
+            if is_conditional(c) and squash(c) not in had:
+                problems.append("module %s carries #![%s], which the base does not have there" % (fmt_mod(mp), c))
 
     # 4: static test lists
     tb = [(l.mod, l.ident) for l in before.leaves if l.is_test]

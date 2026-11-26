@@ -3,6 +3,7 @@
 Run: python3 -I -B -m unittest discover -s tests/hr -p 'test_split_rs.py'
 """
 
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -915,14 +916,14 @@ class HoistTest(Tmp):
 
 @unittest.skipUnless(HAVE_GIT and HAVE_RUSTFMT, "needs git and rustfmt")
 class VerifyTest(Tmp):
-    def pipeline(self, extra=None):
-        """Commit ENGINE, then extract, split twice (and whatever extra does): return the base commit."""
-        path = self.write("engine.rs", ENGINE)
+    def pipeline(self, extra=None, rel="engine.rs", source=ENGINE):
+        """Commit `source` as `rel`, then extract, split twice (and whatever extra does): return the base commit."""
+        path = self.write(rel, source)
         base = self.commit_all()
         self.assertEqual(
             run("extract", path, "--module", "tests", "--mod-rs", "--inner-cfg", "--doc", "T.")[0], 0
         )
-        mod = self.p("engine/tests/mod.rs")
+        mod = self.p(os.path.splitext(rel)[0] + "/tests/mod.rs")
         self.assertEqual(run("split", mod, "--into", "topic_a", "--span", "a_one..a_two", "--doc", "A.")[0], 0)
         self.assertEqual(run("split", mod, "--into", "topic_b", "--span", "b_one..b_two", "--doc", "B.")[0], 0)
         self.assertEqual(run("extract", mod, "--module", "nested", "--doc", "N.")[0], 0)
@@ -1006,6 +1007,83 @@ class VerifyTest(Tmp):
     def test_fails_on_a_changed_nested_module_header(self):
         base = self.pipeline()
         self.fails_after(base, "engine/tests/mod.rs", "mod nested;", "pub mod nested;")
+
+    def test_fails_when_a_new_module_declaration_carries_a_platform_cfg(self):
+        # a cfg that is false on the host takes the module's tests out of the build: the static lists
+        # still match, so only the cfg on the new `mod x;` shows it
+        base = self.pipeline()
+        original = self.read("engine/tests/mod.rs")
+        for cfg in ("#[cfg(windows)]", "#[cfg(any())]", "#[cfg(not(test))]"):
+            with self.subTest(cfg=cfg):
+                self.write("engine/tests/mod.rs", original)
+                report = self.fails_after(base, "engine/tests/mod.rs", "mod topic_a;", cfg + "\nmod topic_a;")
+                self.assertIn("topic_a", report)
+                self.assertIn(cfg[2:-1], report)
+
+    def test_fails_when_a_new_module_file_carries_a_platform_inner_cfg(self):
+        base = self.pipeline()
+        report = self.fails_after(
+            base, "engine/tests/topic_a.rs", "use super::*;", "#![cfg(windows)]\n\nuse super::*;"
+        )
+        self.assertIn("topic_a", report)
+
+    def test_a_new_module_may_carry_test_and_feature_cfgs(self):
+        base = self.pipeline()
+        text = self.read("engine/tests/mod.rs")
+        self.write("engine/tests/mod.rs", text.replace("mod topic_a;", "#[cfg(test)]\nmod topic_a;"))
+        self.write(
+            "engine/tests/topic_b.rs",
+            self.read("engine/tests/topic_b.rs").replace(
+                "use super::*;", '#![cfg(all(test, feature = "x"))]\n\nuse super::*;', 1
+            ),
+        )
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+
+    def cargo_verify(self, base, listed):
+        """verify_file in cargo mode with `cargo test -- --list` answered by `listed` (module-relative names)."""
+        real = S.cargo_test_names
+        S.cargo_test_names = lambda root, pkg: ["engine::" + n for n in listed]
+        self.addCleanup(setattr, S, "cargo_test_names", real)
+        args = argparse.Namespace(no_cargo=False, crate="demo")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ok = S.verify_file(self.p("src/engine.rs"), args, self.root, base)
+        return ok, out.getvalue()
+
+    CARGO_LIST = [
+        "tests::topic_a::a_one",
+        "tests::topic_a::a_two",
+        "tests::topic_b::b_one",
+        "tests::topic_b::b_two",
+        "tests::nested::n_one",
+    ]
+
+    def test_cargo_mode_passes_on_the_untouched_split(self):
+        base = self.pipeline(rel="src/engine.rs")
+        ok, out = self.cargo_verify(base, self.CARGO_LIST)
+        self.assertTrue(ok, out)
+        # b_one carries its own `#[cfg(unix)]` at the base: the only test the exemption covers
+        self.assertIn("(1 cfg-conditional)", out)
+
+    def test_cargo_mode_fails_when_a_platform_cfg_wraps_moved_tests(self):
+        # cargo lists only what compiles here: the two tests under `#[cfg(windows)] mod topic_a;` are gone
+        base = self.pipeline(rel="src/engine.rs")
+        self.write(
+            "src/engine/tests/mod.rs",
+            self.read("src/engine/tests/mod.rs").replace("mod topic_a;", "#[cfg(windows)]\nmod topic_a;"),
+        )
+        ok, out = self.cargo_verify(base, [n for n in self.CARGO_LIST if "topic_a" not in n])
+        self.assertFalse(ok, out)
+        self.assertIn("topic_a", out)
+
+    def test_cargo_mode_still_exempts_tests_the_base_already_conditioned(self):
+        source = ENGINE.replace("#[cfg(test)]\nmod tests {", "#[cfg(test)]\n#[cfg(windows)]\nmod tests {")
+        self.assertNotEqual(source, ENGINE)
+        base = self.pipeline(rel="src/engine.rs", source=source)
+        ok, out = self.cargo_verify(base, [])
+        self.assertTrue(ok, out)
+        self.assertIn("cfg-conditional", out)
 
     def test_fails_when_a_new_module_has_no_old_parent(self):
         base = self.pipeline()
