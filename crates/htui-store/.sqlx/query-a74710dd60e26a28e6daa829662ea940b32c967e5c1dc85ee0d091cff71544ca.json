@@ -1,0 +1,161 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE status_request\n              SET status = 'accepted',\n                  decided_by = $2,\n                  decided_at = clock_timestamp()\n            WHERE id = $1\n        RETURNING id               AS \"id: StatusRequestId\",\n                  item_id          AS \"item_id: ItemId\",\n                  run_id           AS \"run_id: RunId\",\n                  step_id          AS \"step_id: StepId\",\n                  requested_status AS \"requested_status: Status\",\n                  resolution       AS \"resolution: Resolution\",\n                  reason,\n                  status           AS \"status: DraftStatus\",\n                  decided_by       AS \"decided_by: UserId\",\n                  decided_at,\n                  decision_reason,\n                  created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id: StatusRequestId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "item_id: ItemId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "item_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "run_id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "step_id: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "requested_status: Status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "requested_status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "resolution: Resolution",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "resolution"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "status: DraftStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "decided_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "decided_by"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "decided_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "decided_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "decision_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "decision_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "a74710dd60e26a28e6daa829662ea940b32c967e5c1dc85ee0d091cff71544ca"
+}

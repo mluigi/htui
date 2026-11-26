@@ -39,7 +39,9 @@ use htui_core::model::{
     CatalogueUpdateReport, ComponentCatalogueState, ComponentId, ComponentKind, ComponentKindId,
     ComponentKindSpec, ComponentPort, NewComponent, NewComponentKind, UseChoice,
 };
-use htui_core::model::{Draft, DraftId, DraftRef, RequirementDraftText};
+use htui_core::model::{
+    Draft, DraftId, DraftRef, RequirementDraftText, Status, StatusRequest, StatusRequestId,
+};
 use htui_core::model::{
     LogShipLevel, MemoryBody, MemoryEntry, MemoryEntryId, MemoryKind, MemorySubject, OwnerDocument,
     QueueMove, QueueOverview, QueueSetting, WorkerLogLine,
@@ -1884,6 +1886,25 @@ pub enum StoreRequest {
         /// The pending draft.
         draft: DraftId,
     },
+    /// MOD-154 D8: the read that opens the Backlog's status request review modal; answered with
+    /// [`StoreReply::StatusRequestForm`]. Refuses decided or unknown request, and offline before
+    /// reading.
+    StatusRequestForm {
+        /// The status request.
+        id: StatusRequestId,
+    },
+    /// MOD-154 D8: accepts a pending `open` or `blocked` status request. Answered with
+    /// [`StoreReply::StatusRequestAccepted`].
+    AcceptStatusRequest {
+        /// The pending status request.
+        id: StatusRequestId,
+    },
+    /// MOD-154 D8: rejects a pending status request of any `requested_status`, with no reason.
+    /// Answered with [`StoreReply::StatusRequestRejected`].
+    RejectStatusRequest {
+        /// The pending status request.
+        id: StatusRequestId,
+    },
     /// MOD-13 milestone 5 D1-D3: the read that opens the Notes compose area; answered with
     /// [`StoreReply::NoteForm`]. Refused offline before anything is read (D2).
     NoteForm {
@@ -2221,14 +2242,17 @@ impl StoreRequest {
             Self::ReconfirmMemoryEntry { .. } => "reconfirm_memory_entry",
             Self::SetMemoryTrusted { .. } => "set_memory_trusted",
             Self::SetMemoryFacts { .. } => "set_memory_facts",
-            // The six of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2,
-            // MOD-112 M5 D12).
+            // The nine of `item_writes::REQUEST_NAMES`, in that order (MOD-13 milestone 2,
+            // MOD-112 M5 D12, MOD-154 D8).
             Self::ItemForm { .. } => "item_form",
             Self::MintItem { .. } => "mint_item",
             Self::EditItem { .. } => "edit_item",
             Self::DraftForm { .. } => "draft_form",
             Self::AcceptDraft { .. } => "accept_draft",
             Self::RejectDraft { .. } => "reject_draft",
+            Self::StatusRequestForm { .. } => "status_request_form",
+            Self::AcceptStatusRequest { .. } => "accept_status_request",
+            Self::RejectStatusRequest { .. } => "reject_status_request",
             // The four of `hand_written::REQUEST_NAMES`, in that order (MOD-13 milestone 5 D1).
             Self::NoteForm { .. } => "note_form",
             Self::AddNote { .. } => "add_note",
@@ -2948,6 +2972,39 @@ pub enum StoreReply {
         /// The rejected draft.
         draft: DraftRef,
     },
+    /// Answer to [`StoreRequest::StatusRequestForm`] (MOD-154 D8): the pending status request, its
+    /// item's key and current status, and the proposing step's label.
+    StatusRequestForm {
+        /// The pending status request (`Debug` prints lengths, never `reason`). Boxed so
+        /// `StoreReply` stays below clippy's enum-size threshold.
+        request: Box<StatusRequest>,
+        /// The item's key, e.g. `FEAT-1`.
+        item_key: String,
+        /// The item's current status when read.
+        item_status: Status,
+        /// Formatted label of `request.step_id` when found in the item's runs.
+        step_label: Option<String>,
+    },
+    /// Answer to [`StoreRequest::AcceptStatusRequest`] (MOD-154 D8).
+    StatusRequestAccepted {
+        /// The accepted status request.
+        id: StatusRequestId,
+        /// The item whose status moved (or stayed at `status`).
+        item: ItemId,
+        /// The item's key.
+        item_key: String,
+        /// The accepted target status.
+        status: Status,
+        /// Whether the item's status actually changed.
+        moved: bool,
+    },
+    /// Answer to [`StoreRequest::RejectStatusRequest`] (MOD-154 D8).
+    StatusRequestRejected {
+        /// The rejected status request.
+        id: StatusRequestId,
+        /// The item's key.
+        item_key: String,
+    },
     /// Answer to [`StoreRequest::NoteForm`]: the item exists and the store takes a write.
     NoteForm {
         /// The item.
@@ -3363,9 +3420,7 @@ pub(crate) fn permissions_or_unknown(
 /// MOD-112 M5 D11: the pending drafts, or none when their read fails for any reason but
 /// [`StoreError::Unreachable`], which propagates: [`permissions_or_unknown`]'s rule, so a broken
 /// draft read costs the list its draft rows, not the whole reply. Also `htui waiting --json`'s.
-pub(crate) fn drafts_or_none(
-    read: StoreResult<Vec<htui_core::model::WaitingDraft>>,
-) -> StoreResult<Vec<htui_core::model::WaitingDraft>> {
+pub(crate) fn drafts_or_none<T>(read: StoreResult<Vec<T>>) -> StoreResult<Vec<T>> {
     match read {
         Ok(drafts) => Ok(drafts),
         Err(err @ StoreError::Unreachable(_)) => Err(err),
@@ -3405,16 +3460,19 @@ pub(crate) async fn serve_waiting(
     };
     // MOD-112 M5 D11 and MOD-118 M4 D11: `item_draft` and `requirement_draft` are not mirrored,
     // so offline lists no drafts; online the item drafts come first, then the requirement drafts.
-    let drafts = match &writer {
+    let (drafts, status_requests) = match &writer {
         Some(writer) => {
             let mut drafts =
                 drafts_or_none(htui_core::store::DraftStore::pending_drafts(writer, &read).await)?;
             drafts.extend(drafts_or_none(
                 htui_core::store::DraftStore::pending_requirement_drafts(writer, &read).await,
             )?);
-            drafts
+            let status_requests = drafts_or_none(
+                htui_core::store::DraftStore::pending_status_requests(writer, &read).await,
+            )?;
+            (drafts, status_requests)
         }
-        None => Vec::new(),
+        None => (Vec::new(), Vec::new()),
     };
     Ok(StoreReply::Waiting {
         // MOD-147 D10: the asked scope, not the widened one: the top bar keeps a reply only for
@@ -3430,6 +3488,7 @@ pub(crate) async fn serve_waiting(
                 &candidates,
                 permissions.as_deref(),
                 &drafts,
+                &status_requests,
                 &keys,
             )
         },
@@ -3827,15 +3886,18 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::ReconfirmMemoryEntry { .. }
         | StoreRequest::SetMemoryTrusted { .. }
         | StoreRequest::SetMemoryFacts { .. } => memory::serve(backend, request).await?,
-        // The six item requests, or-ed for the reason the arms above are: a guard does not
+        // The nine item requests, or-ed for the reason the arms above are: a guard does not
         // count towards exhaustivity in a wildcard-free `match` (MOD-15 M3 plan F-12, MOD-13
-        // milestone 2 D1, MOD-112 M5 D12).
+        // milestone 2 D1, MOD-112 M5 D12, MOD-154 D8).
         StoreRequest::ItemForm { .. }
         | StoreRequest::MintItem { .. }
         | StoreRequest::EditItem { .. }
         | StoreRequest::DraftForm { .. }
         | StoreRequest::AcceptDraft { .. }
-        | StoreRequest::RejectDraft { .. } => item_writes::serve(backend, request).await?,
+        | StoreRequest::RejectDraft { .. }
+        | StoreRequest::StatusRequestForm { .. }
+        | StoreRequest::AcceptStatusRequest { .. }
+        | StoreRequest::RejectStatusRequest { .. } => item_writes::serve(backend, request).await?,
         // The four hand-written requests, or-ed for the reason the arms above are (MOD-13
         // milestone 5 D1).
         StoreRequest::NoteForm { .. }
@@ -10256,6 +10318,71 @@ mod tests {
                     .as_str()
                 ),
             ]
+        );
+        assert_eq!(view.working, 2, "the proposing run is still working");
+    }
+
+    /// MOD-154 D7: `serve_waiting` reads `DraftStore::pending_status_requests` online and leaves
+    /// `working` unaffected.
+    #[tokio::test]
+    async fn serve_waiting_lists_a_pending_status_request() {
+        let store = MemStore::demo();
+        let step = store
+            .create_step(htui_core::model::NewRunStep {
+                id: StepId::new(),
+                run_id: ids::RUN_4,
+                position: 0,
+                attempt: 1,
+                fanout_index: 0,
+                phase_name: "prd".to_owned(),
+                agent_id: Some(ids::AGENT_CLAUDE),
+                model: Some("opus".to_owned()),
+                role: htui_core::model::StepRole::Step,
+                parent_step_id: None,
+                node_key: None,
+            })
+            .await
+            .expect("create_step")
+            .id;
+        let req = htui_core::store::DraftStore::propose_status_request(
+            &store,
+            htui_core::store::StepFence::Unleased,
+            htui_core::model::NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Closed,
+                resolution: Some(htui_core::model::Resolution::Done),
+                reason: "ready\nto close".to_owned(),
+                step,
+            },
+        )
+        .await
+        .expect("propose_status_request");
+        let backend = Backend::memory(store);
+        let scope = platform_scope(&backend).await;
+        let StoreReply::Waiting { view, .. } =
+            serve(&backend, &StoreRequest::Waiting { scope }).await
+        else {
+            panic!("wrong reply variant")
+        };
+        let requested: Vec<&WaitingRow> = view
+            .rows
+            .iter()
+            .filter(|row| matches!(row.reason, WaitingReason::StatusRequest(_)))
+            .collect();
+        assert_eq!(
+            requested,
+            [&WaitingRow {
+                item: ids::HTUI_FEAT_1,
+                item_key: "FEAT-1".into(),
+                project: ids::PROJECT_HTUI,
+                display_key: "htui:FEAT-1".into(),
+                run: Some(ids::RUN_4),
+                step: Some(step),
+                step_label: "prd 0.1".into(),
+                reason: WaitingReason::StatusRequest(req.id),
+                text: "request closed (done): ready to close".into(),
+                since: req.created_at,
+            }]
         );
         assert_eq!(view.working, 2, "the proposing run is still working");
     }

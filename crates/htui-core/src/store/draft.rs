@@ -39,10 +39,12 @@ use crate::model::draft::DRAFT_REASON_MAX;
 use crate::model::{
     AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CloseOutAccept,
     CloseOutFollowUps, CloseOutWritten, DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft,
-    DraftId, DraftRef, DraftStatus, ItemId, NewDocument, NewDraft, NewRequirementDraft, ProjectId,
-    REQUIREMENT_DRAFT_PARTS_MAX, REQUIREMENT_DRAFT_TEXT_MAX, REQUIREMENT_DRAFT_WHY_MAX,
-    REQUIREMENT_DRAFTS_PER_RUN, RequirementDraftOp, RequirementDraftText, RunId, RunStepCommit,
-    Scope, StoredRequirementDraft, UserId, WaitingDraft,
+    DraftId, DraftRef, DraftStatus, ItemId, NewDocument, NewDraft, NewRequirementDraft,
+    NewStatusRequest, ProjectId, REQUIREMENT_DRAFT_PARTS_MAX, REQUIREMENT_DRAFT_TEXT_MAX,
+    REQUIREMENT_DRAFT_WHY_MAX, REQUIREMENT_DRAFTS_PER_RUN, RequirementDraftOp,
+    RequirementDraftText, RunId, RunStepCommit, STATUS_REQUEST_REASON_MAX, STATUS_REQUESTS_PER_RUN,
+    Scope, StatusRequest, StatusRequestId, StoredRequirementDraft, UserId, WaitingDraft,
+    WaitingStatusRequest,
 };
 use crate::store::StepFence;
 use crate::store::error::Result;
@@ -52,6 +54,8 @@ use crate::store::has_nul;
 pub mod conformance;
 #[cfg(feature = "test-support")]
 pub mod requirement_conformance;
+#[cfg(feature = "test-support")]
+pub mod status_request_conformance;
 
 /// `item_draft` rows (MOD-112 M5 plan D1-D8).
 pub trait DraftStore: Send + Sync {
@@ -283,6 +287,97 @@ pub trait DraftStore: Send + Sync {
         by: UserId,
         reason: Option<String>,
     ) -> impl Future<Output = Result<StoredRequirementDraft>> + Send;
+
+    /// MOD-154 D3: writes a pending status request proposed by `new.step` (fenced by `fence`),
+    /// stamped by the store's clock. Guard order: step & `fence`, run has an item, resolution only
+    /// with `closed`, trimmed non-blank `reason` (no NUL, <= [`STATUS_REQUEST_REASON_MAX`] bytes),
+    /// then run cap ([`STATUS_REQUESTS_PER_RUN`]). Never mutates `item` or `item_note`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`run_step`),
+    /// [`StoreError::Fenced`](crate::store::StoreError::Fenced),
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`status_request_needs_an_item_run`], [`status_request_resolution_needs_closed`],
+    /// [`status_request_reason_refusal`] or [`status_request_cap_reached`]; whatever the backend
+    /// reports.
+    fn propose_status_request(
+        &self,
+        fence: StepFence,
+        new: NewStatusRequest,
+    ) -> impl Future<Output = Result<StatusRequest>> + Send;
+
+    /// MOD-154 D3: every status request of `run` (all statuses), ordered by `(created_at, id)`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn run_status_requests(
+        &self,
+        run: RunId,
+    ) -> impl Future<Output = Result<Vec<StatusRequest>>> + Send;
+
+    /// MOD-154 D3: pending status requests of `item`, ordered by `(created_at, id)`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn item_pending_status_requests(
+        &self,
+        item: ItemId,
+    ) -> impl Future<Output = Result<Vec<StatusRequest>>> + Send;
+
+    /// MOD-154 D3: one status request, or `None` for an unknown id.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn status_request(
+        &self,
+        id: StatusRequestId,
+    ) -> impl Future<Output = Result<Option<StatusRequest>>> + Send;
+
+    /// MOD-154 D3: pending status requests whose `item.project_id` is in `scope.project_ids`, in
+    /// [`WaitingStatusRequest::sort_canonical`] order.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn pending_status_requests(
+        &self,
+        scope: &Scope,
+    ) -> impl Future<Output = Result<Vec<WaitingStatusRequest>>> + Send;
+
+    /// MOD-154 D3: accepts a pending `open` or `blocked` status request in one transaction
+    /// (deadlock-free against `close_out_on`: locks `item FOR UPDATE`, then `status_request FOR UPDATE`).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`status_request`),
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`status_request_decided`], [`status_request_accept_closed`], or
+    /// [`status_request_item_closed`]; whatever the backend reports.
+    fn accept_status_request(
+        &self,
+        id: StatusRequestId,
+        by: UserId,
+    ) -> impl Future<Output = Result<StatusRequest>> + Send;
+
+    /// MOD-154 D3: rejects a pending status request of any `requested_status`, with optional
+    /// trimmed `reason`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`status_request`),
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`status_request_decided`] or [`status_request_decision_reason_refusal`]; whatever the
+    /// backend reports.
+    fn reject_status_request(
+        &self,
+        id: StatusRequestId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<StatusRequest>> + Send;
 }
 
 /// Plan D5: the proposing step's run has no item (a free-standing chat).
@@ -710,6 +805,80 @@ pub fn draft_reason_refusal(reason: &str) -> Option<String> {
     })
 }
 
+/// MOD-154 D3: the proposing step's run has no item (a free-standing chat).
+#[must_use]
+pub fn status_request_needs_an_item_run() -> String {
+    "a status request is proposed by a step of an item's run".to_owned()
+}
+
+/// MOD-154 D3: a resolution was supplied for a status other than `closed`.
+#[must_use]
+pub fn status_request_resolution_needs_closed() -> String {
+    "a resolution goes with closed only".to_owned()
+}
+
+/// MOD-154 D3: why a status request's `reason` may not be stored, judged on the trimmed text:
+/// blank, a NUL, or over [`STATUS_REQUEST_REASON_MAX`] bytes. `None` when it may.
+#[must_use]
+pub fn status_request_reason_refusal(reason: &str) -> Option<String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Some("a status request needs a reason".to_owned());
+    }
+    if reason.contains('\0') {
+        return Some(has_nul("status_request.reason"));
+    }
+    (reason.len() > STATUS_REQUEST_REASON_MAX).then(|| {
+        format!(
+            "a status request's reason is at most {STATUS_REQUEST_REASON_MAX} bytes, this one is \
+             {}",
+            reason.len()
+        )
+    })
+}
+
+/// MOD-154 D3: the run already proposed [`STATUS_REQUESTS_PER_RUN`] status requests, of any status.
+#[must_use]
+pub fn status_request_cap_reached() -> String {
+    format!("this run has proposed {STATUS_REQUESTS_PER_RUN} status requests, the most a run may")
+}
+
+/// MOD-154 D3: the status request was already accepted or rejected.
+#[must_use]
+pub fn status_request_decided(status: DraftStatus) -> String {
+    format!("status request is already {status}")
+}
+
+/// MOD-154 D3: a `closed` status request can only be settled through close-out.
+#[must_use]
+pub fn status_request_accept_closed() -> String {
+    "a closed status request is accepted through close-out".to_owned()
+}
+
+/// MOD-154 D3: `accept_status_request` cannot reopen or move an already-closed item.
+#[must_use]
+pub fn status_request_item_closed(key: &str) -> String {
+    format!("item {key} is closed")
+}
+
+/// MOD-154 D3: why a status request rejection's `decision_reason` may not be stored, judged on the
+/// trimmed text: a NUL, or over [`DRAFT_REASON_MAX`] bytes. `None` when it may; a blank reason may
+/// (stored as none).
+#[must_use]
+pub fn status_request_decision_reason_refusal(reason: &str) -> Option<String> {
+    let reason = reason.trim();
+    if reason.contains('\0') {
+        return Some(has_nul("status_request.decision_reason"));
+    }
+    (reason.len() > DRAFT_REASON_MAX).then(|| {
+        format!(
+            "a status request decision's reason is at most {DRAFT_REASON_MAX} bytes, this one is \
+             {}",
+            reason.len()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,6 +1167,56 @@ mod tests {
             cut.len(),
             DRAFT_TITLE_MAX - 1,
             "the cut falls back to a boundary"
+        );
+    }
+
+    #[test]
+    fn status_request_refusals_read_as_the_plan_words_them() {
+        assert_eq!(
+            status_request_needs_an_item_run(),
+            "a status request is proposed by a step of an item's run"
+        );
+        assert_eq!(
+            status_request_resolution_needs_closed(),
+            "a resolution goes with closed only"
+        );
+        assert_eq!(
+            status_request_cap_reached(),
+            "this run has proposed 20 status requests, the most a run may"
+        );
+        assert_eq!(
+            status_request_decided(DraftStatus::Accepted),
+            "status request is already accepted"
+        );
+        assert_eq!(
+            status_request_decided(DraftStatus::Rejected),
+            "status request is already rejected"
+        );
+        assert_eq!(
+            status_request_accept_closed(),
+            "a closed status request is accepted through close-out"
+        );
+        assert_eq!(
+            status_request_item_closed("FEAT-1"),
+            "item FEAT-1 is closed"
+        );
+        assert!(status_request_reason_refusal("   ").is_some());
+        assert!(status_request_reason_refusal("a\0b").is_some());
+        assert_eq!(
+            status_request_reason_refusal(&format!(" {} ", "x".repeat(STATUS_REQUEST_REASON_MAX))),
+            None
+        );
+        assert!(
+            status_request_reason_refusal(&"x".repeat(STATUS_REQUEST_REASON_MAX + 1)).is_some()
+        );
+        assert_eq!(status_request_decision_reason_refusal("   "), None);
+        assert!(status_request_decision_reason_refusal("a\0b").is_some());
+        assert_eq!(
+            status_request_decision_reason_refusal(&format!(" {} ", "x".repeat(DRAFT_REASON_MAX))),
+            None
+        );
+        assert!(
+            status_request_decision_reason_refusal(&"x".repeat(DRAFT_REASON_MAX + 1)).is_some()
         );
     }
 }

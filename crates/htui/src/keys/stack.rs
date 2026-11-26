@@ -460,6 +460,11 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
     ),
     // MOD-128 M1 D11: Skills › Tools, appended likewise.
     ("in Skills > Tools", views::TOOLS_BROWSE),
+    // MOD-154 D8: Backlog's status request review modal, appended likewise.
+    (
+        "in the status request review",
+        views::STATUS_REQUEST_CONFIRM,
+    ),
 ];
 
 impl Keys {
@@ -571,7 +576,8 @@ mod tests {
         // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 133.
         // MOD-118 M3 T5: the new-requirement modal's review, 134.
         // MOD-128 M1 D11: Skills › Tools' browse, 135.
-        assert_eq!(DECLARED.len(), 135);
+        // MOD-154 D8: Backlog's status request review modal, 136.
+        assert_eq!(DECLARED.len(), 136);
         assert_eq!(
             DECLARED[54],
             (

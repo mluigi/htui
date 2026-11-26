@@ -17081,6 +17081,34 @@ impl PgStore {
             )));
         }
 
+        // MOD-154 D4: settle every pending status request of `item` atomically with close-out.
+        let rejected_reason = format!("item closed as {resolution}");
+        sqlx::query!(
+            "UPDATE status_request
+                SET status = CASE
+                        WHEN requested_status = 'closed'
+                         AND (resolution IS NULL OR resolution = $3)
+                        THEN 'accepted'
+                        ELSE 'rejected'
+                    END,
+                    decided_by = $2,
+                    decided_at = clock_timestamp(),
+                    decision_reason = CASE
+                        WHEN requested_status = 'closed'
+                         AND (resolution IS NULL OR resolution = $3)
+                        THEN NULL
+                        ELSE $4
+                    END
+              WHERE item_id = $1 AND status = 'pending'",
+            item.as_uuid(),
+            written.created_by.as_uuid(),
+            resolution.as_str(),
+            rejected_reason,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
         Ok(Ok(written))
     }
 

@@ -11,12 +11,18 @@ use htui_core::model::{
     DraftStatus, DraftSubject, GraphSnapshot, ItemId, ItemKindId, NewDocument, NewDraft, NewItem,
     NewRequirement, NewRequirementDraft, NewRequirementDraftPart, NewRun, NewRunStep, Priority,
     ProjectId, REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementAreaId, RequirementDraftOp,
-    RequirementDraftText, RequirementId, RunId, RunMode, Scope, Status, StepId, StepRole,
-    StoredRequirementDraft,
+    RequirementDraftText, RequirementId, RunId, RunMode, STATUS_REQUESTS_PER_RUN, Scope, Status,
+    StatusRequestId, StepId, StepRole, StoredRequirementDraft,
 };
 use htui_core::store::draft::conformance::{DRAFT_CASES, run_draft_case};
 use htui_core::store::draft::requirement_conformance::{
     REQUIREMENT_DRAFT_CASES, run_requirement_draft_case,
+};
+use htui_core::store::draft::status_request_conformance::{
+    STATUS_REQUEST_CASES, run_status_request_case,
+};
+use htui_core::store::draft::{
+    status_request_cap_reached, status_request_decided, status_request_item_closed,
 };
 use htui_core::store::{
     DraftStore, MemStore, ReadStore, StepFence, StoreError, WorkerStore, WriteStore,
@@ -1729,5 +1735,448 @@ async fn a_split_accept_racing_a_parent_withdraw_mints_all_or_none() {
     assert!(
         wins.iter().all(|won| *won > 0),
         "both orders were seen: {wins:?}"
+    );
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-154 T1: status requests (`htui_core::store::DraftStore`, D1-D4)
+// ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pg_store_status_request_conformance() {
+    for name in STATUS_REQUEST_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return;
+        };
+        run_status_request_case(name, &db.store).await;
+        db.drop_db().await;
+    }
+}
+
+#[test]
+fn status_request_case_list_matches_mem_store() {
+    assert_eq!(
+        STATUS_REQUEST_CASES.len(),
+        10,
+        "MOD-154 T1's ten status-request cases"
+    );
+}
+
+#[tokio::test]
+async fn the_writer_forwards_status_requests() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let mut seen = Vec::new();
+    for writer in [
+        Writer::Online(db.store.clone()),
+        Writer::Memory(MemStore::demo()),
+    ] {
+        let (run, step) = proposer(&writer).await;
+        let r1 = writer
+            .propose_status_request(
+                StepFence::Unleased,
+                htui_core::model::NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status: Status::Blocked,
+                    resolution: None,
+                    reason: "need review".to_owned(),
+                    step,
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: propose: {err}", writer.label()));
+        let r2 = writer
+            .propose_status_request(
+                StepFence::Unleased,
+                htui_core::model::NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status: Status::Closed,
+                    resolution: Some(htui_core::model::Resolution::Done),
+                    reason: "all good".to_owned(),
+                    step,
+                },
+            )
+            .await
+            .expect("propose second");
+        assert_eq!(
+            writer
+                .run_status_requests(run)
+                .await
+                .expect("run_status_requests"),
+            vec![r1.clone(), r2.clone()],
+            "{}: run_status_requests",
+            writer.label()
+        );
+        assert_eq!(
+            writer
+                .item_pending_status_requests(ids::HTUI_ANA_2)
+                .await
+                .expect("item_pending_status_requests"),
+            vec![r1.clone(), r2.clone()],
+            "{}: item_pending_status_requests",
+            writer.label()
+        );
+        assert_eq!(
+            writer.status_request(r1.id).await.expect("status_request"),
+            Some(r1.clone()),
+            "{}: status_request",
+            writer.label()
+        );
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+        };
+        let waiting: Vec<_> = writer
+            .pending_status_requests(&scope)
+            .await
+            .expect("pending_status_requests")
+            .into_iter()
+            .filter(|row| row.run_id == run)
+            .map(|row| {
+                (
+                    row.request,
+                    row.requested_status,
+                    row.resolution,
+                    row.reason,
+                )
+            })
+            .collect();
+        assert_eq!(
+            waiting,
+            vec![
+                (r1.id, Status::Blocked, None, "need review".to_owned()),
+                (
+                    r2.id,
+                    Status::Closed,
+                    Some(htui_core::model::Resolution::Done),
+                    "all good".to_owned()
+                ),
+            ],
+            "{}: pending_status_requests",
+            writer.label()
+        );
+        let accepted = writer
+            .accept_status_request(r1.id, ids::USER)
+            .await
+            .unwrap_or_else(|err| panic!("{}: accept: {err}", writer.label()));
+        assert_eq!(accepted.status, DraftStatus::Accepted);
+        let rejected = writer
+            .reject_status_request(r2.id, ids::USER, Some("not yet".to_owned()))
+            .await
+            .unwrap_or_else(|err| panic!("{}: reject: {err}", writer.label()));
+        assert_eq!(rejected.status, DraftStatus::Rejected);
+        seen.push(
+            writer
+                .run_status_requests(run)
+                .await
+                .expect("run_status_requests")
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.requested_status,
+                        r.resolution,
+                        r.reason,
+                        r.status,
+                        r.decision_reason,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(seen[0], seen[1], "both arms answer alike");
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_status_request_cap_holds_under_concurrent_proposals() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let (run, step) = proposer(store).await;
+    let answers = futures::future::join_all((0..25).map(|n| {
+        store.propose_status_request(
+            StepFence::Unleased,
+            htui_core::model::NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: format!("raced {n}"),
+                step,
+            },
+        )
+    }))
+    .await;
+    let (admitted, refused): (Vec<_>, Vec<_>) = answers.into_iter().partition(Result::is_ok);
+    assert_eq!(admitted.len(), STATUS_REQUESTS_PER_RUN);
+    for refusal in refused {
+        assert_eq!(
+            refusal.map(|r| r.id),
+            Err(StoreError::Constraint(status_request_cap_reached()))
+        );
+    }
+    assert_eq!(
+        store
+            .run_status_requests(run)
+            .await
+            .expect("run_status_requests")
+            .len(),
+        STATUS_REQUESTS_PER_RUN
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn two_accepts_of_one_status_request_have_one_winner() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let (_, step) = proposer(store).await;
+    let req = store
+        .propose_status_request(
+            StepFence::Unleased,
+            htui_core::model::NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: "raced".to_owned(),
+                step,
+            },
+        )
+        .await
+        .expect("propose");
+    warm_pool(store).await;
+    let (a, b) = tokio::join!(
+        store.accept_status_request(req.id, ids::USER),
+        store.accept_status_request(req.id, ids::USER),
+    );
+    let (won, lost) = match (a, b) {
+        (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
+        other => panic!("exactly one accept wins: {other:?}"),
+    };
+    assert_eq!(won.status, DraftStatus::Accepted);
+    assert_eq!(
+        lost,
+        StoreError::Constraint(status_request_decided(DraftStatus::Accepted))
+    );
+    assert_eq!(
+        ReadStore::item(store, ids::HTUI_ANA_2)
+            .await
+            .expect("read")
+            .expect("item")
+            .status,
+        Status::Blocked
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_accept_racing_a_reject_of_one_status_request_has_one_winner() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let (_, step) = proposer(store).await;
+    let req = store
+        .propose_status_request(
+            StepFence::Unleased,
+            htui_core::model::NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: "race accept vs reject".to_owned(),
+                step,
+            },
+        )
+        .await
+        .expect("propose");
+    warm_pool(store).await;
+    let (acc, rej) = tokio::join!(
+        store.accept_status_request(req.id, ids::USER),
+        store.reject_status_request(req.id, ids::USER, Some("no".to_owned())),
+    );
+    assert!(!is_deadlock(&acc) && !is_deadlock(&rej));
+    match (acc, rej) {
+        (Ok(a), Err(l)) => {
+            assert_eq!(a.status, DraftStatus::Accepted);
+            assert_eq!(
+                l,
+                StoreError::Constraint(status_request_decided(DraftStatus::Accepted))
+            );
+        }
+        (Err(l), Ok(r)) => {
+            assert_eq!(r.status, DraftStatus::Rejected);
+            assert_eq!(
+                l,
+                StoreError::Constraint(status_request_decided(DraftStatus::Rejected))
+            );
+        }
+        other => panic!("exactly one decision wins: {other:?}"),
+    }
+    db.drop_db().await;
+}
+
+/// MOD-154 D3/D4: `accept_status_request` (which locks `item FOR UPDATE` then `status_request FOR UPDATE`)
+/// racing `close_out_accepted` (which locks `item FOR UPDATE`, closes the item, and settles pending
+/// status requests) never deadlocks. Rounds 0 and 1 force both arrival orders via a third connection
+/// holding `item FOR UPDATE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_status_request_racing_close_out_never_deadlocks() {
+    let mut orders = [0usize; 2];
+    for round in 0..10 {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return;
+        };
+        let req = db
+            .store
+            .propose_status_request(
+                StepFence::Unleased,
+                htui_core::model::NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status: Status::Blocked,
+                    resolution: None,
+                    reason: "race close-out".to_owned(),
+                    step: ids::STEP_R3_RESEARCH_A,
+                },
+            )
+            .await
+            .expect("propose on ANA-1");
+        let list = WorkerStore::close_out_checklist(&db.store, ids::HTUI_ANA_1)
+            .await
+            .expect("checklist");
+        let seen = list
+            .suspect
+            .iter()
+            .find(|row| {
+                row.requirement.id == ids::REQ_ENT_1
+                    && row.kind == htui_core::model::CitationKind::Addresses
+            })
+            .expect("ANA-1 suspect citation")
+            .requirement
+            .version;
+        let accept_close = CloseOutAccept {
+            resolution: htui_core::model::Resolution::Rejected,
+            names: None,
+            reconfirm: vec![htui_core::model::AcceptedReconfirm {
+                requirement: ids::REQ_ENT_1,
+                kind: htui_core::model::CitationKind::Addresses,
+                version: seen,
+            }],
+        };
+        let summary = NewDocument {
+            id: DocumentId::new(),
+            item_id: ids::HTUI_ANA_1,
+            kind: "summary".to_owned(),
+            title: "summary".to_owned(),
+            body: String::new(),
+            produced_by_step_id: None,
+            created_by: ids::USER,
+            created_at: chrono::Utc::now(),
+        };
+
+        let [accepter, closer] = two_racing_stores(&db).await;
+        let forced = match round {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        };
+        let (closed, accepted) = if let Some(accept_first) = forced {
+            let mut tx = db.pool.begin().await.expect("holder tx");
+            sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+                .bind(ids::HTUI_ANA_1.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .expect("hold item");
+            let spawn_accept = || {
+                let s = accepter.clone();
+                let id = req.id;
+                tokio::spawn(async move { s.accept_status_request(id, ids::USER).await })
+            };
+            let spawn_close = || {
+                let s = closer.clone();
+                let a = accept_close.clone();
+                let doc = summary.clone();
+                tokio::spawn(async move {
+                    WriteStore::close_out_accepted(&s, ids::HTUI_ANA_1, &a, doc, &[]).await
+                })
+            };
+            let (close_task, accept_task) = if accept_first {
+                let a = spawn_accept();
+                lock_waiters_reach(&db.pool, 1).await;
+                let c = spawn_close();
+                (c, a)
+            } else {
+                let c = spawn_close();
+                lock_waiters_reach(&db.pool, 1).await;
+                let a = spawn_accept();
+                (c, a)
+            };
+            lock_waiters_reach(&db.pool, 2).await;
+            tx.commit().await.expect("release item");
+            let clo = close_task.await.expect("join close");
+            let acc = accept_task.await.expect("join accept");
+            (clo, acc)
+        } else {
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier.clone();
+            let s1 = accepter.clone();
+            let s2 = closer.clone();
+            let id = req.id;
+            tokio::join!(
+                async move {
+                    b1.wait().await;
+                    WriteStore::close_out_accepted(
+                        &s2,
+                        ids::HTUI_ANA_1,
+                        &accept_close,
+                        summary,
+                        &[],
+                    )
+                    .await
+                },
+                async move {
+                    b2.wait().await;
+                    s1.accept_status_request(id, ids::USER).await
+                }
+            )
+        };
+
+        assert!(
+            !is_deadlock(&closed) && !is_deadlock(&accepted),
+            "round {round}: no deadlock, got {closed:?} / {accepted:?}"
+        );
+        closed.expect("Rejected close-out succeeds in either arrival order");
+        let stored = db
+            .store
+            .status_request(req.id)
+            .await
+            .expect("read")
+            .expect("present");
+        match accepted {
+            Ok(acc) => {
+                assert_eq!(acc.status, DraftStatus::Accepted, "round {round}");
+                assert_eq!(stored.status, DraftStatus::Accepted, "round {round}");
+                orders[0] += 1;
+            }
+            Err(err) => {
+                assert!(
+                    err == StoreError::Constraint(status_request_decided(DraftStatus::Rejected))
+                        || err == StoreError::Constraint(status_request_item_closed("ANA-1")),
+                    "round {round}: expected decided or item closed, got {err:?}"
+                );
+                assert_eq!(stored.status, DraftStatus::Rejected, "round {round}");
+                orders[1] += 1;
+            }
+        }
+        accepter.close().await;
+        closer.close().await;
+        db.drop_db().await;
+    }
+    assert!(
+        orders.iter().all(|c| *c > 0),
+        "both arrival orders observed: {orders:?}"
     );
 }

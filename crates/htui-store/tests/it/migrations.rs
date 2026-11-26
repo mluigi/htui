@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 74 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 75 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -44,7 +44,8 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// (MOD-117 M1) adds `component_kind` and `component_catalogue`, and
 /// `0055_workspace_components.sql` (MOD-117 M2) adds `component` and `component_use`, and
 /// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`, and
-/// then the two of `0058_requirement_drafts.sql` (MOD-118 M4).
+/// then the two of `0058_requirement_drafts.sql` (MOD-118 M4), and then the one of
+/// `0059_status_requests.sql` (MOD-154).
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -147,6 +148,8 @@ const TABLES: &[&str] = &[
     // 0058_requirement_drafts.sql (MOD-118 M4)
     "requirement_draft",
     "requirement_draft_part",
+    // 0059_status_requests.sql (MOD-154)
+    "status_request",
 ];
 
 #[tokio::test]
@@ -170,7 +173,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -198,7 +201,8 @@ async fn migrations_apply_on_a_clean_database() {
          0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql, MOD-44 M1's \
          0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
          0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql, MOD-131 M1's \
-         0057_target_probed_by.sql and MOD-118 M4's 0058_requirement_drafts.sql, in ordinal order"
+         0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql and MOD-154's \
+         0059_status_requests.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -216,7 +220,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        74,
+        75,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -239,13 +243,13 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-117 M2's 0055_workspace_components.sql adds component and component_use \
          and MOD-128 M1's 0056_bundle.sql adds bundle_entry, bundle_part and bundle_switch \
          and MOD-118 M4's 0058_requirement_drafts.sql adds requirement_draft and \
-         requirement_draft_part"
+         requirement_draft_part and MOD-154's 0059_status_requests.sql adds status_request"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 74 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 75 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -262,8 +266,9 @@ async fn migrations_apply_on_a_clean_database() {
          0050_item_drafts.sql (item_draft) and MOD-117 M1's 0054_component_catalogue.sql \
          (component_kind, component_catalogue) and MOD-117 M2's \
          0055_workspace_components.sql (component, component_use) and MOD-128 M1's \
-         0056_bundle.sql (bundle_entry, bundle_part, bundle_switch) and MOD-118 M4's \
-         0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and nothing else, \
+         0056_bundle.sql (bundle_entry, bundle_part, bundle_switch), MOD-118 M4's \
+         0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and MOD-154's \
+         0059_status_requests.sql (status_request) and nothing else, \
          got {present:?}"
     );
 
@@ -4835,8 +4840,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(58),
-        "fifty-eight embedded migrations, none applied (through MOD-118 M4's 0058_requirement_drafts.sql)"
+        MigrationState::Pending(59),
+        "fifty-nine embedded migrations, none applied (through MOD-154's 0059_status_requests.sql)"
     );
 
     db.drop_db().await;
@@ -4936,8 +4941,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(58),
-        "fifty-eight embedded migrations, through MOD-118 M4's 0058_requirement_drafts.sql"
+        MigrationState::Pending(59),
+        "fifty-nine embedded migrations, through MOD-154's 0059_status_requests.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4945,8 +4950,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(58),
-        "every one of the fifty-eight, through MOD-118 M4's 0058_requirement_drafts.sql, is pending"
+        HeadlessError::MigrationsPending(59),
+        "every one of the fifty-nine, through MOD-154's 0059_status_requests.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -4968,8 +4973,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(58),
-        "every one of the fifty-eight, through MOD-118 M4's 0058_requirement_drafts.sql, is pending"
+        HeadlessError::MigrationsPending(59),
+        "every one of the fifty-nine, through MOD-154's 0059_status_requests.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5120,8 +5125,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        58,
-        "the later applies migrate nothing: the fifty-eight embedded migrations (through MOD-118 M4's 0058_requirement_drafts.sql) are applied once"
+        59,
+        "the later applies migrate nothing: the fifty-nine embedded migrations (through MOD-154's 0059_status_requests.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -14010,6 +14015,269 @@ async fn migration_0056_creates_the_bundle_tables() {
         .execute(pool)
         .await
         .expect("an unlinked row deletes");
+
+    db.drop_db().await;
+}
+
+/// MOD-154 D1: `0059_status_requests.sql` over a v58 schema holding an item, run, step, and
+/// item_draft. Verifies CHECK constraints, nullable `step_id`, `item_draft_number_seq` untouched,
+/// indexes, cascades (`step_id`, `run_id`, `item_id`), and `COMMENT ON` metadata.
+#[tokio::test]
+async fn migration_0059_creates_status_request() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(58, &db.pool)
+        .await
+        .expect("apply 0001 through 0058");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod154").await;
+    let pk = plant_project_kind(pool, user, "sr").await;
+    let box_id = insert_box(pool, user).await;
+    let item = plant_item(pool, pk, 1, "open", None, user).await;
+    let run = insert_item_run(
+        pool,
+        pk.0,
+        item,
+        "graph",
+        "running",
+        "2026-11-25T00:00:00Z",
+        box_id,
+        user,
+    )
+    .await
+    .expect("plant a v58 item run");
+    let step = insert_role_step(pool, run, 0, "step", None, None)
+        .await
+        .expect("plant a v58 step");
+    let (_, draft_before) = insert_draft(pool, pk, (run, step), "before", "why")
+        .await
+        .expect("plant an item_draft");
+
+    MIGRATOR.run_to(59, pool).await.expect("apply 0059");
+
+    let insert_sr = async |step_id: Option<uuid::Uuid>,
+                           requested_status: &'static str,
+                           resolution: Option<&'static str>,
+                           reason: String|
+           -> Result<uuid::Uuid, sqlx::Error> {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO status_request (id, item_id, run_id, step_id, requested_status, resolution, reason) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(item)
+        .bind(run)
+        .bind(step_id)
+        .bind(requested_status)
+        .bind(resolution)
+        .bind(reason)
+        .execute(pool)
+        .await?;
+        Ok(id)
+    };
+
+    // Valid inserts: step_id nullable, open/blocked without resolution, closed with/without resolution.
+    let sr_null_step = insert_sr(None, "open", None, "reopen".to_owned())
+        .await
+        .expect("nullable step_id admitted");
+    let sr_blocked = insert_sr(Some(step), "blocked", None, "waiting".to_owned())
+        .await
+        .expect("blocked admitted");
+    let sr_closed = insert_sr(Some(step), "closed", Some("done"), "x".repeat(2048))
+        .await
+        .expect("closed with resolution and 2048B reason admitted");
+    let _sr_closed_none = insert_sr(Some(step), "closed", None, "close any".to_owned())
+        .await
+        .expect("closed without resolution admitted");
+
+    // item_draft_number_seq is NOT consumed by status_request.
+    let (_, draft_after) = insert_draft(pool, pk, (run, step), "after", "why")
+        .await
+        .expect("plant second item_draft");
+    assert_eq!(
+        draft_after,
+        draft_before + 1,
+        "status_request must not consume item_draft_number_seq"
+    );
+
+    // CHECK constraints on INSERT.
+    for (req_status, res, reason, constraint, what) in [
+        (
+            "invalid",
+            None,
+            "why".to_owned(),
+            "chk_status_request_requested_status",
+            "unknown requested_status",
+        ),
+        (
+            "open",
+            Some("done"),
+            "why".to_owned(),
+            "chk_status_request_resolution",
+            "resolution on open",
+        ),
+        (
+            "blocked",
+            Some("rejected"),
+            "why".to_owned(),
+            "chk_status_request_resolution",
+            "resolution on blocked",
+        ),
+        (
+            "closed",
+            Some("bogus"),
+            "why".to_owned(),
+            "chk_status_request_resolution",
+            "unknown resolution on closed",
+        ),
+        (
+            "open",
+            None,
+            "   ".to_owned(),
+            "chk_status_request_reason",
+            "blank reason",
+        ),
+        (
+            "open",
+            None,
+            "x".repeat(2049),
+            "chk_status_request_reason",
+            "reason over 2048 bytes",
+        ),
+    ] {
+        let err = insert_sr(Some(step), req_status, res, reason)
+            .await
+            .expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+
+    // CHECK constraints on decision columns.
+    for (sql, id, extra, constraint, what) in [
+        (
+            "UPDATE status_request SET status = 'maybe', decided_by = $2, \
+             decided_at = clock_timestamp() WHERE id = $1",
+            sr_blocked,
+            Some(user),
+            "chk_status_request_status",
+            "unknown status",
+        ),
+        (
+            "UPDATE status_request SET status = 'accepted' WHERE id = $1 AND $2::uuid IS NULL",
+            sr_blocked,
+            None,
+            "chk_status_request_decided",
+            "decided without decided_by/decided_at",
+        ),
+        (
+            "UPDATE status_request SET decided_by = $2 WHERE id = $1",
+            sr_blocked,
+            Some(user),
+            "chk_status_request_decided",
+            "pending with decided_by",
+        ),
+        (
+            "UPDATE status_request SET status = 'accepted', decided_by = $2, \
+             decided_at = clock_timestamp(), decision_reason = 'why' WHERE id = $1",
+            sr_blocked,
+            Some(user),
+            "chk_status_request_decision_reason",
+            "accepted with decision_reason",
+        ),
+        (
+            "UPDATE status_request SET status = 'rejected', decided_by = $2, \
+             decided_at = clock_timestamp(), decision_reason = repeat('x', 1025) WHERE id = $1",
+            sr_blocked,
+            Some(user),
+            "chk_status_request_decision_reason",
+            "decision_reason over 1024 bytes",
+        ),
+    ] {
+        let err = sqlx::query(sql)
+            .bind(id)
+            .bind(extra)
+            .execute(pool)
+            .await
+            .expect_err(what);
+        assert_refused_by(err, constraint, what);
+    }
+
+    // Valid rejection at 1024 bytes.
+    sqlx::query(
+        "UPDATE status_request SET status = 'rejected', decided_by = $2, \
+         decided_at = clock_timestamp(), decision_reason = repeat('x', 1024) WHERE id = $1",
+    )
+    .bind(sr_closed)
+    .bind(user)
+    .execute(pool)
+    .await
+    .expect("rejection with 1024B decision_reason admitted");
+
+    // Indexes exist.
+    let indexes: BTreeSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT indexname::text FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'status_request'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read pg_indexes")
+    .into_iter()
+    .collect();
+    for idx in [
+        "idx_status_request_item",
+        "idx_status_request_item_pending",
+        "idx_status_request_run",
+        "idx_status_request_step",
+    ] {
+        assert!(indexes.contains(idx), "missing index {idx}: {indexes:?}");
+    }
+
+    // Comments: Not mirrored and every column commented.
+    let on_table: Option<String> =
+        sqlx::query_scalar("SELECT obj_description('status_request'::regclass, 'pg_class')")
+            .fetch_one(pool)
+            .await
+            .expect("table comment");
+    assert!(
+        on_table
+            .as_deref()
+            .is_some_and(|text| text.ends_with("Not mirrored.")),
+        "status_request table comment ends with Not mirrored., got {on_table:?}"
+    );
+    let uncommented: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_attribute a \
+          WHERE a.attrelid = 'status_request'::regclass AND a.attnum > 0 AND NOT a.attisdropped \
+            AND coalesce(col_description(a.attrelid, a.attnum), '') NOT LIKE 'MOD-154 D1: %' \
+          ORDER BY a.attnum",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("column comments");
+    assert!(
+        uncommented.is_empty(),
+        "every column of status_request has a comment starting `MOD-154 D1: `, missing: {uncommented:?}"
+    );
+
+    // Cascades: deleting step drops step's rows, leaving sr_null_step; deleting item drops sr_null_step.
+    sqlx::query("DELETE FROM run_step WHERE id = $1")
+        .bind(step)
+        .execute(pool)
+        .await
+        .expect("delete step");
+    let remaining: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM status_request ORDER BY created_at, id")
+            .fetch_all(pool)
+            .await
+            .expect("remaining");
+    assert_eq!(remaining, vec![sr_null_step]);
+
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(item)
+        .execute(pool)
+        .await
+        .expect("delete item");
+    assert_eq!(common::count(pool, "status_request").await, 0);
 
     db.drop_db().await;
 }

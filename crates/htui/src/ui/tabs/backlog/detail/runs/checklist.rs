@@ -202,7 +202,13 @@ impl Checklist {
             styled(close_out_summary(preview, None, 0, 0), theme.base),
             None,
         )];
-        let proposed = if preview.resolution == checklist.proposed {
+        let effective_proposed = preview
+            .status_request
+            .as_ref()
+            .and_then(|req| req.resolution)
+            .filter(|res| checklist.closable.contains(res))
+            .unwrap_or(checklist.proposed);
+        let proposed = if preview.resolution == effective_proposed {
             PROPOSED
         } else {
             ""
@@ -217,6 +223,28 @@ impl Checklist {
             ),
             Some(0),
         ));
+        if let Some(req) = &preview.status_request {
+            let reason = req.reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            let by = req
+                .step_label
+                .as_deref()
+                .map_or_else(String::new, |label| format!(" ({label})"));
+            let (text, style) = match req.resolution {
+                Some(res) if checklist.closable.contains(&res) => (
+                    format!("  requested {}{by}: {reason}", label::resolution(res)),
+                    theme.dim,
+                ),
+                Some(res) => (
+                    format!(
+                        "  requested {}{by}: {reason} (not closable now)",
+                        label::resolution(res)
+                    ),
+                    theme.warning,
+                ),
+                None => (format!("  requested close{by}: {reason}"), theme.dim),
+            };
+            lines.push((styled(text, style), None));
+        }
         if checklist.finished && !checklist.landed {
             let unlanded: Vec<String> = checklist
                 .records
@@ -449,8 +477,9 @@ pub(crate) mod tests {
         CitationKind, CloseOutChecklist, CloseOutRecord, Draft, DraftStatus, IntegrateMode,
         Integration, IntegrationState, ItemCitation, ItemState, OpenChild, Priority, ProjectId,
         RepoId, Requirement, RequirementAreaId, RequirementId, RequirementState, Resolution, RunId,
-        Status, UserId,
+        Status, StatusRequestId, UserId,
     };
+    use htui_orch::closeout::ProposedStatus;
 
     use super::*;
 
@@ -522,6 +551,7 @@ pub(crate) mod tests {
             superseded_by: Vec::new(),
             checklist,
             follow_ups: Vec::new(),
+            status_request: None,
         }
     }
 
@@ -1040,6 +1070,141 @@ pub(crate) mod tests {
                     Some(1)
                 ),
             ]
+        );
+    }
+
+    /// MOD-154 D6: a pending `closed` status request with a closable resolution keeps `(proposed)`
+    /// on that resolution (even when `checklist.proposed` differs) and displays a dim single-line
+    /// reason right under row 0 with `None` row index.
+    #[test]
+    fn status_request_with_closable_resolution_keeps_proposed_and_shows_dim_reason() {
+        let checklist = checklist_of(
+            Status::Open,
+            true,
+            vec![suspect("R-ENT-1", CitationKind::Addresses, 1, 2)],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(checklist.proposed, Resolution::Done);
+        let mut preview = preview_of(checklist);
+        preview.resolution = Resolution::Withdrawn;
+        preview.status_request = Some(ProposedStatus {
+            id: StatusRequestId::new(),
+            resolution: Some(Resolution::Withdrawn),
+            reason: "superseded  by\n  newer work".to_owned(),
+            step_label: Some("research 0.1/0".to_owned()),
+        });
+        let mut checklist = Checklist::new(preview);
+        let theme = Theme::default();
+        let got_texts = texts(&checklist);
+        assert_eq!(
+            got_texts[1..3],
+            [
+                ("resolution: withdrawn (proposed)".to_owned(), Some(0)),
+                (
+                    "  requested withdrawn (research 0.1/0): superseded by newer work".to_owned(),
+                    None
+                ),
+            ]
+        );
+        assert_eq!(
+            checklist.lines(&theme)[2].0.spans[0].style,
+            theme.dim,
+            "closable status request reason renders dim"
+        );
+
+        // Cursor skips the `None` line and lands on the first suspect citation (`Some(1)`).
+        checklist.on_act(Act::ListDown);
+        assert_eq!(checklist.cursor, 1);
+
+        // Cycling onto `checklist.proposed` (`Done`) does not regain `(proposed)`.
+        checklist.on_act(Act::ListUp);
+        assert_eq!(checklist.cursor, 0);
+        while checklist.preview.resolution != Resolution::Done {
+            checklist.on_act(Act::ChoiceNext);
+        }
+        assert_eq!(
+            texts_of_row0(&checklist),
+            "resolution: done",
+            "(proposed) follows the effective status-request proposal, not checklist.proposed"
+        );
+    }
+
+    /// MOD-154 D6: a pending `closed` status request whose resolution is not closable now renders
+    /// a warning `(not closable now)` line under row 0, and `(proposed)` stays on `checklist.proposed`.
+    #[test]
+    fn status_request_with_non_closable_resolution_warns_and_keeps_checklist_proposal() {
+        let latest = RunId::new();
+        let checklist = checklist_of(
+            Status::Open,
+            true,
+            Vec::new(),
+            vec![record(latest, "api", IntegrationState::Pending, at())],
+            Vec::new(),
+        );
+        assert_eq!(checklist.proposed, Resolution::Withdrawn);
+        assert!(!checklist.closable.contains(&Resolution::Done));
+        let mut preview = preview_of(checklist);
+        preview.status_request = Some(ProposedStatus {
+            id: StatusRequestId::new(),
+            resolution: Some(Resolution::Done),
+            reason: "agent says\tdone".to_owned(),
+            step_label: None,
+        });
+        let checklist = Checklist::new(preview);
+        let theme = Theme::default();
+        let got_texts = texts(&checklist);
+        assert_eq!(
+            got_texts[1..3],
+            [
+                ("resolution: withdrawn (proposed)".to_owned(), Some(0)),
+                (
+                    "  requested done: agent says done (not closable now)".to_owned(),
+                    None
+                ),
+            ]
+        );
+        assert_eq!(
+            checklist.lines(&theme)[2].0.spans[0].style,
+            theme.warning,
+            "non-closable status request reason warns"
+        );
+    }
+
+    /// MOD-154 D6: a pending `closed` status request with `resolution: None` renders a dim
+    /// `requested close` line under row 0 and leaves `(proposed)` on `checklist.proposed`.
+    #[test]
+    fn status_request_without_resolution_shows_dim_close_reason() {
+        let mut preview = preview_of(checklist_of(
+            Status::Open,
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        preview.status_request = Some(ProposedStatus {
+            id: StatusRequestId::new(),
+            resolution: None,
+            reason: "ready to close".to_owned(),
+            step_label: Some("implement 1.0/0".to_owned()),
+        });
+        let checklist = Checklist::new(preview);
+        let theme = Theme::default();
+        let got_texts = texts(&checklist);
+        assert_eq!(
+            got_texts[1..3],
+            [
+                ("resolution: done (proposed)".to_owned(), Some(0)),
+                (
+                    "  requested close (implement 1.0/0): ready to close".to_owned(),
+                    None
+                ),
+            ]
+        );
+        assert_eq!(
+            checklist.lines(&theme)[2].0.spans[0].style,
+            theme.dim,
+            "resolution-less status request reason renders dim"
         );
     }
 

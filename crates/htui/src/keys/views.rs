@@ -1383,6 +1383,14 @@ pub const ITEM_FORM: Stack<'static> = Stack::new(&[
     MODAL,
 ]);
 
+/// Backlog, the status request review modal (MOD-154 D8): `y` accepts, `ctrl-r` rejects,
+/// `n`/`Esc` closes. Zero new acts: reuses `backlog.item.reject_draft` and `confirm`.
+pub const STATUS_REQUEST_CONFIRM: Stack<'static> = Stack::new(&[
+    Layer::view(Context::BacklogItem, &[Act::DraftReject]),
+    CONFIRM,
+    MODAL,
+]);
+
 /// The item form's divergence view.
 pub const ITEM_DIVERGENCE: Stack<'static> = Stack::new(&[
     Layer::view(
@@ -1905,6 +1913,7 @@ mod tests {
         source!("ui/tabs/backlog/filter.rs"),
         source!("ui/tabs/backlog/item_form.rs"),
         source!("ui/tabs/backlog/divergence.rs"),
+        source!("ui/tabs/backlog/status_request.rs"),
         source!("ui/tabs/backlog/detail/mod.rs"),
         source!("ui/tabs/backlog/detail/compose.rs"),
         source!("ui/tabs/backlog/detail/documents.rs"),
@@ -2102,6 +2111,7 @@ mod tests {
         BACKLOG_FILTER,
         ITEM_FORM,
         ITEM_DIVERGENCE,
+        STATUS_REQUEST_CONFIRM,
         CHAT_LIVE,
         CHAT_REPLAY,
         LOGS_BROWSE,
@@ -2405,6 +2415,30 @@ mod tests {
                 Some("Ctrl+j")
             );
         }
+    }
+
+    /// MOD-154 D8: the status request review modal reuses `backlog.item.reject_draft` (`ctrl-r`)
+    /// alongside `confirm` (`y`, `n`/`esc`) and `MODAL`, with zero new acts.
+    #[test]
+    fn status_request_confirm_resolves_as_designed() {
+        assert_eq!(resolve(STATUS_REQUEST_CONFIRM, "y"), [Act::ConfirmYes]);
+        assert_eq!(
+            resolve(STATUS_REQUEST_CONFIRM, "ctrl-r"),
+            [Act::DraftReject]
+        );
+        assert_eq!(resolve(STATUS_REQUEST_CONFIRM, "n"), [Act::ConfirmNo]);
+        assert_eq!(resolve(STATUS_REQUEST_CONFIRM, "esc"), [Act::ConfirmNo]);
+        assert_eq!(resolve(STATUS_REQUEST_CONFIRM, "q"), []);
+        assert_eq!(resolve(STATUS_REQUEST_CONFIRM, "ctrl-c"), [Act::Quit]);
+        assert_eq!(resolve(STATUS_REQUEST_CONFIRM, "f1"), [Act::Help]);
+        let rebound =
+            crate::keys::load_str("version = 2\n[backlog.item]\nreject_draft = [\"ctrl-j\"]\n")
+                .expect("the file loads");
+        assert_eq!(
+            rebound.actions(STATUS_REQUEST_CONFIRM, chord("ctrl-j")),
+            [Act::DraftReject]
+        );
+        assert_eq!(rebound.actions(STATUS_REQUEST_CONFIRM, chord("ctrl-r")), []);
     }
 
     /// MOD-115 M2 T6 (blueprint D-15): `MODAL` admits neither the pane keys (B2) nor the tab
@@ -3349,7 +3383,8 @@ mod tests {
         // MOD-118 M3 D16: the compose modal's describe, rewriting, edit and discard stacks, 126.
         // MOD-118 M3 T5: the new-requirement modal's review, 127.
         // MOD-128 M1 D11: Skills › Tools' browse, 128.
-        assert_eq!(views.len(), 128);
+        // MOD-154 D8: Backlog's status request review modal, 129.
+        assert_eq!(views.len(), 129);
         for &&(phrase, stack) in &views {
             let first = stack.layers()[0];
             assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

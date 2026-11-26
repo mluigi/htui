@@ -14,7 +14,9 @@ use htui_core::model::{
     RunStep, Scope, SnapshotPhase, StepId, StepStatus, WaitingCandidate, WaitingCollect,
     WaitingPermission, latest_graph_run,
 };
-use htui_core::model::{DraftRef, DraftSubject, RequirementDraftOp, WaitingDraft};
+use htui_core::model::{
+    DraftRef, DraftSubject, RequirementDraftOp, StatusRequestId, WaitingDraft, WaitingStatusRequest,
+};
 use htui_core::store::{Result as StoreResult, StepFence, StoreError};
 use htui_orch::command::{answer_gate_enabled, cancel_enabled, nothing_to_collect, select_enabled};
 use htui_orch::land::short_hash;
@@ -739,6 +741,9 @@ pub enum WaitingReason {
     /// [`Self::Draft`], so one step's item drafts sort before its requirement drafts, each by
     /// number; owns no run, as a `Draft` row.
     RequirementDraft(DraftRef),
+    /// MOD-154 D7: a pending status request proposed by a run, on its proposing step when
+    /// present; owns no run, as a `Draft` row.
+    StatusRequest(StatusRequestId),
 }
 
 impl WaitingReason {
@@ -756,6 +761,7 @@ impl WaitingReason {
             Self::Interrupted => "interrupted",
             Self::Permission => "permission",
             Self::Draft(_) | Self::RequirementDraft(_) => "draft",
+            Self::StatusRequest(_) => "status request",
         }
     }
 }
@@ -920,6 +926,7 @@ pub fn waiting(
     candidates: &[WaitingCandidate],
     permissions: Option<&[WaitingPermission]>,
     drafts: &[WaitingDraft],
+    status_requests: &[WaitingStatusRequest],
     keys: &KeyQualifier,
 ) -> WaitingView {
     let project_at = |project: ProjectId| {
@@ -1226,6 +1233,45 @@ pub fn waiting(
         keyed.push((key, row));
     }
 
+    // MOD-154 D7: one row per pending status request, on its proposing run and optional step;
+    // excludes run ownership so `working` is unaffected.
+    for sr in status_requests {
+        let step_tuple = sr
+            .step_id
+            .and_then(|_| Some((sr.step_position?, sr.step_attempt?, sr.step_fanout_index?)));
+        let step_label = match step_tuple {
+            Some((pos, attempt, fanout)) => {
+                slot_label(&sr.phase_name, pos, attempt, fanout, sr.step_fanned)
+            }
+            None => String::new(),
+        };
+        let reason = WaitingReason::StatusRequest(sr.request);
+        let key = RowKey {
+            project: project_at(sr.project),
+            key_prefix: sr.key_prefix.as_str(),
+            key_number: sr.key_number,
+            item: sr.item,
+            run_missing: false,
+            run: Some((sr.run_queued_at, sr.run_id)),
+            step_missing: step_tuple.is_none(),
+            step: step_tuple,
+            reason,
+        };
+        let row = WaitingRow {
+            item: sr.item,
+            item_key: sr.item_key.clone(),
+            project: sr.project,
+            display_key: keys.display(sr.project, &sr.item_key),
+            run: Some(sr.run_id),
+            step: sr.step_id,
+            step_label,
+            reason,
+            text: status_request_text(sr),
+            since: sr.created_at,
+        };
+        keyed.push((key, row));
+    }
+
     // The row's text is the last tie-break (two permissions on one step), read from the row
     // rather than cloned into the key.
     keyed.sort_by(|(a, a_row), (b, b_row)| a.cmp(b).then_with(|| a_row.text.cmp(&b_row.text)));
@@ -1233,8 +1279,8 @@ pub fn waiting(
     // Plan D5, blueprint H-19: a run owning several rows counts once; `saturating_sub` also
     // absorbs the race between `active_runs` and the candidate read. A `landing` or `close-out`
     // row's run is `done`, never one of the active runs counted (MOD-133 M2 E4, MOD-135 S2). A
-    // `draft` row does not own its run either: an agent still running after it proposed is
-    // working (MOD-112 M5 D11).
+    // `draft` or `status_request` row does not own its run either: an agent still running after
+    // it proposed is working (MOD-112 M5 D11, MOD-154 D7).
     let owning = rows
         .iter()
         .filter(|row| {
@@ -1244,6 +1290,7 @@ pub fn waiting(
                     | WaitingReason::CloseOut
                     | WaitingReason::Draft(_)
                     | WaitingReason::RequirementDraft(_)
+                    | WaitingReason::StatusRequest(_)
             )
         })
         .filter_map(|row| row.run)
@@ -1254,6 +1301,15 @@ pub fn waiting(
         rows,
         permissions_known: permissions.is_some(),
         offline: false,
+    }
+}
+
+/// MOD-154 D7: a `status request` row's text: `request {status}[ ({resolution})]: {single-line reason}`.
+fn status_request_text(req: &WaitingStatusRequest) -> String {
+    let reason = req.reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    match req.resolution {
+        Some(res) => format!("request {} ({res}): {reason}", req.requested_status),
+        None => format!("request {}: {reason}", req.requested_status),
     }
 }
 
@@ -1491,7 +1547,10 @@ mod tests {
         StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission,
         latest_graph_run,
     };
-    use htui_core::model::{DraftId, DraftRef, DraftSubject, RequirementDraftOp, WaitingDraft};
+    use htui_core::model::{
+        DraftId, DraftRef, DraftSubject, RequirementDraftOp, Resolution, StatusRequestId,
+        WaitingDraft, WaitingStatusRequest,
+    };
     use htui_core::store::{MemStore, ReadStore as _, StoreError, WriteStore as _};
     use htui_orch::conformance::Orchestrate as _;
     use htui_orch::fake::{FakeOrchestrator, ScriptedStep};
@@ -1950,6 +2009,7 @@ mod tests {
             std::slice::from_ref(candidate),
             Some(&[]),
             &[],
+            &[],
             &KeyQualifier::default(),
         )
     }
@@ -2029,6 +2089,9 @@ mod tests {
             (WaitingReason::Unblock, None, _) => candidate.item.updated_at,
             (WaitingReason::Draft(draft) | WaitingReason::RequirementDraft(draft), _, _) => {
                 panic!("{draft} is no candidate's row: its since is the draft's `created_at`")
+            }
+            (WaitingReason::StatusRequest(req), _, _) => {
+                panic!("{req} is no candidate's row: its since is the request's `created_at`")
             }
             _ => panic!("no D5 rule for a {reason:?} row over {run:?} and {step:?}"),
         }
@@ -2578,6 +2641,7 @@ mod tests {
                 &candidates,
                 Some(&[]),
                 &[],
+                &[],
                 &KeyQualifier::default(),
             );
             assert_parked_runs_own_rows(&candidates, &view);
@@ -2857,6 +2921,7 @@ mod tests {
             &[],
             Some(&[asked]),
             &[],
+            &[],
             &KeyQualifier::default(),
         );
 
@@ -3100,7 +3165,8 @@ mod tests {
             | WaitingReason::Collect
             | WaitingReason::Permission
             | WaitingReason::Draft(_)
-            | WaitingReason::RequirementDraft(_) => None,
+            | WaitingReason::RequirementDraft(_)
+            | WaitingReason::StatusRequest(_) => None,
         };
         let id = |candidate: &WaitingCandidate, index: usize| Some(step_of(candidate, index).id);
 
@@ -3280,7 +3346,15 @@ mod tests {
         ];
         let scope = scope(&[ids::PROJECT_HTUI]);
 
-        let online = waiting(&scope, 1, &[], Some(&perms), &[], &KeyQualifier::default());
+        let online = waiting(
+            &scope,
+            1,
+            &[],
+            Some(&perms),
+            &[],
+            &[],
+            &KeyQualifier::default(),
+        );
         let expected = |text: &str, since: DateTime<Utc>| WaitingRow {
             item: item.id,
             item_key: "FEAT-1".to_owned(),
@@ -3303,7 +3377,7 @@ mod tests {
         assert!(online.permissions_known);
         assert_eq!(online.working, 0);
 
-        let offline = waiting(&scope, 1, &[], None, &[], &KeyQualifier::default());
+        let offline = waiting(&scope, 1, &[], None, &[], &[], &KeyQualifier::default());
         assert!(offline.rows.is_empty());
         assert!(!offline.permissions_known);
         assert_eq!(offline.working, 1);
@@ -3326,6 +3400,7 @@ mod tests {
             1,
             &[],
             Some(&[fanned, bare]),
+            &[],
             &[],
             &KeyQualifier::default(),
         )
@@ -3380,6 +3455,7 @@ mod tests {
             &[],
             Some(&[]),
             drafts,
+            &[],
             &KeyQualifier::default(),
         )
     }
@@ -3453,6 +3529,7 @@ mod tests {
             &[],
             Some(&[asked]),
             std::slice::from_ref(&proposed),
+            &[],
             &KeyQualifier::default(),
         )
         .rows
@@ -3486,6 +3563,7 @@ mod tests {
             &[],
             Some(&[asked]),
             std::slice::from_ref(&proposed),
+            &[],
             &KeyQualifier::default(),
         );
         assert_eq!(
@@ -3690,6 +3768,7 @@ mod tests {
             &candidates,
             Some(&perms),
             &[],
+            &[],
             &KeyQualifier::default(),
         );
         assert_parked_runs_own_rows(&candidates, &view);
@@ -3702,6 +3781,7 @@ mod tests {
                 1,
                 &candidates,
                 Some(&perms),
+                &[],
                 &[],
                 &KeyQualifier::default()
             )
@@ -3755,6 +3835,7 @@ mod tests {
             4,
             &candidates,
             Some(&perms),
+            &[],
             &[],
             &KeyQualifier::default(),
         );
@@ -3858,6 +3939,7 @@ mod tests {
             1,
             &candidates,
             Some(&perms),
+            &[],
             &[],
             &keys,
         );
@@ -4059,5 +4141,161 @@ mod tests {
                 unblock_case(&candidate.item, &candidate.runs, None).map(drop)
             );
         }
+    }
+
+    fn status_request_row(
+        item: &Item,
+        run: &Run,
+        step: Option<&RunStep>,
+        requested_status: Status,
+        resolution: Option<Resolution>,
+        reason: &str,
+        created_minute: i64,
+    ) -> WaitingStatusRequest {
+        WaitingStatusRequest {
+            item: item.id,
+            project: item.project_id,
+            item_key: item.key.clone(),
+            key_prefix: item.key_prefix.clone(),
+            key_number: item.key_number,
+            run_id: run.id,
+            run_queued_at: run.queued_at,
+            step_id: step.map(|s| s.id),
+            step_position: step.map(|s| s.position),
+            step_attempt: step.map(|s| s.attempt),
+            step_fanout_index: step.map(|s| s.fanout_index),
+            step_fanned: step.is_some_and(|s| s.fanout_index != 0),
+            phase_name: step.map(|s| s.phase_name.clone()).unwrap_or_default(),
+            request: StatusRequestId::new(),
+            requested_status,
+            resolution,
+            reason: reason.to_owned(),
+            created_at: demo_at(2, 0) + Duration::minutes(created_minute),
+        }
+    }
+
+    /// MOD-154 D7: a pending status request is a `status request` row with formatted text
+    /// (`request {status}[ ({resolution})]: {single-line reason}`), `since` = `created_at`,
+    /// `step_label` = slot label when `step_id` is `Some` else `""`, and leaves `working`
+    /// unaffected.
+    #[test]
+    fn a_status_request_is_a_row_with_collapsed_text_and_no_run_ownership() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let with_res = status_request_row(
+            &item,
+            &run,
+            Some(&live),
+            Status::Closed,
+            Some(Resolution::Done),
+            "all\n  checks\tpass",
+            15,
+        );
+        let without_step =
+            status_request_row(&item, &run, None, Status::Blocked, None, "needs  token", 20);
+
+        let view = waiting(
+            &scope(&[ids::PROJECT_HTUI]),
+            1,
+            &[],
+            Some(&[]),
+            &[],
+            &[with_res.clone(), without_step.clone()],
+            &KeyQualifier::default(),
+        );
+
+        assert_eq!(view.working, 1, "status requests do not own their run");
+        assert_eq!(
+            view.rows,
+            [
+                WaitingRow {
+                    item: item.id,
+                    item_key: "FEAT-1".to_owned(),
+                    project: ids::PROJECT_HTUI,
+                    display_key: "FEAT-1".to_owned(),
+                    run: Some(run.id),
+                    step: Some(live.id),
+                    step_label: "prd 0.1".to_owned(),
+                    reason: WaitingReason::StatusRequest(with_res.request),
+                    text: "request closed (done): all checks pass".to_owned(),
+                    since: with_res.created_at,
+                },
+                WaitingRow {
+                    item: item.id,
+                    item_key: "FEAT-1".to_owned(),
+                    project: ids::PROJECT_HTUI,
+                    display_key: "FEAT-1".to_owned(),
+                    run: Some(run.id),
+                    step: None,
+                    step_label: String::new(),
+                    reason: WaitingReason::StatusRequest(without_step.request),
+                    text: "request blocked: needs token".to_owned(),
+                    since: without_step.created_at,
+                },
+            ]
+        );
+        assert_eq!(view.rows[0].reason.label(), "status request");
+    }
+
+    /// MOD-154 D7: on one step, `StatusRequest` sorts after `Permission`, `Draft`, and
+    /// `RequirementDraft`; a step-less `StatusRequest` (`step_missing = true`) sorts after step
+    /// rows of the same run.
+    #[test]
+    fn status_request_sorts_after_drafts_on_step_and_last_when_stepless() {
+        let item = item("FEAT", 1, ids::PROJECT_HTUI, Status::Open);
+        let run = run(1, &item, RunStatus::Running, Some(snapshot(1)), 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let asked = permission(&item, &run, &live, Some("edit"), 1);
+        let item_draft = draft(&item, &run, &live, 1, ("htui", Some("FEAT"), "A"), 2);
+        let req_draft = requirement_draft(
+            (&item, &run, &live),
+            2,
+            "@platform",
+            (RequirementDraftOp::New, "ENT"),
+            ("B", 3),
+        );
+        let step_req =
+            status_request_row(&item, &run, Some(&live), Status::Open, None, "on step", 4);
+        let stepless_req = status_request_row(
+            &item,
+            &run,
+            None,
+            Status::Closed,
+            Some(Resolution::Withdrawn),
+            "stepless",
+            5,
+        );
+
+        let reasons: Vec<(Option<StepId>, WaitingReason)> = waiting(
+            &scope(&[ids::PROJECT_HTUI]),
+            1,
+            &[],
+            Some(&[asked]),
+            &[req_draft.clone(), item_draft.clone()],
+            &[stepless_req.clone(), step_req.clone()],
+            &KeyQualifier::default(),
+        )
+        .rows
+        .into_iter()
+        .map(|row| (row.step, row.reason))
+        .collect();
+
+        assert_eq!(
+            reasons,
+            [
+                (Some(live.id), WaitingReason::Permission),
+                (Some(live.id), WaitingReason::Draft(item_draft.draft)),
+                (
+                    Some(live.id),
+                    WaitingReason::RequirementDraft(req_draft.draft)
+                ),
+                (
+                    Some(live.id),
+                    WaitingReason::StatusRequest(step_req.request)
+                ),
+                (None, WaitingReason::StatusRequest(stepless_req.request)),
+            ]
+        );
     }
 }

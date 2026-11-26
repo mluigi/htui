@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT status           AS \"status: DraftStatus\",\n                  requested_status AS \"requested_status: Status\"\n             FROM status_request\n            WHERE id = $1\n              FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status: DraftStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "requested_status: Status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "requested_status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "7e1bf343a41a82bc5d61056b4cecaf553f98769c5d27f2ab494bbfee3e9e9ae5"
+}

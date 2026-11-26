@@ -298,7 +298,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
     },
     {
       "name": "item_status",
-      "description": "Asks a human to set this step's item to open, blocked or closed; writes a note, never the status itself.",
+      "description": "Proposes setting this step's item to open, blocked or closed as a typed status request a person accepts or rejects; never moves the status itself.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -897,7 +897,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
     },
     {
       "name": "item_status",
-      "description": "Asks a human to set this step's item to open, blocked or closed; writes a note, never the status itself.",
+      "description": "Proposes setting this step's item to open, blocked or closed as a typed status request a person accepts or rejects; never moves the status itself.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1496,7 +1496,7 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
     },
     {
       "name": "item_status",
-      "description": "Asks a human to set this step's item to open, blocked or closed; writes a note, never the status itself.",
+      "description": "Proposes setting this step's item to open, blocked or closed as a typed status request a person accepts or rejects; never moves the status itself.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

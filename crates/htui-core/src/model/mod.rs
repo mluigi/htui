@@ -123,6 +123,7 @@ pub mod skill;
 pub mod skill_glob;
 pub mod skill_import;
 pub mod skill_language;
+pub mod status_request;
 pub mod stop;
 pub mod target;
 pub mod usage;
@@ -198,7 +199,7 @@ pub use ids::{
     DocumentId, DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId,
     NoteId, PermissionId, PersonaId, PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId,
     RequirementAreaId, RequirementId, RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId,
-    StepGraphId, StepId, TargetId, UserId, WorkspaceId,
+    StatusRequestId, StepGraphId, StepId, TargetId, UserId, WorkspaceId,
 };
 pub use indexer::{
     IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,
@@ -318,6 +319,9 @@ pub use skill::{
 };
 pub use skill_glob::{GlobError, SkillGlob, SkillGlobs};
 pub use skill_language::UnknownLanguage;
+pub use status_request::{
+    NewStatusRequest, STATUS_REQUEST_REASON_MAX, STATUS_REQUESTS_PER_RUN, StatusRequest,
+};
 pub use stop::{
     InBackground, PendingStop, StopMode, WorkspaceLifecycle, WorkspaceRunCounts, WorkspaceStop,
     WorkspaceStopState,
@@ -335,7 +339,7 @@ pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};
 pub use waiting::{
     CloseOutWaiting, DraftSubject, RefusedLanding, WaitingCandidate, WaitingCollect, WaitingDraft,
-    WaitingPermission,
+    WaitingPermission, WaitingStatusRequest,
 };
 pub use worker_log::{
     LogShipLevel, NewWorkerLog, WORKER_LOG_TEXT_MAX, WorkerLogLevel, WorkerLogLine,
@@ -868,6 +872,7 @@ mod tests {
         check_id(BatchId::from_uuid(u), u);
         check_id(MemoryEntryId::from_uuid(u), u);
         check_id(RunPlanId::from_uuid(u), u);
+        check_id(StatusRequestId::from_uuid(u), u);
     }
 
     #[test]

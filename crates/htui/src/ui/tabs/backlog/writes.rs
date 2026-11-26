@@ -2,7 +2,10 @@
 //! saves and their answers (applied, diverged, failed). MOD-112 M5 D12: the same form opened on
 //! a pending draft, accepted or rejected.
 
-use htui_core::model::{Draft, DraftId, DraftRef, DraftStatus, ItemId};
+use htui_core::model::{
+    Draft, DraftId, DraftRef, DraftStatus, ItemId, Status, StatusRequest, StatusRequestId,
+};
+use htui_core::store::draft::status_request_decided;
 use htui_core::store::{StoreError, draft_decided};
 
 use crate::app::{Action, Ctx, Handled, RevealTarget};
@@ -15,6 +18,9 @@ use crate::ui::tabs::backlog::item_form::{
     Busy, ItemForm, ItemFormOutcome, mint_may_have_landed, mint_may_have_landed_in_the_old_scope,
 };
 use crate::ui::tabs::backlog::list::Selection;
+use crate::ui::tabs::backlog::status_request::{
+    Busy as StatusRequestBusy, Outcome as StatusRequestOutcome, StatusRequestModal,
+};
 use crate::ui::tabs::backlog::{BacklogTab, Opening};
 use crate::ui::tabs::registry::Tab;
 use crossterm::event::KeyEvent;
@@ -124,7 +130,11 @@ impl BacklogTab {
             return;
         }
         self.opening = None;
-        if self.item_form.is_some() || self.form.is_some() || self.detail.captures_input() {
+        if self.item_form.is_some()
+            || self.form.is_some()
+            || self.status_request.is_some()
+            || self.detail.captures_input()
+        {
             return;
         }
         let scope_row = self
@@ -152,6 +162,110 @@ impl BacklogTab {
         }
         self.item_form = None;
         ctx.emit(Action::Error(format!("{draft} rejected")));
+        Self::reread_waiting(ctx);
+    }
+
+    /// MOD-154 D8: a status request reveal reads the request's details; its reply opens the
+    /// modal ([`on_status_request_form`](Self::on_status_request_form)).
+    pub(super) fn open_status_request(&mut self, id: StatusRequestId, ctx: &Ctx<'_>) {
+        self.opening = Some(Opening::StatusRequest(id));
+        ctx.request(StoreRequest::StatusRequestForm { id });
+    }
+
+    /// MOD-154 D8: opens the status request review modal when the reply answers the active
+    /// reveal and nothing else captures meanwhile.
+    pub(super) fn on_status_request_form(
+        &mut self,
+        request: &StatusRequest,
+        item_key: &str,
+        item_status: Status,
+        step_label: Option<&str>,
+    ) {
+        if self.opening != Some(Opening::StatusRequest(request.id)) {
+            return;
+        }
+        self.opening = None;
+        if self.item_form.is_some()
+            || self.form.is_some()
+            || self.status_request.is_some()
+            || self.detail.captures_input()
+        {
+            return;
+        }
+        self.status_request = Some(StatusRequestModal::open(
+            request.clone(),
+            item_key.to_owned(),
+            item_status,
+            step_label.map(str::to_owned),
+        ));
+    }
+
+    /// MOD-154 D8: handles a key while the status request review modal is open.
+    pub(super) fn on_status_request_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
+        let Some(modal) = self.status_request.as_mut() else {
+            return Handled::Pass;
+        };
+        match modal.on_pressed(ctx.pressed(&key), ctx.keys()) {
+            StatusRequestOutcome::Pass => return Handled::Pass,
+            StatusRequestOutcome::Stay => {}
+            StatusRequestOutcome::Close => self.status_request = None,
+            StatusRequestOutcome::Error(message) => ctx.emit(Action::Error(message)),
+            StatusRequestOutcome::CloseOut { item, key } => {
+                self.status_request = None;
+                Tab::reveal(self, &RevealTarget::CloseOut { item, key }, ctx);
+            }
+            StatusRequestOutcome::Send(request) => ctx.request(request),
+        }
+        Handled::Consumed
+    }
+
+    /// MOD-154 D8: closes the modal on a matching `StatusRequestAccepted`, emits a status
+    /// notice, and re-reads items, the selected item (if selected), and `Waiting`.
+    pub(super) fn on_status_request_accepted(
+        &mut self,
+        id: StatusRequestId,
+        item: ItemId,
+        item_key: &str,
+        status: Status,
+        moved: bool,
+        ctx: &Ctx<'_>,
+    ) {
+        let accepting = self.status_request.as_ref().is_some_and(|modal| {
+            modal.id() == id && modal.busy() == Some(StatusRequestBusy::Accepting)
+        });
+        if !accepting {
+            return;
+        }
+        self.status_request = None;
+        let notice = if moved {
+            format!("{item_key} is now {status}")
+        } else {
+            format!("{item_key} was already {status}; request accepted")
+        };
+        ctx.emit(Action::Error(notice));
+        ctx.request(self.filter.to_request(ctx.scope));
+        if self.selected == Some(Selection::Item(item)) {
+            self.read_item(item, ctx);
+        }
+        Self::reread_waiting(ctx);
+    }
+
+    /// MOD-154 D8: closes the modal on a matching `StatusRequestRejected`, emits a status
+    /// notice, and re-reads `Waiting`.
+    pub(super) fn on_status_request_rejected(
+        &mut self,
+        id: StatusRequestId,
+        item_key: &str,
+        ctx: &Ctx<'_>,
+    ) {
+        let rejecting = self.status_request.as_ref().is_some_and(|modal| {
+            modal.id() == id && modal.busy() == Some(StatusRequestBusy::Rejecting)
+        });
+        if !rejecting {
+            return;
+        }
+        self.status_request = None;
+        ctx.emit(Action::Error(format!("{item_key} status request rejected")));
         Self::reread_waiting(ctx);
     }
 
@@ -216,7 +330,12 @@ impl BacklogTab {
         let answers =
             project == context.project && opened == context.item.as_ref().map(|item| item.id);
         let moved = opened.is_some() && opened != self.selected_item();
-        if !answers || moved || self.form.is_some() || self.detail.captures_input() {
+        if !answers
+            || moved
+            || self.form.is_some()
+            || self.status_request.is_some()
+            || self.detail.captures_input()
+        {
             return;
         }
         // MOD-147 M3 D5: a form on the workspace's scope row picks from that row alone, so its
@@ -306,6 +425,36 @@ impl BacklogTab {
     /// elsewhere closes the draft's form with a notice and re-reads the waiting list, so the form
     /// is not left open to be refused again.
     pub(super) fn on_item_failed(&mut self, request: &str, message: &str, ctx: &Ctx<'_>) {
+        if request == item_writes::STATUS_REQUEST_FORM_NAME {
+            if matches!(self.opening, Some(Opening::StatusRequest(_))) {
+                self.opening = None;
+            }
+            return;
+        }
+        if matches!(
+            request,
+            item_writes::ACCEPT_STATUS_REQUEST_NAME | item_writes::REJECT_STATUS_REQUEST_NAME
+        ) {
+            let expected = if request == item_writes::ACCEPT_STATUS_REQUEST_NAME {
+                StatusRequestBusy::Accepting
+            } else {
+                StatusRequestBusy::Rejecting
+            };
+            if let Some(modal) = self.status_request.as_mut()
+                && modal.busy() == Some(expected)
+            {
+                if let Some(notice) =
+                    status_request_decided_elsewhere(message, modal.id(), modal.item_key())
+                {
+                    self.status_request = None;
+                    ctx.emit(Action::Error(notice));
+                    Self::reread_waiting(ctx);
+                } else {
+                    modal.settle(Some(message.to_owned()));
+                }
+            }
+            return;
+        }
         let busy = self.item_form.as_ref().and_then(ItemForm::busy);
         let deciding = matches!(
             (request, busy),
@@ -378,6 +527,30 @@ impl BacklogTab {
             }
             _ => {}
         }
+    }
+}
+
+/// MOD-154 D8: closes the modal with a notice when `message` says the status request is already
+/// accepted/rejected or missing (`NotFound("status_request")`).
+fn status_request_decided_elsewhere(
+    message: &str,
+    id: StatusRequestId,
+    item_key: &str,
+) -> Option<String> {
+    let decided = [DraftStatus::Accepted, DraftStatus::Rejected]
+        .into_iter()
+        .map(status_request_decided)
+        .find(|said| StoreError::Constraint(said.clone()).to_string() == message);
+    let gone = StoreError::NotFound {
+        entity: "status_request",
+        id: id.to_string(),
+    }
+    .to_string()
+        == message;
+    match (decided, gone) {
+        (Some(said), _) => Some(format!("{said}; modal closed")),
+        (None, true) => Some(format!("{item_key} status request is gone; modal closed")),
+        (None, false) => None,
     }
 }
 

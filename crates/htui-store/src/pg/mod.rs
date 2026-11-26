@@ -17,6 +17,7 @@ mod read;
 mod relay;
 mod requirement_draft;
 mod rows;
+mod status_request;
 mod worker_log;
 mod workspace_reads;
 mod write;

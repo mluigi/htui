@@ -14,8 +14,8 @@ use htui_core::model::{
     AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CloseOutAccept,
     CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus,
     DraftSubject, ItemId, ItemKindId, LinkKind, NewDocument, NewDraft, NewItem,
-    NewRequirementDraft, ProjectId, RunId, RunStepCommit, Scope, StepId, StoredRequirementDraft,
-    UserId, WaitingDraft,
+    NewRequirementDraft, NewStatusRequest, ProjectId, RunId, RunStepCommit, Scope, StatusRequest,
+    StatusRequestId, StepId, StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest,
 };
 use htui_core::store::draft::draft_reason_refusal;
 use htui_core::store::{
@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use super::PgStore;
 use super::requirement_draft;
+use super::status_request;
 use super::write::{
     CLOSE_OUT_ATTEMPTS, advisory_xact_lock, key_share_item, mint_on, step_scope, upsert_link,
 };
@@ -611,5 +612,48 @@ impl DraftStore for PgStore {
         reason: Option<String>,
     ) -> Result<StoredRequirementDraft> {
         requirement_draft::reject(self, id, by, reason).await
+    }
+
+    // -- MOD-154: typed status requests, in `status_request.rs`.
+
+    async fn propose_status_request(
+        &self,
+        fence: StepFence,
+        new: NewStatusRequest,
+    ) -> Result<StatusRequest> {
+        status_request::propose(self, fence, new).await
+    }
+
+    async fn run_status_requests(&self, run: RunId) -> Result<Vec<StatusRequest>> {
+        status_request::run_requests(self, run).await
+    }
+
+    async fn item_pending_status_requests(&self, item: ItemId) -> Result<Vec<StatusRequest>> {
+        status_request::item_pending(self, item).await
+    }
+
+    async fn status_request(&self, id: StatusRequestId) -> Result<Option<StatusRequest>> {
+        status_request::get(self, id).await
+    }
+
+    async fn pending_status_requests(&self, scope: &Scope) -> Result<Vec<WaitingStatusRequest>> {
+        status_request::pending(self, scope).await
+    }
+
+    async fn accept_status_request(
+        &self,
+        id: StatusRequestId,
+        by: UserId,
+    ) -> Result<StatusRequest> {
+        status_request::accept(self, id, by).await
+    }
+
+    async fn reject_status_request(
+        &self,
+        id: StatusRequestId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> Result<StatusRequest> {
+        status_request::reject(self, id, by, reason).await
     }
 }

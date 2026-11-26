@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE status_request\n                SET status = CASE\n                        WHEN requested_status = 'closed'\n                         AND (resolution IS NULL OR resolution = $3)\n                        THEN 'accepted'\n                        ELSE 'rejected'\n                    END,\n                    decided_by = $2,\n                    decided_at = clock_timestamp(),\n                    decision_reason = CASE\n                        WHEN requested_status = 'closed'\n                         AND (resolution IS NULL OR resolution = $3)\n                        THEN NULL\n                        ELSE $4\n                    END\n              WHERE item_id = $1 AND status = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2eb55b41f26a2a479b9e156036db3b40baa2df3e0da50c55655a934ca069d4de"
+}

@@ -954,8 +954,8 @@ async fn item_status_offers_exactly_the_three_statuses() {
         .clone();
     assert_eq!(
         item_status["description"],
-        "Asks a human to set this step's item to open, blocked or closed; writes a note, never the \
-         status itself."
+        "Proposes setting this step's item to open, blocked or closed as a typed status request a \
+         person accepts or rejects; never moves the status itself."
     );
     let three = json!(["open", "blocked", "closed"]);
     assert_eq!(schema("item_status")["properties"]["status"]["enum"], three);

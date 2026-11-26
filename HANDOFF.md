@@ -15,6 +15,18 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-26):** **MOD-154 is done** (`docs/decisions/mod/mod-154.md`; built on `hr/MOD-154`):
+the `item_status` MCP tool now records typed `status_request` proposals (`open` / `blocked` / `closed`, optional
+resolution, reason up to 2048 bytes, max 20/run, step ID) without writing notes or moving `item.status`; own-run
+`item_read` surfaces `status_requests`; pending requests appear in Waiting-on-you and `htui state waiting --json`;
+`Enter` opens a Backlog modal to accept (`open`/`blocked`, or hand off `closed` to close-out) or reject (`ctrl-r`,
+reusing existing actions with zero new `Act`s); `Engine::close_out_preview` and `Checklist::lines` surface the newest
+pending `closed` proposal (`(proposed)` when closable, `(not closable now)` otherwise) and close-out settles pending
+requests atomically in `item` -> `status_request` lock order. Migration `0059_status_requests.sql` (online-only). Review
+R1 (`rust-reviewer` Warning: 2M + 3L) fixed and verified (`verify:R1` PASS); post-R1 targeted checks, clippy, fmt, doc,
+and `extensibility` green. Owed on the host: `scripts/hr collect MOD-154`, merged-tree full gate (`bash scripts/gate.sh`),
+`0059` renumber if another branch lands first, Windows build, and a live agent `item_status` end-to-end check.
+
 **Current status (2026-11-25):** **MOD-128 is done** (`docs/decisions/mod/mod-128.md`; M1 merged on main, M2 on
 `hr/MOD-128`): the Skills tab `Tools` view lists Gortex, Graphify, Headroom and Serena as bundle entries with linked
 parts, switched per project (Gortex on for coding projects, the rest off), and shows each entry's readiness on the local
@@ -40,28 +52,7 @@ terminal sizes (dotted edges and the cursor border at 80 columns), one rewrite w
 an ordinary failed write, a real agent session using `requirement_propose` once per kind and a person accepting it, the
 `0058` renumber behind whatever lands first, and the Windows build.
 
-**Current status (2026-11-24):** **MOD-44 is done** (`docs/decisions/mod/mod-44.md`; M1, M2 and M3 merged on
-main): a `docker` target runs an item's agents in a per-run container on this box (Linux). Settings ›
-Targets adds, probes and retires one and prints each agent's login command; the Workspaces picker warns about a target
-that is not ready; auto mode, the queue overlay and "ready here" judge each item on its target box through one cascade
-shared with enqueue (`htui_orch::target::resolve`); `collect_confirm_paths` is a project setting in Settings › Prompt.
-Guide `docs/htui-docker.md`. M3 adds no migration (M1's `0053_target_image_digest`, cache `0016`); key catalogue 275 on its branch.
-Owed on the host: `docker_live` (with the new TUI probe case), the merged-tree Postgres gate, the Windows build.
-MOD-131, MOD-184, MOD-185 and MOD-186 are no longer blocked.
-
-**Current status (2026-11-24):** **MOD-117 is done** (`docs/decisions/mod/mod-117.md`; M1, M2 and M3 merged on
-main): workspace components. Settings › Catalogue holds the component kinds (seeded, `U` updates);
-the Workspaces components sub-tab adds them through a wizard and writes `.htui/docker-compose.yml` and per-project env;
-`Space` starts or stops one (`docker compose -p htui-<id8>`), with live status. An ordinary run brings its project's
-instances up before its first session and gives sessions, verify commands and shells the component vars and masked
-passwords; a driven (docker or ssh) run with components is refused at prepare before its target opens (MOD-187).
-Passwords live in the OS keyring, with copies in Infisical at `/<workspace word>-<id8>/<project env word>` for bound
-projects. Key catalogue 277 on the merged tree (274 on its branch); no migration in M3 (M1 `0054`, M2 `0055`). Post-fix gate at `a0884ad5`: every step green but `test` (11,246/11,247): the one red test is the known load flake `cache::the_spawned_refresher_passes_and_follows_the_scope` (no `cache/` change in M3; alone 1 of 3 passed here), owed on the host. Owed on the host:
-`PUBLISHED_CATALOGUE_URL` and a real-registry update, real docker compose (start, stop, status, `up --wait` per kind,
-`ps --format json`, retire by label, a run finding `db` up), real Infisical writes with a write-permitted identity, the
-OS keyring round trip, the merged-tree Postgres gate and the Windows build. Filed MOD-187.
-
-## Parallel runs (2026-11-25)
+## Parallel runs (2026-11-26)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
@@ -75,7 +66,6 @@ items it follows are done.
 - MOD-145: opus
 - MOD-167: opus
 - MOD-136: opus
-- MOD-154: sonnet
 - MOD-162: opus
 - MOD-47: opus
 - MOD-108: opus
@@ -463,13 +453,6 @@ items it follows are done.
   orchestrator's verify result for the run; a `preset` argument resolving to a project-configured
   command, directory and timeout (above 1800 s where configured), instead of a `gate_run` tool. Not blocked: MOD-152
   is done (`docs/decisions/mod/mod-152.md`); MOD-109 supplies the preset form.
-- [ ] **MOD-154 - `item_status` as a typed request** (from ANA-36, `docs/ANA-36.md` §7.3, §8 Q4).
-  `R-ENT-8`, `R-MCP-2`, `R-ID-6`, `R-TUI-11`. A typed status-request row (requested status from
-  `R-ENT-8`'s open/blocked/closed, resolution, reason, step) that a person accepts or rejects, shown as a
-  waiting-on-you row and as the close-out checklist's proposed resolution (MOD-135); it never moves the status (MOD-11 I-4); the
-  enum is the three statuses MOD-144 shipped (`0024_item_status`, `docs/decisions/mod/mod-144.md`). Absorbs the
-  refuted close-out proposal tool. Not blocked: MOD-135 is done (`docs/decisions/mod/mod-135.md`: `CloseOutChecklist.proposed`
-  is the seam).
 - [ ] **MOD-155 - Agent link and citation proposals wait for a person** (from ANA-36, `docs/ANA-36.md`
   §7.3, §8 Q2, Q3). `R-ENT-9`, `R-ENT-15`, `R-ID-6`, `R-MCP-1`, `R-MCP-2`. An `item_link` of a kind
   scheduling, status or a subgraph reads (`blocked_by`, `supersedes`, `duplicates`, `parent`) is pending
@@ -1205,6 +1188,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-154 status requests, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 68 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-131 driven targets, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-145 folder repos and repo-less runs, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-106 primary repo, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |

@@ -150,4 +150,6 @@ id_newtype!(
     ComponentKindId,
     /// `component.id` (MOD-117 M2 D3): one component of a workspace.
     ComponentId,
+    /// `status_request.id` (MOD-154 D1): one typed status request proposed by a run.
+    StatusRequestId,
 );

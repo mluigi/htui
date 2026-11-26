@@ -3,7 +3,9 @@
 //! A view never mutates the shell: it emits an [`Action`] through
 //! [`Ctx::emit`](crate::app::Ctx::emit) and `App::update` is the single place that applies it.
 
-use htui_core::model::{DraftRef, ItemId, RequirementId, RunId, StepId, WorkspaceSummary};
+use htui_core::model::{
+    DraftRef, ItemId, RequirementId, RunId, StatusRequestId, StepId, WorkspaceSummary,
+};
 
 use crate::editor::ExternalEdit;
 use crate::store_worker::{ReplyEnvelope, StoreRequest};
@@ -224,6 +226,16 @@ pub enum RevealTarget {
         /// The draft's reference, `draft:9`.
         key: String,
     },
+    /// MOD-154 D8: a pending status request, opened by the Backlog as a review modal, where a
+    /// person accepts or rejects it.
+    StatusRequest {
+        /// The status request.
+        id: StatusRequestId,
+        /// The item whose status move is requested.
+        item: ItemId,
+        /// The item's key, e.g. `FEAT-1`.
+        key: String,
+    },
 }
 
 impl RevealTarget {
@@ -231,9 +243,11 @@ impl RevealTarget {
     #[must_use]
     pub const fn kind(&self) -> RevealKind {
         match self {
-            Self::Item { .. } | Self::Step { .. } | Self::CloseOut { .. } | Self::Draft { .. } => {
-                RevealKind::Item
-            }
+            Self::Item { .. }
+            | Self::Step { .. }
+            | Self::CloseOut { .. }
+            | Self::Draft { .. }
+            | Self::StatusRequest { .. } => RevealKind::Item,
             Self::Requirement { .. } | Self::RequirementDraft { .. } => RevealKind::Requirement,
         }
     }
@@ -247,7 +261,8 @@ impl RevealTarget {
             | Self::CloseOut { key, .. }
             | Self::Requirement { key, .. }
             | Self::Draft { key, .. }
-            | Self::RequirementDraft { key, .. } => key,
+            | Self::RequirementDraft { key, .. }
+            | Self::StatusRequest { key, .. } => key,
         }
     }
 }
@@ -344,5 +359,18 @@ mod tests {
         };
         assert_eq!(target.kind(), RevealKind::Item);
         assert_eq!(target.key(), "ANA-1");
+    }
+
+    /// MOD-154 D8: a status request reveal is routed to the Backlog, as an item's is, and its
+    /// key names the item.
+    #[test]
+    fn a_status_request_target_routes_as_an_item_and_keeps_its_key() {
+        let target = RevealTarget::StatusRequest {
+            id: StatusRequestId::new(),
+            item: ItemId::new(),
+            key: "FEAT-3".to_owned(),
+        };
+        assert_eq!(target.kind(), RevealKind::Item);
+        assert_eq!(target.key(), "FEAT-3");
     }
 }

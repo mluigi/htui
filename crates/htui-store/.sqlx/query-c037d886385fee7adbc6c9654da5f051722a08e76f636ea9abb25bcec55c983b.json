@@ -1,0 +1,222 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.id               AS \"item: ItemId\",\n                  i.project_id       AS \"project: ProjectId\",\n                  i.key              AS \"item_key!\",\n                  i.key_prefix,\n                  i.key_number,\n                  r.id               AS \"run_id: RunId\",\n                  r.queued_at        AS run_queued_at,\n                  sr.step_id         AS \"step_id?: StepId\",\n                  s.position         AS \"step_position?\",\n                  s.attempt          AS \"step_attempt?\",\n                  s.fanout_index     AS \"step_fanout_index?\",\n                  EXISTS (SELECT 1 FROM run_step f\n                           WHERE f.run_id = s.run_id AND f.position = s.position\n                             AND f.attempt = s.attempt AND f.fanout_index <> 0)\n                                     AS \"step_fanned!\",\n                  COALESCE(s.phase_name, '') AS \"phase_name!\",\n                  sr.id              AS \"request: StatusRequestId\",\n                  sr.requested_status AS \"requested_status: Status\",\n                  sr.resolution      AS \"resolution?: Resolution\",\n                  sr.reason,\n                  sr.created_at\n             FROM status_request sr\n             JOIN item i          ON i.id = sr.item_id\n             JOIN run r           ON r.id = sr.run_id\n             LEFT JOIN run_step s ON s.id = sr.step_id\n            WHERE sr.status = 'pending' AND i.project_id = ANY($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "item: ItemId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "item_key!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "key_prefix",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "key_prefix"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "key_number",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "key_number"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "run_id: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "run_queued_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "queued_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "step_id?: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "step_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "step_position?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "position"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "step_attempt?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "step_fanout_index?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "fanout_index"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "step_fanned!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "phase_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "request: StatusRequestId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "requested_status: Status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "requested_status"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "resolution?: Resolution",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "resolution"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "status_request",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      null,
+      null,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "c037d886385fee7adbc6c9654da5f051722a08e76f636ea9abb25bcec55c983b"
+}

@@ -42,13 +42,16 @@ pub mod list;
 mod hints;
 mod navigation;
 mod queue;
+mod status_request;
 mod writes;
 
 use std::cell::Cell;
 
 use htui_core::model::{
-    DraftId, ItemId, ItemKindId, ItemSummary, ProjectId, ProjectRef, RunId, Scope, StepId,
+    DraftId, ItemId, ItemKindId, ItemSummary, ProjectId, ProjectRef, RunId, Scope, StatusRequestId,
+    StepId,
 };
+use htui_orch::CommandOutcome;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -58,6 +61,7 @@ use crate::app::{Action, Ctx, Handled, RevealTarget};
 use crate::editor::ExternalEditOutcome;
 use crate::item_writes;
 use crate::keys::{Act, Hint, HintSpec, KeyChord, Keys, Stack, views};
+use crate::run_worker::OrchReply;
 use crate::store_worker::{QUEUE_REQUEST_NAMES, StoreReply, StoreRequest};
 use crate::ui::cells::cell_width;
 use crate::ui::kit::pane::{Focus, Pane, capture_area};
@@ -72,6 +76,7 @@ use crate::ui::tabs::backlog::hints::{LIST_SEP, styled_spans};
 use crate::ui::tabs::backlog::item_form::ItemForm;
 use crate::ui::tabs::backlog::list::{ListView, Selection};
 use crate::ui::tabs::backlog::navigation::{ITEM_CURSOR, PROJECT_CURSOR, parse_cursor};
+use crate::ui::tabs::backlog::status_request::StatusRequestModal;
 use crate::ui::tabs::registry::{CLOSE_THE_FIELD_FIRST, Tab, TabId};
 use crossterm::event::{KeyEvent, MouseEvent};
 
@@ -188,9 +193,12 @@ pub struct BacklogTab {
     /// MOD-13 milestone 2 D8 (A7): the open item form, capturing every key but chords while
     /// `Some`.
     item_form: Option<ItemForm>,
+    /// MOD-154 D8: the open status request review modal, capturing keys while `Some`.
+    status_request: Option<StatusRequestModal>,
     /// Blueprint E8: the `ItemForm` read `N`/`e` is waiting on; a reply opens a form only when it
     /// answers this.
     /// MOD-112 M5 D12: or the `DraftForm` read a draft reveal is waiting on.
+    /// MOD-154 D8: or the `StatusRequestForm` read a status request reveal is waiting on.
     opening: Option<Opening>,
     /// MOD-12 D9: the toggle the pending `QueueState` read decides. That read's answer takes
     /// it, so one intent is at most one write (review NIT-intent).
@@ -220,6 +228,8 @@ enum Opening {
     },
     /// A draft reveal's `DraftForm` read (MOD-112 M5 D12).
     Draft(DraftId),
+    /// A status request reveal's `StatusRequestForm` read (MOD-154 D8).
+    StatusRequest(StatusRequestId),
 }
 
 impl Default for BacklogTab {
@@ -300,6 +310,7 @@ impl BacklogTab {
             shown: BacklogFilter::default(),
             form: None,
             item_form: None,
+            status_request: None,
             opening: None,
             queue_intent: None,
             queue_writing: None,
@@ -367,6 +378,7 @@ impl Tab for BacklogTab {
         // MOD-13 milestone 2 A7, E8: the item form's catalogue and a read in flight were the old
         // scope's.
         self.item_form = None;
+        self.status_request = None;
         self.opening = None;
     }
 
@@ -388,6 +400,9 @@ impl Tab for BacklogTab {
             form.on_paste(text);
             return Handled::Consumed;
         }
+        if self.status_request.is_some() {
+            return Handled::Consumed;
+        }
         self.detail.on_paste(text, ctx)
     }
 
@@ -398,14 +413,24 @@ impl Tab for BacklogTab {
     fn wants_mouse(&self) -> bool {
         self.form.is_none()
             && self.item_form.is_none()
+            && self.status_request.is_none()
             && self.detail_drawn.get()
             && self.detail.wants_mouse()
+    }
+
+    /// MOD-154 D8: the status request review modal dims and covers the panes.
+    fn covers_panes(&self) -> bool {
+        self.status_request.is_some()
     }
 
     /// MOD-71 D4: to the detail pane, under `wants_mouse`'s form and hidden-pane guards; the
     /// registry checks the sub-tab's own answer. The list takes no mouse event.
     fn on_mouse(&mut self, mouse: MouseEvent, ctx: &mut Ctx<'_>) -> Handled {
-        if self.form.is_some() || self.item_form.is_some() || !self.detail_drawn.get() {
+        if self.form.is_some()
+            || self.item_form.is_some()
+            || self.status_request.is_some()
+            || !self.detail_drawn.get()
+        {
             return Handled::Pass;
         }
         self.detail.on_mouse(mouse, ctx)
@@ -426,6 +451,10 @@ impl Tab for BacklogTab {
         // filter form nor a sub-tab captures.
         if self.item_form.is_some() {
             return self.on_item_form_key(key, ctx);
+        }
+        // MOD-154 D8: the status request review modal captures every key while open.
+        if self.status_request.is_some() {
+            return self.on_status_request_key(key, ctx);
         }
         if self.detail.captures_input() {
             return self.detail.on_key(key, ctx);
@@ -498,7 +527,8 @@ impl Tab for BacklogTab {
     }
 
     /// The stack of what holds the Backlog's keys (MOD-67 M5 D4): the filter form's, else the
-    /// item form's (its divergence view's while resolving), else the active pane's.
+    /// item form's (its divergence view's while resolving), else the status request modal's, else
+    /// the active pane's.
     fn key_stack(&self) -> Option<Stack<'static>> {
         if self.form.is_some() {
             return Some(views::BACKLOG_FILTER);
@@ -506,18 +536,23 @@ impl Tab for BacklogTab {
         if let Some(form) = &self.item_form {
             return Some(form.key_stack());
         }
+        if self.status_request.is_some() {
+            return Some(views::STATUS_REQUEST_CONFIRM);
+        }
         Some(self.detail.key_stack())
     }
 
     /// Review R1 L4a: `backlog.item.reject_draft` acts on the item form only while it is open on
-    /// a draft (and no filter form sits over it), so the `?` box lists it there alone.
+    /// a draft (and no filter form sits over it), or on the status request modal (MOD-154 D8), so
+    /// the `?` box lists it there alone.
     fn offers(&self, act: Act) -> bool {
         act == Act::DraftReject
             && self.form.is_none()
-            && self
+            && (self
                 .item_form
                 .as_ref()
                 .is_some_and(|form| form.draft().is_some())
+                || (self.item_form.is_none() && self.status_request.is_some()))
     }
 
     /// The active pane's stack, whatever form is open (MOD-115 review): what the about panel
@@ -527,10 +562,11 @@ impl Tab for BacklogTab {
     }
 
     /// The keys of what holds the Backlog's keyboard (MOD-67 M6 T2): the divergence view's, the
-    /// item form's or the filter form's while one is open; a capturing pane's alone; browsing,
-    /// the focused pane's [`DetailTab::key_hint`](detail::DetailTab::key_hint), then ` · ` and
-    /// `LIST_HINT` when the joined row fits `width`, the pane's alone when not, `LIST_HINT`
-    /// alone when the pane has none (Body, Prompt).
+    /// item form's or the filter form's while one is open; `None` while the status request modal
+    /// carries its hint on its own border; a capturing pane's alone; browsing, the focused pane's
+    /// [`DetailTab::key_hint`](detail::DetailTab::key_hint), then ` · ` and `LIST_HINT` when the
+    /// joined row fits `width`, the pane's alone when not, `LIST_HINT` alone when the pane has
+    /// none (Body, Prompt).
     fn key_hint(&self, width: u16, ctx: &Ctx<'_>) -> Option<Line<'static>> {
         let (keys, theme) = (ctx.keys(), ctx.theme);
         let dim = |text| key_line(text, theme);
@@ -542,6 +578,9 @@ impl Tab for BacklogTab {
         }
         if let Some(form) = &self.form {
             return dim(form.key_hint(keys));
+        }
+        if self.status_request.is_some() {
+            return None;
         }
         let pane = self.detail.key_hint(keys, theme);
         let list = self.list_hint(keys).and_then(dim);
@@ -594,6 +633,32 @@ impl Tab for BacklogTab {
                 return self.on_draft_form(draft, context, target, ctx);
             }
             StoreReply::DraftRejected { draft } => return self.on_draft_rejected(*draft, ctx),
+            // MOD-154 D8: status request review modal reads and writes.
+            StoreReply::StatusRequestForm {
+                request,
+                item_key,
+                item_status,
+                step_label,
+            } => {
+                return self.on_status_request_form(
+                    request,
+                    item_key,
+                    *item_status,
+                    step_label.as_deref(),
+                );
+            }
+            StoreReply::StatusRequestAccepted {
+                id,
+                item,
+                item_key,
+                status,
+                moved,
+            } => {
+                return self.on_status_request_accepted(*id, *item, item_key, *status, *moved, ctx);
+            }
+            StoreReply::StatusRequestRejected { id, item_key } => {
+                return self.on_status_request_rejected(*id, item_key, ctx);
+            }
             StoreReply::Failed { request, message } if item_writes::is_item_request(request) => {
                 return self.on_item_failed(request, message, ctx);
             }
@@ -654,14 +719,26 @@ impl Tab for BacklogTab {
             self.filter.clone_from(&self.shown);
         }
         // MOD-13 milestone 5 E4, the `N`/`e` rule one level down: a compose area opens only while
-        // neither form captures above it, so the item form and a sub-tab's area are never both
-        // open.
+        // neither form nor the status request modal captures above it, so a sub-tab's area never
+        // opens behind them.
         if matches!(
             reply,
             StoreReply::NoteForm { .. } | StoreReply::DocumentForm(_)
-        ) && (self.form.is_some() || self.item_form.is_some())
+        ) && (self.form.is_some() || self.item_form.is_some() || self.status_request.is_some())
         {
             return;
+        }
+        // MOD-154 D6: a settled close-out may resolve pending `closed` status requests, so
+        // re-read `Waiting` immediately alongside handing the reply to the detail panes.
+        if matches!(
+            reply,
+            StoreReply::Orch(OrchReply::Done(outcome))
+                if matches!(**outcome, CommandOutcome::ClosedOut { .. })
+        ) && !ctx.scope.is_empty()
+        {
+            ctx.request(StoreRequest::Waiting {
+                scope: ctx.scope.clone(),
+            });
         }
         self.detail.on_reply(reply, ctx);
     }
@@ -788,8 +865,12 @@ impl Tab for BacklogTab {
                 detail::render(frame, detail_area, &self.detail, item, chrome, cue, ctx);
             }
         }
-        self.detail_drawn
-            .set(self.item_form.is_none() && !detail_area.is_empty());
+        self.detail_drawn.set(
+            self.item_form.is_none() && self.status_request.is_none() && !detail_area.is_empty(),
+        );
+        if let Some(modal) = &self.status_request {
+            let _ = modal.render(frame, area, ctx);
+        }
     }
 
     /// MOD-115 M2 D2: a list and a detail, today's 55/45 by default.
@@ -823,7 +904,11 @@ impl Tab for BacklogTab {
     /// project header while the list shows it. Nothing while a form or a capturing sub-tab holds
     /// the keys: a move would drop what it is typing.
     fn restore(&mut self, loc: &TabLoc, ctx: &mut Ctx<'_>) -> bool {
-        if self.form.is_some() || self.item_form.is_some() || self.detail.captures_input() {
+        if self.form.is_some()
+            || self.item_form.is_some()
+            || self.status_request.is_some()
+            || self.detail.captures_input()
+        {
             return false;
         }
         let subtab = loc
@@ -858,10 +943,28 @@ impl Tab for BacklogTab {
             // MOD-112 M5 D12: a draft is no row; it opens the item form, refused as any reveal
             // is while a field holds typed text.
             RevealTarget::Draft { draft, .. } => {
-                if self.form.is_some() || self.item_form.is_some() || self.detail.captures_input() {
+                if self.form.is_some()
+                    || self.item_form.is_some()
+                    || self.status_request.is_some()
+                    || self.detail.captures_input()
+                {
                     ctx.emit(Action::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
                 } else {
                     self.open_draft(draft.id, ctx);
+                }
+                return true;
+            }
+            // MOD-154 D8: a status request opens the Backlog's review modal, refused while another
+            // modal/field captures.
+            RevealTarget::StatusRequest { id, .. } => {
+                if self.form.is_some()
+                    || self.item_form.is_some()
+                    || self.status_request.is_some()
+                    || self.detail.captures_input()
+                {
+                    ctx.emit(Action::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
+                } else {
+                    self.open_status_request(*id, ctx);
                 }
                 return true;
             }
@@ -869,7 +972,11 @@ impl Tab for BacklogTab {
         let close_out = matches!(target, RevealTarget::CloseOut { .. });
         // A half-typed note or reject reason would be lost by the move (`go` resets the sub-tabs),
         // and so would a half-edited filter or a half-typed item.
-        if self.form.is_some() || self.item_form.is_some() || self.detail.captures_input() {
+        if self.form.is_some()
+            || self.item_form.is_some()
+            || self.status_request.is_some()
+            || self.detail.captures_input()
+        {
             ctx.emit(Action::Error(CLOSE_THE_FIELD_FIRST.to_owned()));
             return true;
         }
@@ -1061,5 +1168,82 @@ mod runs_poll {
                 "refresh {refresh} with no active run sends nothing"
             );
         }
+    }
+}
+
+/// MOD-154 D6: `CommandOutcome::ClosedOut` triggers a `Waiting` re-read on `BacklogTab` so
+/// settled status-request rows disappear from the waiting list immediately.
+#[cfg(test)]
+mod close_out_runs {
+    use htui_core::model::{DocumentId, ItemFilter};
+    use htui_core::store::{MemStore, ReadStore as _};
+    use htui_orch::CommandOutcome;
+
+    use super::*;
+    use crate::app::{Emit, TopBarState};
+    use crate::run_worker::OrchReply;
+    use crate::store_worker::Origin;
+    use crate::ui::Theme;
+
+    #[tokio::test]
+    async fn closed_out_triggers_a_waiting_reread() {
+        let store = MemStore::demo();
+        let workspace = store
+            .workspaces()
+            .await
+            .expect("the memory store never fails")
+            .into_iter()
+            .find(|workspace| workspace.slug == "platform")
+            .expect("the demo holds `platform`");
+        let scope = Scope::from_workspace(&workspace);
+        let projects = store.projects(&scope).await.expect("the projects");
+        let items = store
+            .items(&scope, &ItemFilter::default())
+            .await
+            .expect("the items");
+        let first = list::rows(&items, &projects, &[])
+            .into_iter()
+            .find(|row| matches!(row, Selection::Item(_)))
+            .expect("the scope has an item");
+        let mut tab = BacklogTab {
+            items,
+            selected: Some(first),
+            ..BacklogTab::new()
+        };
+        let item = tab.selected_item().expect("an item is selected");
+        let (top_bar, keys, theme, emit) = (
+            TopBarState::default(),
+            Keys::compiled().clone(),
+            Theme::default(),
+            Emit::default(),
+        );
+        let mut ctx = Ctx::new(
+            &scope,
+            &projects,
+            &top_bar,
+            &keys,
+            &theme,
+            Origin::Tab(BacklogTab::ID),
+            &emit,
+        );
+        tab.on_reply(
+            &StoreReply::Orch(OrchReply::Done(Box::new(CommandOutcome::ClosedOut {
+                item,
+                summary: DocumentId::new(),
+                version: 2,
+            }))),
+            &mut ctx,
+        );
+        let actions = emit.take();
+        let waiting = actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    Action::Store(StoreRequest::Waiting { scope: got }) if *got == scope
+                )
+            })
+            .count();
+        assert_eq!(waiting, 1, "one waiting re-read on ClosedOut: {actions:?}");
     }
 }

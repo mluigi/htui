@@ -1539,3 +1539,492 @@ async fn a_draft_outside_the_scope_names_its_target() {
         format!("Draft {} \u{b7} vulkan-tutorials", draft.reference())
     );
 }
+
+// ---- MOD-154 D8: status request review modal ---------------------------------------------
+
+/// Proposes a status request on `FEAT-1` (`RUN_1` `plan` step) in `store`.
+async fn feat_1_status_request(
+    store: &MemStore,
+    requested_status: htui_core::model::Status,
+    resolution: Option<htui_core::model::Resolution>,
+    reason: &str,
+) -> htui_core::model::StatusRequest {
+    use htui_core::model::{NewStatusRequest, StatusRequestId};
+    use htui_core::store::{DraftStore as _, StepFence};
+    store
+        .propose_status_request(
+            StepFence::Unleased,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status,
+                resolution,
+                reason: reason.to_owned(),
+                step: htui_core::fixtures::ids::STEP_PLAN,
+            },
+        )
+        .await
+        .expect("status request proposed")
+}
+
+fn status_request_target(req: &htui_core::model::StatusRequest) -> RevealTarget {
+    RevealTarget::StatusRequest {
+        id: req.id,
+        item: req.item_id,
+        key: "FEAT-1".to_owned(),
+    }
+}
+
+async fn status_request_opened(
+    tab: &mut BacklogTab,
+    bench: &Bench,
+    store: &MemStore,
+    req: &htui_core::model::StatusRequest,
+) {
+    assert!(Tab::reveal(
+        tab,
+        &status_request_target(req),
+        &mut bench.ctx()
+    ));
+    let requests = sent(bench);
+    let [read @ StoreRequest::StatusRequestForm { .. }] = requests.as_slice() else {
+        panic!("one status request form read: {requests:?}");
+    };
+    let reply = served(store, read).await;
+    tab.on_reply(&reply, &mut bench.ctx());
+    assert!(
+        tab.status_request.is_some(),
+        "the reply opened the modal: {reply:?}"
+    );
+}
+
+/// D8: revealing a status request sends `StatusRequestForm`, leaves the cursor where it was, and
+/// opens the review modal with `STATUS_REQUEST_CONFIRM` stack and `Act::DraftReject` offered.
+#[tokio::test]
+async fn a_status_request_reveal_opens_the_review_modal() {
+    use htui_core::model::Status;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let req = feat_1_status_request(&store, Status::Blocked, None, "waiting on api").await;
+    let mut tab = bench.tab();
+
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    assert_eq!(tab.selected, Some(bench.first));
+    assert_eq!(tab.key_stack(), Some(views::STATUS_REQUEST_CONFIRM));
+    assert!(Tab::offers(&tab, Act::DraftReject));
+    assert!(Tab::covers_panes(&tab));
+    assert_eq!(Tab::key_hint(&tab, 100, &bench.ctx()), None);
+
+    let frame = drawn(&tab, &bench);
+    assert!(frame.contains("Status request"), "{frame}");
+    assert!(frame.contains("FEAT-1: open \u{2192} blocked"), "{frame}");
+    assert!(frame.contains("from: plan "), "{frame}");
+    assert!(frame.contains("reason: waiting on api"), "{frame}");
+    assert!(frame.contains("y accept"), "{frame}");
+    assert!(frame.contains("Ctrl+r reject"), "{frame}");
+    assert!(frame.contains("n/Esc close"), "{frame}");
+}
+
+/// D8: `y` on an `open`/`blocked` request sends `AcceptStatusRequest`, applies on reply, closes
+/// the modal, emits a status notice, and re-reads items + selected item (if selected) + `Waiting`.
+#[tokio::test]
+async fn y_accepts_a_status_request_and_refreshes_items_and_waiting() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{DraftStatus, ItemFilter, Status};
+    use htui_core::store::DraftStore as _;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let req = feat_1_status_request(&store, Status::Blocked, None, "blocked on upstream").await;
+    let mut tab = bench.tab();
+    // Select FEAT-1 so the selected item is also re-read on accept.
+    tab.select_item(ids::HTUI_FEAT_1, ids::PROJECT_HTUI, &bench.ctx());
+    sent(&bench);
+
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('y')),
+        Handled::Consumed
+    );
+    let requests = sent(&bench);
+    let [write @ StoreRequest::AcceptStatusRequest { id }] = requests.as_slice() else {
+        panic!("expected one AcceptStatusRequest: {requests:?}");
+    };
+    assert_eq!(*id, req.id);
+    // Keys while in flight do not close or resend.
+    assert_eq!(press(&mut tab, &bench, KeyCode::Esc), Handled::Consumed);
+    assert!(tab.status_request.is_some());
+    assert!(sent(&bench).is_empty());
+
+    let reply = served(&store, write).await;
+    tab.on_reply(&reply, &mut bench.ctx());
+    assert!(tab.status_request.is_none());
+
+    let actions = bench.actions();
+    assert!(
+        actions.iter().any(
+            |a| matches!(a, Action::Error(msg) if msg.contains("FEAT-1") && msg.contains("blocked"))
+        ),
+        "expected status notice: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Store(StoreRequest::Items { filter, .. }) if *filter == ItemFilter::default()
+        )),
+        "expected items re-read: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Store(StoreRequest::Item(id)) if *id == ids::HTUI_FEAT_1)),
+        "expected selected item re-read: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Store(StoreRequest::Waiting { scope }) if *scope == bench.scope
+        )),
+        "expected waiting re-read: {actions:?}"
+    );
+    assert_eq!(
+        store
+            .status_request(req.id)
+            .await
+            .expect("read")
+            .expect("exists")
+            .status,
+        DraftStatus::Accepted
+    );
+}
+
+/// D8: `y` on a `closed` request closes the modal and reveals `RevealTarget::CloseOut`, which
+/// switches to Runs and opens the close-out checklist without touching `AcceptStatusRequest`.
+#[tokio::test]
+async fn y_on_a_closed_status_request_opens_close_out_checklist() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{DraftStatus, Resolution, Status};
+    use htui_core::store::DraftStore as _;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let req = feat_1_status_request(
+        &store,
+        Status::Closed,
+        Some(Resolution::Done),
+        "work complete",
+    )
+    .await;
+    let mut tab = bench.tab();
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    let frame = drawn(&tab, &bench);
+    assert!(frame.contains("FEAT-1: close as done"), "{frame}");
+    assert!(
+        frame.contains("accepting opens the close-out checklist"),
+        "{frame}"
+    );
+
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('y')),
+        Handled::Consumed
+    );
+    assert!(tab.status_request.is_none());
+    let requests = sent(&bench);
+    assert!(
+        !requests
+            .iter()
+            .any(|r| matches!(r, StoreRequest::AcceptStatusRequest { .. })),
+        "closed status request routes to CloseOut instead of AcceptStatusRequest: {requests:?}"
+    );
+    assert_eq!(tab.selected, Some(Selection::Item(ids::HTUI_FEAT_1)));
+    assert_eq!(tab.detail.active_id(), Some(RunsTab::ID));
+    assert_eq!(
+        store
+            .status_request(req.id)
+            .await
+            .expect("read")
+            .expect("exists")
+            .status,
+        DraftStatus::Pending
+    );
+}
+
+/// D8: `y` on a closed item's request emits `Action::Error` and leaves the modal open.
+#[tokio::test]
+async fn y_on_a_closed_item_emits_error_and_keeps_modal_open() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{
+        AcceptedReconfirm, CloseOutAccept, DocumentId, NewDocument, NewStatusRequest, Status,
+        StatusRequestId,
+    };
+    use htui_core::store::{DraftStore as _, StepFence};
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let checklist = htui_core::store::WorkerStore::close_out_checklist(&store, ids::HTUI_ANA_1)
+        .await
+        .expect("checklist");
+    let reconfirm = checklist
+        .suspect
+        .iter()
+        .map(|row| AcceptedReconfirm {
+            requirement: row.requirement.id,
+            kind: row.kind,
+            version: row.requirement.version,
+        })
+        .collect();
+    htui_core::store::WriteStore::close_out_accepted(
+        &store,
+        ids::HTUI_ANA_1,
+        &CloseOutAccept {
+            resolution: checklist.proposed,
+            names: None,
+            reconfirm,
+        },
+        NewDocument {
+            id: DocumentId::new(),
+            item_id: ids::HTUI_ANA_1,
+            kind: "summary".to_owned(),
+            title: "summary".to_owned(),
+            body: String::new(),
+            produced_by_step_id: None,
+            created_by: ids::USER,
+            created_at: chrono::Utc::now(),
+        },
+        &[],
+    )
+    .await
+    .expect("close ANA-1");
+    let req = store
+        .propose_status_request(
+            StepFence::Unleased,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: "stuck".to_owned(),
+                step: ids::STEP_R3_RESEARCH_A,
+            },
+        )
+        .await
+        .expect("propose on closed item");
+    let mut tab = bench.tab();
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    let frame = drawn(&tab, &bench);
+    assert!(
+        frame.contains("item is closed; reject this request to dismiss it"),
+        "{frame}"
+    );
+
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('y')),
+        Handled::Consumed
+    );
+    assert!(tab.status_request.is_some());
+    let actions = bench.actions();
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Store(_))),
+        "no store request sent on closed item: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Error(msg) if msg.contains("closed"))),
+        "expected closed item error: {actions:?}"
+    );
+}
+
+/// D8: `ctrl-r` sends `RejectStatusRequest`, closes on reply, emits a notice, and re-reads
+/// `Waiting`; `n`/`Esc` closes the modal leaving the request pending.
+#[tokio::test]
+async fn ctrl_r_rejects_and_n_or_esc_leaves_pending() {
+    use htui_core::model::{DraftStatus, Status};
+    use htui_core::store::DraftStore as _;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let req = feat_1_status_request(&store, Status::Blocked, None, "maybe later").await;
+    let mut tab = bench.tab();
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('n')),
+        Handled::Consumed
+    );
+    assert!(tab.status_request.is_none());
+    assert!(sent(&bench).is_empty());
+    assert_eq!(
+        store
+            .status_request(req.id)
+            .await
+            .expect("read")
+            .expect("exists")
+            .status,
+        DraftStatus::Pending
+    );
+
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    assert_eq!(tab.on_key(ctrl('r'), &mut bench.ctx()), Handled::Consumed);
+    let requests = sent(&bench);
+    let [write @ StoreRequest::RejectStatusRequest { id }] = requests.as_slice() else {
+        panic!("expected RejectStatusRequest: {requests:?}");
+    };
+    assert_eq!(*id, req.id);
+    let reply = served(&store, write).await;
+    tab.on_reply(&reply, &mut bench.ctx());
+    assert!(tab.status_request.is_none());
+    let actions = bench.actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Error(msg) if msg.contains("rejected"))),
+        "expected reject notice: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Store(StoreRequest::Waiting { scope }) if *scope == bench.scope
+        )),
+        "expected waiting re-read: {actions:?}"
+    );
+    assert_eq!(
+        store
+            .status_request(req.id)
+            .await
+            .expect("read")
+            .expect("exists")
+            .status,
+        DraftStatus::Rejected
+    );
+}
+
+/// D8: a `Failed` reply saying the status request was already decided or gone closes the modal
+/// with a notice and re-reads `Waiting`.
+#[tokio::test]
+async fn decided_elsewhere_on_status_request_closes_modal_and_rereads_waiting() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::Status;
+    use htui_core::store::DraftStore as _;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let req = feat_1_status_request(&store, Status::Blocked, None, "race").await;
+    let mut tab = bench.tab();
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+
+    store
+        .reject_status_request(req.id, ids::USER, None)
+        .await
+        .expect("decided elsewhere");
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('y')),
+        Handled::Consumed
+    );
+    let requests = sent(&bench);
+    let [write @ StoreRequest::AcceptStatusRequest { .. }] = requests.as_slice() else {
+        panic!("expected AcceptStatusRequest: {requests:?}");
+    };
+    let reply = served(&store, write).await;
+    assert!(matches!(
+        &reply,
+        StoreReply::Failed { request, .. } if *request == item_writes::ACCEPT_STATUS_REQUEST_NAME
+    ));
+    tab.on_reply(&reply, &mut bench.ctx());
+    assert!(tab.status_request.is_none());
+    let actions = bench.actions();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Error(msg) if msg.contains("already rejected")
+        )),
+        "expected decided_elsewhere notice: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Store(StoreRequest::Waiting { scope }) if *scope == bench.scope
+        )),
+        "expected waiting re-read: {actions:?}"
+    );
+}
+
+/// MOD-154 R1 M2: `NoteForm` / `DocumentForm` arriving while the status request modal is open is
+/// dropped so no sub-tab compose area opens behind the modal.
+#[tokio::test]
+async fn a_compose_read_answered_under_a_status_request_modal_opens_nothing() {
+    use crate::hand_written::DocumentFormContext;
+    use crate::ui::tabs::backlog::detail::DocumentsTab;
+    use htui_core::model::Status;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let Selection::Item(item) = bench.first else {
+        panic!("the first row is an item")
+    };
+    let req = feat_1_status_request(&store, Status::Blocked, None, "waiting").await;
+
+    let mut tab = bench.tab();
+    tab.detail.on_item_change(Some(item));
+    assert!(tab.detail.select_id(NotesTab::ID));
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('a')),
+        Handled::Consumed
+    );
+    sent(&bench);
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    tab.on_reply(&StoreReply::NoteForm { item }, &mut bench.ctx());
+    assert!(
+        !tab.detail.captures_input(),
+        "NoteForm must be dropped while status request modal is open"
+    );
+
+    press(&mut tab, &bench, KeyCode::Esc);
+    assert!(tab.status_request.is_none());
+    assert!(tab.detail.select_id(DocumentsTab::ID));
+    assert_eq!(
+        press(&mut tab, &bench, KeyCode::Char('a')),
+        Handled::Consumed
+    );
+    sent(&bench);
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    tab.on_reply(
+        &StoreReply::DocumentForm(Box::new(DocumentFormContext { item, base: None })),
+        &mut bench.ctx(),
+    );
+    assert!(
+        !tab.detail.captures_input(),
+        "DocumentForm must be dropped while status request modal is open"
+    );
+}
+
+/// MOD-154 R1 L2: while the status request modal is open over the Backlog, both panes' hints and
+/// focus borders stay inactive behind its backdrop.
+#[tokio::test]
+async fn status_request_modal_hides_list_hint_and_unfocuses_panes() {
+    use crate::ui::kit::pane::Focus;
+    use htui_core::model::Status;
+    let bench = Bench::new().await;
+    let store = MemStore::demo();
+    let req = feat_1_status_request(&store, Status::Blocked, None, "waiting").await;
+    let mut tab = bench.tab();
+
+    status_request_opened(&mut tab, &bench, &store, &req).await;
+    assert_eq!(tab.list_hint(Keys::compiled()), None);
+    let focuses = tab.focuses(&bench.ctx(), false);
+    assert_eq!(
+        (focuses.list, focuses.filter, focuses.detail),
+        (Focus::Unfocused, Focus::Unfocused, Focus::Unfocused)
+    );
+    let detail_focuses = tab.focuses(&bench.ctx().with_focus(PaneId::Detail), false);
+    assert_eq!(
+        (
+            detail_focuses.list,
+            detail_focuses.filter,
+            detail_focuses.detail
+        ),
+        (Focus::Unfocused, Focus::Unfocused, Focus::Unfocused)
+    );
+    let frame = drawn(&tab, &bench);
+    assert!(!frame.contains(DEFAULT_LIST_HINT), "{frame}");
+
+    press(&mut tab, &bench, KeyCode::Esc);
+    assert!(tab.status_request.is_none());
+    assert_eq!(
+        tab.list_hint(Keys::compiled()).as_deref(),
+        Some(DEFAULT_LIST_HINT)
+    );
+    assert_eq!(tab.focuses(&bench.ctx(), false).list, Focus::Focused);
+}

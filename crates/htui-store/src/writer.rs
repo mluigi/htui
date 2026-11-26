@@ -2779,6 +2779,102 @@ impl htui_core::store::DraftStore for Writer {
             }
         }
     }
+
+    async fn propose_status_request(
+        &self,
+        fence: StepFence,
+        new: htui_core::model::NewStatusRequest,
+    ) -> Result<htui_core::model::StatusRequest> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::propose_status_request(store, fence, new).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::propose_status_request(pg, fence, new).await
+            }
+        }
+    }
+
+    async fn run_status_requests(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<htui_core::model::StatusRequest>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::run_status_requests(store, run).await
+            }
+            Self::Online(pg) => htui_core::store::DraftStore::run_status_requests(pg, run).await,
+        }
+    }
+
+    async fn item_pending_status_requests(
+        &self,
+        item: ItemId,
+    ) -> Result<Vec<htui_core::model::StatusRequest>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::item_pending_status_requests(store, item).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::item_pending_status_requests(pg, item).await
+            }
+        }
+    }
+
+    async fn status_request(
+        &self,
+        id: htui_core::model::StatusRequestId,
+    ) -> Result<Option<htui_core::model::StatusRequest>> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::status_request(store, id).await,
+            Self::Online(pg) => htui_core::store::DraftStore::status_request(pg, id).await,
+        }
+    }
+
+    async fn pending_status_requests(
+        &self,
+        scope: &Scope,
+    ) -> Result<Vec<htui_core::model::WaitingStatusRequest>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::pending_status_requests(store, scope).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::pending_status_requests(pg, scope).await
+            }
+        }
+    }
+
+    async fn accept_status_request(
+        &self,
+        id: htui_core::model::StatusRequestId,
+        by: UserId,
+    ) -> Result<htui_core::model::StatusRequest> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::accept_status_request(store, id, by).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::accept_status_request(pg, id, by).await
+            }
+        }
+    }
+
+    async fn reject_status_request(
+        &self,
+        id: htui_core::model::StatusRequestId,
+        by: UserId,
+        reason: Option<String>,
+    ) -> Result<htui_core::model::StatusRequest> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::reject_status_request(store, id, by, reason).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::reject_status_request(pg, id, by, reason).await
+            }
+        }
+    }
 }
 
 /// MOD-117 M1 plan D5: the component catalogue store, each method forwarded to its arm by path,

@@ -4239,7 +4239,10 @@ where
         let links = self.parts.store.links(item, 1).await?;
         let checklist = self.parts.store.close_out_checklist(item).await?;
         let follow_ups = self.follow_ups(&reads).await?;
-        Ok(closeout::Preview {
+        let pending_requests =
+            htui_core::store::DraftStore::item_pending_status_requests(self.parts.store, item)
+                .await?;
+        let mut preview = closeout::Preview {
             follow_ups,
             ..closeout::preview(
                 &reads.item,
@@ -4249,7 +4252,29 @@ where
                 &heads,
                 &links,
             )
-        })
+        };
+        // MOD-154 D6: newest pending `closed` request rides along and overrides `resolution` only
+        // when `checklist.closable` allows it (never bypassing close-out law).
+        if let Some(req) = pending_requests
+            .into_iter()
+            .rfind(|req| req.requested_status == Status::Closed)
+        {
+            if let Some(res) = req.resolution
+                && preview.checklist.closable.contains(&res)
+            {
+                preview.resolution = res;
+            }
+            let step_label = req
+                .step_id
+                .and_then(|sid| closeout::step_label(&reads.summaries, sid));
+            preview.status_request = Some(closeout::ProposedStatus {
+                id: req.id,
+                resolution: req.resolution,
+                reason: req.reason,
+                step_label,
+            });
+        }
+        Ok(preview)
     }
 
     /// MOD-135 M3 D1: the item's pending follow-up drafts, by number: every run's
@@ -24839,6 +24864,152 @@ mod tests {
             ("htui", Some("FEAT"))
         );
         assert!(follow_up.acceptable());
+    }
+
+    /// MOD-154 D6: `close_out_preview` picks the newest pending `Closed` status request, formats
+    /// `step_label`, and overrides `preview.resolution` when `closable` contains it; `Open` and
+    /// `Blocked` requests are ignored.
+    #[tokio::test]
+    async fn close_out_preview_picks_newest_closed_request_and_overrides_closable_resolution() {
+        use htui_core::model::{NewStatusRequest, StatusRequestId};
+        use htui_core::store::DraftStore;
+
+        let harness = Harness::new().await;
+        harness_engine!(harness.orch, engine);
+
+        let older_closed = DraftStore::propose_status_request(
+            &harness.orch.store,
+            StepFence::Unleased,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Closed,
+                resolution: Some(Resolution::Concluded),
+                reason: "older conclusion".to_owned(),
+                step: ids::STEP_R3_RESEARCH_A,
+            },
+        )
+        .await
+        .expect("older closed");
+        let newest_closed = DraftStore::propose_status_request(
+            &harness.orch.store,
+            StepFence::Unleased,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Closed,
+                resolution: Some(Resolution::Withdrawn),
+                reason: "newest closed wins".to_owned(),
+                step: ids::STEP_R3_RESEARCH_A,
+            },
+        )
+        .await
+        .expect("newest closed");
+        DraftStore::propose_status_request(
+            &harness.orch.store,
+            StepFence::Unleased,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Blocked,
+                resolution: None,
+                reason: "newer blocked is ignored".to_owned(),
+                step: ids::STEP_R3_RESEARCH_A,
+            },
+        )
+        .await
+        .expect("newer blocked");
+
+        let preview = engine
+            .close_out_preview(ids::HTUI_ANA_1)
+            .await
+            .expect("preview");
+        assert_eq!(preview.resolution, Resolution::Withdrawn);
+        let sr = preview.status_request.expect("status_request");
+        assert_ne!(sr.id, older_closed.id);
+        assert_eq!(sr.id, newest_closed.id);
+        assert_eq!(sr.resolution, Some(Resolution::Withdrawn));
+        assert_eq!(sr.reason, "newest closed wins");
+        assert_eq!(sr.step_label.as_deref(), Some("research 0.1/0"));
+    }
+
+    /// MOD-154 D6: when the newest pending `Closed` request proposes a resolution that is NOT in
+    /// `checklist.closable`, `preview.status_request` rides along but `preview.resolution` stays
+    /// `checklist.proposed` (close-out law is never bypassed).
+    #[tokio::test]
+    async fn close_out_preview_keeps_checklist_proposal_when_request_resolution_not_closable() {
+        use htui_core::model::{NewStatusRequest, StatusRequestId};
+        use htui_core::store::DraftStore;
+
+        let harness = Harness::new().await;
+        unlanded_feat_3(&harness).await;
+        harness_engine!(harness.orch, engine);
+
+        let runs = harness
+            .orch
+            .store
+            .runs(ids::HTUI_FEAT_3)
+            .await
+            .expect("runs");
+        let step = &runs[0].steps[0];
+        let req = DraftStore::propose_status_request(
+            &harness.orch.store,
+            StepFence::Unleased,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Closed,
+                resolution: Some(Resolution::Done),
+                reason: "done despite unlanded work".to_owned(),
+                step: step.id,
+            },
+        )
+        .await
+        .expect("propose closed done");
+
+        let preview = engine
+            .close_out_preview(ids::HTUI_FEAT_3)
+            .await
+            .expect("preview");
+        assert_eq!(preview.resolution, Resolution::Withdrawn);
+        assert_eq!(preview.checklist.proposed, Resolution::Withdrawn);
+        let sr = preview.status_request.expect("status_request");
+        assert_eq!(sr.id, req.id);
+        assert_eq!(sr.resolution, Some(Resolution::Done));
+        assert_eq!(sr.reason, "done despite unlanded work");
+        assert_eq!(
+            sr.step_label.as_deref(),
+            Some(format!("{} {}.{}", step.phase_name, step.position, step.attempt).as_str())
+        );
+    }
+
+    /// MOD-154 D6: `Open` and `Blocked` pending status requests are ignored by `close_out_preview`.
+    #[tokio::test]
+    async fn close_out_preview_ignores_open_and_blocked_requests() {
+        use htui_core::model::{NewStatusRequest, StatusRequestId};
+        use htui_core::store::DraftStore;
+
+        let harness = Harness::new().await;
+        harness_engine!(harness.orch, engine);
+
+        for status in [Status::Open, Status::Blocked] {
+            DraftStore::propose_status_request(
+                &harness.orch.store,
+                StepFence::Unleased,
+                NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status: status,
+                    resolution: None,
+                    reason: format!("request {status}"),
+                    step: ids::STEP_R3_RESEARCH_A,
+                },
+            )
+            .await
+            .expect("propose");
+        }
+
+        let preview = engine
+            .close_out_preview(ids::HTUI_ANA_1)
+            .await
+            .expect("preview");
+        assert_eq!(preview.status_request, None);
+        assert_eq!(preview.resolution, preview.checklist.proposed);
     }
 
     /// MOD-135 M3 D6: `CloseOut`'s `follow_ups` are minted with the close: the draft accepted by
