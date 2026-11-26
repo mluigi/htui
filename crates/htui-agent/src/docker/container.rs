@@ -35,7 +35,7 @@ use crate::placement::{MountedDir, RelayView, TargetSession};
 use crate::probe::ProbeEnv;
 use crate::shell::quote;
 use crate::ssh::host::{RUNS_DIR, SESSION_DIR};
-use crate::target_channel::{ExecOutput, ExecSpec, StdinFrom, StdoutTo};
+use crate::target_channel::{ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo};
 
 /// How long one docker call of [`DockerHost`] may take. Nothing it runs pulls (`--pull never`),
 /// so a call past this is a daemon that hangs.
@@ -267,6 +267,8 @@ pub struct DockerHost {
     user: HostUser,
     helper: PathBuf,
     mounts: Mounts,
+    /// The box a client over ssh calls from, naming its transport failures (D1).
+    unreachable_from: Option<String>,
 }
 
 impl DockerHost {
@@ -287,6 +289,7 @@ impl DockerHost {
             user,
             helper,
             mounts: Mounts::Plain,
+            unreachable_from: None,
         }
     }
 
@@ -342,6 +345,18 @@ impl DockerHost {
     #[must_use]
     pub fn with_remote_runs(mut self, runs: RemoteRuns) -> Self {
         self.mounts = Mounts::Remote(runs);
+        self
+    }
+
+    /// This host, its CLI one over ssh ([`DockerCli::over_ssh`]), naming each transport failure
+    /// of a docker call as the target unreachable from `driver`, this box
+    /// ([`target_unreachable_from`](crate::ssh::target_unreachable_from), D1; MOD-131 M3 review
+    /// A-L1). Over ssh a call's [`ChannelError::Unreachable`] is only ever the transport's (ssh
+    /// itself, or the remote's docker CLI or daemon out of the login's reach): docker's own
+    /// answers come back as exits, which each verb reads itself.
+    #[must_use]
+    pub fn with_unreachable_from(mut self, driver: impl Into<String>) -> Self {
+        self.unreachable_from = Some(driver.into());
         self
     }
 
@@ -856,7 +871,9 @@ impl DockerHost {
         }
     }
 
-    /// `docker <argv…>` under [`DOCKER_TIMEOUT`], unclassified.
+    /// `docker <argv…>` under [`DOCKER_TIMEOUT`], unclassified; with
+    /// [`with_unreachable_from`](Self::with_unreachable_from) a transport failure names the
+    /// target unreachable from that box.
     async fn call(&self, verb: &'static str, argv: Vec<String>) -> Result<ExecOutput, String> {
         let spec = ExecSpec {
             verb,
@@ -868,7 +885,12 @@ impl DockerHost {
         self.cli
             .run_spec(&spec)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| match (err, &self.unreachable_from) {
+                (ChannelError::Unreachable(why), Some(driver)) => {
+                    crate::ssh::target_unreachable_from(driver, &why)
+                }
+                (err, _) => err.to_string(),
+            })
     }
 }
 

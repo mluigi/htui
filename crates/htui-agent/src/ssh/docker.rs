@@ -36,7 +36,9 @@ use super::{
 use crate::docker::channel::DockerChannel;
 use crate::docker::cli::DockerCli;
 use crate::docker::container::{DockerHost, DockerLocator, HostUser, RemoteRuns};
-use crate::docker::{RUN_ROOT, docker_failed, no_image, run_name};
+use crate::docker::{
+    RUN_ROOT, container_gone, container_stopped, docker_failed, no_image, run_name,
+};
 use crate::placement::TargetSession;
 use crate::target_channel::{
     ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel as _,
@@ -138,7 +140,7 @@ pub async fn read_identity(
     let out = channel
         .exec(&spec)
         .await
-        .map_err(|err| channel_sentence(driver_of(ssh), err))?;
+        .map_err(|err| channel_sentence(driver_of(ssh), err, None))?;
     if !out.ok() {
         return Err(ssh_docker_identity_unreadable(channel.dest(), &said(&out)));
     }
@@ -262,7 +264,8 @@ impl SshDockerHost {
     }
 
     /// `binding`'s target's [`DockerHost`]: made once, over the remote's docker CLI, running
-    /// containers as `identity`'s ids with the helper [`SshHost`] ensured there.
+    /// containers as `identity`'s ids with the helper [`SshHost`] ensured there; its transport
+    /// failures name the target unreachable from this box (D1).
     fn docker_for(
         &self,
         binding: &TargetBinding,
@@ -278,7 +281,7 @@ impl SshDockerHost {
                 "the helper on {dest} is not known: the run's first open did not ensure it"
             ));
         };
-        let docker = DockerHost::new(
+        let mut docker = DockerHost::new(
             DockerCli::over_ssh(self.ssh.cli().clone(), dest),
             self.ssh.box_id(),
             self.ssh.server_id(),
@@ -288,6 +291,9 @@ impl SshDockerHost {
         .with_remote_runs(RemoteRuns {
             home: identity.home.clone(),
         });
+        if let Some(driver) = driver_of(&self.ssh) {
+            docker = docker.with_unreachable_from(driver);
+        }
         Ok(Arc::clone(
             lock(&self.dockers)
                 .entry(target)
@@ -305,7 +311,7 @@ impl SshDockerHost {
     async fn sweep(&self, binding: &TargetBinding, run: RunId, driver: &str) -> Result<(), String> {
         let channel = self
             .channel(binding, run)
-            .map_err(|err| channel_sentence(Some(driver), err))?;
+            .map_err(|err| channel_sentence(Some(driver), err, None))?;
         let hop = ContainerHop::of(run);
         let mark = uuid::Uuid::new_v4().simple().to_string();
         let script = sweep_mark_command(&hop.pid_dir, &mark);
@@ -352,21 +358,43 @@ impl SshDockerHost {
     /// target, a crashed process's run is found once a run opens on the same target in a later
     /// process.
     ///
+    /// A target whose docker fails is warned about and skipped (MOD-131 M3 review A-M2), as the
+    /// worker's `KindTargets` skips a failing side: one remote out of reach never hides the runs
+    /// the others hold.
+    ///
     /// # Errors
-    /// A docker's failure, as a sentence.
+    /// When every target's docker failed and no run is known at all: their sentences, `; `
+    /// between them.
     pub async fn held(&self) -> Result<Vec<RunId>, String> {
         let dockers: Vec<(TargetId, Arc<DockerHost>)> = lock(&self.dockers)
             .iter()
             .map(|(target, docker)| (*target, Arc::clone(docker)))
             .collect();
+        let tried = dockers.len();
+        let mut failed = Vec::new();
         let mut runs = self.ssh.held();
         for (target, docker) in dockers {
-            let held = docker.held_runs().await?;
+            let held = match docker.held_runs().await {
+                Ok(held) => held,
+                Err(error) => {
+                    tracing::warn!(
+                        %target,
+                        %error,
+                        "the runs on an ssh_docker target's docker could not be listed; they \
+                         are found once it answers again"
+                    );
+                    failed.push(error);
+                    continue;
+                }
+            };
             let mut found = lock(&self.found);
             for run in held {
                 found.entry(run).or_insert(target);
                 runs.push(run);
             }
+        }
+        if tried > 0 && failed.len() == tried && runs.is_empty() {
+            return Err(failed.join("; "));
         }
         runs.sort_unstable();
         runs.dedup();
@@ -421,7 +449,7 @@ async fn exec_in(
     let out = channel
         .exec(&spec)
         .await
-        .map_err(|err| channel_sentence(Some(driver), err))?;
+        .map_err(|err| channel_sentence(Some(driver), err, Some(&hop.container)))?;
     if out.ok() {
         return Ok(());
     }
@@ -437,10 +465,18 @@ fn driver_of(ssh: &SshHost) -> Option<&str> {
 }
 
 /// A channel's failure as a sentence: an unreachable target as seen from `driver` when there is
-/// one (D1).
-fn channel_sentence(driver: Option<&str>, err: ChannelError) -> String {
+/// one (D1). A channel into `container` answers its own rows, the container gone or stopped, as
+/// [`ChannelError::Unreachable`] too: they are the container's, not the target out of reach, and
+/// stay as they are (MOD-131 M3 review A-L1).
+fn channel_sentence(driver: Option<&str>, err: ChannelError, container: Option<&str>) -> String {
     match (err, driver) {
-        (ChannelError::Unreachable(why), Some(driver)) => target_unreachable_from(driver, &why),
+        (ChannelError::Unreachable(why), Some(driver))
+            if !container.is_some_and(|container| {
+                why == container_gone(container) || why == container_stopped(container)
+            }) =>
+        {
+            target_unreachable_from(driver, &why)
+        }
         (err, _) => err.to_string(),
     }
 }

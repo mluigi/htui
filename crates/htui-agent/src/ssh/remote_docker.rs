@@ -4,7 +4,9 @@
 //! is `ssh … -- <host> <command string>` through the shared master, where the command string is
 //! [`remote_docker_command`], the docker argv under [`REMOTE_DOCKER_WRAPPER`]. The wrapper says
 //! when the remote login has no `docker`, and says docker's exit as the ssh wrapper does
-//! ([`EXITED`](super::cli::EXITED)), so a lost link is told apart from docker's own 255.
+//! ([`EXITED`](super::cli::EXITED)), so a lost link is told apart from docker's own 255. It says
+//! [`DOCKER_RUNS`] just before `docker` runs, so what the login said on stderr before it (a login
+//! rc's `stty: …`) is told apart from docker's own lines ([`docker_said`]).
 //! [`classify_transport`] reads ssh's failures and the remote daemon's off an answer before
 //! docker's own classification ([`crate::docker::cli::classify`]) sees it.
 
@@ -21,9 +23,31 @@ use crate::target_channel::{ChannelError, ExecOutput, started};
 /// docker's arguments.
 ///
 /// Without `docker` on the login's `PATH` it says `htui-exec: docker: not found` and exits 127;
-/// otherwise it runs `docker "$@"` and says `htui-exec: exit <status>` on stderr before it exits
-/// with the same status.
-pub const REMOTE_DOCKER_WRAPPER: &str = r#"command -v docker >/dev/null 2>&1 || { printf 'htui-exec: docker: not found\n' >&2; printf 'htui-exec: exit 127\n' >&2; exit 127; }; docker "$@"; s=$?; printf 'htui-exec: exit %s\n' "$s" >&2; exit $s"#;
+/// otherwise it says [`DOCKER_RUNS`] on stderr, runs `docker "$@"` and says `htui-exec: exit
+/// <status>` on stderr before it exits with the same status.
+pub const REMOTE_DOCKER_WRAPPER: &str = r#"command -v docker >/dev/null 2>&1 || { printf 'htui-exec: docker: not found\n' >&2; printf 'htui-exec: exit 127\n' >&2; exit 127; }; printf 'htui-docker: run\n' >&2; docker "$@"; s=$?; printf 'htui-exec: exit %s\n' "$s" >&2; exit $s"#;
+
+/// The line [`REMOTE_DOCKER_WRAPPER`] says on stderr just before `docker` runs (M3 review A-M1):
+/// before it, stderr is the login's; after it, docker's.
+pub const DOCKER_RUNS: &str = "htui-docker: run";
+
+/// `stderr`, a remote docker call's, after its first [`DOCKER_RUNS`] line: what docker said,
+/// without what the login said before it (a login rc that prints on stderr would otherwise put
+/// its line where docker's classifiers read docker's first). All of `stderr` when the line is
+/// not there: the wrapper never reached `docker`, or a full tail lost its front.
+///
+/// The marker ends its line: a login line left open (`printf x >&2`) shares it.
+#[must_use]
+pub fn docker_said(stderr: &str) -> &str {
+    let mut at = 0;
+    for line in stderr.split_inclusive('\n') {
+        at += line.len();
+        if line.trim_end().ends_with(DOCKER_RUNS) {
+            return &stderr[at..];
+        }
+    }
+    stderr
+}
 
 /// What [`REMOTE_DOCKER_WRAPPER`] says when the login has no `docker`.
 const NO_DOCKER: &str = "htui-exec: docker: not found";
@@ -43,8 +67,9 @@ pub fn remote_docker_command(args: &[String]) -> String {
 }
 
 /// `out`, a remote docker call's answer, as docker's own answer: the transport's failure
-/// ([`transport_failure`]) is the error; else `out` with the wrapper's last
-/// [`EXITED`](super::cli::EXITED) line stripped, for docker's own classification.
+/// ([`transport_failure`]) is the error; else `out` with only what docker said on stderr
+/// ([`docker_said`]) and the wrapper's last [`EXITED`](super::cli::EXITED) line stripped, for
+/// docker's own classification.
 ///
 /// # Errors
 /// What [`transport_failure`] answers.
@@ -52,7 +77,7 @@ pub fn classify_transport(mut out: ExecOutput, dest: &SshDest) -> Result<ExecOut
     if let Some(err) = transport_failure(out.code, &out.stderr, dest) {
         return Err(err);
     }
-    out.stderr = strip_exited(&out.stderr);
+    out.stderr = strip_exited(docker_said(&out.stderr));
     Ok(out)
 }
 
@@ -63,8 +88,9 @@ pub fn classify_transport(mut out: ExecOutput, dest: &SshDest) -> Result<ExecOut
 ///   what [`classify_exec`] names (host key, login, forwarding,
 ///   unreachable, or the link lost when an exec inside had started);
 ///
-/// then, on a non-zero exit with its `EXITED` line stripped and nothing started inside a
-/// container ([`STARTED`](crate::target_channel::STARTED) absent), all
+/// then, on a non-zero exit, on what docker said ([`docker_said`]: the login's lines before the
+/// wrapper's [`DOCKER_RUNS`] dropped) with its `EXITED` line stripped and nothing started inside
+/// a container ([`STARTED`](crate::target_channel::STARTED) absent), all
 /// [`ChannelError::Unreachable`]:
 ///
 /// - 127 with the wrapper's `htui-exec: docker: not found` last: [`ssh_docker_no_cli`];
@@ -81,7 +107,7 @@ pub fn transport_failure(code: Option<i32>, stderr: &str, dest: &SshDest) -> Opt
         return classify_exec(Some(255), stderr, dest);
     }
     let code = code.filter(|code| *code != 0)?;
-    let stderr = strip_exited(stderr);
+    let stderr = strip_exited(docker_said(stderr));
     if started(&stderr) {
         return None;
     }
@@ -118,7 +144,7 @@ pub fn transport_failure(code: Option<i32>, stderr: &str, dest: &SshDest) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_transport, transport_failure};
+    use super::{DOCKER_RUNS, classify_transport, docker_said, transport_failure};
     use crate::ssh::{
         SshDest, ssh_auth_refused, ssh_docker_daemon_unreachable, ssh_docker_no_cli,
         ssh_docker_permission_denied, ssh_link_lost, ssh_unreachable,
@@ -220,6 +246,64 @@ mod tests {
             ),
             ssh_docker_permission_denied(&dest())
         );
+    }
+
+    #[test]
+    fn the_logins_lines_before_the_marker_are_not_dockers() {
+        assert_eq!(docker_said("said\n"), "said\n");
+        assert_eq!(
+            docker_said("stty: no tty\nhtui-docker: run\nError: x\n"),
+            "Error: x\n"
+        );
+        assert_eq!(docker_said("open htui-docker: run\n"), "");
+        // Only the first marker is the wrapper's: a later one is what docker ran said.
+        assert_eq!(
+            docker_said(&format!(
+                "{DOCKER_RUNS}\nhtui-exec: started\n{DOCKER_RUNS}\n"
+            )),
+            format!("htui-exec: started\n{DOCKER_RUNS}\n")
+        );
+        let login = "stty: standard input: Inappropriate ioctl for device\nhtui-docker: run\n";
+        assert_eq!(
+            unreachable(
+                1,
+                &format!(
+                    "{login}Cannot connect to the Docker daemon at unix:///x.sock.\nhtui-exec: exit 1\n"
+                )
+            ),
+            ssh_docker_daemon_unreachable(
+                &dest(),
+                "Cannot connect to the Docker daemon at unix:///x.sock."
+            )
+        );
+        assert_eq!(
+            unreachable(
+                1,
+                &format!(
+                    "{login}permission denied while trying to connect to the docker API at x\nhtui-exec: exit 1\n"
+                )
+            ),
+            ssh_docker_permission_denied(&dest())
+        );
+        // Without the marker, the wrapper never ran docker: its own 127 still reads.
+        assert_eq!(
+            unreachable(
+                127,
+                "stty: no tty\nhtui-exec: docker: not found\nhtui-exec: exit 127\n"
+            ),
+            ssh_docker_no_cli(&dest())
+        );
+        let out = classify_transport(
+            ExecOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: format!("{login}Error: No such container: x\nhtui-exec: exit 1\n"),
+                stdout_bytes: 0,
+            },
+            &dest(),
+        )
+        .expect("docker's answer");
+        assert_eq!(out.stderr, "Error: No such container: x\n");
     }
 
     #[test]

@@ -20,8 +20,8 @@ use chrono::Utc;
 use htui_agent::docker::container::{DockerLocator, HostUser, REMOTE_SESSION_DIR, RelaySource};
 use htui_agent::docker::testkit::FakeDocker;
 use htui_agent::docker::{
-    HELPER_PATH, LABEL_BOX, LABEL_HELPER, LABEL_ROLE, LABEL_RUN, LABEL_SERVER, ROLE_RUN, no_image,
-    run_name,
+    HELPER_PATH, LABEL_BOX, LABEL_HELPER, LABEL_ROLE, LABEL_RUN, LABEL_SERVER, ROLE_RUN,
+    container_gone, container_stopped, no_image, run_name,
 };
 use htui_agent::launch::{ResolvedLaunch, Spawned};
 use htui_agent::placement::{MountedDir, Wrapped, spawn_wrapped};
@@ -32,9 +32,9 @@ use htui_agent::ssh::host::{
 };
 use htui_agent::ssh::testkit::{FAKE_HELPER, FakeSsh, write_fake_helper};
 use htui_agent::ssh::{
-    SshDest, SshLocator, ssh_auth_refused, ssh_docker_identity_unreadable, ssh_host_refused,
-    ssh_port_refused, ssh_run_path_too_long, ssh_unreachable, ssh_user_refused,
-    target_unreachable_from,
+    SshDest, SshLocator, ssh_auth_refused, ssh_docker_daemon_unreachable,
+    ssh_docker_identity_unreadable, ssh_host_refused, ssh_port_refused, ssh_run_path_too_long,
+    ssh_unreachable, ssh_user_refused, target_unreachable_from,
 };
 use htui_agent::target_channel::{ChannelError, ExecSpec, StdinFrom, StdoutTo, TargetChannel as _};
 use htui_core::model::{BoxId, RunId, Target, TargetBinding, TargetId, TargetKind};
@@ -935,6 +935,108 @@ async fn held_lists_this_servers_run_containers_on_an_opened_target() {
     assert_eq!(rig.docker.status(&run_name(theirs)), None);
     assert!(rig.docker.status(&run_name(foreign)).is_some(), "not ours");
     assert_eq!(host.held().await, Ok(vec![ours]));
+}
+
+/// One target that cannot be reached does not hide the runs the others answer (M3 review
+/// A-M2): it is warned about, and the rest are found.
+#[tokio::test]
+async fn held_answers_the_reachable_targets_when_one_is_not() {
+    let rig = Rig::new();
+    let other = FakeDocker::new(rig.scratch.path().join("d2"));
+    other.add_image(IMAGE, DIGEST);
+    other.helper(FAKE_HELPER);
+    rig.ssh.docker("g", &other.program());
+    let mut g = binding_on(json!({ "host": "g", "image": IMAGE }));
+    g.target.id = TargetId::from_uuid(Uuid::from_u128(0x8));
+    let (ours, theirs, there) = (rig.new_run(), rig.new_run(), rig.new_run());
+    // Another box of this server made a run container on h.
+    rig.docker_raw(&[
+        "run",
+        "-d",
+        "--name",
+        &run_name(theirs),
+        "--label",
+        &format!("{LABEL_BOX}={}", box_b()),
+        "--label",
+        &format!("{LABEL_SERVER}={SERVER_A}"),
+        "--label",
+        &format!("{LABEL_ROLE}={ROLE_RUN}"),
+        "--label",
+        &format!("{LABEL_RUN}={theirs}"),
+        IMAGE,
+    ]);
+    let host = rig.host().await;
+    host.open(&h(), ours).await.expect("the run opens on h");
+    host.open(&g, there).await.expect("the run opens on g");
+
+    rig.ssh.unreachable("g");
+    let mut want = vec![ours, theirs, there];
+    want.sort_unstable();
+    assert_eq!(host.held().await, Ok(want));
+}
+
+/// `held` fails only when no target's docker answered and nothing is known at all (A-M2).
+#[tokio::test]
+async fn held_fails_only_when_no_target_answers_and_no_run_is_known() {
+    let rig = Rig::new();
+    let host = rig.host().await;
+    let (released, run) = (rig.new_run(), rig.new_run());
+    host.open(&h(), released).await.expect("the run opens");
+    host.release(released).await.expect("released");
+
+    rig.ssh.unreachable(HOST);
+    let why = ssh_unreachable(
+        &dest(),
+        "ssh: connect to host h port 22: Connection refused",
+    );
+    assert_eq!(
+        host.held().await,
+        Err(target_unreachable_from(DRIVER, &why)),
+        "no target answered and no run is known"
+    );
+
+    std::fs::remove_file(rig.ssh.root().join("unreachable").join(HOST)).expect("reachable");
+    host.open(&h(), run).await.expect("the run opens");
+    rig.ssh.unreachable(HOST);
+    assert_eq!(
+        host.held().await,
+        Ok(vec![run]),
+        "the ssh side still knows its run"
+    );
+}
+
+/// D1 (M3 review A-L1): a transport failure of the run's docker names this box, as the ssh
+/// side's does; the container's own rows (gone, stopped) are not the target unreachable.
+#[tokio::test]
+async fn a_remote_docker_out_of_reach_names_this_box_and_a_gone_container_does_not() {
+    let rig = Rig::new();
+    let host = rig.host().await;
+    let run = rig.new_run();
+    let ctr = run_name(run);
+    let line = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?";
+    rig.docker
+        .fail_next("container inspect", 1, &format!("{line}\n"));
+    assert_eq!(
+        host.open(&h(), run).await,
+        Err(target_unreachable_from(
+            DRIVER,
+            &ssh_docker_daemon_unreachable(&dest(), line)
+        ))
+    );
+    host.open(&h(), run).await.expect("the run opens");
+
+    rig.docker.fail_next(
+        "exec",
+        1,
+        &format!("Error response from daemon: No such container: {ctr}\n"),
+    );
+    assert_eq!(host.open(&h(), run).await, Err(container_gone(&ctr)));
+    rig.docker.fail_next(
+        "exec",
+        1,
+        "Error response from daemon: container 0123456789ab is not running\n",
+    );
+    assert_eq!(host.open(&h(), run).await, Err(container_stopped(&ctr)));
 }
 
 #[tokio::test]

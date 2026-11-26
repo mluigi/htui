@@ -17,7 +17,9 @@
 //!   exists, as sshd's default (`StreamLocalBindUnlink no`) refuses it (MOD-131 plan P33);
 //! - `lose/<host>`: a one-shot lost link on a shared connection: the command runs, and once it
 //!   wrote to stdout the call says what it has so far and exits 255 without a word of its own,
-//!   leaving the command running.
+//!   leaving the command running;
+//! - `login/<host>`: what `host`'s login says on stderr before every command it runs, as a
+//!   login rc that prints (`stty: standard input: Inappropriate ioctl for device`) does.
 //!
 //! It parses the options [`SshCli`] gives (`-p`, `-l`, each `-R`, the `-o`
 //! pairs), then `--`, the host and the command string, which it runs as
@@ -109,6 +111,7 @@ if [ -f "$l" ] && mv "$l" "$l.$$" 2>/dev/null; then
 fi
 cmd=$(printf '%s\n' "$cmd" | sed "s|$TMPS|$base/tmp/htui-|g")
 cd "$base/home" || exit 255
+[ -f "$root/login/$host" ] && cat "$root/login/$host" >&2
 
 # remote P: where the remote path P of a forward is on this box.
 remote() {
@@ -168,7 +171,7 @@ impl FakeSsh {
     #[must_use]
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let root: PathBuf = dir.into();
-        for sub in ["hosts", "fail", "unreachable", "noforward", "lose"] {
+        for sub in ["hosts", "fail", "unreachable", "noforward", "lose", "login"] {
             std::fs::create_dir_all(root.join(sub)).expect("create the fake ssh's state");
         }
         write_executable::write_executable(&root.join("ssh"), FAKE_SSH);
@@ -247,6 +250,12 @@ impl FakeSsh {
     /// with no word of its own, and the command runs on. One-shot.
     pub fn lose_link_next(&self, host: &str) {
         write(&self.root.join("lose").join(host), "");
+    }
+
+    /// Every command `host` runs from now on is preceded by `stderr` on its stderr, as a login
+    /// rc that prints there does.
+    pub fn login_says(&self, host: &str, stderr: &str) {
+        write(&self.root.join("login").join(host), stderr);
     }
 
     /// `host`'s `uname` answers `os` (`-s`), `arch` (`-m`, `-p`, `-i`) and `hostname` (`-n`).

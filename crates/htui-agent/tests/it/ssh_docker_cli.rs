@@ -419,6 +419,93 @@ async fn a_link_lost_during_an_exec_is_link_lost() {
     );
 }
 
+/// A link lost once the exec had started (M3 review A-M3) leaves the command running in the
+/// container unless the channel kills its group there, as a deadline does.
+#[tokio::test]
+async fn a_link_lost_after_an_exec_started_kills_its_group_in_the_container() {
+    let rig = Rig::new();
+    let channel = rig.channel();
+    let group_file = rig.scratch().join("group");
+    let script = format!(
+        "echo $PPID > '{group}'; echo hi; sleep 300",
+        group = group_file.display()
+    );
+    rig.ssh.lose_link_next(HOST);
+    assert_eq!(
+        unreachable(channel.exec(&spec(&["sh", "-c", &script])).await),
+        ssh_link_lost(&dest())
+    );
+    let token = rig.last_token();
+    assert!(
+        rig.killed(&token),
+        "the kill exec crossed ssh: {:?}",
+        rig.docker.calls()
+    );
+    let group = std::fs::read_to_string(&group_file).expect("the group was written");
+    assert_group_gone(group.trim()).await;
+}
+
+/// A login whose rc talks on stderr (M3 review A-M1) puts its lines before docker's: docker's
+/// own answers, the daemon's and the container's, still read as they do without it, and the
+/// login's line reaches no answer.
+#[tokio::test]
+async fn a_login_that_talks_on_stderr_leaves_dockers_answers_as_they_are() {
+    let rig = Rig::new();
+    rig.ssh.login_says(
+        HOST,
+        "stty: standard input: Inappropriate ioctl for device\n",
+    );
+    let host = rig.host();
+    let run = RunId::from_uuid(Uuid::from_u128(0x102));
+    host.ensure_run(&probed(), run)
+        .await
+        .expect("a missing container is made");
+    assert_eq!(
+        rig.docker.status(&run_name(run)).as_deref(),
+        Some("running")
+    );
+
+    let inspect = strings(&["container", "inspect", "-f", "{{.State.Status}}", "nope"]);
+    assert_eq!(
+        unreachable(rig.cli().run("inspect", &inspect, SHORT).await),
+        container_gone("nope")
+    );
+    let gone = DockerChannel::new(rig.cli(), "gone".to_owned(), RUN_ROOT.to_owned());
+    assert_eq!(
+        unreachable(gone.exec(&spec(&["true"])).await),
+        container_gone("gone")
+    );
+
+    let line = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?";
+    rig.docker.fail_next("ps", 1, &format!("{line}\n"));
+    assert_eq!(
+        unreachable(rig.ps().await),
+        ssh_docker_daemon_unreachable(&dest(), line)
+    );
+    rig.docker.fail_next(
+        "ps",
+        1,
+        "Got permission denied while trying to connect to the docker API at unix:///var/run/docker.sock\n",
+    );
+    assert_eq!(
+        unreachable(rig.ps().await),
+        ssh_docker_permission_denied(&dest())
+    );
+
+    let out = rig.ps().await.expect("ps answers");
+    assert_eq!(out.stderr, "", "the login's line is not docker's");
+    let out = rig
+        .channel()
+        .exec(&spec(&["sh", "-c", "echo said >&2"]))
+        .await
+        .expect("the command's answer");
+    assert_eq!(
+        out.stderr, "said\n",
+        "the login's line is not the command's"
+    );
+    host.remove_run(run).await.expect("remove");
+}
+
 #[tokio::test]
 async fn the_deadline_kills_the_whole_group_inside_the_remote_container() {
     let rig = Rig::new();

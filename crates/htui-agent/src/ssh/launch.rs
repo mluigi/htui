@@ -35,7 +35,7 @@ use htui_core::model::RunId;
 
 use super::channel::{ssh_wrapper_dirs, ssh_wrapper_tail};
 use super::cli::{Forward, SshCli, classify_exec, strip_exited};
-use super::remote_docker::{remote_docker_command, transport_failure};
+use super::remote_docker::{docker_said, remote_docker_command, transport_failure};
 use super::{
     SshDest, ssh_env_name_refused, ssh_env_needs_stdin, ssh_env_value_refused, ssh_relay_not_open,
     ssh_staged_file_refused,
@@ -703,14 +703,19 @@ impl LaunchDecorator for SshLauncher {
     ///
     /// With a [`ContainerHop`] (MOD-131 M3 P40): first the transport's rows on the raw stderr
     /// ([`transport_failure`]: ssh's own, the link lost once the session had started, no docker
-    /// CLI, a daemon down or out of the login's reach), then docker's own on it without the
-    /// docker wrapper's exit line ([`crate::docker::cli::classify_exec`]: the container gone or
-    /// stopped, a program not in it, any other exec that never started).
+    /// CLI, a daemon down or out of the login's reach), then docker's own on what docker said
+    /// ([`docker_said`]) without the docker wrapper's exit line
+    /// ([`crate::docker::cli::classify_exec`]: the container gone or stopped, a program not in
+    /// it, any other exec that never started).
     fn classify(&self, code: Option<i32>, stderr: &str) -> Option<String> {
         match &self.hop {
             Some(hop) => transport_failure(code, stderr, &self.dest)
                 .or_else(|| {
-                    crate::docker::cli::classify_exec(code, &strip_exited(stderr), &hop.container)
+                    crate::docker::cli::classify_exec(
+                        code,
+                        &strip_exited(docker_said(stderr)),
+                        &hop.container,
+                    )
                 })
                 .map(|err| err.to_string()),
             None => classify_exec(code, stderr, &self.dest).map(|err| err.to_string()),
