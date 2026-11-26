@@ -2,6 +2,7 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[MOD-154](docs/decisions/mod/mod-154.md)** - `item_status` as a typed request (done, 2026-11-26)
 - **[MOD-128](docs/decisions/mod/mod-128.md)** - Toolbox bundle entries with linked parts and probe status (done, 2026-11-25)
 - **[MOD-118](docs/decisions/mod/mod-118.md)** - Requirements in Workspaces: nesting, splits, graph (done, 2026-11-25)
 - **[MOD-44](docs/decisions/mod/mod-44.md)** - Container execution environment (done, 2026-11-24)
