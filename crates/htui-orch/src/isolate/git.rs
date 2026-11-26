@@ -3879,12 +3879,16 @@ pub mod testkit {
         }
     }
 
-    /// `gix::init` and nothing else: a repository whose `HEAD` is unborn.
+    /// `gix::init`, then `HEAD` pointed at `main`: a repository whose `HEAD` is unborn and names
+    /// `main` whatever the developer's `init.defaultBranch` says, which `gix::init` reads from
+    /// the global git config. Every fixture repository and the store rows beside them say `main`.
     ///
     /// # Panics
     /// When the directory cannot be initialised.
     pub fn empty_repo(dir: &Path) {
-        gix::init(dir).expect("the repository is initialised");
+        let repository = gix::init(dir).expect("the repository is initialised");
+        std::fs::write(repository.git_dir().join("HEAD"), "ref: refs/heads/main\n")
+            .expect("the unborn HEAD names main");
     }
 
     /// A repository with one file `f` and one commit; returns the commit's hash.
