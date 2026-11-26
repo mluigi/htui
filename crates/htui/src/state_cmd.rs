@@ -433,12 +433,12 @@ fn workspace_for_cwd(cwd: &Path, folders: &[(WorkspaceId, PathBuf)]) -> Option<W
         .map(|(_, ws)| ws)
 }
 
-/// `--cwd` inside no checkout of this box.
+/// `--cwd` inside no checkout and no workspace folder of this box.
 fn cwd_unmatched(cwd: &Path) -> Failure {
     Failure::refused(
         ErrorCode::CwdUnmatched,
         format!(
-            "`{}` is in no repository registered on this box",
+            "`{}` is in no repository registered on this box and no workspace folder on it",
             cwd.display()
         ),
     )
@@ -817,7 +817,7 @@ pub enum ErrorCode {
     NoBox,
     /// `--cwd` cannot be resolved (2).
     CwdUnresolved,
-    /// `--cwd` is in no checkout registered on this box (2).
+    /// `--cwd` is in no checkout registered on this box and no workspace folder on it (2).
     CwdUnmatched,
     /// `--cwd`'s checkout is registered for two projects or more (2, A-9).
     CwdAmbiguous,

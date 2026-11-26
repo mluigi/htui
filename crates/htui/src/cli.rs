@@ -318,7 +318,9 @@ pub struct StateArgs {
     /// Scope to the project with this slug instead of the first workspace.
     #[arg(long, value_name = "SLUG", conflicts_with = "cwd")]
     pub project: Option<String>,
-    /// Scope to the project whose repository, registered on this box, contains PATH.
+    /// Scope to the project whose repository, registered on this box, contains PATH (the deepest
+    /// one); a PATH in no repository but inside a workspace folder of this box reads that
+    /// workspace.
     #[arg(long, value_name = "PATH")]
     pub cwd: Option<PathBuf>,
 }

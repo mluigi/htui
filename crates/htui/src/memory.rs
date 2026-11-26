@@ -668,7 +668,8 @@ async fn person_pin(
         return Err(StoreError::Constraint(PINS_NEED_A_REPO.to_owned()));
     }
     repos.sort_by_key(|repo| (!repo.is_primary, repo.id));
-    let mut best: Option<(Repo, Head)> = None;
+    // Review A-L7: with the branch it was read on, so the refusal below names it without a lookup.
+    let mut best: Option<(Repo, String, Head)> = None;
     let mut problem: Option<String> = None;
     // Review L6: the repos read here without an answer, named when a path is missing.
     let mut unread: Vec<String> = Vec::new();
@@ -684,9 +685,9 @@ async fn person_pin(
             Ok(Some(head)) => {
                 if best
                     .as_ref()
-                    .is_none_or(|(_, kept)| head.held.len() > kept.held.len())
+                    .is_none_or(|(_, _, kept)| head.held.len() > kept.held.len())
                 {
-                    best = Some((repo, head));
+                    best = Some((repo, branch, head));
                 }
             }
             Ok(None) => {
@@ -699,7 +700,7 @@ async fn person_pin(
             }
         }
     }
-    let Some((repo, head)) = best else {
+    let Some((repo, branch, head)) = best else {
         return Err(StoreError::Constraint(
             problem.unwrap_or_else(|| NO_CHECKOUT_HERE.to_owned()),
         ));
@@ -711,12 +712,7 @@ async fn person_pin(
             .cloned()
             .collect();
         return Err(StoreError::Constraint(not_at_head(
-            &repo.name,
-            repo.default_branch
-                .as_deref()
-                .expect("folders were skipped: the best repo is git"),
-            &missing,
-            &unread,
+            &repo.name, &branch, &missing, &unread,
         )));
     }
     Ok(NewMemoryPin {

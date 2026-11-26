@@ -855,6 +855,13 @@ async fn cwd_inside_a_workspace_folder_reads_the_workspace() {
     .await;
     assert_eq!(elsewhere.code(), 2, "{}", elsewhere.pretty());
     assert_eq!(elsewhere.error_code(), "cwd_unmatched");
+    // Review A-L1: the sentence names both things `--cwd` looks for.
+    let message = elsewhere.message();
+    assert!(
+        message
+            .ends_with("is in no repository registered on this box and no workspace folder on it"),
+        "{message}"
+    );
     db.drop_db().await;
 }
 
