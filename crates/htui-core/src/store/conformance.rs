@@ -59514,9 +59514,11 @@ mod tests {
     /// written. Two shapes of reference are checked, both taken from inline-code spans: a bare
     /// snake_case name of four or more underscores (a test in this crate) and `<file>.rs::<name>`
     /// (a test in the named file). A file the table below does not know is a failure, not a skip:
-    /// an unchecked reference is exactly the hole this test exists to close. Besides this module
-    /// and `mem.rs`, the table reads two `htui-store` integration tests at run time: `pg_criteria.rs`
-    /// and, for MOD-7 milestone 2's box editor, `box_identity.rs`. Spans that are not
+    /// an unchecked reference is exactly the hole this test exists to close. Besides this module,
+    /// the table reads `mem.rs` together with every `.rs` file under `src/store/mem/` (where the
+    /// `MemStore` unit tests live, one file per topic), and two `htui-store` integration tests,
+    /// all at run time: `pg_criteria.rs` and, for MOD-7 milestone 2's box editor,
+    /// `box_identity.rs`. Spans that are not
     /// plain snake_case are skipped, which is what keeps this test's own message templates -
     /// compiled into the source it scans - from being read as references.
     ///
@@ -59530,8 +59532,6 @@ mod tests {
     fn every_cross_referenced_test_name_exists() {
         /// This module's own source: the text that was compiled, doc comments included.
         const SELF: &str = include_str!("conformance.rs");
-        /// The sibling `MemStore` unit tests.
-        const MEM: &str = include_str!("mem.rs");
 
         /// Names the doc comments above delegate to that the tree does not carry **yet**: each is
         /// a `pg_criteria.rs` test T2 of MOD-4 writes, against a column or a concurrency the
@@ -59559,6 +59559,35 @@ mod tests {
                 .join("../htui-store/tests/it/box_identity.rs"),
         )
         .expect("read crates/htui-store/tests/it/box_identity.rs");
+        // The sibling `MemStore` unit tests: `mem.rs` and every `.rs` file under `src/store/mem/`
+        // (its tests live in `mem/tests/`, one file per topic), read at run time, in path order,
+        // as the one body of text the module's tests are written in.
+        let mem = {
+            let store = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store");
+            let mut files = vec![store.join("mem.rs")];
+            let mut dirs = vec![store.join("mem")];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(&dir)
+                    .unwrap_or_else(|err| panic!("read directory {}: {err}", dir.display()))
+                {
+                    let path = entry.expect("a directory entry").path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "rs") {
+                        files.push(path);
+                    }
+                }
+            }
+            files.sort();
+            files
+                .iter()
+                .map(|path| {
+                    std::fs::read_to_string(path)
+                        .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
 
         // `(` for a plain fn, `<` for a generic one: every case in this module is `fn name<S: ..>`.
         let defines = |source: &str, name: &str| {
@@ -59585,7 +59614,7 @@ mod tests {
                 }
                 let source = match file {
                     "conformance" => SELF,
-                    "mem" => MEM,
+                    "mem" => mem.as_str(),
                     "pg_criteria" => pg_criteria.as_str(),
                     "box_identity" => box_identity.as_str(),
                     other => panic!(
@@ -59621,9 +59650,9 @@ mod tests {
                 );
             } else if snake_case(token) && token.matches('_').count() >= 4 {
                 assert!(
-                    defines(SELF, token) || defines(MEM, token),
+                    defines(SELF, token) || defines(&mem, token),
                     "a doc comment names the test `{token}`, but neither `conformance.rs` nor \
-                     `mem.rs` defines a fn by that name"
+                     `mem.rs` or a file under `mem/` defines a fn by that name"
                 );
                 checked += 1;
             }
