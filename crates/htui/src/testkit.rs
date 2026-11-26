@@ -409,6 +409,9 @@ impl Harness {
                         // MOD-179 D11: a tool install shares the install's claim and cancel.
                         | StoreRequest::ToolInstallPlan { .. }
                         | StoreRequest::ToolInstallConfirm { .. }
+                        // MOD-131 M4 P58: a target install shares the install's claim and cancel.
+                        | StoreRequest::TargetInstallPlan { .. }
+                        | StoreRequest::TargetInstallConfirm { .. }
                         // MOD-179 M2-D2: the latest-version read, off the runtime's cache.
                         | StoreRequest::ToolVersions { .. }
                         // MOD-128 M2 D5: the readiness read, off the runtime's cache.

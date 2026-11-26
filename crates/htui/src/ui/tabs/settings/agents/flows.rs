@@ -967,6 +967,8 @@ impl AgentsSection {
             // reaches every section; Settings > Boxes owns them: it asked for them, and its code
             // tools list renders them (M2-D4).
             InstallFrame::ToolPlan(_) | InstallFrame::ToolDone(_) => {}
+            // MOD-131 M4 P60: a target install's own frames; Settings › Targets owns them.
+            InstallFrame::TargetPlan(_) | InstallFrame::TargetDone(_) => {}
         }
     }
 

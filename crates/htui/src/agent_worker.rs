@@ -214,6 +214,12 @@ pub const PROBE_TARGET: &str = "probe_target";
 pub const TARGET_PROBE_RUNNING: &str =
     "a target probe is running on this box; try again once it has finished";
 
+/// What a [`StoreRequest::ProbeTarget`] is refused with while a target install holds the install
+/// claim (MOD-131 M4 P58, P62): the install ends with the target's whole re-probe, and a second
+/// probe beside it would race it on the target's rows.
+pub const TARGET_INSTALL_RUNNING: &str =
+    "an agent install on a target is running on this box; probe once it has finished";
+
 /// P39, MOD-131 P12, M3 P43: only a docker, an ssh or an ssh_docker target is probed through
 /// [`StoreRequest::ProbeTarget`]; a machine's own (`local`) target is probed with its box.
 #[must_use]
@@ -472,6 +478,14 @@ enum InstallSubject {
     Agent(AgentId),
     /// A developer tool install for this tool seed key.
     Tool(String),
+    /// An adapter install for this registry row on an ssh or ssh_docker target (MOD-131 M4
+    /// P58). It ends with the target's whole re-probe, so it also excludes a target probe.
+    Target {
+        /// The target installed on.
+        target: htui_core::model::TargetId,
+        /// The registry row installed for.
+        agent: AgentId,
+    },
 }
 
 impl core::fmt::Display for InstallSubject {
@@ -479,6 +493,7 @@ impl core::fmt::Display for InstallSubject {
         match self {
             Self::Agent(agent_id) => write!(f, "agent {agent_id}"),
             Self::Tool(key) => write!(f, "tool `{key}`"),
+            Self::Target { target, agent } => write!(f, "agent {agent} on target {target}"),
         }
     }
 }
@@ -1037,6 +1052,14 @@ impl AgentRuntime {
         self.target_probe
             .as_ref()
             .is_some_and(|task| !task.is_finished())
+    }
+
+    /// Whether a target install holds the install claim (MOD-131 M4 P58): its re-probe is the
+    /// target's whole probe, so a `ProbeTarget` waits for it.
+    fn target_install_running(&self) -> bool {
+        self.install.as_ref().is_some_and(|live| {
+            matches!(live.subject, InstallSubject::Target { .. }) && !live.task.is_finished()
+        })
     }
 
     /// Called by the store loop right after each `go_online` (MOD-7 D11, blueprint D26). Awaits
@@ -1840,6 +1863,25 @@ impl AgentRuntime {
                 }
             }
             StoreRequest::InstallCancel => self.install_cancel(),
+            // MOD-131 M4 P58: an install on a target, under the same claim and cancel.
+            StoreRequest::TargetInstallPlan { target, agent_id } => {
+                match self
+                    .target_install_plan(backend, replies, addr, *target, *agent_id)
+                    .await
+                {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed("target_install_plan", &err)),
+                }
+            }
+            StoreRequest::TargetInstallConfirm { plan } => {
+                match self
+                    .target_install_confirm(backend, replies, addr, plan.clone())
+                    .await
+                {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed("target_install_confirm", &err)),
+                }
+            }
             StoreRequest::ToolInstallPlan { key } => {
                 match self
                     .tool_install_plan(backend, replies, addr, key.clone())
@@ -2322,7 +2364,6 @@ impl AgentRuntime {
         id: htui_core::model::TargetId,
     ) -> Result<Served, StoreError> {
         use htui_agent::docker::container::DockerProgram;
-        use htui_agent::ssh::host::SshProgram;
         use htui_core::model::TargetKind;
 
         let writer = backend.writer().ok_or_else(|| {
@@ -2331,6 +2372,10 @@ impl AgentRuntime {
         let here = registered_box(backend).await?;
         if self.target_probe_running() {
             return Err(StoreError::Backend(TARGET_PROBE_RUNNING.to_owned()));
+        }
+        // MOD-131 M4 P58: a target install ends with this very probe of its target.
+        if self.target_install_running() {
+            return Err(StoreError::Backend(TARGET_INSTALL_RUNNING.to_owned()));
         }
         let target = writer.target(id).await?;
         if target.retired_at.is_some() {
@@ -2356,18 +2401,7 @@ impl AgentRuntime {
             }
             // MOD-131 D1: any box drives an ssh or ssh_docker target, so its binding is not
             // asked.
-            TargetKind::Ssh | TargetKind::SshDocker => {
-                let program = match &self.ssh_cli {
-                    Some(cli) => SshProgram::At(cli.clone()),
-                    None => SshProgram::OnPath(self.probe_env()?.0),
-                };
-                let helper = self.ssh_helper.clone();
-                if target.kind == TargetKind::Ssh {
-                    TargetProgram::Ssh { program, helper }
-                } else {
-                    TargetProgram::SshDocker { program, helper }
-                }
-            }
+            TargetKind::Ssh | TargetKind::SshDocker => self.ssh_target_program(target.kind)?,
             TargetKind::Local | TargetKind::Enrolled => {
                 return Err(StoreError::Constraint(probe_kind_refused(&target.name)));
             }
@@ -2797,6 +2831,173 @@ impl AgentRuntime {
         ));
         self.install = Some(LiveInstall {
             subject: InstallSubject::Tool(key),
+            phase: LivePhase::Installing,
+            cancel,
+            task,
+        });
+        Ok(Served::Deferred)
+    }
+
+    /// How this runtime reaches an ssh or ssh_docker target (MOD-131 P12, M3 P43): its ssh
+    /// client (the injected one, else `ssh` on the probe env's `PATH`) and the helper to upload.
+    /// A target probe and a target install build it alike (M4 A9).
+    fn ssh_target_program(
+        &self,
+        kind: htui_core::model::TargetKind,
+    ) -> Result<TargetProgram, StoreError> {
+        use htui_agent::ssh::host::SshProgram;
+
+        let program = match &self.ssh_cli {
+            Some(cli) => SshProgram::At(cli.clone()),
+            None => SshProgram::OnPath(self.probe_env()?.0),
+        };
+        let helper = self.ssh_helper.clone();
+        Ok(if kind == htui_core::model::TargetKind::SshDocker {
+            TargetProgram::SshDocker { program, helper }
+        } else {
+            TargetProgram::Ssh { program, helper }
+        })
+    }
+
+    /// The refusals a target install's two requests share (MOD-131 M4 P58, P52), in this order
+    /// and **before anything is spawned**: no installer; no writer, or one that refuses
+    /// `agent_box` (`recording_writer`: the install ends by recording the re-probe); an
+    /// unregistered box; the install claim held ([`claim_is_free`](Self::claim_is_free)); a
+    /// target probe running ([`TARGET_PROBE_RUNNING`]); then the target as stored: retired
+    /// ([`target_retired`](htui_core::store::traits::target_retired)), of a kind other than ssh
+    /// and ssh_docker
+    /// ([`target_install_kind_refused`](htui_agent::install::target::target_install_kind_refused)),
+    /// unbound ([`target_not_bound`](htui_core::model::target_not_bound): probe it first). Any
+    /// box installs on an ssh or ssh_docker target (D1): its binding's box is not asked.
+    async fn target_install_start(
+        &self,
+        backend: &Backend,
+        id: htui_core::model::TargetId,
+    ) -> Result<TargetInstallStart, StoreError> {
+        use htui_core::model::TargetKind;
+
+        let config = self.install_config()?;
+        let writer = recording_writer(backend)?;
+        let here = registered_box(backend).await?;
+        self.claim_is_free()?;
+        if self.target_probe_running() {
+            return Err(StoreError::Backend(TARGET_PROBE_RUNNING.to_owned()));
+        }
+        let target = writer.target(id).await?;
+        if target.retired_at.is_some() {
+            return Err(StoreError::Constraint(
+                htui_core::store::traits::target_retired(&target.name),
+            ));
+        }
+        if !matches!(target.kind, TargetKind::Ssh | TargetKind::SshDocker) {
+            return Err(StoreError::Constraint(
+                htui_agent::install::target::target_install_kind_refused(&target.name, target.kind),
+            ));
+        }
+        if target.box_id.is_none() {
+            return Err(StoreError::Constraint(htui_core::model::target_not_bound(
+                &target.name,
+            )));
+        }
+        Ok(TargetInstallStart {
+            config,
+            writer,
+            here,
+            target,
+        })
+    }
+
+    /// The [`StoreRequest::TargetInstallPlan`] path (MOD-131 M4 P58).
+    ///
+    /// [`target_install_start`](Self::target_install_start)'s refusals, then the row: no such
+    /// row, or one that declares no source. Nothing is spawned before the last of them; the
+    /// host, the install site, the facts and the registry are the task's
+    /// ([`run_target_install_plan`]).
+    async fn target_install_plan(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        target: htui_core::model::TargetId,
+        agent_id: AgentId,
+    ) -> Result<Served, StoreError> {
+        let start = self.target_install_start(backend, target).await?;
+        let agent = row_for(backend, agent_id).await?.agent;
+        declares_a_source(&agent)?;
+        let program = self.ssh_target_program(start.target.kind)?;
+        let cwd = std::env::current_dir().map_err(|err| {
+            StoreError::Backend(format!("this process has no working directory: {err}"))
+        })?;
+
+        let cancel = CancellationToken::new();
+        let frames = Frames::new(replies.clone(), addr);
+        let answer = frames.answer(install_failed);
+        let task = tokio::spawn(answering(
+            "target install plan",
+            run_target_install_plan(
+                TargetPlanArgs {
+                    start,
+                    agent,
+                    program,
+                    cwd,
+                    frames,
+                },
+                cancel.clone(),
+            ),
+            Some(answer),
+        ));
+        self.install = Some(LiveInstall {
+            subject: InstallSubject::Target {
+                target,
+                agent: agent_id,
+            },
+            phase: LivePhase::Planning,
+            cancel,
+            task,
+        });
+        Ok(Served::Deferred)
+    }
+
+    /// The [`StoreRequest::TargetInstallConfirm`] path (MOD-131 M4 P58).
+    ///
+    /// [`target_install_start`](Self::target_install_start)'s refusals for the plan's target, then
+    /// the plan's row; as [`install_confirm`](Self::install_confirm), the plan in hand is the
+    /// evidence of a source, and the verb re-checks its paths (MOD-20 H-16). The [`Writer`] is
+    /// **taken**: the task records the target's re-probe (P59).
+    async fn target_install_confirm(
+        &mut self,
+        backend: &Backend,
+        replies: &mpsc::UnboundedSender<ReplyEnvelope>,
+        addr: ReplyAddr,
+        plan: Box<htui_agent::install::target::TargetInstallPlan>,
+    ) -> Result<Served, StoreError> {
+        let target = plan.target;
+        let start = self.target_install_start(backend, target).await?;
+        let summary = row_for(backend, plan.plan.agent_id).await?;
+        let program = self.ssh_target_program(start.target.kind)?;
+
+        let agent_id = summary.agent.id;
+        let cancel = CancellationToken::new();
+        let frames = Frames::new(replies.clone(), addr);
+        let answer = frames.answer(install_failed);
+        let task = tokio::spawn(answering(
+            "target install",
+            run_target_install(TargetInstallArgs {
+                backend: backend.clone(),
+                start,
+                plan,
+                agent: summary.agent,
+                program,
+                cancel: cancel.clone(),
+                frames,
+            }),
+            Some(answer),
+        ));
+        self.install = Some(LiveInstall {
+            subject: InstallSubject::Target {
+                target,
+                agent: agent_id,
+            },
             phase: LivePhase::Installing,
             cancel,
             task,
@@ -5468,6 +5669,412 @@ async fn run_install(args: InstallArgs) {
         }),
     };
     frames.reply(&addr, reply);
+}
+
+/// What a target install's arm has checked and the task goes on with (MOD-131 M4 P58).
+struct TargetInstallStart {
+    config: InstallConfig,
+    /// Taken at the arm: the plan task reads the target and the boxes through it, the install
+    /// task also records the re-probe.
+    writer: Writer,
+    /// This box: the re-probe's prober and the host the install runs from.
+    here: BoxId,
+    /// The target as the arm read it: ssh or ssh_docker, bound, not retired.
+    target: htui_core::model::Target,
+}
+
+/// Everything a target pre-flight's task owns (MOD-131 M4 P58).
+struct TargetPlanArgs {
+    start: TargetInstallStart,
+    agent: Agent,
+    program: TargetProgram,
+    /// This box's working directory: the registry cache's root is this box's (A1).
+    cwd: std::path::PathBuf,
+    frames: Frames,
+}
+
+/// Everything a target install's task owns (MOD-131 M4 P58, P59).
+struct TargetInstallArgs {
+    /// Read by the re-probe, as a `ProbeTarget`'s is.
+    backend: Backend,
+    start: TargetInstallStart,
+    plan: Box<htui_agent::install::target::TargetInstallPlan>,
+    agent: Agent,
+    program: TargetProgram,
+    cancel: CancellationToken,
+    frames: Frames,
+}
+
+/// The ssh client and the helper of an ssh or ssh_docker target's program.
+fn ssh_parts(
+    program: &TargetProgram,
+) -> Option<(&htui_agent::ssh::host::SshProgram, Option<&std::path::Path>)> {
+    match program {
+        TargetProgram::Ssh { program, helper } | TargetProgram::SshDocker { program, helper } => {
+            Some((program, helper.as_deref()))
+        }
+        TargetProgram::Docker(_) => None,
+    }
+}
+
+/// `target`'s binding as stored now: its bound box and the machine that box runs on.
+async fn target_binding(
+    writer: &Writer,
+    id: htui_core::model::TargetId,
+) -> Result<htui_core::model::TargetBinding, String> {
+    let text = |err: StoreError| err.to_string();
+    let target = writer.target(id).await.map_err(text)?;
+    let boxes = box_rows(writer).await.map_err(text)?;
+    let (bound, host) = target_place(&target, &boxes);
+    Ok(htui_core::model::TargetBinding {
+        target,
+        bound,
+        host,
+    })
+}
+
+/// The registry entry a row installs from (`discovery.install.id`), or MOD-20's `NoSource`.
+fn registry_entry(agent: &Agent) -> Result<String, PlanError> {
+    serde_json::from_value::<AgentLaunch>(agent.launch.clone())
+        .ok()
+        .and_then(|launch| launch.discovery)
+        .and_then(|discovery| discovery.install)
+        .map(|install| install.id)
+        .ok_or_else(|| PlanError::NoSource {
+            agent: agent.name.clone(),
+        })
+}
+
+/// This box's ssh host for an install on a target: its failure (no ssh client, not Linux, no
+/// helper) is this box's, never the target's, so it is never written (MOD-131 P12).
+async fn install_host(
+    start: &TargetInstallStart,
+    program: &TargetProgram,
+) -> Result<htui_agent::ssh::host::SshHost, String> {
+    let (program, helper) = ssh_parts(program).ok_or_else(|| {
+        htui_agent::install::target::target_install_kind_refused(
+            &start.target.name,
+            start.target.kind,
+        )
+    })?;
+    htui_agent::ssh::host::SshHost::on_this_box(
+        start.here,
+        start.writer.server_id(),
+        program.clone(),
+        helper.map(std::path::Path::to_path_buf),
+    )
+    .await
+}
+
+/// A target pre-flight, in its own task (MOD-131 M4 P58): this box's ssh host, the target's
+/// install site and its root's facts (the verb's `Facts`), then MOD-20's steps 2–7 over them
+/// ([`plan_from`](htui_agent::install::plan_from)) with the registry cache under this box's
+/// root (A1). No archive byte.
+///
+/// [`run_plan`]'s three shapes of answer: a plan is a consent pane
+/// ([`InstallFrame::TargetPlan`]), a network failure carries the by-hand steps, and every other
+/// failure (the host's, the site's, the plan's) is an ordinary request failure. `x` drops the
+/// future; a site dropped open removes its install container from a spawned task.
+async fn run_target_install_plan(args: TargetPlanArgs, cancel: CancellationToken) {
+    let TargetPlanArgs {
+        start,
+        agent,
+        program,
+        cwd,
+        frames,
+    } = args;
+    let addr = frames.addr();
+
+    let installer = match Installer::new(start.config.clone()) {
+        Ok(installer) => installer,
+        Err(err) => {
+            frames.reply(
+                &addr,
+                StoreReply::Install(InstallFrame::Failed {
+                    message: err.to_string(),
+                    manual: None,
+                }),
+            );
+            return;
+        }
+    };
+    let planned = tokio::select! {
+        () = cancel.cancelled() => {
+            frames.reply(&addr, StoreReply::Install(InstallFrame::Cancelled));
+            return;
+        }
+        planned = plan_on_target(&installer, &start, &agent, &program, cwd) => planned,
+    };
+    let reply = match planned {
+        Ok(plan) => StoreReply::Install(InstallFrame::TargetPlan(Box::new(plan))),
+        Err(reply) => *reply,
+    };
+    frames.reply(&addr, reply);
+}
+
+/// [`run_target_install_plan`]'s work: the plan, or the reply that says why there is none.
+async fn plan_on_target(
+    installer: &Installer,
+    start: &TargetInstallStart,
+    agent: &Agent,
+    program: &TargetProgram,
+    cwd: std::path::PathBuf,
+) -> Result<htui_agent::install::target::TargetInstallPlan, Box<StoreReply>> {
+    let refused = |message: String| {
+        Box::new(StoreReply::Failed {
+            request: "target_install_plan",
+            message,
+        })
+    };
+    // A1: the registry cache is this box's, under this box's root.
+    let cache_root = htui_agent::probe::install_root(&start.config.apply_to(ProbeEnv::host(cwd)))
+        .ok_or_else(|| {
+        refused(
+            PlanError::NoRoot {
+                var: htui_agent::probe::INSTALL_ROOT_VAR,
+            }
+            .to_string(),
+        )
+    })?;
+    let id = registry_entry(agent).map_err(|err| refused(err.to_string()))?;
+    let binding = target_binding(&start.writer, start.target.id)
+        .await
+        .map_err(refused)?;
+    let host = install_host(start, program).await.map_err(refused)?;
+    let scratch = tempfile::tempdir().map_err(|err| {
+        refused(format!(
+            "the install's scratch directory could not be made: {err}"
+        ))
+    })?;
+    let site = htui_agent::ssh::install::open(&host, &binding, &id, scratch.path())
+        .await
+        .map_err(refused)?;
+    let planned =
+        htui_agent::install::plan_from(installer, agent, site.facts(), &cache_root, Utc::now())
+            .await;
+    let place = site.place().to_owned();
+    let home = site.facts().home.clone();
+    site.close().await;
+    match planned {
+        Ok(plan) => Ok(htui_agent::install::target::TargetInstallPlan {
+            target: binding.target.id,
+            target_name: binding.target.name,
+            place,
+            home,
+            plan,
+        }),
+        Err(PlanError::Network { message, manual }) => {
+            Err(Box::new(StoreReply::Install(InstallFrame::Failed {
+                message,
+                manual: Some(manual),
+            })))
+        }
+        Err(err) => Err(refused(err.to_string())),
+    }
+}
+
+/// A confirmed target install, in its own task (MOD-131 M4 P58, P59): this box's host, the
+/// install site, P51's steps ([`install_through`](htui_agent::install::target::install_through):
+/// download and verify here, upload, the verb there), the site closed, then the target's
+/// **whole** re-probe, exactly `ProbeTarget`'s body, whose rows and record (by this box) are the
+/// only writes. The verdict is the agent's row on the bound box read back (`R-AGT-6`); the
+/// remote pipeline's own probe only decided keep or roll back.
+///
+/// Every frame goes to the request's own address; [`InstallFrame::TargetDone`] is sent after the
+/// re-probe was recorded. Cancel is observed through the download and the upload; once the verb
+/// runs it finishes. A failure before the verb answered (the host, the site, the download, the
+/// upload, the verb's transport) re-probes nothing: the target was not changed.
+async fn run_target_install(args: TargetInstallArgs) {
+    use htui_agent::install::target::{TargetInstallDone, TargetInstallJob, install_through};
+
+    let TargetInstallArgs {
+        backend,
+        start,
+        plan,
+        agent,
+        program,
+        cancel,
+        frames,
+    } = args;
+    let addr = frames.addr();
+    let failed = |message: String| {
+        StoreReply::Install(InstallFrame::Failed {
+            message,
+            manual: None,
+        })
+    };
+
+    let installer = match Installer::new(start.config.clone()) {
+        Ok(installer) => installer,
+        Err(err) => {
+            frames.reply(&addr, failed(err.to_string()));
+            return;
+        }
+    };
+    let mut progress = |frame: InstallProgress| {
+        frames.reply(
+            &addr,
+            StoreReply::Install(InstallFrame::Progress {
+                phase: frame.phase,
+                done: frame.done,
+                total: frame.total,
+            }),
+        );
+    };
+
+    let remote = tokio::select! {
+        () = cancel.cancelled() => Err(InstallError::Cancelled),
+        prepared = prepare_target_install(&backend, &start, &plan, &agent, &program) => {
+            match prepared {
+                Err(message) => Err(InstallError::Transport { message }),
+                Ok((site, scratch, existing)) => {
+                    let job = TargetInstallJob {
+                        plan: &plan,
+                        agent: &agent,
+                        box_id: existing.0,
+                        existing: existing.1.as_ref(),
+                    };
+                    let outcome = install_through(
+                        site.site(),
+                        &installer,
+                        job,
+                        scratch.path(),
+                        &mut progress,
+                        &cancel,
+                    )
+                    .await;
+                    site.close().await;
+                    outcome
+                }
+            }
+        }
+    };
+    let remote = match remote {
+        Ok(remote) => remote,
+        Err(InstallError::Cancelled) => {
+            frames.reply(&addr, StoreReply::Install(InstallFrame::Cancelled));
+            return;
+        }
+        Err(InstallError::Network { message, manual }) => {
+            frames.reply(
+                &addr,
+                StoreReply::Install(InstallFrame::Failed {
+                    message,
+                    manual: Some(manual),
+                }),
+            );
+            return;
+        }
+        Err(err) => {
+            frames.reply(&addr, failed(err.to_string()));
+            return;
+        }
+    };
+
+    // P59: the whole target probe, as `ProbeTarget` runs it, its frames this request's.
+    progress(InstallProgress {
+        phase: htui_agent::install::InstallPhase::Probing,
+        done: 0,
+        total: None,
+    });
+    let probe = TargetProbeArgs {
+        backend: backend.clone(),
+        writer: start.writer.clone(),
+        here: start.here,
+        target: start.target.id,
+        program,
+        frames: Frames::new(frames.tx.clone(), addr.clone()),
+    };
+    let mut name = start.target.name.clone();
+    let mut login = Vec::new();
+    let probed = match ssh_parts(&probe.program) {
+        Some((ssh, helper)) if matches!(probe.program, TargetProgram::SshDocker { .. }) => {
+            probe_one_ssh_docker_target(&probe, ssh, helper, &mut name, &mut login).await
+        }
+        Some((ssh, helper)) => {
+            probe_one_ssh_target(&probe, ssh, helper, &mut name, &mut login).await
+        }
+        None => Err(htui_agent::install::target::target_install_kind_refused(
+            &start.target.name,
+            start.target.kind,
+        )),
+    };
+    let verdict = match probed {
+        Ok(_) => installed_status(&backend, &start.writer, start.target.id, agent.id).await,
+        Err(why) => Err(why),
+    };
+    let done = TargetInstallDone {
+        target: start.target.id,
+        target_name: name,
+        agent_name: agent.name.clone(),
+        remote,
+        verdict,
+    };
+    frames.reply(
+        &addr,
+        StoreReply::Install(InstallFrame::TargetDone(Box::new(done))),
+    );
+}
+
+/// The install site of a confirmed target install, the scratch directory its files go through,
+/// and the bound box with its stored row for the agent (the verb's probe honours a `manual`
+/// source). A failure is the sentence: nothing was sent.
+async fn prepare_target_install(
+    backend: &Backend,
+    start: &TargetInstallStart,
+    plan: &htui_agent::install::target::TargetInstallPlan,
+    agent: &Agent,
+    program: &TargetProgram,
+) -> Result<
+    (
+        htui_agent::ssh::install::InstallSite,
+        tempfile::TempDir,
+        (BoxId, Option<AgentBox>),
+    ),
+    String,
+> {
+    let text = |err: StoreError| err.to_string();
+    let binding = target_binding(&start.writer, start.target.id).await?;
+    let bound = binding
+        .target
+        .box_id
+        .ok_or_else(|| htui_core::model::target_not_bound(&binding.target.name))?;
+    let existing = backend
+        .agent_boxes(bound)
+        .await
+        .map_err(text)?
+        .into_iter()
+        .find(|row| row.agent_id == agent.id);
+    let host = install_host(start, program).await?;
+    let scratch = tempfile::tempdir()
+        .map_err(|err| format!("the install's scratch directory could not be made: {err}"))?;
+    let site =
+        htui_agent::ssh::install::open(&host, &binding, &plan.plan.registry_id, scratch.path())
+            .await?;
+    Ok((site, scratch, (bound, existing)))
+}
+
+/// The agent's status on `target`'s bound box as the re-probe recorded it: `None` when it wrote
+/// no row (or one with no status) for the agent (MOD-131 M4 P59).
+async fn installed_status(
+    backend: &Backend,
+    writer: &Writer,
+    target: htui_core::model::TargetId,
+    agent: AgentId,
+) -> Result<Option<ProbeStatus>, String> {
+    let text = |err: StoreError| err.to_string();
+    let target = writer.target(target).await.map_err(text)?;
+    let Some(bound) = target.box_id else {
+        return Err(htui_core::model::target_not_bound(&target.name));
+    };
+    Ok(backend
+        .agent_boxes(bound)
+        .await
+        .map_err(text)?
+        .into_iter()
+        .find(|row| row.agent_id == agent)
+        .and_then(|row| row.probe?.get("status").cloned())
+        .and_then(|status| serde_json::from_value::<ProbeStatus>(status).ok()))
 }
 
 /// Everything the tool pre-flight task owns (MOD-179 D11).
@@ -22442,6 +23049,380 @@ done
                 other => panic!("refused inline: {other:?}"),
             }
             runtime.target_probe.take().expect("still held").abort();
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MOD-131 M4 T5: a target install's refusals, its claim and its cancel (plan P58)
+    // -----------------------------------------------------------------------------------------
+
+    mod target_install {
+        use super::*;
+        use htui_agent::install::target::{TargetInstallPlan, target_install_kind_refused};
+        use htui_core::model::{
+            NewRemoteBox, NewTarget, OsFamily, Target, TargetId, TargetKind, target_not_bound,
+        };
+        use htui_core::seed::LOCAL_TARGET_ID;
+        use htui_core::store::traits::target_retired;
+
+        /// Which of the two requests a case serves.
+        #[derive(Debug, Clone, Copy)]
+        enum Ask {
+            Plan,
+            Confirm,
+        }
+
+        impl Ask {
+            fn name(self) -> &'static str {
+                match self {
+                    Self::Plan => "target_install_plan",
+                    Self::Confirm => "target_install_confirm",
+                }
+            }
+
+            fn request(self, target: TargetId, agent_id: AgentId) -> StoreRequest {
+                match self {
+                    Self::Plan => StoreRequest::TargetInstallPlan { target, agent_id },
+                    Self::Confirm => StoreRequest::TargetInstallConfirm {
+                        plan: Box::new(target_plan(target, agent_id)),
+                    },
+                }
+            }
+        }
+
+        /// A plan for `agent_id` on `target`, as a pre-flight would have answered it.
+        fn target_plan(target: TargetId, agent_id: AgentId) -> TargetInstallPlan {
+            TargetInstallPlan {
+                target,
+                target_name: "devbox".to_owned(),
+                place: "devbox".to_owned(),
+                home: std::path::PathBuf::from("/home/me"),
+                plan: demo_plan(
+                    agent_id,
+                    std::path::PathBuf::from("/home/me/.local/share/htui/agents"),
+                    "http://127.0.0.1:1/archive.zip".to_owned(),
+                ),
+            }
+        }
+
+        /// A runtime with an installer whose registry is a closed port: nothing it could reach.
+        fn installing() -> AgentRuntime {
+            AgentRuntime::new(DriverFactory::new()).with_installer(InstallConfig::new(
+                "http://127.0.0.1:1".to_owned(),
+                Some(std::path::PathBuf::from("/nonexistent/htui-agents")),
+            ))
+        }
+
+        /// A target of `kind` named `name`, unbound.
+        async fn target(store: &MemStore, kind: TargetKind, name: &str) -> Target {
+            let locator = match kind {
+                TargetKind::Docker => json!({ "image": "img:1" }),
+                TargetKind::SshDocker => json!({ "host": "devbox", "image": "img:1" }),
+                TargetKind::Enrolled => json!({}),
+                _ => json!({ "host": "devbox" }),
+            };
+            store
+                .create_target(NewTarget {
+                    id: TargetId::new(),
+                    name: name.to_owned(),
+                    kind,
+                    locator,
+                })
+                .await
+                .expect("a target")
+        }
+
+        /// An ssh target bound by this box to a new remote box.
+        async fn bound_ssh(store: &MemStore, name: &str) -> Target {
+            let target = target(store, TargetKind::Ssh, name).await;
+            store
+                .bind_remote_box(NewRemoteBox {
+                    id: BoxId::new(),
+                    owner: ids::BOX,
+                    hostname: format!("{name}.example"),
+                    os_family: OsFamily::Linux,
+                    target: target.id,
+                })
+                .await
+                .expect("bound")
+                .target
+        }
+
+        /// The demo store with an installable row and one that declares no source.
+        async fn store() -> (MemStore, AgentId, AgentId) {
+            let store = MemStore::demo();
+            let (installable, sourceless) = (AgentId::new(), AgentId::new());
+            for row in [
+                install_row(installable, "demo", true),
+                install_row(sourceless, "plain", false),
+            ] {
+                store.upsert_agent(&row, None).await.expect("the row lands");
+            }
+            (store, installable, sourceless)
+        }
+
+        /// A held claim of `subject`, its task parked.
+        fn hold(runtime: &mut AgentRuntime, subject: InstallSubject) -> CancellationToken {
+            let cancel = CancellationToken::new();
+            runtime.install = Some(LiveInstall {
+                subject,
+                phase: LivePhase::Installing,
+                cancel: cancel.clone(),
+                task: tokio::spawn(std::future::pending()),
+            });
+            cancel
+        }
+
+        /// Ends a held claim.
+        fn release(runtime: &mut AgentRuntime) {
+            if let Some(live) = runtime.install.take() {
+                live.task.abort();
+            }
+        }
+
+        /// The sentence `ask` is refused with inline, nothing spawned and the claim untouched.
+        async fn refusal(
+            runtime: &mut AgentRuntime,
+            backend: &Backend,
+            ask: Ask,
+            target: TargetId,
+            agent_id: AgentId,
+        ) -> String {
+            let held = runtime.install.is_some();
+            let probing = runtime.target_probe_running();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let served = runtime
+                .serve(backend, &tx, &envelope(1, ask.request(target, agent_id)))
+                .await;
+            let message = match served {
+                Served::Reply(StoreReply::Failed { request, message }) => {
+                    assert_eq!(request, ask.name());
+                    message
+                }
+                other => panic!("{ask:?} is refused inline: {other:?}"),
+            };
+            assert_eq!(runtime.install.is_some(), held, "the claim is untouched");
+            assert_eq!(runtime.target_probe_running(), probing);
+            assert_eq!(runtime.background_len(), 0, "nothing was spawned");
+            assert!(rx.try_recv().is_err(), "and nothing streamed");
+            message
+        }
+
+        /// P58: every refusal is on the arm, before anything is spawned, in this order: no
+        /// installer, offline, unregistered, the claim, a target probe, a retired target, a kind
+        /// other than ssh and ssh_docker, an unbound target, and (the plan) a row with no source.
+        /// Each state below also breaks every later check, so a check out of order shows.
+        #[tokio::test]
+        async fn the_refusals_come_in_order_before_anything_spawns() {
+            for ask in [Ask::Plan, Ask::Confirm] {
+                let (store, installable, sourceless) = store().await;
+                let retired = target(&store, TargetKind::Docker, "gone").await;
+                store
+                    .retire_target(retired.id, retired.updated_at)
+                    .await
+                    .expect("retired");
+                let backend = Backend::memory(store.clone());
+                let row = match ask {
+                    Ask::Plan => sourceless,
+                    Ask::Confirm => AgentId::new(),
+                };
+
+                // No installer, offline.
+                let root = tempfile::tempdir().expect("a config root");
+                let cache = htui_store::CacheStore::open(root.path(), "target-install", 1)
+                    .await
+                    .expect("a fresh mirror");
+                let offline = Backend::Offline {
+                    cache: cache.clone(),
+                    since: None,
+                };
+                let mut bare = AgentRuntime::new(DriverFactory::new());
+                let message = refusal(&mut bare, &offline, ask, retired.id, row).await;
+                assert!(
+                    message.ends_with("this runtime has no installer"),
+                    "{message}"
+                );
+                let mut runtime = installing();
+                let message = refusal(&mut runtime, &offline, ask, retired.id, row).await;
+                assert!(
+                    message.contains(htui_store::REGISTRY_ON_SERVER_ONLY),
+                    "{message}"
+                );
+                cache.close().await;
+
+                // Unregistered, with the claim held.
+                hold(&mut runtime, InstallSubject::Agent(installable));
+                runtime.target_probe = Some(tokio::spawn(std::future::pending()));
+                let unregistered = Backend::memory(MemStore::new());
+                let message = refusal(&mut runtime, &unregistered, ask, retired.id, row).await;
+                assert!(message.contains("not registered"), "{message}");
+
+                // The claim, by an agent install and by a tool install.
+                let message = refusal(&mut runtime, &backend, ask, retired.id, row).await;
+                assert!(
+                    message.ends_with(&format!(
+                        "an install is already running for agent {installable}"
+                    )),
+                    "{message}"
+                );
+                release(&mut runtime);
+                hold(&mut runtime, InstallSubject::Tool("faketool".to_owned()));
+                let message = refusal(&mut runtime, &backend, ask, retired.id, row).await;
+                assert!(
+                    message.ends_with("an install is already running for tool `faketool`"),
+                    "{message}"
+                );
+                release(&mut runtime);
+
+                // A target probe.
+                let message = refusal(&mut runtime, &backend, ask, retired.id, row).await;
+                assert!(message.contains(TARGET_PROBE_RUNNING), "{message}");
+                runtime.target_probe.take().expect("still held").abort();
+
+                // Retired.
+                let message = refusal(&mut runtime, &backend, ask, retired.id, row).await;
+                assert!(message.contains(&target_retired("gone")), "{message}");
+
+                // The kinds an in-app install does not reach.
+                let docker = target(&store, TargetKind::Docker, "dock").await;
+                let enrolled = target(&store, TargetKind::Enrolled, "enrolled").await;
+                let local = store
+                    .target(LOCAL_TARGET_ID)
+                    .await
+                    .expect("the local target");
+                for refused in [&docker, &enrolled, &local] {
+                    let message = refusal(&mut runtime, &backend, ask, refused.id, row).await;
+                    assert!(
+                        message.contains(&target_install_kind_refused(&refused.name, refused.kind)),
+                        "{:?}: {message}",
+                        refused.kind
+                    );
+                }
+
+                // Unbound.
+                for kind in [TargetKind::Ssh, TargetKind::SshDocker] {
+                    let unbound = target(&store, kind, &format!("free-{}", kind.as_str())).await;
+                    let message = refusal(&mut runtime, &backend, ask, unbound.id, row).await;
+                    assert!(
+                        message.contains(&target_not_bound(&unbound.name)),
+                        "{message}"
+                    );
+                }
+
+                // The row: no source for the plan, an unknown one for the confirm.
+                let bound = bound_ssh(&store, "devbox").await;
+                let message = refusal(&mut runtime, &backend, ask, bound.id, row).await;
+                match ask {
+                    Ask::Plan => assert!(
+                        message.ends_with(
+                            &PlanError::NoSource {
+                                agent: "plain".to_owned()
+                            }
+                            .to_string()
+                        ),
+                        "{message}"
+                    ),
+                    Ask::Confirm => assert!(message.contains(&row.to_string()), "{message}"),
+                }
+            }
+        }
+
+        /// P58, P62: while a target install holds the claim a target probe is refused with
+        /// [`TARGET_INSTALL_RUNNING`], and an agent install, a tool install and a second target
+        /// install with the claim's sentence naming `agent … on target …`.
+        #[tokio::test]
+        async fn a_running_target_install_refuses_a_probe_and_every_other_install() {
+            let (store, installable, _) = store().await;
+            let bound = bound_ssh(&store, "devbox").await;
+            let backend = Backend::memory(store);
+            let mut runtime = installing();
+            hold(
+                &mut runtime,
+                InstallSubject::Target {
+                    target: bound.id,
+                    agent: installable,
+                },
+            );
+            let holder = format!(
+                "an install is already running for agent {installable} on target {}",
+                bound.id
+            );
+            let (tx, _rx) = mpsc::unbounded_channel();
+            for (request, name, sentence) in [
+                (
+                    StoreRequest::ProbeTarget(bound.id),
+                    PROBE_TARGET,
+                    TARGET_INSTALL_RUNNING.to_owned(),
+                ),
+                (
+                    StoreRequest::InstallPlan {
+                        agent_id: installable,
+                    },
+                    "install_plan",
+                    holder.clone(),
+                ),
+                (
+                    StoreRequest::ToolInstallPlan {
+                        key: "faketool".to_owned(),
+                    },
+                    "tool_install_plan",
+                    holder.clone(),
+                ),
+                (
+                    StoreRequest::TargetInstallPlan {
+                        target: bound.id,
+                        agent_id: installable,
+                    },
+                    "target_install_plan",
+                    holder.clone(),
+                ),
+            ] {
+                match runtime.serve(&backend, &tx, &envelope(1, request)).await {
+                    Served::Reply(StoreReply::Failed { request, message }) => {
+                        assert_eq!(request, name);
+                        assert!(message.ends_with(&sentence), "{name}: {message}");
+                    }
+                    other => panic!("{name} is refused inline: {other:?}"),
+                }
+                assert!(!runtime.target_probe_running(), "no probe was started");
+            }
+            release(&mut runtime);
+        }
+
+        /// The one cancel: `InstallCancel` trips a target install's token, answered at once.
+        #[tokio::test]
+        async fn install_cancel_trips_a_target_install() {
+            let backend = Backend::memory(MemStore::demo());
+            let mut runtime = installing();
+            let cancel = hold(
+                &mut runtime,
+                InstallSubject::Target {
+                    target: TargetId::new(),
+                    agent: AgentId::new(),
+                },
+            );
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let served = runtime
+                .serve(&backend, &tx, &envelope(1, StoreRequest::InstallCancel))
+                .await;
+            assert!(
+                matches!(
+                    served,
+                    Served::Reply(StoreReply::Install(InstallFrame::Cancelling))
+                ),
+                "{served:?}"
+            );
+            assert!(cancel.is_cancelled());
+            release(&mut runtime);
+        }
+
+        #[test]
+        fn the_subject_names_the_agent_and_the_target() {
+            let (agent, target) = (AgentId::new(), TargetId::new());
+            assert_eq!(
+                InstallSubject::Target { target, agent }.to_string(),
+                format!("agent {agent} on target {target}")
+            );
         }
     }
 

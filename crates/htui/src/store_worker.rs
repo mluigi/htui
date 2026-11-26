@@ -871,6 +871,29 @@ pub enum StoreRequest {
         /// The plan the consent pane rendered, unchanged. Boxed for `InstallConfirm`'s reason.
         plan: Box<htui_agent::ToolPlan>,
     },
+    /// Pre-flight an adapter install for one registry row on an ssh or ssh_docker target
+    /// (MOD-131 M4 P58).
+    ///
+    /// The target's own install root is asked through its install site (the verb's `Facts`), and
+    /// the registry and the `HEAD` are read on this box: **no archive byte**. Served by the agent
+    /// runtime's own task under the one install claim and answered exactly once, with
+    /// [`StoreReply::Install`]`(`[`InstallFrame::TargetPlan`]`)` or with a failure.
+    TargetInstallPlan {
+        /// The target to install on.
+        target: htui_core::model::TargetId,
+        /// Which registry row to plan for.
+        agent_id: AgentId,
+    },
+    /// The user said `y` to exactly this target plan (MOD-131 M4 P58).
+    ///
+    /// The [`InstallConfirm`](Self::InstallConfirm) stream: [`InstallFrame::Progress`], then one
+    /// of [`InstallFrame::TargetDone`], [`InstallFrame::Cancelled`] or [`InstallFrame::Failed`],
+    /// all at this request's own `seq`. The target's re-probe is recorded before `TargetDone` is
+    /// sent (P59). [`InstallCancel`](Self::InstallCancel) stops it: there is one install claim.
+    TargetInstallConfirm {
+        /// The plan the consent pane rendered, unchanged. Boxed for `InstallConfirm`'s reason.
+        plan: Box<htui_agent::install::target::TargetInstallPlan>,
+    },
     /// The latest version of every tool seed key (MOD-179 M2-D2).
     ///
     /// Served by the agent runtime **without** the install claim: it reads, and writes nothing
@@ -2106,6 +2129,8 @@ impl StoreRequest {
             Self::InstallCancel => "install_cancel",
             Self::ToolInstallPlan { .. } => "tool_install_plan",
             Self::ToolInstallConfirm { .. } => "tool_install_confirm",
+            Self::TargetInstallPlan { .. } => "target_install_plan",
+            Self::TargetInstallConfirm { .. } => "target_install_confirm",
             Self::ToolVersions { .. } => "tool_versions",
             Self::BundleReadiness { .. } => "bundle_readiness",
             Self::AuthStart { .. } => "auth_start",
@@ -3263,6 +3288,12 @@ pub enum InstallFrame {
     /// A tool install finished and the box probe has spoken. **The probe was already recorded**
     /// when this arrives (MOD-179 D4), so a box read issued on it lists the box as it is now.
     ToolDone(Box<htui_agent::ToolOutcome>),
+    /// A target pre-flight's answer (MOD-131 M4 P58): what this box would fetch and where on the
+    /// target it would land. Boxed for [`Plan`](Self::Plan)'s reason.
+    TargetPlan(Box<htui_agent::install::target::TargetInstallPlan>),
+    /// A target install finished and the target's re-probe has spoken (P59). **The re-probe was
+    /// already recorded** when this arrives, so a targets read issued on it shows the new row.
+    TargetDone(Box<htui_agent::install::target::TargetInstallDone>),
 }
 
 /// One frame of a login (MOD-21 D18).
@@ -3625,11 +3656,11 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         // The seven chat requests (MOD-55's help and MOD-118's rewrite among them) need the
         // worker loop's own state (the live sessions), and the three probes (MOD-44 M3's target
         // probe among them), the preview, the three install requests, MOD-179's two tool install
-        // ones and its
+        // ones, MOD-131 M4's two target install ones and MOD-179's
         // latest-version read, MOD-128 M2's readiness read, MOD-21's four login ones, MOD-22's
         // delivery, MOD-66's tool-paths write, MOD-10 M4's provider and scope checks and
         // MOD-117's catalogue update (it reads the network) need the runtime that owns their
-        // tasks (or its cache), so all twenty-seven are served ahead of this function, exactly as
+        // tasks (or its cache), so all twenty-nine are served ahead of this function, exactly as
         // `ApplyMigrations` is.
         // One of them that reaches here at all belongs to a caller with no runtime — the test
         // harness without one — and saying so is more use than a panic.
@@ -3649,6 +3680,8 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::InstallCancel
         | StoreRequest::ToolInstallPlan { .. }
         | StoreRequest::ToolInstallConfirm { .. }
+        | StoreRequest::TargetInstallPlan { .. }
+        | StoreRequest::TargetInstallConfirm { .. }
         | StoreRequest::ToolVersions { .. }
         | StoreRequest::BundleReadiness { .. }
         | StoreRequest::AuthStart { .. }
@@ -5132,6 +5165,8 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::InstallCancel
                         | StoreRequest::ToolInstallPlan { .. }
                         | StoreRequest::ToolInstallConfirm { .. }
+                        | StoreRequest::TargetInstallPlan { .. }
+                        | StoreRequest::TargetInstallConfirm { .. }
                         | StoreRequest::ToolVersions { .. }
                         | StoreRequest::BundleReadiness { .. }
                         | StoreRequest::AuthStart { .. }
@@ -8816,9 +8851,10 @@ mod tests {
         db.drop_db().await;
     }
 
-    /// The three install requests, the two tool install ones (MOD-179 D11), the latest-version
-    /// read (MOD-179 M2-D2) and the readiness read (MOD-128 M2 T3) are named like every other, and
-    /// a build with no runtime says so rather than dropping the reply (MOD-20 D18).
+    /// The three install requests, the two tool install ones (MOD-179 D11), the two target
+    /// install ones (MOD-131 M4 P58), the latest-version read (MOD-179 M2-D2) and the readiness
+    /// read (MOD-128 M2 T3) are named like every other, and a build with no runtime says so
+    /// rather than dropping the reply (MOD-20 D18).
     #[tokio::test]
     async fn the_install_requests_are_named_and_refused_without_a_runtime() {
         let plan = crate::agent_worker::tests::demo_plan(
@@ -8826,6 +8862,13 @@ mod tests {
             std::path::PathBuf::from("/nowhere"),
             "http://127.0.0.1:1/archive.zip".to_owned(),
         );
+        let target_plan = htui_agent::install::target::TargetInstallPlan {
+            target: htui_core::model::TargetId::new(),
+            target_name: "devbox".to_owned(),
+            place: "devbox".to_owned(),
+            home: std::path::PathBuf::from("/home/me"),
+            plan: plan.clone(),
+        };
         let tool_plan = crate::agent_worker::tests::demo_tool_plan(
             std::path::PathBuf::from("/nowhere"),
             "http://127.0.0.1:1/faketool.zip".to_owned(),
@@ -8855,6 +8898,19 @@ mod tests {
                     plan: Box::new(tool_plan),
                 },
                 "tool_install_confirm",
+            ),
+            (
+                StoreRequest::TargetInstallPlan {
+                    target: htui_core::model::TargetId::new(),
+                    agent_id: AgentId::new(),
+                },
+                "target_install_plan",
+            ),
+            (
+                StoreRequest::TargetInstallConfirm {
+                    plan: Box::new(target_plan),
+                },
+                "target_install_confirm",
             ),
             (
                 StoreRequest::ToolVersions { refresh: false },

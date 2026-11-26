@@ -1369,6 +1369,8 @@ impl BoxesSection {
         match frame {
             // Settings > Agents' own frames.
             InstallFrame::Plan(_) | InstallFrame::Done(_) => {}
+            // MOD-131 M4 P60: a target install's own frames; Settings › Targets owns them.
+            InstallFrame::TargetPlan(_) | InstallFrame::TargetDone(_) => {}
             InstallFrame::Progress { .. }
             | InstallFrame::Cancelling
             | InstallFrame::Cancelled
