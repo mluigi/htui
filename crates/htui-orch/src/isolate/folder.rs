@@ -288,6 +288,9 @@ fn write_fits(
             }
             Ok(true)
         }
+        // A FIFO, socket or device is in no manifest (folder copies leave special files out), so
+        // an agent's file at its path is not an add: refuse it as a conflict, never rename over it.
+        Some(kind) if !kind.is_file() && !kind.is_symlink() => Ok(false),
         // Nothing, a file or a symlink: the rename replaces it (a link, never its target).
         _ => Ok(true),
     }

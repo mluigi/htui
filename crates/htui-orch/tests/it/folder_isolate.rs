@@ -1127,3 +1127,45 @@ async fn a_nested_dot_git_and_a_fifo_are_left_out_of_a_folder_copy() {
         "nothing is written into a nested .git"
     );
 }
+
+/// MOD-145 review (F2 verify, low): a special file in the person's folder is never in a manifest, so
+/// an agent's file at the same path would read as an add; the copy-back refuses it as a conflict
+/// instead of renaming over the FIFO.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agents_file_over_a_fifo_in_the_folder_is_a_conflict() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let notes = folder(dir.path(), "notes", &[("a.md", "alpha\n")]);
+    let made = std::process::Command::new("mkfifo")
+        .arg(notes.join("pipe"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success(), "a FIFO is made");
+    let id = RepoId::new();
+    let isolator = isolator(
+        dir.path(),
+        &[(id, checkout(&notes, "notes", Vcs::Folder, true))],
+        None,
+    );
+    let (run, step) = (RunId::new(), StepId::new());
+    let prepared = isolator
+        .prepare(run, step, &[id], Isolation::Copy, None)
+        .await
+        .expect("the folder copies");
+    let copy = PathBuf::from(&prepared.trees[0].tree.path);
+    std::fs::write(copy.join("pipe"), "the agent's\n").expect("the agent writes pipe");
+    let err = isolator
+        .sync_folders(step, &rows(&prepared))
+        .await
+        .expect_err("a file over a FIFO refuses");
+    let text = err.to_string();
+    assert!(
+        text.contains("folder_conflict") && text.contains("pipe"),
+        "the conflict names the path: {text}"
+    );
+    let kind = std::fs::symlink_metadata(notes.join("pipe"))
+        .expect("pipe is still there")
+        .file_type();
+    assert!(kind.is_fifo(), "the FIFO is left as it was");
+}
