@@ -91,6 +91,12 @@ pub fn target_gone() -> String {
     "the run's target is gone".to_owned()
 }
 
+/// MOD-145 P19: a driven run's scope holds a plain folder, which never leaves this box.
+#[must_use]
+pub fn folder_not_on_target(repo: &str) -> String {
+    format!("`{repo}` is a plain folder: it runs on this box only")
+}
+
 /// A repo of the run's scope is no longer one of its project's.
 #[must_use]
 pub fn repo_gone(repo: RepoId) -> String {
@@ -298,6 +304,18 @@ where
         // refused before its target opens or anything is seeded.
         if Box::pin(self.has_instances(&row)).await? {
             let failure = components_not_on_target(binding.target.kind);
+            return self.prepare_refusal(&row, stage, &failure).await.map(Some);
+        }
+        // MOD-145 P19: a plain folder is never cloned, so a driven run over one is refused before
+        // its target opens or anything is seeded.
+        let every_repo = self.parts.store.repos_with_archived(row.project_id).await?;
+        if let Some(folder) = row.repo_scope.iter().find_map(|id| {
+            every_repo
+                .iter()
+                .find(|repo| repo.id == *id && !repo.vcs.is_git())
+        }) {
+            let failure =
+                prepare_refused(&binding.target.name, &folder_not_on_target(&folder.name));
             return self.prepare_refusal(&row, stage, &failure).await.map(Some);
         }
         let Some(targets) = self.parts.targets else {

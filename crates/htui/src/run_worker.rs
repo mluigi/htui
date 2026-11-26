@@ -274,8 +274,9 @@ pub(crate) mod tests {
             .upsert_agent_box(&ready_on_box(agent, demo_at(0, 0)))
             .await
             .expect("the agent_box row lands");
-        // The demo project has no repo, and a promoted step chats in its own tree: the primary
-        // repo is the scope a default `StartRun` resolves to.
+        // The demo project has no repo. A repo-less step chats in its session folder (MOD-145 P15),
+        // but these cases promote a step and read its tree, so the fixture gives the project a
+        // primary repo: the scope a default `StartRun` resolves to.
         store
             .create_repo(NewRepo {
                 id: RepoId::new(),

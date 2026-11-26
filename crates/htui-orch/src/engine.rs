@@ -2782,10 +2782,17 @@ where
             .unwrap_or_default();
         let trees = self.parts.store.step_trees(step.id).await?;
         let repos = self.parts.store.repos(run.project_id).await?;
-        let (cwd, extra_dirs) = chat_dirs(&trees, &repos).ok_or_else(|| EngineError::Snapshot {
-            run: run.id,
-            reason: "the step has no tree to chat in".to_owned(),
-        })?;
+        // MOD-145 P15: a repo-less step chats in the session folder its walk recorded.
+        let (cwd, extra_dirs) = chat_dirs(&trees, &repos)
+            .or_else(|| {
+                step.isolation_path
+                    .as_ref()
+                    .map(|path| (PathBuf::from(path), Vec::new()))
+            })
+            .ok_or_else(|| EngineError::Snapshot {
+                run: run.id,
+                reason: "the step has no tree to chat in".to_owned(),
+            })?;
 
         let caps = htui_agent::registry::caps_for(&agent);
         // MOD-37 M5: the handoff is built for both openings. A `Resume` carries it as the fallback
@@ -3301,7 +3308,8 @@ where
                     })?,
             ),
         };
-        let repos = self.parts.store.repos(reads.item.project_id).await?;
+        // MOD-106, MOD-145 P17: names from every repo, archived ones included, and the folder trees.
+        let repos = &reads.repos;
         // MOD-133 D11: every run's integration records, for the summary's section.
         let mut integrations = Vec::new();
         for run in &reads.summaries {
@@ -3311,7 +3319,8 @@ where
             &reads.item,
             &reads.summaries,
             &reads.commits,
-            &repos,
+            &reads.folders,
+            repos,
             DocumentId::new(),
             self.parts.user,
             self.now(),
@@ -4249,6 +4258,7 @@ where
                 checklist,
                 &reads.summaries,
                 &reads.commits,
+                &reads.folders,
                 &heads,
                 &links,
             )
@@ -4336,12 +4346,36 @@ where
     async fn close_out_reads(&self, item: ItemId) -> Result<CloseOutReads, EngineError> {
         let row = self.item(item).await?;
         let summaries = self.parts.store.runs(item).await?;
+        let repos = self.parts.store.repos_with_archived(row.project_id).await?;
+        let is_folder = |repo: RepoId| {
+            repos
+                .iter()
+                .any(|row| row.id == repo && row.vcs == htui_core::model::Vcs::Folder)
+        };
+        let any_folder = repos
+            .iter()
+            .any(|repo| repo.vcs == htui_core::model::Vcs::Folder);
         let mut runs = Vec::with_capacity(summaries.len());
         let mut commits = Vec::new();
+        let mut folders = Vec::new();
         for summary in &summaries {
             runs.push(self.run(summary.id).await?);
             for step in &summary.steps {
                 commits.push((step.id, self.parts.store.step_commits(step.id).await?));
+                // MOD-145 P17: only a project with a folder pays for the tree reads.
+                if any_folder {
+                    let trees: Vec<RunStepTree> = self
+                        .parts
+                        .store
+                        .step_trees(step.id)
+                        .await?
+                        .into_iter()
+                        .filter(|tree| is_folder(tree.repo_id))
+                        .collect();
+                    if !trees.is_empty() {
+                        folders.push((step.id, trees));
+                    }
+                }
             }
         }
         Ok(CloseOutReads {
@@ -4349,6 +4383,8 @@ where
             summaries,
             runs,
             commits,
+            folders,
+            repos,
         })
     }
 
@@ -4472,7 +4508,13 @@ where
             };
             if let std::collections::btree_map::Entry::Vacant(slot) = repos.entry(record.project_id)
             {
-                slot.insert(self.parts.store.repos(record.project_id).await?);
+                // C73: an archived repo still prints its name.
+                slot.insert(
+                    self.parts
+                        .store
+                        .repos_with_archived(record.project_id)
+                        .await?,
+                );
             }
             let repo = repos
                 .get(&record.project_id)
@@ -4782,10 +4824,27 @@ where
         let commits = self.parts.store.step_commits(step.id).await?;
         let output = self.output_of(item, phase, step.id).await?;
         let command_runs = self.parts.store.command_runs(step.id).await?;
+        // MOD-145 P16: a folder writes no commit row, so only the scope's git repos can prove a
+        // capture landed; a folder-only scope is vacuous, as an empty one is.
+        let folders: BTreeSet<RepoId> = self
+            .parts
+            .store
+            .repos_with_archived(run.project_id)
+            .await?
+            .into_iter()
+            .filter(|repo| !repo.vcs.is_git())
+            .map(|repo| repo.id)
+            .collect();
+        let git_scope: Vec<RepoId> = run
+            .repo_scope
+            .iter()
+            .filter(|repo| !folders.contains(repo))
+            .copied()
+            .collect();
         let (_, adjudication) = recover::classify(
             step,
             phase,
-            &run.repo_scope,
+            &git_scope,
             &trees,
             &commits,
             output.is_some(),
@@ -6865,15 +6924,29 @@ where
             .store
             .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &trees)
             .await?;
+        // MOD-145 P15: a repo-less step has no tree to name its folder, so the session's own is
+        // recorded: a promoted chat and the Runs pane open it.
+        if trees.is_empty() {
+            self.parts
+                .store
+                .set_isolation_path(
+                    StepFence::Lease(self.parts.owner),
+                    step.id,
+                    &prepared.cwd.to_string_lossy(),
+                )
+                .await?;
+        }
         // MOD-139 M3 D3, D4: the deterministic pre-merge of the done parts, after the tree rows and
         // before the commits are recorded (P-21); its report is the item note and stage 3's.
         let premerge = match &integrate {
             Some(stage) => Some(Box::pin(self.premerge(run, step, phase, stage, &trees)).await?),
             None => None,
         };
+        // MOD-145 P7: a folder has no commit to start from, so it has no commit row.
         let before: Vec<RunStepCommit> = prepared
             .trees
             .iter()
+            .filter(|tree| tree.vcs.is_git())
             .map(|tree| RunStepCommit {
                 run_step_id: step.id,
                 repo_id: tree.tree.repo_id,
@@ -7582,7 +7655,11 @@ where
             .verify
             .run(VerifyRequest {
                 command: phase.verify_command.clone(),
-                cwd: primary.map(|tree| PathBuf::from(&tree.path)),
+                // MOD-145 P15: a repo-less step verifies in its session folder.
+                cwd: primary.map_or_else(
+                    || trees.is_empty().then(|| session_cwd.to_path_buf()),
+                    |tree| Some(PathBuf::from(&tree.path)),
+                ),
                 remaining: if deadline_cut {
                     Some(std::time::Duration::ZERO)
                 } else {
@@ -8330,9 +8407,11 @@ where
                 .store
                 .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &rows)
                 .await?;
+            // MOD-145 P7: a folder has no commit row.
             let before: Vec<RunStepCommit> = prepared
                 .trees
                 .iter()
+                .filter(|tree| tree.vcs.is_git())
                 .map(|tree| RunStepCommit {
                     run_step_id: step.id,
                     repo_id: tree.tree.repo_id,
@@ -9088,9 +9167,11 @@ where
                 .store
                 .upsert_step_tree(StepFence::Lease(self.parts.owner), step.id, &rows)
                 .await?;
+            // MOD-145 P7: a folder has no commit row.
             let before: Vec<RunStepCommit> = prepared
                 .trees
                 .iter()
+                .filter(|tree| tree.vcs.is_git())
                 .map(|tree| RunStepCommit {
                     run_step_id: step.id,
                     repo_id: tree.tree.repo_id,
@@ -10444,7 +10525,7 @@ where
                     .store
                     .record_commits(StepFence::Lease(self.parts.owner), step.id, &after)
                     .await?;
-                Ok(None)
+                Box::pin(self.sync_folders(run, step, &trees)).await
             }
             Err(err) => {
                 let bases = trees
@@ -10460,6 +10541,44 @@ where
                 Ok(Some(self.park_run(run, step, &reason).await?))
             }
         }
+    }
+
+    /// MOD-145 P8, P13: a `done` step's folder copies go back to their sources once its git trees
+    /// are merged ([`Isolator::sync_folders`], which answers nothing for a step without one), and
+    /// each count is recorded on its tree row. A refusal (`folder_conflict`) writes nothing in any
+    /// folder and parks the run with its sentence, the git merge already recorded; `Unblock`
+    /// retries the reconcile, and with it the copy-back.
+    async fn sync_folders(
+        &self,
+        run: &Run,
+        step: &RunStep,
+        trees: &[RunStepTree],
+    ) -> Result<Option<Rest>, EngineError> {
+        let synced = match self
+            .place_of(run)
+            .await?
+            .trees
+            .sync_folders(step.id, trees)
+            .await
+        {
+            Ok(synced) => synced,
+            Err(IsolateError::Refused(reason)) => {
+                return Ok(Some(self.park_run(run, step, &reason).await?));
+            }
+            Err(err) => return Ok(Some(self.park_run(run, step, &err.to_string()).await?)),
+        };
+        for folder in synced {
+            self.parts
+                .store
+                .record_folder_sync(
+                    StepFence::Lease(self.parts.owner),
+                    step.id,
+                    folder.repo,
+                    i32::try_from(folder.files_changed).unwrap_or(i32::MAX),
+                )
+                .await?;
+        }
+        Ok(None)
     }
 
     /// Parks a run whose step is already `done`: run, then the note.
@@ -12561,6 +12680,11 @@ struct CloseOutReads {
     runs: Vec<Run>,
     /// Every step's `run_step_commit` rows.
     commits: Vec<(StepId, Vec<RunStepCommit>)>,
+    /// MOD-145 P17: every step's `run_step_tree` rows whose repo is a plain folder.
+    folders: Vec<(StepId, Vec<RunStepTree>)>,
+    /// MOD-106: the project's repos, archived ones included, so a repo archived since its run
+    /// still names its rows.
+    repos: Vec<Repo>,
 }
 
 /// What landing reads of one run (MOD-133 D9), once for all of its records.

@@ -4,6 +4,7 @@ mod docker_live;
 mod fake_conformance;
 mod fixtures;
 mod folder_isolate;
+mod folder_run;
 mod git_setup;
 mod gix_isolator;
 mod infer;
