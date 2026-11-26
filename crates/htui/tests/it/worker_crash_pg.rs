@@ -447,6 +447,7 @@ async fn crash_child() {
                 name: TREE.to_owned(),
                 local_path: var(CHECKOUT_VAR).into(),
                 is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
             },
         )]),
         scratch_root: var(SCRATCH_VAR).into(),

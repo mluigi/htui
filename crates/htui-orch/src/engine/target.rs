@@ -36,8 +36,8 @@ use crate::command::{
 use crate::components::components_not_on_target;
 use crate::isolate::Clock;
 use crate::isolate::{
-    ChangedPaths, EnvFiles, FanoutSlot, IsolateError, IsolatorFuture, LandRequest, PartTip,
-    PinView, Prepared, ResetReport, RunBranches,
+    ChangedPaths, EnvFiles, FanoutSlot, FolderSync, IsolateError, IsolatorFuture, LandRequest,
+    PartTip, PinView, Prepared, ResetReport, RunBranches,
 };
 use crate::land::short_hash;
 use crate::target::collect::{CollectOutcome, Consent};
@@ -1092,6 +1092,14 @@ impl<I: Isolator + ?Sized> Isolator for RunTrees<'_, I> {
 
     fn land<'a>(&'a self, request: &'a LandRequest) -> IsolatorFuture<'a, LandOutcome> {
         delegate!(self, RunTrees, |inner| inner.land(request))
+    }
+
+    fn sync_folders<'a>(
+        &'a self,
+        step: StepId,
+        trees: &'a [RunStepTree],
+    ) -> IsolatorFuture<'a, Vec<FolderSync>> {
+        delegate!(self, RunTrees, |inner| inner.sync_folders(step, trees))
     }
 }
 

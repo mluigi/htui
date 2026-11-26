@@ -42,6 +42,9 @@ use htui_core::model::{
     RunStep, RunStepCommit, RunStepTree, SnapshotPhase, StepGraphId, StepId, TargetBinding,
     TargetId, UserId, VerifyOutcome, latest_graph_run,
 };
+use htui_core::model::{
+    FOLDER_LOCAL_BASE, Vcs, folder_copy_base, folder_needs_git, is_folder_base,
+};
 use htui_core::prompt::DiffBlock;
 use htui_core::secret::SecretSource;
 use htui_core::store::{MemStore, ReadStore, Result, StoreError, WriteStore};
@@ -72,8 +75,8 @@ use crate::components::{
 use crate::engine::{ControlFor, DeadWalks, PolicyFor, SessionKey, Tails};
 use crate::graph::GraphSource;
 use crate::isolate::{
-    ChangedPaths, Clock, EnvFiles, FanoutSlot, IsolateError, Isolator, IsolatorFuture, LandRequest,
-    PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
+    ChangedPaths, Clock, EnvFiles, FanoutSlot, FolderSync, IsolateError, Isolator, IsolatorFuture,
+    LandRequest, PartTip, PinView, Prepared, PreparedTree, ResetReport, RunBranches,
 };
 use crate::secrets::ComponentLayer;
 use crate::target::collect::{CollectOutcome, CollectRefusal};
@@ -239,6 +242,11 @@ pub struct FakeIsolator {
     /// MOD-166 D8: every [`pin_view`](Isolator::pin_view) call's `(repo, default branch, pinned
     /// commit, paths)`, in call order.
     pin_view_requests: Mutex<Vec<PinViewRequest>>,
+    /// MOD-145 P7: the repos [`script_folders`](Self::script_folders) made plain folders.
+    folders: Mutex<BTreeSet<RepoId>>,
+    /// MOD-145 P13: scripted [`sync_folders`](Isolator::sync_folders) answers, FIFO, one consumed
+    /// per logged call; `Err` is a scripted refusal.
+    folder_syncs: Mutex<VecDeque<std::result::Result<Vec<FolderSync>, String>>>,
 }
 
 /// One [`pin_view`](Isolator::pin_view) call as [`FakeIsolator`] saw it: `(repo, default branch,
@@ -297,6 +305,8 @@ pub enum IsolatorCall {
     Reacquire(StepId),
     /// MOD-133 D8: `land` of one integration record, by its repo.
     Land(RepoId),
+    /// MOD-145 P13: `sync_folders` of a step that has a folder row.
+    SyncFolders(StepId),
     /// MOD-133 M3 D1: `run_branches`, the ensure of a `pull_request` run's run branches.
     RunBranches,
 }
@@ -951,6 +961,43 @@ impl FakeIsolator {
             .clone()
     }
 
+    /// MOD-145 P7: `repos` are plain folders from now on: `prepare` gives each the mode
+    /// [`Vcs::isolation_for`] answers (`copy` under `worktree`), at a folder base, and refuses one
+    /// under `shared_serialized`; `capture` writes no commit row for it.
+    pub fn script_folders(&self, repos: &[RepoId]) {
+        self.folders
+            .lock()
+            .expect("no panic holds the fake isolator's lock")
+            .extend(repos.iter().copied());
+    }
+
+    /// MOD-145 P13: the next logged [`sync_folders`](Isolator::sync_folders) answers `synced`.
+    pub fn script_folder_sync(&self, synced: Vec<FolderSync>) {
+        self.folder_syncs
+            .lock()
+            .expect("no panic holds the fake isolator's lock")
+            .push_back(Ok(synced));
+    }
+
+    /// MOD-145 P13: the next logged [`sync_folders`](Isolator::sync_folders) refuses with
+    /// `reason` (e.g. a `folder_conflict` sentence).
+    pub fn refuse_folder_sync(&self, reason: &str) {
+        self.folder_syncs
+            .lock()
+            .expect("no panic holds the fake isolator's lock")
+            .push_back(Err(reason.to_owned()));
+    }
+
+    /// Whether `tree` is a folder's row: a scripted folder, or a folder base.
+    fn is_folder_row(&self, tree: &RunStepTree) -> bool {
+        is_folder_base(&tree.base_ref)
+            || self
+                .folders
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .contains(&tree.repo_id)
+    }
+
     /// MOD-138 M3 T3: every call this isolator has seen, in order (see [`IsolatorCall`]).
     #[must_use]
     pub fn call_log(&self) -> Vec<IsolatorCall> {
@@ -1038,6 +1085,8 @@ impl FakeIsolator {
             .pop_front();
         trees
             .iter()
+            // MOD-145 P8: a folder has no commits.
+            .filter(|tree| !self.is_folder_row(tree))
             .map(|tree| RunStepCommit {
                 run_step_id: step,
                 repo_id: tree.repo_id,
@@ -1082,6 +1131,27 @@ impl Isolator for FakeIsolator {
             {
                 return Err(IsolateError::Refused(reason));
             }
+            let folders = self
+                .folders
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .clone();
+            let vcs_of = |repo: &RepoId| {
+                if folders.contains(repo) {
+                    Vcs::Folder
+                } else {
+                    Vcs::Git
+                }
+            };
+            if let Some(folder) = scope
+                .iter()
+                .find(|repo| vcs_of(repo).isolation_for(isolation).is_err())
+            {
+                return Err(IsolateError::Refused(folder_needs_git(
+                    &folder.to_string(),
+                    "this phase",
+                )));
+            }
             if isolation == Isolation::SharedSerialized {
                 // The real `prepare` suspends before it takes the lock (its git work is
                 // `spawn_blocking`), so every sibling of a `join_all` has gone `running` before the
@@ -1116,22 +1186,31 @@ impl Isolator for FakeIsolator {
             let trees = scope
                 .iter()
                 .map(|repo| {
+                    let vcs = vcs_of(repo);
+                    // Refused above for a folder under `shared_serialized`.
+                    let mode = vcs.isolation_for(isolation).unwrap_or(isolation);
                     // D54(a): a candidate starts from its group's base; anything else, and a repo
-                    // the base does not name, gets a fresh synthetic one.
-                    let base = slot
-                        .and_then(|slot| slot.base.get(repo).cloned())
-                        .unwrap_or_else(|| format!("fake:base:{}", self.tick()));
+                    // the base does not name, gets a fresh synthetic one. A folder has no commit
+                    // to start from: its base is a sentinel (MOD-145 P2).
+                    let base = match (vcs, mode) {
+                        (Vcs::Folder, Isolation::Local) => FOLDER_LOCAL_BASE.to_owned(),
+                        (Vcs::Folder, _) => folder_copy_base(&format!("fake{}", self.tick())),
+                        (Vcs::Git, _) => slot
+                            .and_then(|slot| slot.base.get(repo).cloned())
+                            .unwrap_or_else(|| format!("fake:base:{}", self.tick())),
+                    };
                     PreparedTree {
                         tree: RunStepTree {
                             run_step_id: step,
                             repo_id: *repo,
-                            mode: isolation,
+                            mode,
                             path: tree_path(repo),
                             base_ref: base.clone(),
                             dirty: false,
                             files_changed: None,
                         },
                         before_hash: base,
+                        vcs,
                     }
                 })
                 .collect();
@@ -1147,6 +1226,44 @@ impl Isolator for FakeIsolator {
                     .expect("no panic holds the fake isolator's lock")
                     .clone(),
             })
+        })
+    }
+
+    /// MOD-145 P13: logged only when `trees` hold a folder `copy` row, so no existing call log
+    /// moves; then the next [`script_folder_sync`](FakeIsolator::script_folder_sync) or
+    /// [`refuse_folder_sync`](FakeIsolator::refuse_folder_sync) answer, or one zero-change
+    /// [`FolderSync`] per folder `copy` row unscripted.
+    fn sync_folders<'a>(
+        &'a self,
+        step: StepId,
+        trees: &'a [RunStepTree],
+    ) -> IsolatorFuture<'a, Vec<FolderSync>> {
+        Box::pin(async move {
+            let folders: Vec<RepoId> = trees
+                .iter()
+                .filter(|tree| tree.mode == Isolation::Copy && self.is_folder_row(tree))
+                .map(|tree| tree.repo_id)
+                .collect();
+            if folders.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.log(IsolatorCall::SyncFolders(step));
+            let scripted = self
+                .folder_syncs
+                .lock()
+                .expect("no panic holds the fake isolator's lock")
+                .pop_front();
+            match scripted {
+                Some(Ok(synced)) => Ok(synced),
+                Some(Err(reason)) => Err(IsolateError::Refused(reason)),
+                None => Ok(folders
+                    .into_iter()
+                    .map(|repo| FolderSync {
+                        repo,
+                        files_changed: 0,
+                    })
+                    .collect()),
+            }
         })
     }
 
@@ -4988,6 +5105,121 @@ mod tests {
             .await
             .expect("an empty scope is the demo fixture's own shape");
         assert!(empty.trees.is_empty());
+    }
+
+    /// MOD-145 P7, P13: `script_folders` makes a repo a folder: under `worktree` it is a `copy`
+    /// at a folder base, its capture writes no commit row, and `sync_folders` answers per folder
+    /// (scripted, refused or zero) and is logged only for a step that has a folder row.
+    #[tokio::test]
+    async fn script_folders_gives_a_folder_a_copy_and_a_sync() {
+        use crate::isolate::FolderSync;
+        use htui_core::model::{Vcs, is_folder_base};
+
+        let isolator = FakeIsolator::new();
+        let (git, folder) = (RepoId::new(), RepoId::new());
+        isolator.script_folders(&[folder]);
+        let step = StepId::new();
+        let prepared = isolator
+            .prepare(ids::RUN_2, step, &[git, folder], Isolation::Worktree, None)
+            .await
+            .expect("the fake prepares");
+        let shape: Vec<(RepoId, Isolation, Vcs)> = prepared
+            .trees
+            .iter()
+            .map(|tree| (tree.tree.repo_id, tree.tree.mode, tree.vcs))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (git, Isolation::Worktree, Vcs::Git),
+                (folder, Isolation::Copy, Vcs::Folder),
+            ]
+        );
+        assert!(is_folder_base(&prepared.trees[1].tree.base_ref));
+        assert!(!is_folder_base(&prepared.trees[0].tree.base_ref));
+        let rows: Vec<htui_core::model::RunStepTree> = prepared
+            .trees
+            .iter()
+            .map(|tree| tree.tree.clone())
+            .collect();
+
+        let commits = isolator.capture(step, &rows).await.expect("capture");
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| commit.repo_id)
+                .collect::<Vec<_>>(),
+            vec![git],
+            "a folder writes no commit row"
+        );
+
+        assert_eq!(
+            isolator
+                .sync_folders(step, &rows)
+                .await
+                .expect("unscripted"),
+            vec![FolderSync {
+                repo: folder,
+                files_changed: 0
+            }]
+        );
+        isolator.script_folder_sync(vec![FolderSync {
+            repo: folder,
+            files_changed: 2,
+        }]);
+        assert_eq!(
+            isolator.sync_folders(step, &rows).await.expect("scripted"),
+            vec![FolderSync {
+                repo: folder,
+                files_changed: 2
+            }]
+        );
+        isolator.refuse_folder_sync("folder_conflict: notes: a.md");
+        assert_eq!(
+            isolator
+                .sync_folders(step, &rows)
+                .await
+                .expect_err("refused")
+                .to_string(),
+            "isolation refused: folder_conflict: notes: a.md"
+        );
+
+        let plain = StepId::new();
+        let local = isolator
+            .prepare(ids::RUN_2, plain, &[git], Isolation::Local, None)
+            .await
+            .expect("the fake prepares");
+        let plain_rows: Vec<htui_core::model::RunStepTree> =
+            local.trees.iter().map(|tree| tree.tree.clone()).collect();
+        assert!(
+            isolator
+                .sync_folders(plain, &plain_rows)
+                .await
+                .expect("no folder")
+                .is_empty()
+        );
+        let syncs: Vec<IsolatorCall> = isolator
+            .call_log()
+            .into_iter()
+            .filter(|call| matches!(call, IsolatorCall::SyncFolders(_)))
+            .collect();
+        assert_eq!(
+            syncs,
+            vec![IsolatorCall::SyncFolders(step); 3],
+            "never for a step without one"
+        );
+
+        let err = isolator
+            .prepare(
+                ids::RUN_2,
+                StepId::new(),
+                &[folder],
+                Isolation::SharedSerialized,
+                None,
+            )
+            .await
+            .expect_err("a folder cannot be serialised");
+        assert!(err.to_string().contains("is a plain folder"), "{err}");
     }
 
     /// Criterion 7 needs two identical `after_hash` values on purpose, and the `missing_output`

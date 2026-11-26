@@ -196,6 +196,7 @@ impl Fixture {
                         name: "core".to_owned(),
                         local_path: core.path.clone(),
                         is_primary: true,
+                        vcs: htui_core::model::Vcs::Git,
                     },
                 ),
                 (
@@ -204,6 +205,7 @@ impl Fixture {
                         name: "docs".to_owned(),
                         local_path: docs.path.clone(),
                         is_primary: false,
+                        vcs: htui_core::model::Vcs::Git,
                     },
                 ),
             ]),
@@ -1602,6 +1604,7 @@ async fn a_three_way_worktree_fan_out_is_deterministic_over_many_rounds() {
                     name: "core".to_owned(),
                     local_path: path.clone(),
                     is_primary: true,
+                    vcs: htui_core::model::Vcs::Git,
                 },
             )]),
             scratch_root: dir.path().join("trees"),
@@ -6275,4 +6278,41 @@ async fn pin_view_cuts_an_over_cap_diff_and_says_so() {
     assert!(view.truncated);
     assert!(view.diff.len() <= PIN_VIEW_DIFF_MAX, "{}", view.diff.len());
     assert!(view.diff.starts_with("diff --git a/big.txt b/big.txt"));
+}
+
+/// MOD-145 P15: a repo-less run under `worktree` or `copy` needs no `git`: no tree is made, so
+/// no `git` child is ever spawned, and the session still gets its directory. A git scope keeps
+/// D40's refusal (`worktree_prepare_is_refused_without_git`).
+#[tokio::test]
+async fn an_empty_scope_prepares_its_session_dir_under_worktree_and_copy_without_git() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let isolator = GixIsolator::with_git(
+        IsolatorConfig {
+            repos: BTreeMap::new(),
+            scratch_root: dir.path().join("trees"),
+            copy_exclude: Vec::new(),
+            copy_max_total_bytes: 1 << 30,
+            box_id: htui_core::model::BoxId::new(),
+        },
+        Err(htui_orch::isolate::git::not_on_path()),
+    )
+    .expect("the config validates");
+    for isolation in [Isolation::Worktree, Isolation::Copy] {
+        let (run, step) = (RunId::new(), StepId::new());
+        let prepared = isolator
+            .prepare(run, step, &[], isolation, None)
+            .await
+            .unwrap_or_else(|err| panic!("{isolation}: a repo-less step prepares: {err}"));
+        assert!(prepared.trees.is_empty(), "{isolation}");
+        assert!(prepared.extra_dirs.is_empty(), "{isolation}");
+        assert!(
+            prepared.cwd.is_dir(),
+            "{isolation}: the session directory exists"
+        );
+        assert!(
+            prepared.cwd.ends_with(format!("{run}/{step}")),
+            "{isolation}: {}",
+            prepared.cwd.display()
+        );
+    }
 }

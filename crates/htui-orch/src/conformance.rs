@@ -14734,6 +14734,7 @@ async fn call_log_of<O: Orchestrate>(orch: &O, run: RunId) -> Vec<String> {
             IsolatorCall::Unmerged(step) => format!("unmerged {}", name(step)),
             IsolatorCall::Reacquire(step) => format!("reacquire {}", name(step)),
             IsolatorCall::Land(repo) => format!("land {repo}"),
+            IsolatorCall::SyncFolders(step) => format!("sync_folders {}", name(step)),
             IsolatorCall::RunBranches => "run_branches".to_owned(),
             IsolatorCall::Cleanup(id) => format!("cleanup {}", if id == run { "run" } else { "?" }),
             IsolatorCall::Release(id) => format!("release {}", if id == run { "run" } else { "?" }),

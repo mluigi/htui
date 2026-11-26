@@ -179,6 +179,7 @@ impl Fixture {
                     name: "core".to_owned(),
                     local_path: path.clone(),
                     is_primary: true,
+                    vcs: htui_core::model::Vcs::Git,
                 },
             )]),
             scratch_root: dir.path().join("trees"),

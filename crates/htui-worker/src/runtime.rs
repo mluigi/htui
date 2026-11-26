@@ -1279,6 +1279,7 @@ async fn repo_map<H: htui_core::store::WorkerHost>(
                     name: repo.name,
                     local_path,
                     is_primary: repo.is_primary,
+                    vcs: repo.vcs,
                 },
             )
         })

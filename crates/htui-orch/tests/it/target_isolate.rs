@@ -642,6 +642,7 @@ async fn target_isolate_diff_and_changed_paths_match_the_gix_isolator() {
                     name: NAME.to_owned(),
                     local_path: clone.clone(),
                     is_primary: true,
+                    vcs: htui_core::model::Vcs::Git,
                 },
             )]),
             scratch_root: world.home.join("gix-trees"),

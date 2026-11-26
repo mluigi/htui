@@ -309,6 +309,7 @@ impl Fixture {
                     name: REPO_NAME.to_owned(),
                     local_path: path.clone(),
                     is_primary: true,
+                    vcs: htui_core::model::Vcs::Git,
                 },
             )]),
             scratch_root: root.join("trees"),

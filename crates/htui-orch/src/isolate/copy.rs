@@ -35,6 +35,21 @@ pub const DEFAULT_COPY_EXCLUDE: [&str; 7] = [
     "dist/",
 ];
 
+/// MOD-145 P8 (C36): what a copy is taken of.
+///
+/// [`Checkout`](CopySource::Checkout) is a git checkout and every behaviour below is today's, byte
+/// for byte: D35's `.git` check, a measure that counts `.git` and a copy that carries it.
+/// [`Folder`](CopySource::Folder) is a plain folder: no `.git` check, and a top-level `.git` is
+/// left out of the measure, the copy and the manifest (`isolate::folder`) — it is not the folder's
+/// material, and a copy-back must never write into a repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopySource {
+    /// A git checkout (D35).
+    Checkout,
+    /// A plain folder (MOD-145).
+    Folder,
+}
+
 /// The measured refusal of ANA-2 `:930-932`: the size is named, so is the cap.
 #[must_use]
 pub fn copy_over_cap(need: u64, cap: u64) -> String {
@@ -143,8 +158,13 @@ pub fn excludes(project: &[String]) -> Vec<Exclude> {
 /// # Errors
 /// [`IsolateError::Io`] when the walk cannot read the tree.
 pub fn measure(src: &Path, excludes: &[Exclude]) -> Result<u64, IsolateError> {
+    measure_of(src, excludes, CopySource::Checkout)
+}
+
+/// [`measure`] of a [`CopySource`]: a folder's top-level `.git` is not counted.
+fn measure_of(src: &Path, excludes: &[Exclude], source: CopySource) -> Result<u64, IsolateError> {
     let mut total = 0_u64;
-    for entry in walk(src, excludes) {
+    for entry in walk(src, excludes, source) {
         let entry = entry.map_err(walk_error)?;
         let kind = entry.file_type();
         if kind.is_dir() {
@@ -155,7 +175,7 @@ pub fn measure(src: &Path, excludes: &[Exclude]) -> Result<u64, IsolateError> {
     Ok(total)
 }
 
-/// [`measure`], refused above `cap`.
+/// [`measure`] of `source`, refused above `cap`.
 ///
 /// ANA-2 `:930-932`: the tree is measured before the first copy of a run and the refusal names the
 /// size. `cap` is `app_setting.copy_max_total_bytes`; `copies` is how many copies of this tree the
@@ -170,8 +190,9 @@ pub fn measure_within_cap(
     excludes: &[Exclude],
     cap: u64,
     copies: u64,
+    source: CopySource,
 ) -> Result<u64, IsolateError> {
-    let need = measure(src, excludes)?;
+    let need = measure_of(src, excludes, source)?;
     if need.saturating_mul(copies) > cap {
         return Err(IsolateError::Refused(if copies <= 1 {
             copy_over_cap(need, cap)
@@ -182,12 +203,14 @@ pub fn measure_within_cap(
     Ok(need)
 }
 
-/// The one walk both [`measure`] and [`copy_tree`] run: depth-first, links never followed, any
-/// directory (or file) whose name an exclude matches pruned whole, the root itself never pruned,
-/// and no `*.lock` file under the source's own `.git` (see [`is_git_lock`]).
-fn walk(
+/// The one walk [`measure`], [`copy_tree`] and a folder's manifest (`isolate::folder`) run:
+/// depth-first, links never followed, any directory (or file) whose name an exclude matches pruned
+/// whole, the root itself never pruned, and no `*.lock` file under the source's own `.git` (see
+/// [`is_git_lock`]). A [`CopySource::Folder`] also prunes its top-level `.git` whole.
+pub(super) fn walk(
     src: &Path,
     excludes: &[Exclude],
+    source: CopySource,
 ) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
     let owned: Vec<Exclude> = excludes.to_vec();
     let root = src.to_path_buf();
@@ -199,6 +222,9 @@ fn walk(
             // called `build` is still the thing we were told to copy.
             if entry.depth() == 0 {
                 return true;
+            }
+            if source == CopySource::Folder && entry.depth() == 1 && entry.file_name() == ".git" {
+                return false;
             }
             if is_git_lock(&root, entry) {
                 return false;
@@ -226,7 +252,7 @@ fn is_git_lock(root: &Path, entry: &walkdir::DirEntry) -> bool {
 }
 
 /// A `walkdir` failure as this crate's error, keeping the `io::Error` when there is one.
-fn walk_error(err: walkdir::Error) -> IsolateError {
+pub(super) fn walk_error(err: walkdir::Error) -> IsolateError {
     let path = err.path().map(Path::to_path_buf);
     match err.into_io_error() {
         Some(io) => IsolateError::Io(io),
@@ -299,11 +325,20 @@ pub fn partial_path(dst: &Path) -> PathBuf {
 /// `scratch_root` on a different mount from the repository is the same code path as one beside it
 /// (blueprint H-26).
 ///
+/// A [`CopySource::Folder`] skips [`check_source`] and leaves its top-level `.git` behind.
+///
 /// # Errors
-/// [`IsolateError::Refused`] from [`check_source`], before anything is created;
+/// [`IsolateError::Refused`] from [`check_source`] for a checkout, before anything is created;
 /// [`IsolateError::Io`] for an existing `dst` or any failure of the walk or the copy.
-pub fn copy_tree(src: &Path, dst: &Path, excludes: &[Exclude]) -> Result<(), IsolateError> {
-    check_source(src)?;
+pub fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    excludes: &[Exclude],
+    source: CopySource,
+) -> Result<(), IsolateError> {
+    if source == CopySource::Checkout {
+        check_source(src)?;
+    }
     if dst.exists() {
         return Err(IsolateError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -313,7 +348,7 @@ pub fn copy_tree(src: &Path, dst: &Path, excludes: &[Exclude]) -> Result<(), Iso
     std::fs::create_dir_all(dst)?;
 
     let mut directories: Vec<(PathBuf, std::fs::Permissions)> = Vec::new();
-    for entry in walk(src, excludes) {
+    for entry in walk(src, excludes, source) {
         let entry = entry.map_err(walk_error)?;
         let relative = entry
             .path()
@@ -357,6 +392,7 @@ pub fn copy_into_partial(
     src: &Path,
     dst: &Path,
     excludes: &[Exclude],
+    source: CopySource,
 ) -> Result<PathBuf, IsolateError> {
     let partial = partial_path(dst);
     match std::fs::remove_dir_all(&partial) {
@@ -367,7 +403,7 @@ pub fn copy_into_partial(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(IsolateError::Io(err)),
     }
-    copy_tree(src, &partial, excludes)?;
+    copy_tree(src, &partial, excludes, source)?;
     Ok(partial)
 }
 
@@ -422,8 +458,8 @@ mod tests {
     use super::super::git;
     use super::super::git::testkit::{commit_file, repo_with_one_commit};
     use super::{
-        DEFAULT_COPY_EXCLUDE, Exclude, copy_into_partial, copy_tree, excludes, finish_partial,
-        measure, partial_path,
+        CopySource, DEFAULT_COPY_EXCLUDE, Exclude, copy_into_partial, copy_tree, excludes,
+        finish_partial, measure, measure_within_cap, partial_path,
     };
 
     /// Every relative path under `root`, sorted, directories with a trailing `/`.
@@ -563,11 +599,12 @@ mod tests {
 
         let list = excludes(&[]);
         assert_eq!(
-            super::measure_within_cap(&src, &list, 4_096, 1)
+            measure_within_cap(&src, &list, 4_096, 1, CopySource::Checkout)
                 .expect("exactly at the cap is allowed"),
             4_096
         );
-        let err = super::measure_within_cap(&src, &list, 4_095, 1).expect_err("one byte over");
+        let err = measure_within_cap(&src, &list, 4_095, 1, CopySource::Checkout)
+            .expect_err("one byte over");
         assert_eq!(
             err.to_string(),
             "isolation refused: copy would need 4096 bytes; cap is 4095"
@@ -584,18 +621,20 @@ mod tests {
 
         let list = excludes(&[]);
         assert_eq!(
-            super::measure_within_cap(&src, &list, 12_288, 3).expect("three copies fit exactly"),
+            measure_within_cap(&src, &list, 12_288, 3, CopySource::Checkout)
+                .expect("three copies fit exactly"),
             4_096,
             "the answer is one copy's size"
         );
-        let err = super::measure_within_cap(&src, &list, 12_287, 3).expect_err("one byte over");
+        let err = measure_within_cap(&src, &list, 12_287, 3, CopySource::Checkout)
+            .expect_err("one byte over");
         assert_eq!(
             err.to_string(),
             "isolation refused: copy would need 4096 bytes × 3 copies = 12288; cap is 12287"
         );
         let max = u64::MAX;
         assert_eq!(
-            super::measure_within_cap(&src, &list, max - 1, max)
+            measure_within_cap(&src, &list, max - 1, max, CopySource::Checkout)
                 .expect_err("the product saturates rather than wrapping")
                 .to_string(),
             format!(
@@ -627,7 +666,7 @@ mod tests {
         );
 
         let dst = dir.path().join("copy");
-        copy_tree(&src, &dst, &excludes(&[])).expect("the tree copies");
+        copy_tree(&src, &dst, &excludes(&[]), CopySource::Checkout).expect("the tree copies");
 
         assert_eq!(
             layout_of(&dst),
@@ -676,7 +715,7 @@ mod tests {
             "what is never copied is never counted"
         );
         let dst = dir.path().join("copy");
-        copy_tree(&src, &dst, &excludes(&[])).expect("the tree copies");
+        copy_tree(&src, &dst, &excludes(&[]), CopySource::Checkout).expect("the tree copies");
         assert_eq!(
             layout_of(&dst),
             vec![
@@ -701,7 +740,8 @@ mod tests {
         lay_out(&src, &[("README.md", 3)]);
 
         let dst = dir.path().join("copy");
-        let err = copy_tree(&src, &dst, &excludes(&[])).expect_err("no .git, no copy");
+        let err = copy_tree(&src, &dst, &excludes(&[]), CopySource::Checkout)
+            .expect_err("no .git, no copy");
         assert_eq!(err.to_string(), "isolation refused: not a git checkout");
         assert!(!dst.exists(), "refused before the first byte");
     }
@@ -718,7 +758,8 @@ mod tests {
             .expect("the gitfile is written");
 
         let dst = dir.path().join("copy");
-        let err = copy_tree(&src, &dst, &excludes(&[])).expect_err("a gitfile is not a checkout");
+        let err = copy_tree(&src, &dst, &excludes(&[]), CopySource::Checkout)
+            .expect_err("a gitfile is not a checkout");
         assert_eq!(
             err.to_string(),
             "isolation refused: source is a linked worktree"
@@ -742,7 +783,7 @@ mod tests {
         std::os::unix::fs::symlink("target", src.join("to-target")).expect("the link is made");
 
         let dst = dir.path().join("copy");
-        copy_tree(&src, &dst, &excludes(&[])).expect("the tree copies");
+        copy_tree(&src, &dst, &excludes(&[]), CopySource::Checkout).expect("the tree copies");
 
         let link = dst.join("link.txt");
         assert!(
@@ -788,7 +829,7 @@ mod tests {
             .expect("the directory's mode is set");
 
         let dst = dir.path().join("copy");
-        copy_tree(&src, &dst, &excludes(&[])).expect("the tree copies");
+        copy_tree(&src, &dst, &excludes(&[]), CopySource::Checkout).expect("the tree copies");
 
         let mode = |path: &Path| {
             std::fs::metadata(path)
@@ -816,7 +857,8 @@ mod tests {
         let dst = dir.path().join("copy");
         lay_out(&dst, &[("stale", 1)]);
 
-        let err = copy_tree(&src, &dst, &excludes(&[])).expect_err("the destination is there");
+        let err = copy_tree(&src, &dst, &excludes(&[]), CopySource::Checkout)
+            .expect_err("the destination is there");
         assert_eq!(
             err.to_string().lines().next().unwrap_or_default(),
             format!("copy destination {} already exists", dst.display()),
@@ -844,7 +886,8 @@ mod tests {
             "the crashed attempt never reached the rename"
         );
 
-        let partial = copy_into_partial(&src, &dst, &excludes(&[])).expect("the tree copies");
+        let partial = copy_into_partial(&src, &dst, &excludes(&[]), CopySource::Checkout)
+            .expect("the tree copies");
         assert_eq!(partial, stale, "one name, and it is a sibling of the tree");
         assert!(
             !partial.join("leftover").exists(),
@@ -893,11 +936,13 @@ mod tests {
         let step = "htui/0198c0de-0000-7000-8000-00000000000a";
 
         assert_eq!(
-            super::measure_within_cap(&src, &list, u64::MAX, 1).expect("the source measures"),
+            measure_within_cap(&src, &list, u64::MAX, 1, CopySource::Checkout)
+                .expect("the source measures"),
             measure(&src, &list).expect("the source measures"),
             "the cap guard runs the same walk"
         );
-        let partial = copy_into_partial(&src, &dst, &list).expect("the tree copies");
+        let partial =
+            copy_into_partial(&src, &dst, &list, CopySource::Checkout).expect("the tree copies");
         assert!(
             git::is_dirty(&partial).expect("status reads"),
             "the copy carried the source's dirtiness with it: that is what the reset is for"
@@ -939,6 +984,93 @@ mod tests {
             git::is_dirty(&src).expect("status reads"),
             "the source is untouched, dirt and all: this mode resets the copy, never the user's \
              checkout"
+        );
+    }
+    /// MOD-145 P8 (C36): a plain folder has no `.git` and needs none: `CopySource::Folder`
+    /// skips D35's checkout check, while `Checkout` still refuses the same directory.
+    #[test]
+    fn a_folder_source_without_dot_git_is_copied() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let src = dir.path().join("notes");
+        lay_out(
+            &src,
+            &[
+                ("a.md", 5),
+                ("sub/b.md", 7),
+                ("target/out", 4_096),
+                ("empty/", 0),
+            ],
+        );
+
+        let dst = dir.path().join("copy");
+        copy_tree(&src, &dst, &excludes(&[]), CopySource::Folder).expect("a folder copies");
+        assert_eq!(
+            layout_of(&dst),
+            vec!["a.md", "empty/", "sub/", "sub/b.md"],
+            "the excludes apply to a folder as to a checkout"
+        );
+        assert_eq!(
+            measure_within_cap(&src, &excludes(&[]), 12, 1, CopySource::Folder)
+                .expect("the folder measures"),
+            12
+        );
+
+        let refused = dir.path().join("refused");
+        let err = copy_tree(&src, &refused, &excludes(&[]), CopySource::Checkout)
+            .expect_err("a checkout copy still needs .git");
+        assert_eq!(err.to_string(), "isolation refused: not a git checkout");
+        assert!(!refused.exists());
+    }
+
+    /// MOD-145 P8: a folder's top-level `.git` is not its material: it is left out of the
+    /// measure and the copy (so a copy-back can never write into a repository), and the source's
+    /// own `.git` is untouched.
+    #[test]
+    fn a_folder_s_dot_git_is_left_out_of_the_measure_and_the_copy() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let src = dir.path().join("notes");
+        lay_out(
+            &src,
+            &[
+                (".git/HEAD", 1_000),
+                (".git/objects/x", 2_000),
+                ("a.md", 100),
+            ],
+        );
+
+        assert_eq!(
+            measure_within_cap(&src, &excludes(&[]), 100, 1, CopySource::Folder)
+                .expect("only a.md counts"),
+            100
+        );
+        let err = measure_within_cap(&src, &excludes(&[]), 99, 1, CopySource::Folder)
+            .expect_err("one byte over");
+        assert_eq!(
+            err.to_string(),
+            "isolation refused: copy would need 100 bytes; cap is 99"
+        );
+        assert_eq!(
+            measure(&src, &excludes(&[])).expect("the checkout walk"),
+            3_100,
+            "a checkout's measure still counts .git"
+        );
+
+        let dst = dir.path().join("copy");
+        let partial = copy_into_partial(&src, &dst, &excludes(&[]), CopySource::Folder)
+            .expect("the folder copies");
+        finish_partial(&dst).expect("the copy is renamed into place");
+        assert!(!partial.exists());
+        assert_eq!(layout_of(&dst), vec!["a.md"]);
+        assert_eq!(
+            layout_of(&src),
+            vec![
+                ".git/",
+                ".git/HEAD",
+                ".git/objects/",
+                ".git/objects/x",
+                "a.md"
+            ],
+            "the source's .git is untouched"
         );
     }
 }
