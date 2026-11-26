@@ -871,7 +871,7 @@ pub async fn item_read_for<S: WorkerStore>(
                     .position(|run| run.id.to_string() == after)
                     .ok_or_else(unknown_cursor)?
                     + 1;
-                let repos = store.repos(row.project_id).await?;
+                let repos = store.repos_with_archived(row.project_id).await?;
                 let (runs, runs_next) = runs_page(store, &runs, start, &repos).await?;
                 let mut page = RunsPage {
                     key,
@@ -900,7 +900,7 @@ async fn whole_item<S: WorkerStore>(
     let documents = store.documents(item.id).await?;
     let all_notes = newest_notes(store.notes(item.id).await?);
     let runs = store.runs(item.id).await?;
-    let repos = store.repos(item.project_id).await?;
+    let repos = store.repos_with_archived(item.project_id).await?;
     let steps = steps_of(&runs);
 
     let state = graph
@@ -1199,7 +1199,9 @@ fn notes_page(
 }
 
 /// The page of `runs` (newest first) from `start`: at most [`RUNS_PAGE`] runs, each step with
-/// its commits; and the next page's cursor.
+/// its commits; and the next page's cursor. `repos` is the project's
+/// [`repos_with_archived`](WorkerStore::repos_with_archived) (MOD-106 P4), so a commit in a repo
+/// archived since still names it.
 async fn runs_page<S: WorkerStore>(
     store: &S,
     runs: &[RunSummary],
@@ -2023,6 +2025,86 @@ mod tests {
             refused_text(item_read(&store, &reach, ids::HTUI_FEAT_1, Some(&foreign)).await),
             "invalid arguments: unknown cursor"
         );
+    }
+
+    /// MOD-106 P4 (MOD-145 F1 S-M2): the run history names a repo by name after it is
+    /// archived, on the whole item and on a runs page, never by its id.
+    #[tokio::test]
+    async fn item_read_names_an_archived_repos_commits_by_name() {
+        let store = MemStore::demo();
+        let repo = WriteStore::create_repo(
+            &store,
+            crate::model::NewRepo {
+                id: crate::model::RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: "gone-repo".to_owned(),
+                vcs: crate::model::Vcs::Git,
+                remote_url: None,
+                default_branch: Some("main".to_owned()),
+                is_primary: true,
+            },
+        )
+        .await
+        .expect("a repo");
+        let item =
+            WriteStore::mint_item(&store, new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, ""))
+                .await
+                .expect("an item");
+        let (steps, fence) = leased_steps(&store, item.id, 1).await;
+        WriteStore::record_commits(
+            &store,
+            fence,
+            steps[0],
+            &[crate::model::RunStepCommit {
+                run_step_id: steps[0],
+                repo_id: repo.id,
+                before_hash: "aaaa".to_owned(),
+                after_hash: Some("bbbb".to_owned()),
+            }],
+        )
+        .await
+        .expect("the commits are recorded");
+        let older = WorkerStore::runs(&store, item.id).await.expect("runs")[0].id;
+        WriteStore::fail_run(&store, older, "ended", Utc::now())
+            .await
+            .expect("the run ends");
+        leased_steps(&store, item.id, 1).await;
+        let archived = WriteStore::archive_repo(&store, repo.id, repo.updated_at, None)
+            .await
+            .expect("the archive is answered");
+        assert!(
+            matches!(archived, crate::store::CasOutcome::Applied(_)),
+            "the repo is archived: {archived:?}"
+        );
+
+        let reach = reach(&store, ids::PROJECT_HTUI, None).await;
+        let commit_repos = |runs: &[RunView]| -> Vec<String> {
+            runs.iter()
+                .flat_map(|run| &run.steps)
+                .flat_map(|step| &step.commits)
+                .map(|commit| commit.repo.clone())
+                .collect()
+        };
+        let view = whole(
+            item_read(&store, &reach, item.id, None)
+                .await
+                .expect("the item"),
+        );
+        assert_eq!(commit_repos(&view.runs), ["gone-repo"], "the whole item");
+        let runs = WorkerStore::runs(&store, item.id).await.expect("runs");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].id, older, "the runs are newest first");
+        let ItemRead::Runs(page) = item_read(
+            &store,
+            &reach,
+            item.id,
+            Some(&format!("runs:{}", runs[0].id)),
+        )
+        .await
+        .expect("a runs page") else {
+            panic!("a runs cursor answers runs");
+        };
+        assert_eq!(commit_repos(&page.runs), ["gone-repo"], "a runs page");
     }
 
     #[tokio::test]
