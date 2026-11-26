@@ -402,7 +402,8 @@ pub fn target_install_protocol_unknown(got: u32) -> String {
 ///
 /// `Facts` reads [`RootFacts`] of [`install_root`] (`config.disk_override` is the free space when
 /// set). `Install` refuses a plan whose root, relative to the home it was planned under, is not
-/// this machine's root relative to its own home ([`InstallError::PlanChanged`], MOD-20 H-16, A11),
+/// this machine's root relative to its own home (as they are when either root is outside its
+/// home; [`InstallError::PlanChanged`], MOD-20 H-16, A11),
 /// re-roots the plan at this machine's root, and runs [`install_uploaded`]; an upload that does
 /// not hash to the sender's digest is [`upload_corrupt`], removed with nothing unpacked.
 /// [`InstallConfig::root_override`] is never applied: it is the installing box's test seam.
@@ -515,9 +516,25 @@ async fn install_here(
     }
 }
 
+/// Whether the root `planned` (computed under `planned_home`) is the root `here` (under
+/// `here_home`), plan A11. When both sit under their homes they are compared relative to them,
+/// so a plan made in one container installs in another whose home differs (FakeDocker). A root
+/// outside its home (`HTUI_AGENTS_ROOT=/opt/agents` over ssh) has no relative form, so the roots
+/// are then compared as they are: MOD-20 H-16's absolute check. On ssh_docker such a root never
+/// gets here: the facts step refuses it (P53, [`target_install_root_not_kept`]).
+fn same_root(planned: &Path, planned_home: &Path, here: &Path, here_home: &Path) -> bool {
+    match (
+        planned.strip_prefix(planned_home),
+        here.strip_prefix(here_home),
+    ) {
+        (Ok(planned), Ok(here)) => planned == here,
+        _ => planned == here,
+    }
+}
+
 /// `plan` re-rooted at this machine's install root, after checking that the root it names,
-/// relative to `home`, is this machine's root relative to its own home (plan A11). Under real
-/// docker and over ssh both homes are equal, so this is MOD-20 H-16's absolute check.
+/// relative to `home`, is this machine's root relative to its own home ([`same_root`], plan A11).
+/// Under real docker and over ssh both homes are equal, so this is MOD-20 H-16's absolute check.
 fn rooted_here(
     plan: &InstallPlan,
     home: &Path,
@@ -534,9 +551,7 @@ fn rooted_here(
         .home
         .as_deref()
         .ok_or_else(|| changed("this machine has no home directory".to_owned()))?;
-    let planned = plan.root.strip_prefix(home).ok();
-    let kept = here.strip_prefix(here_home).ok();
-    if planned.is_none() || planned != kept {
+    if !same_root(&plan.root, home, &here, here_home) {
         return Err(changed(format!(
             "it installs under {} and this machine's install root is {}",
             plan.root.display(),
@@ -622,7 +637,7 @@ pub async fn facts_through(
 ///
 /// # Errors
 /// [`InstallError::Cancelled`]; the download's errors and [`InstallError::DigestMismatch`];
-/// [`InstallError::PlanChanged`] when the site's root, relative to its home, is not the plan's;
+/// [`InstallError::PlanChanged`] when the site's root is not the plan's ([`same_root`]);
 /// [`InstallError::Transport`] with the channel's, the upload's or the verb's sentence (a remote
 /// `Failed` answer is its sentence, escaped), or [`target_install_output_unreadable`].
 pub async fn install_through(
@@ -675,8 +690,7 @@ pub async fn install_through(
     )
     .await?
     .map_err(transport)?;
-    let planned = plan.root.strip_prefix(&target_plan.home).ok();
-    if planned.is_none() || planned != facts.root.strip_prefix(&facts.home).ok() {
+    if !same_root(&plan.root, &target_plan.home, &facts.root, &facts.home) {
         return Err(InstallError::PlanChanged {
             what: format!(
                 "{} now installs under {}, and the plan under {}",

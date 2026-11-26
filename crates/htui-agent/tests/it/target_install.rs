@@ -468,6 +468,84 @@ async fn a_plan_whose_root_differs_from_this_machines_is_plan_changed() {
     );
 }
 
+/// A root outside the login's home (`HTUI_AGENTS_ROOT=/opt/agents` over ssh) has no form
+/// relative to the home: the roots are then compared as they are, MOD-20 H-16's absolute check.
+#[tokio::test]
+async fn a_root_outside_the_home_is_compared_as_it_is() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("remote");
+    let root = tmp.path().join("opt/agents");
+    let mut env = env_at(&home);
+    env.vars.insert(
+        INSTALL_ROOT_VAR.to_owned(),
+        root.to_string_lossy().into_owned(),
+    );
+    assert_eq!(install_root(&env).as_deref(), Some(root.as_path()));
+    let agent = demo_row();
+    let body = zip_bytes();
+    let digest = hex_digest(&body);
+    let upload = nonce();
+    land(&root, &upload, &body);
+    let plan = plan_for(&agent, &root, "http://127.0.0.1:9/archive.zip", &body);
+    let input = install_input(plan, &agent, &home, &upload, &digest);
+
+    let report = serve_here(
+        &input,
+        &env,
+        &DuplexTier2(fixture_initialize_result()),
+        offline_config(),
+    )
+    .await
+    .expect("an install request is served");
+
+    let TargetInstallAnswer::Installed(RemoteInstallOutcome::Installed { dir, .. }) = report.answer
+    else {
+        panic!(
+            "the same root outside the home installs: {:?}",
+            report.answer
+        );
+    };
+    assert_eq!(dir, root.join(ID).join(VERSION));
+}
+
+/// Outside the home, another absolute root is still `PlanChanged`.
+#[tokio::test]
+async fn another_root_outside_the_home_is_plan_changed() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let home = tmp.path().join("remote");
+    let root = tmp.path().join("opt/agents");
+    let mut env = env_at(&home);
+    env.vars.insert(
+        INSTALL_ROOT_VAR.to_owned(),
+        root.to_string_lossy().into_owned(),
+    );
+    let agent = demo_row();
+    let body = zip_bytes();
+    let digest = hex_digest(&body);
+    let upload = nonce();
+    land(&root, &upload, &body);
+    let elsewhere = tmp.path().join("srv/agents");
+    let plan = plan_for(&agent, &elsewhere, "http://127.0.0.1:9/archive.zip", &body);
+    let input = install_input(plan, &agent, &home, &upload, &digest);
+
+    let report = serve_here(&input, &env, &DuplexTier2(Value::Null), offline_config())
+        .await
+        .expect("a refused install is still an answer");
+
+    let TargetInstallAnswer::Failed { message } = report.answer else {
+        panic!("a moved root is refused: {:?}", report.answer);
+    };
+    assert!(
+        message.starts_with("the plan no longer matches this box"),
+        "{message}"
+    );
+    assert!(!root.join(ID).exists(), "nothing was promoted");
+    assert!(
+        !elsewhere.exists(),
+        "nothing was written where the plan pointed"
+    );
+}
+
 #[tokio::test]
 async fn a_corrupt_upload_is_upload_corrupt_and_leaves_no_tree() {
     let tmp = tempfile::tempdir().expect("a temporary directory");
@@ -838,6 +916,47 @@ async fn an_install_downloads_verifies_uploads_and_returns_the_verbs_report() {
         entries(&remote.scratch()).is_empty(),
         "the scratch files are removed"
     );
+}
+
+/// Over ssh a root outside the login's home (`HTUI_AGENTS_ROOT=/opt/agents`) installs: the
+/// site's root and the plan's are compared as they are, and the upload lands under that root.
+#[tokio::test]
+async fn a_root_outside_the_home_uploads_and_installs() {
+    let remote = Remote::new();
+    let root = remote.tmp.path().join("opt/agents");
+    remote.answer_facts(&RootFacts {
+        root: root.clone(),
+        home: remote.home(),
+        platform: platform_key(),
+        existing_versions: Vec::new(),
+        manifest: Manifest::default(),
+        available_bytes: None,
+    });
+    let agent = demo_row();
+    let body = zip_bytes();
+    let digest = hex_digest(&body);
+    let (url, _seen) = serve(body.clone(), Duration::ZERO).await;
+    let mut plan = target_plan(&remote, &agent, &url, &body);
+    plan.plan = plan_for(&agent, &root, &url, &body);
+    let canned = canned_outcome(&remote, &digest);
+    remote.answer_install(&installed_report(&canned));
+
+    let outcome = run_through(
+        &remote,
+        &plan,
+        &agent,
+        &CancellationToken::new(),
+        &mut |_| {},
+    )
+    .await
+    .expect("the same root outside the home installs");
+
+    assert_eq!(outcome, canned);
+    let TargetInstallRequest::Install { nonce: upload, .. } = remote.input(1).request else {
+        panic!("the second verb call is the install");
+    };
+    let at = Layout::new(root).staging_archive(ID, VERSION, &upload);
+    assert_eq!(std::fs::read(&at).expect("the upload landed"), body);
 }
 
 #[tokio::test]
