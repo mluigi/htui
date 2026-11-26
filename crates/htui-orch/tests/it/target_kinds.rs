@@ -829,3 +829,73 @@ async fn three_sides_streak_case() {
         "ssh_docker's failure after a success warns again"
     );
 }
+
+/// MOD-131 M3 review B-M1: a sweep that records a run on two sides (a remote login shared by an
+/// ssh and an ssh_docker target) leaves its `session` with the side that opened it, asking no
+/// other side and never answering the place's stale copy; a release reaches every side.
+#[tokio::test]
+async fn a_run_held_on_two_sides_keeps_the_opening_sides_session() {
+    let (docker, ssh, ssh_docker, targets) = rig3();
+    let run = RunId::new();
+    assert_eq!(
+        targets.open(&binding(TargetKind::SshDocker), run).await,
+        Ok(())
+    );
+    ssh.set_held(Ok(vec![run]));
+    ssh_docker.set_held(Ok(vec![run]));
+    assert_eq!(targets.held().await, Ok(vec![run]));
+
+    assert_eq!(
+        described(targets.session(run, &place(Some(session("stale"))))).as_deref(),
+        Some("ssh_docker")
+    );
+    assert_eq!(
+        described(targets.session(run, &place(None))).as_deref(),
+        Some("ssh_docker")
+    );
+    let sessions = |side: &Side| -> Vec<String> {
+        side.calls()
+            .into_iter()
+            .filter(|call| call.starts_with("session "))
+            .collect()
+    };
+    assert!(sessions(&ssh).is_empty(), "{:?}", ssh.calls());
+    assert!(sessions(&docker).is_empty(), "{:?}", docker.calls());
+
+    assert_eq!(targets.release(run).await, Ok(()));
+    assert_eq!(releases(&ssh), [format!("release {run}")]);
+    assert_eq!(releases(&ssh_docker), [format!("release {run}")]);
+    assert!(releases(&docker).is_empty(), "{:?}", docker.calls());
+}
+
+/// MOD-131 M3 review B-M1: a run no verb with a binding named yet (resumed after a restart) and
+/// held on two sides answers the first of them with a session, never the place's copy.
+#[tokio::test]
+async fn a_run_only_held_on_two_sides_answers_a_holders_session() {
+    let (docker, ssh, ssh_docker, targets) = rig3();
+    let run = RunId::new();
+    ssh.set_held(Ok(vec![run]));
+    ssh_docker.set_held(Ok(vec![run]));
+    assert_eq!(targets.held().await, Ok(vec![run]));
+
+    assert_eq!(
+        described(targets.session(run, &place(Some(session("stale"))))).as_deref(),
+        Some("ssh")
+    );
+    assert!(
+        !docker
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("session ")),
+        "{:?}",
+        docker.calls()
+    );
+    assert!(
+        !ssh_docker
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("session ")),
+        "{:?}",
+        ssh_docker.calls()
+    );
+}

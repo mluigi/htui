@@ -8,6 +8,8 @@
 //! for a [`TargetKind::SshDocker`] one once [`KindTargets::with_ssh_docker`] set it, and to the
 //! docker side for every other kind; each such verb that names a run records the run's side, so
 //! the verbs that take only the run (`release`, `session`) reach the side that holds it.
+//! [`held`](TargetOps::held) records each run on the sides that hold it apart from that side:
+//! `release` reaches both, `session` keeps the routed side (MOD-131 M3 review B-M1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -67,29 +69,49 @@ impl Side {
     }
 }
 
+/// The sides a [`KindTargets`] knows a run on (MOD-131 M3 review B-M1).
+#[derive(Debug, Clone, Default)]
+struct Record {
+    /// The side the last verb with a binding sent the run to: its `session` is this side's.
+    routed: Option<Side>,
+    /// The sides the last `held` found holding the run; a release reaches them too.
+    holders: BTreeSet<Side>,
+}
+
+impl Record {
+    /// Every side the run is known on: the routed one and the holders.
+    fn sides(&self) -> BTreeSet<Side> {
+        let mut sides = self.holders.clone();
+        sides.extend(self.routed);
+        sides
+    }
+}
+
 /// MOD-131 P29, P44: the docker, ssh and ssh_docker targets of one worker as one [`TargetOps`].
 ///
 /// - A verb with a binding goes to the ssh side for an `ssh` target, to the ssh_docker side for
 ///   an `ssh_docker` one when there is one ([`with_ssh_docker`](Self::with_ssh_docker)), else to
 ///   the docker side; one that names a run (`prepare`, `collect`, `open`, `place`,
-///   `place_held`) records its side.
-/// - [`session`](TargetOps::session) goes to the run's recorded side; a run with none, or held
-///   on several, answers the place's own session.
+///   `place_held`) records its side as the run's routed side.
 /// - [`held`](TargetOps::held) is every side's runs, deduplicated, each recorded on the sides
-///   that hold it. While one side answers, each other side's failure is warned about on the
-///   first of its own streak and logged at debug after, until it answers again (MOD-44 R1
-///   C-M2); every side failing answers the docker side's error, which the sweep's own streak
-///   logs.
-/// - [`release`](TargetOps::release) goes to the run's recorded sides, else to every side (the
-///   first error is the answer), and forgets the run once released.
+///   that hold it, apart from its routed side: run markers carry no kind, so a run on a remote
+///   login shared by an ssh and an ssh_docker target is held on both (MOD-131 M3 review B-M1).
+///   While one side answers, each other side's failure is warned about on the first of its own
+///   streak and logged at debug after, until it answers again (MOD-44 R1 C-M2); every side
+///   failing answers the docker side's error, which the sweep's own streak logs.
+/// - [`session`](TargetOps::session) goes to the run's routed side; a run with none (resumed
+///   after a restart) answers the first side holding it that has a session for it, and a run
+///   with no side recorded the place's own session.
+/// - [`release`](TargetOps::release) goes to the run's routed side and the sides holding it,
+///   else to every side (the first error is the answer), and forgets the run once released.
 pub struct KindTargets {
     docker: Arc<dyn TargetOps>,
     ssh: Arc<dyn TargetOps>,
     /// The ssh_docker side; `None` sends `ssh_docker` targets to the docker side.
     ssh_docker: Option<Arc<dyn TargetOps>>,
-    /// Each run's sides, as the last verb that named it found them: one, or (from `held`) every
-    /// side that holds it.
-    runs: Mutex<BTreeMap<RunId, BTreeSet<Side>>>,
+    /// Each run's sides: the one the last verb with a binding routed it to, and those the last
+    /// `held` found holding it.
+    runs: Mutex<BTreeMap<RunId, Record>>,
     /// Whether each side's `held` failed last time, by [`Side::index`].
     failing: [AtomicBool; 3],
 }
@@ -162,14 +184,14 @@ impl KindTargets {
     }
 
     /// The recorded runs, poison or not: a map of copies, never half-written.
-    fn runs(&self) -> std::sync::MutexGuard<'_, BTreeMap<RunId, BTreeSet<Side>>> {
+    fn runs(&self) -> std::sync::MutexGuard<'_, BTreeMap<RunId, Record>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `binding`'s side, recording it as `run`'s.
+    /// `binding`'s side, recording it as `run`'s routed side.
     fn route(&self, binding: &TargetBinding, run: RunId) -> &dyn TargetOps {
         let side = self.side_of(binding.target.kind);
-        self.runs().insert(run, BTreeSet::from([side]));
+        self.runs().entry(run).or_default().routed = Some(side);
         self.side(side)
     }
 
@@ -214,14 +236,22 @@ impl KindTargets {
             }
         }
         let held = holders.keys().copied().collect();
-        // Each run recorded on the sides that hold it, so a release reaches them all.
-        self.runs().extend(holders);
+        // Each run recorded on the sides that hold it, so a release reaches them all; its routed
+        // side stays, so its session does not move (review B-M1).
+        let mut runs = self.runs();
+        for (run, sides) in holders {
+            runs.entry(run).or_default().holders = sides;
+        }
         Ok(held)
     }
 
     /// `run` released on its recorded sides, else on every side, then forgotten.
     async fn release_run(&self, run: RunId) -> Result<(), String> {
-        let recorded = self.runs().get(&run).cloned();
+        let recorded = self
+            .runs()
+            .get(&run)
+            .map(Record::sides)
+            .filter(|sides| !sides.is_empty());
         let sides: Vec<Side> = match recorded {
             Some(sides) => sides.into_iter().collect(),
             None => self.sides().map(|(side, _)| side).collect(),
@@ -297,17 +327,19 @@ impl TargetOps for KindTargets {
         self.route(binding, run).place_held(binding, run, repos)
     }
 
-    /// The recorded side's answer now; a run with no side recorded, or held on several, answers
-    /// the place's own.
+    /// The routed side's answer now; a run with none, the first side holding it that answers
+    /// one; a run with no side recorded, the place's own (review B-M1).
     fn session(&self, run: RunId, place: &RunPlace) -> Option<TargetSession> {
-        let side = self
-            .runs()
-            .get(&run)
-            .filter(|sides| sides.len() == 1)
-            .and_then(|sides| sides.first().copied());
-        match side {
+        let Some(record) = self.runs().get(&run).cloned() else {
+            return place.session.clone();
+        };
+        match record.routed {
             Some(side) => self.side(side).session(run, place),
-            None => place.session.clone(),
+            None if record.holders.is_empty() => place.session.clone(),
+            None => record
+                .holders
+                .into_iter()
+                .find_map(|side| self.side(side).session(run, place)),
         }
     }
 }
