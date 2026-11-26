@@ -7042,7 +7042,7 @@ impl WriteStore for PgStore {
     }
 
     /// MOD-106 P4: one transaction, the project locked first and the row `FOR UPDATE`
-    /// ([`locked_repo`]); the token, the archived row, the successor and the live-run count are
+    /// (`locked_repo`); the token, the archived row, the successor and the live-run count are
     /// read under those locks, then the row is archived and, when it was the primary, the
     /// successor promoted, in that order (`uq_repo_primary` is immediate). `trg_repo_one_primary`
     /// checks the result at `COMMIT`.

@@ -152,7 +152,8 @@ pub struct Args {
     pub json: bool,
 
     /// With `--search-items`: only the project whose repository, registered on this box, contains
-    /// PATH (the deepest one).
+    /// PATH (the deepest one); a PATH in no repository but inside a workspace folder of this box
+    /// searches that workspace.
     #[arg(
         long,
         value_name = "PATH",
