@@ -6,6 +6,13 @@
 **Status**: planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1). Code facts below were read through Gortex and
 `git show`/`git grep` on that commit.
 
+## Maintainer decisions (2026-11-26, during M1)
+
+- **Size cap: every file this item touches ends at ≤ 3K lines** (production files included: 13K after M1 was judged too
+  big). M2 and M3 are planned to that cap, not merely "by area".
+- **M3 runs before M2.** The next run plans the production `impl` split (engine.rs, mem.rs, then pg/write.rs,
+  agent_worker.rs, store_worker.rs) first; the conformance suites follow.
+
 ## Summary
 
 Three moves, one source file per commit, nothing retyped by an agent. M1 cuts the four big inline `#[cfg(test)] mod tests`
