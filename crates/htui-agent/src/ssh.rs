@@ -22,6 +22,9 @@
 //! - [`docker::SshDockerHost`] is the side of a box's ssh_docker targets: each run's place on
 //!   the remote machine ([`host::SshHost`]'s) and its container on the docker there, which every
 //!   session hops into; [`docker::SshDockerLocator`] is such a target's locator.
+//! - [`install::open`] makes the install site of an ssh or ssh_docker target (MOD-131 M4): the
+//!   channel `htui target-install` runs through, in the login's directory or in an install
+//!   container on the docker there.
 //! - `testkit` (feature `test-support`, Unix) is a fake ssh CLI for tests without an sshd.
 
 use std::fmt;
@@ -36,6 +39,7 @@ pub mod cli;
 pub mod docker;
 pub mod docker_probe;
 pub mod host;
+pub mod install;
 pub mod launch;
 pub mod probe;
 pub mod remote_docker;

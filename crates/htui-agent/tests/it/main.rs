@@ -41,6 +41,7 @@ mod ssh_docker_host;
 mod ssh_docker_live;
 mod ssh_docker_probe;
 mod ssh_host;
+mod ssh_install;
 mod ssh_launch;
 mod ssh_live;
 mod ssh_locator;

@@ -25,9 +25,11 @@
 //! pairs), then `--`, the host and the command string, which it runs as
 //! `cd <home> && HOME=<home> TMPDIR=<tmp> PATH="<bin>:$PATH" setsid -w sh -c "$cmd"`: a session
 //! and group of its own, as sshd gives a remote command, so killing the local client leaves it
-//! running. Each `-R <remote>:<local>` is a symlink `<remote>` (relative to the home; `/tmp/htui-…`
-//! in the host's `tmp`) to `<local>` while the command runs: `test -S` follows it, and a client
-//! connects through it.
+//! running. `XDG_DATA_HOME` and `HTUI_AGENTS_ROOT` are dropped from its environment (MOD-131 M4
+//! P63), so a real helper there never resolves the test runner's data directory. Each
+//! `-R <remote>:<local>` is a symlink `<remote>` (relative to the home; `/tmp/htui-…` in the
+//! host's `tmp`) to `<local>` while the command runs: `test -S` follows it, and a client connects
+//! through it.
 //!
 //! [`FAKE_HELPER`] stands in for the helper a target runs sessions through: it keeps the stdin
 //! preamble it reads in the home and runs the agent ([`write_fake_helper`]).
@@ -110,6 +112,8 @@ if [ -f "$l" ] && mv "$l" "$l.$$" 2>/dev/null; then
   lose=$root/lose/.$$
 fi
 cmd=$(printf '%s\n' "$cmd" | sed "s|$TMPS|$base/tmp/htui-|g")
+# The remote's environment is not this box's: an install root of the test runner's never reaches it.
+unset XDG_DATA_HOME HTUI_AGENTS_ROOT
 cd "$base/home" || exit 255
 [ -f "$root/login/$host" ] && cat "$root/login/$host" >&2
 

@@ -31,7 +31,9 @@
 //! - `exec -e NAME` (MOD-44 P35): an exec given any `-e` runs under `env -i` with `HOME`,
 //!   `TMPDIR`, `PATH` and the named variables read from the fake's own environment (a name `sh`
 //!   cannot read is not passed; a named `HOME` or `TMPDIR` is the client's, as docker's is);
-//!   `-e NAME=VALUE` sets the value. Without `-e` the exec inherits the fake's environment.
+//!   `-e NAME=VALUE` sets the value. Without `-e` the exec inherits the fake's environment, less
+//!   `XDG_DATA_HOME` and `HTUI_AGENTS_ROOT` (MOD-131 M4 P63), so a real helper in a container
+//!   never resolves the test runner's data directory.
 //!
 //! It implements `run -d`, `start`, `rm`, `container inspect`, `image inspect`, `pull`,
 //! `volume create|rm|ls`, `ps`, `info` and `exec`, answering docker's own messages for a missing
@@ -429,6 +431,9 @@ cmd_exec() {
 $envs
 EOF
   fi
+  # The container's environment is not this box's: an install root of the test runner's never
+  # reaches it (a named -e value was read above).
+  unset XDG_DATA_HOME HTUI_AGENTS_ROOT
   HOME=$base/home/htui
   TMPDIR=$base/tmp
   export HOME TMPDIR
