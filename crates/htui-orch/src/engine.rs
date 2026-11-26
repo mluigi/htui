@@ -6310,7 +6310,11 @@ where
                 | ResolveError::LocalFanOut { .. }
                 | ResolveError::NoCandidate { .. }
                 | ResolveError::UnknownTouchedRepo { .. }
-                | ResolveError::DivideRefused { .. }),
+                | ResolveError::DivideRefused { .. }
+                | ResolveError::NeedsRepo { .. }
+                | ResolveError::FolderNeedsGit { .. }
+                | ResolveError::FolderFanOut { .. }
+                | ResolveError::FolderDivide { .. }),
             ) => {
                 let body = format!(
                     "live graph not comparable: run {run} walks its snapshot `{lifted}` \
@@ -18297,6 +18301,104 @@ mod tests {
                     && note.body.contains("`web`")),
             "{notes:?}"
         );
+    }
+
+    /// `FEAT-3`'s live `implement` phase, edited through `replace_graph`.
+    async fn edit_live_implement(harness: &Harness, edit: impl FnOnce(&mut StepGraphPhase)) {
+        let store = &harness.orch.store;
+        let graph = store
+            .resolve_graph(ids::HTUI_FEAT_3)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("FEAT-3 resolves")
+            .graph
+            .id;
+        let mut body = store
+            .graph_body(graph)
+            .await
+            .expect("MemStore never fails a read")
+            .expect("FEAT-3's graph is there");
+        edit(
+            &mut body
+                .nodes
+                .iter_mut()
+                .find(|node| node.phase.name == "implement")
+                .expect("the graph has an `implement` phase")
+                .phase,
+        );
+        let revision = body.graph.revision;
+        let outcome = store
+            .replace_graph(graph, revision, body)
+            .await
+            .expect("the store takes the edited phase");
+        assert!(matches!(outcome, CasOutcome::Applied(_)), "{outcome:?}");
+    }
+
+    /// The `live graph not comparable` note of `FEAT-3` holding `needle`, after `run` resumed
+    /// `Walked`.
+    async fn assert_walked_with_note(
+        harness: &Harness,
+        run: htui_core::model::RunId,
+        needle: &str,
+    ) {
+        let resumed = harness
+            .resume(run)
+            .await
+            .expect("the run walks its snapshot");
+        assert!(matches!(resumed, Resume::Walked(_)), "{resumed:?}");
+        let notes = harness
+            .orch
+            .store
+            .notes(ids::HTUI_FEAT_3)
+            .await
+            .expect("MemStore never fails a read");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.body.contains("live graph not comparable")
+                    && note.body.contains(needle)),
+            "{needle}: {notes:?}"
+        );
+    }
+
+    /// MOD-145 P11 (C30) on the resume path: a v1 run whose live graph now has a `needs_repo`
+    /// phase on a repo-less project is a run-start rule, so it walks its snapshot with a note
+    /// instead of failing the resume.
+    #[tokio::test]
+    async fn resume_window_walks_a_v1_run_whose_live_graph_needs_a_repo() {
+        let harness = Harness::new().await;
+        let (run, _) = started(&harness).await;
+        crate::fake::rewrite_as_v1(&harness.orch.store, run).await;
+        edit_live_implement(&harness, |phase| phase.needs_repo = true).await;
+        assert_walked_with_note(&harness, run, "`implement` needs a repo").await;
+    }
+
+    /// MOD-145 P11 (C30): the folder refusals are run-start rules too; a v1 run over a folder
+    /// whose live `implement` turned `shared_serialized` walks its snapshot with a note.
+    #[tokio::test]
+    async fn resume_window_walks_a_v1_run_whose_live_graph_cannot_run_over_its_folder() {
+        let harness = Harness::new().await;
+        harness
+            .orch
+            .store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: "notes".to_owned(),
+                remote_url: None,
+                default_branch: None,
+                is_primary: true,
+                vcs: htui_core::model::Vcs::Folder,
+            })
+            .await
+            .expect("the demo project has no repo yet");
+        let (run, _) = started(&harness).await;
+        crate::fake::rewrite_as_v1(&harness.orch.store, run).await;
+        edit_live_implement(&harness, |phase| {
+            phase.isolation = Some(htui_core::model::Isolation::SharedSerialized);
+        })
+        .await;
+        assert_walked_with_note(&harness, run, "`notes` is a plain folder").await;
     }
 
     /// Plan D130 (review L3): a lease that cannot be taken is `LeaseHeld` only when another
