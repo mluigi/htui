@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "..", "scripts", "split-rs.py")
@@ -1027,18 +1028,240 @@ class VerifyTest(Tmp):
         )
         self.assertIn("topic_a", report)
 
-    def test_a_new_module_may_carry_test_and_feature_cfgs(self):
-        base = self.pipeline()
+    def test_a_new_module_may_carry_test_and_the_cfg_of_an_ancestor(self):
+        source = ENGINE.replace("#[cfg(test)]\nmod tests {", '#[cfg(all(test, feature = "x"))]\nmod tests {')
+        self.assertNotEqual(source, ENGINE)
+        base = self.pipeline(source=source)
         text = self.read("engine/tests/mod.rs")
-        self.write("engine/tests/mod.rs", text.replace("mod topic_a;", "#[cfg(test)]\nmod topic_a;"))
+        # the declaration repeats the ancestor's cfg, the second repeats `test`
+        text = text.replace("mod topic_a;", '#[cfg(all(test, feature = "x"))]\nmod topic_a;')
+        text = text.replace("mod topic_b;", "#[cfg(test)]\nmod topic_b;")
+        self.write("engine/tests/mod.rs", text)
         self.write(
             "engine/tests/topic_b.rs",
             self.read("engine/tests/topic_b.rs").replace(
                 "use super::*;", '#![cfg(all(test, feature = "x"))]\n\nuse super::*;', 1
             ),
         )
+        self.write(
+            "engine/tests/topic_a.rs",
+            self.read("engine/tests/topic_a.rs").replace("use super::*;", "#![cfg(test)]\n\nuse super::*;", 1),
+        )
         code, out, err = self.verify(base)
         self.assertEqual(code, 0, out + err)
+
+    def test_fails_when_a_new_module_declaration_carries_a_feature_cfg(self):
+        base = self.pipeline()
+        report = self.fails_after(base, "engine/tests/mod.rs", "mod topic_a;", '#[cfg(feature = "x")]\nmod topic_a;')
+        self.assertIn("topic_a", report)
+        self.assertIn('feature = "x"', report)
+
+    def test_fails_when_a_new_module_file_carries_a_feature_inner_cfg(self):
+        base = self.pipeline()
+        report = self.fails_after(
+            base, "engine/tests/topic_a.rs", "use super::*;", '#![cfg(feature = "x")]\n\nuse super::*;'
+        )
+        self.assertIn("topic_a", report)
+
+    def test_fails_when_an_existing_module_gains_an_inner_cfg_it_did_not_have(self):
+        base = self.pipeline()
+        report = self.fails_after(
+            base, "engine/tests/mod.rs", "#![cfg(test)]\n", '#![cfg(test)]\n#![cfg(feature = "x")]\n'
+        )
+        self.assertIn('feature = "x"', report)
+
+    # -- items are paired with their module -------------------------------------------------------------
+
+    SHARED = "pub(crate) fn shared() -> u32 {\n    4\n}\n\n"
+
+    def move_shared(self, dest):
+        """Cut `shared` out of tests/mod.rs and append it to `dest`."""
+        mod = self.read("engine/tests/mod.rs")
+        self.assertEqual(mod.count(self.SHARED), 1)
+        self.write("engine/tests/mod.rs", mod.replace(self.SHARED, ""))
+        self.write(dest, self.read(dest).rstrip("\n") + "\n\n" + self.SHARED.rstrip("\n") + "\n")
+
+    def assertRefused(self, base, *needles, more=()):
+        code, out, err = self.verify(base, *more)
+        self.assertEqual(code, 1, out + err)
+        for needle in needles:
+            self.assertIn(needle, out + err)
+        return out + err
+
+    def test_fails_when_a_helper_leaves_its_module_for_the_production_one(self):
+        base = self.pipeline()
+        self.move_shared("engine.rs")
+        self.assertRefused(base, "shared")
+
+    def test_fails_when_a_helper_moves_into_a_child_module_that_existed_at_the_base(self):
+        base = self.pipeline()
+        self.move_shared("engine/tests/nested.rs")
+        self.assertRefused(base, "shared")
+
+    def test_fails_when_a_helper_moves_to_a_sibling_topic(self):
+        source = ENGINE.replace(
+            "        #[test]\n        fn n_one() {",
+            "        fn deep() -> u32 {\n            9\n        }\n\n        #[test]\n        fn n_one() {",
+        )
+        self.assertNotEqual(source, ENGINE)
+        base = self.pipeline(source=source)
+        block = "fn deep() -> u32 {\n    9\n}\n"
+        nested = self.read("engine/tests/nested.rs")
+        self.assertEqual(nested.count(block + "\n"), 1)
+        self.write("engine/tests/nested.rs", nested.replace(block + "\n", ""))
+        topic = self.read("engine/tests/topic_a.rs")
+        self.write("engine/tests/topic_a.rs", topic.rstrip("\n") + "\n\n" + block)
+        self.assertRefused(base, "deep")
+
+    def test_a_helper_may_move_into_a_new_topic(self):
+        base = self.pipeline()
+        self.move_shared("engine/tests/topic_a.rs")
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+
+    # -- `use` lines ---------------------------------------------------------------------------------------
+
+    def test_fails_when_a_use_line_of_an_existing_module_is_dropped(self):
+        base = self.pipeline()
+        report = self.fails_after(base, "engine/tests/mod.rs", "use std::sync::mpsc;\n", "")
+        self.assertIn("mpsc", report)
+
+    def test_fails_when_a_use_line_is_added_to_an_existing_module(self):
+        base = self.pipeline()
+        report = self.fails_after(
+            base, "engine/tests/mod.rs", "use std::sync::mpsc;\n", "use std::sync::mpsc;\nuse std::collections::HashMap;\n"
+        )
+        self.assertIn("HashMap", report)
+
+    def test_fails_when_the_root_module_loses_a_use_line(self):
+        base = self.pipeline()
+        self.fails_after(base, "engine.rs", "use std::fmt;\n", "")
+
+    def test_a_glob_of_a_new_child_module_may_be_added(self):
+        base = self.pipeline()
+        text = self.read("engine/tests/mod.rs")
+        self.write("engine/tests/mod.rs", text.replace("use std::sync::mpsc;\n", "use std::sync::mpsc;\nuse topic_a::*;\n"))
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_glob_of_a_child_module_that_existed_at_the_base_is_refused(self):
+        base = self.pipeline()
+        self.fails_after(base, "engine/tests/mod.rs", "use std::sync::mpsc;\n", "use std::sync::mpsc;\nuse nested::*;\n")
+
+    def test_fails_when_a_new_module_carries_more_than_the_super_glob(self):
+        base = self.pipeline()
+        report = self.fails_after(
+            base, "engine/tests/topic_a.rs", "use super::*;", "use super::*;\nuse std::collections::HashMap;"
+        )
+        self.assertIn("topic_a", report)
+        self.assertIn("HashMap", report)
+        self.assertIn("--allow-use", report)
+
+    def test_allow_use_admits_the_use_lines_of_new_modules_and_names_them(self):
+        base = self.pipeline()
+        self.write(
+            "engine/tests/topic_a.rs",
+            self.read("engine/tests/topic_a.rs").replace(
+                "use super::*;", "use super::*;\nuse std::collections::HashMap;", 1
+            ),
+        )
+        code, out, err = self.verify(base, "--allow-use")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("HashMap", out)
+        self.assertIn("topic_a", out)
+
+    # -- a moved helper must not be resolved by a same-named glob import -----------------------------------
+
+    def shadow_pipeline(self):
+        """ENGINE with `a_one` calling `shared()`, which `use super::*;` reaches from tests/mod.rs."""
+        source = ENGINE.replace(
+            "        assert_eq!(helper(), 2);\n        let v",
+            "        assert_eq!(helper(), 2);\n        let _ = shared();\n        let v",
+        )
+        self.assertNotEqual(source, ENGINE)
+        return self.pipeline(source=source)
+
+    def test_fails_when_a_moved_helper_is_used_bare_in_a_file_that_neither_defines_nor_imports_it(self):
+        base = self.shadow_pipeline()
+        self.move_shared("engine/tests/topic_b.rs")
+        report = self.assertRefused(base, "shared", "topic_a")
+        self.assertIn("topic_b", report)
+
+    def test_a_moved_helper_may_be_used_bare_where_it_now_lives(self):
+        base = self.shadow_pipeline()
+        self.move_shared("engine/tests/topic_a.rs")
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_name_used_in_a_module_the_helper_never_came_from_is_no_caller(self):
+        source = ENGINE.replace(
+            "pub fn production() -> u32 {\n    1\n}\n",
+            "pub fn production() -> u32 {\n    1\n}\n\nfn prod(shared: u32) -> u32 {\n    shared\n}\n",
+        )
+        self.assertNotEqual(source, ENGINE)
+        base = self.pipeline(source=source)
+        self.move_shared("engine/tests/topic_a.rs")
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_glob_of_the_new_module_in_its_parent_reaches_the_siblings(self):
+        base = self.shadow_pipeline()
+        self.move_shared("engine/tests/topic_b.rs")
+        text = self.read("engine/tests/mod.rs")
+        self.write("engine/tests/mod.rs", text.replace("use std::sync::mpsc;\n", "use std::sync::mpsc;\nuse topic_b::*;\n"))
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+
+    def assertImportAdmitted(self, use):
+        base = self.shadow_pipeline()
+        self.move_shared("engine/tests/topic_b.rs")
+        self.write(
+            "engine/tests/topic_a.rs",
+            self.read("engine/tests/topic_a.rs").replace("use super::*;", "use super::*;\n" + use, 1),
+        )
+        code, out, err = self.verify(base, "--allow-use")
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_moved_helper_may_be_imported_by_name(self):
+        self.assertImportAdmitted("use super::topic_b::shared;")
+
+    def test_a_moved_helper_may_be_imported_in_a_use_group(self):
+        self.assertImportAdmitted("use super::topic_b::{shared};")
+
+    def test_a_moved_helper_may_be_imported_by_a_glob_of_its_module(self):
+        self.assertImportAdmitted("use super::topic_b::*;")
+
+    # -- inner attributes ----------------------------------------------------------------------------------
+
+    INNER = ENGINE.replace("mod tests {\n    use super::*;", "mod tests {\n    #![allow(dead_code)]\n\n    use super::*;")
+
+    def test_fails_when_a_new_module_carries_an_inner_attribute(self):
+        base = self.pipeline()
+        report = self.fails_after(
+            base, "engine/tests/topic_a.rs", "use super::*;", "#![allow(dead_code)]\n\nuse super::*;"
+        )
+        self.assertIn("topic_a", report)
+        self.assertIn("allow(dead_code)", report)
+
+    def test_inner_attributes_of_an_existing_module_must_stay_as_they_were(self):
+        self.assertNotEqual(self.INNER, ENGINE)
+        base = self.pipeline(source=self.INNER)
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 0, out + err)
+        text = self.read("engine/tests/mod.rs")
+        self.assertEqual(text.count("#![allow(dead_code)]\n"), 1, text)
+        self.write("engine/tests/mod.rs", text.replace("#![allow(dead_code)]\n", "#![allow(unused)]\n"))
+        report = self.assertRefused(base)
+        self.assertIn("allow(unused)", report)
+        self.write("engine/tests/mod.rs", text.replace("#![allow(dead_code)]\n", ""))
+        self.assertRefused(base, "allow(dead_code)")
+
+    def test_an_inner_attribute_added_to_an_existing_module_is_refused(self):
+        base = self.pipeline()
+        report = self.fails_after(
+            base, "engine/tests/mod.rs", "#![cfg(test)]\n", "#![cfg(test)]\n#![allow(dead_code)]\n"
+        )
+        self.assertIn("allow(dead_code)", report)
 
     def cargo_verify(self, base, listed):
         """verify_file in cargo mode with `cargo test -- --list` answered by `listed` (module-relative names)."""
@@ -1234,6 +1457,173 @@ class UsageTest(Tmp):
         self.assertTrue(os.access(SCRIPT, os.X_OK))
         with open(SCRIPT, encoding="utf-8") as f:
             self.assertEqual(f.readline().strip(), "#!/usr/bin/env python3")
+
+
+class BareUsesTest(unittest.TestCase):
+    def test_only_names_used_without_a_path_count(self):
+        text = (
+            "fn a() {\n"  # 1
+            "    shared();\n"  # 2: a bare call
+            "    x.shared();\n"  # 3: a method or field
+            "    y::shared();\n"  # 4: behind a path
+            "    let shared = 1;\n"  # 5: a binding
+            "    let _ = S { shared: 2 };\n"  # 6: a field name
+            "    fn shared() {}\n"  # 7: a definition
+            "    shared::go();\n"  # 8: a bare path head
+            "    let _ = &shared;\n"  # 9: a bare value
+            '    let _ = "shared"; // shared\n'  # 10: a string and a comment
+            "}\n"
+        )
+        got = S.bare_uses(S.Source(text), {"shared"})
+        self.assertEqual(got, [("shared", 2), ("shared", 8), ("shared", 9)])
+
+    def test_other_names_are_not_reported(self):
+        self.assertEqual(S.bare_uses(S.Source("fn a() { other(); }\n"), {"shared"}), [])
+
+
+class SelfcheckOneLinerTest(Tmp):
+    def test_a_module_on_one_line_is_not_an_overlap(self):
+        for text in (
+            "mod x { fn a() {} }\n",
+            "mod x { fn a() {} }\nmod y { fn b() {} }\n",
+            "mod x { fn a() {}\n}\n",
+            "mod x {\n    fn a() {} }\n",
+            "mod x {}\n",
+            "fn before() {}\n\nmod x { fn a() {} }\n\nfn after() {}\n",
+            "mod outer {\n    mod x { fn a() {} }\n}\n",
+        ):
+            with self.subTest(text=text):
+                path = self.write("x.rs", text)
+                code, out, err = run("selfcheck", path)
+                self.assertEqual(code, 0, text + out + err)
+
+    def test_a_stray_line_in_a_multi_line_module_is_still_found(self):
+        path = self.write("x.rs", "mod x {\n    fn a() {}\n    stray\n}\n")
+        code, out, err = run("selfcheck", path)
+        self.assertEqual(code, 1, out + err)
+
+
+class WritesTest(Tmp):
+    def apply(self, writes):
+        with contextlib.redirect_stdout(io.StringIO()):
+            writes.apply(False)
+
+    def failing_replace(self, name, calls=None):
+        real = os.replace
+
+        def replace(src, dst, *rest, **kw):
+            if os.path.basename(dst) == name and ".split-rs-" in os.path.basename(src):
+                if calls is not None:
+                    calls.append(dst)
+                raise OSError(28, "No space left on device", dst)
+            return real(src, dst, *rest, **kw)
+
+        return mock.patch("os.replace", replace)
+
+    def test_a_failed_rename_puts_back_what_was_renamed(self):
+        a = self.write("a.txt", "A0\n")
+        os.chmod(a, 0o755)
+        b = self.write("b.txt", "B0\n")
+        w = S.Writes()
+        w.put(a, "A1\n")
+        w.put(self.p("sub/c.txt"), "C1\n", new=True)
+        w.put(b, "B1\n")
+        with self.failing_replace("b.txt"), self.assertRaises(S.SplitError) as cm:
+            self.apply(w)
+        msg = str(cm.exception)
+        self.assertIn("b.txt", msg)
+        self.assertIn("restored", msg)
+        self.assertEqual(self.read("a.txt"), "A0\n")
+        self.assertEqual(os.stat(a).st_mode & 0o7777, 0o755)
+        self.assertEqual(self.read("b.txt"), "B0\n")
+        self.assertFalse(self.exists("sub/c.txt"))
+        leftovers = [n for _d, _s, files in os.walk(self.root) for n in files if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_a_failed_first_rename_leaves_every_file_alone(self):
+        a = self.write("a.txt", "A0\n")
+        w = S.Writes()
+        w.put(a, "A1\n")
+        with self.failing_replace("a.txt"), self.assertRaises(S.SplitError) as cm:
+            self.apply(w)
+        self.assertNotIn("restored", str(cm.exception))
+        self.assertEqual(self.read("a.txt"), "A0\n")
+        self.assertEqual(sorted(os.listdir(self.root)), ["a.txt"])
+
+    def test_a_clean_apply_still_writes_every_file(self):
+        a = self.write("a.txt", "A0\n")
+        w = S.Writes()
+        w.put(a, "A1\n")
+        w.put(self.p("n/b.txt"), "B1\n", new=True)
+        self.apply(w)
+        self.assertEqual((self.read("a.txt"), self.read("n/b.txt")), ("A1\n", "B1\n"))
+
+    def test_a_failure_while_writing_the_temp_files_changes_nothing(self):
+        a = self.write("a.txt", "A0\n")
+        w = S.Writes()
+        w.put(a, "A1\n")
+        w.put(self.p("b.txt"), "B1\n", new=True)
+        real = tempfile.mkstemp
+        calls = []
+
+        def mkstemp(*args, **kw):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+            return real(*args, **kw)
+
+        with mock.patch("tempfile.mkstemp", mkstemp), self.assertRaises(OSError):
+            self.apply(w)
+        self.assertEqual(self.read("a.txt"), "A0\n")
+        self.assertEqual(sorted(os.listdir(self.root)), ["a.txt"])
+
+
+class MainErrorsTest(Tmp):
+    def assertMessage(self, code, err, *needles):
+        self.assertEqual(code, 1, err)
+        self.assertTrue(err.startswith("split-rs: "), err)
+        self.assertNotIn("Traceback", err)
+        for needle in needles:
+            self.assertIn(needle, err)
+
+    def test_an_os_error_is_a_message(self):
+        with mock.patch.object(S, "cmd_outline", side_effect=PermissionError(13, "Permission denied", "/x")):
+            code, out, err = run("outline", "whatever.rs")
+        self.assertMessage(code, err, "Permission denied")
+
+    def test_a_failed_subprocess_is_a_message(self):
+        failure = subprocess.CalledProcessError(2, ["cargo", "test"])
+        with mock.patch.object(S, "cmd_outline", side_effect=failure):
+            code, out, err = run("outline", "whatever.rs")
+        self.assertMessage(code, err, "cargo")
+
+    def test_a_refusal_keeps_its_own_format(self):
+        code, out, err = run("outline", self.p("nope.rs"))
+        self.assertEqual(code, 1)
+        self.assertNotIn("split-rs: ", err)
+
+    def test_a_missing_git_is_a_message(self):
+        empty = self.p("empty-bin")
+        os.makedirs(empty)
+        path = self.write("engine.rs", ENGINE)
+        with mock.patch.dict(os.environ, {"PATH": empty}):
+            code, out, err = run("verify", "--base", "HEAD", "--no-cargo", path)
+        self.assertMessage(code, err, "git")
+
+    @unittest.skipUnless(HAVE_GIT, "needs git")
+    def test_a_missing_rustfmt_is_a_message(self):
+        path = self.write("engine.rs", ENGINE)
+        base = self.commit_all()
+        real = subprocess.run
+
+        def run_without_rustfmt(cmd, *args, **kw):
+            if cmd and cmd[0] == "rustfmt":
+                raise FileNotFoundError(2, "No such file or directory", "rustfmt")
+            return real(cmd, *args, **kw)
+
+        with mock.patch("subprocess.run", run_without_rustfmt):
+            code, out, err = run("verify", "--base", base, "--no-cargo", path)
+        self.assertMessage(code, err, "rustfmt")
 
 
 if __name__ == "__main__":

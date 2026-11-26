@@ -6,7 +6,7 @@
   python3 -I scripts/split-rs.py split FILE --into TOPIC (--span FIRST..LAST)... (--item NAME)... \\
                                  [--doc TEXT] [--append] [--dry-run]
   python3 -I scripts/split-rs.py hoist FILE --item NAME... [--dry-run]
-  python3 -I scripts/split-rs.py verify [--base REV] [--crate PKG] [--no-cargo] FILE...
+  python3 -I scripts/split-rs.py verify [--base REV] [--crate PKG] [--no-cargo] [--allow-use] FILE...
   python3 -I scripts/split-rs.py selfcheck FILE...
 
 A giant file is split in two moves. `extract` turns an inline `mod tests { ... }` into a file of its own
@@ -15,7 +15,10 @@ items from that module file into topic modules beside it (`tests/<topic>.rs`), r
 that move one level down. `hoist` undoes a split for the helpers the compiler says two topics need. `verify`
 is the proof that nothing but the move happened: it compares the canonical items (rustfmt-formatted, with every
 `super::`/`self::` chain resolved to the absolute module it reaches) of the file at a base revision with the
-working tree, the module headers, and the static and `cargo test -- --list` test lists.
+working tree, the module headers, and the static and `cargo test -- --list` test lists. An item is paired with its
+module too (its own, or its own with one new module inserted); `use` lines, inner attributes and cfgs may change only
+as D4 allows (`--allow-use` admits more `use` lines in the new modules); a name that moved into a new module must not
+be left used bare in a file that neither defines nor imports it.
 
 Names: an item is named by its identifier (`fn`/type/const/module/macro names), `impl X` or
 `impl Trait for X` (`#2` on a repeat), `use <path>`, `<path>!` for a macro call. `L<a>-<b>` names the item
@@ -937,10 +940,17 @@ class Writes:
             )
         if dry:
             return
-        temps = []
+        temps = []  # (temp file, target) in the order of `self.files`
+        renamed = []  # (target, original bytes or None, mode) of every file already replaced
+        made = set()  # directories this call created
+        ok = False
         try:
             for path, (text, _new) in self.files.items():
                 d = os.path.dirname(path)
+                up = d
+                while up and not os.path.isdir(up) and os.path.dirname(up) != up:
+                    made.add(up)
+                    up = os.path.dirname(up)
                 os.makedirs(d, exist_ok=True)
                 fd, tmp = tempfile.mkstemp(prefix=".split-rs-", suffix=".tmp", dir=d)
                 temps.append((tmp, path))
@@ -951,14 +961,62 @@ class Writes:
                 else:
                     os.chmod(tmp, 0o644)
             for tmp, path in temps:
-                os.replace(tmp, path)
-            temps = []
+                try:
+                    original = mode = None
+                    if os.path.exists(path):
+                        with open(path, "rb") as f:
+                            original = f.read()
+                        mode = os.stat(path).st_mode & 0o7777
+                    os.replace(tmp, path)
+                except OSError as e:
+                    raise SplitError(_rename_failure(path, e, renamed)) from e
+                renamed.append((path, original, mode))
+            ok = True
         finally:
             for tmp, _ in temps:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+            if not ok:
+                for d in sorted(made, key=len, reverse=True):
+                    try:
+                        os.rmdir(d)
+                    except OSError:
+                        pass
+
+
+def _rename_failure(path, error, renamed):
+    """Put back the files already replaced (from the bytes read before), newest first; the refusal's text."""
+    lost = []
+    for done, original, mode in reversed(renamed):
+        try:
+            if original is None:
+                os.unlink(done)
+                continue
+            fd, tmp = tempfile.mkstemp(prefix=".split-rs-", suffix=".tmp", dir=os.path.dirname(done))
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(original)
+                os.chmod(tmp, mode)
+                os.replace(tmp, done)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        except OSError:
+            lost.append(done)
+    msg = "cannot write %s: %s" % (path, error)
+    if not renamed:
+        return msg + "; no file was changed"
+    if lost:
+        return "%s; restoring %s failed, so %s differ from the original: check them with git" % (
+            msg,
+            ", ".join(lost),
+            "these" if len(lost) > 1 else "this",
+        )
+    return "%s; restored the %d file%s already written" % (msg, len(renamed), "" if len(renamed) == 1 else "s")
 
 
 def item_text(src, it):
@@ -1434,7 +1492,9 @@ def _selfcheck_module(src, items, stats, errors, where):
         stats["items"] += len(inner)
         oline = src.line_of(src.toks[it.open_tok].start)
         cline = src.line_of(src.toks[it.close_tok].start)
-        _check_coverage(src, inner, oline + 1, cline - 1, errors, "module %s" % it.name)
+        # a brace that shares its line with an item (`mod x { fn a() {} }`) leaves no body lines to cover
+        if oline < cline and not any(i.first <= oline or i.last >= cline for i in inner):
+            _check_coverage(src, inner, oline + 1, cline - 1, errors, "module %s" % it.name)
         try:
             check_aligned(src, it)
         except SplitError:
@@ -1547,7 +1607,7 @@ def norm_use(text):
 
 
 class Leaf:
-    __slots__ = ("kind", "name", "ident", "mod", "text", "canon", "is_test", "conditional", "file", "line")
+    __slots__ = ("kind", "name", "ident", "mod", "text", "canon", "is_test", "conditional", "file", "line", "last")
 
 
 class Collected:
@@ -1558,10 +1618,22 @@ class Collected:
         self.modcfgs = {}  # module path -> cfgs of its declaration
         self.inner_cfgs = collections.defaultdict(list)  # module path -> cfgs of its inner `#![cfg(..)]`
         self.opaque = []  # `mod x;` whose file is not part of the split: their tests are not listed
+        self.inner_attrs = collections.defaultdict(list)  # module path -> its inner attributes but `#![cfg(..)]`
+        self.files = []  # (label, Source) of every file of the split
+        self.file_uses = collections.defaultdict(list)  # file label -> its normalised use lines
 
 
 def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
-    inner = [c for c in (inner_cfg(it) for it in items if it.kind == "inner_attr") if c]
+    if depth == 0:
+        out.files.append((label, src))
+    inner = []
+    for it in items:
+        if it.kind == "inner_attr":
+            c = inner_cfg(it)
+            if c:
+                inner.append(c)
+            else:
+                out.inner_attrs[modpath].append(squash(it.name))
     if inner:
         out.inner_cfgs[modpath].extend(inner)
         cfgs = cfgs + inner
@@ -1570,7 +1642,9 @@ def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
         if k in ("inner_attr", "inner_doc", "trailing"):
             continue
         if k == "use":
-            out.uses[modpath].append(norm_use(src.line_slice(it.first, it.last)))
+            line = norm_use(src.line_slice(it.first, it.last))
+            out.uses[modpath].append(line)
+            out.file_uses[label].append(line)
             continue
         if k in ("mod", "modfile"):
             mp = modpath + (it.ident,)
@@ -1599,6 +1673,7 @@ def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
         leaf.conditional = any(is_conditional(c) for c in cfgs + it.cfgs)
         leaf.file = label
         leaf.line = it.first
+        leaf.last = it.last
         out.leaves.append(leaf)
 
 
@@ -1692,26 +1767,222 @@ def _augment(i, seen, bs, as_, match, new_mods):
     return False
 
 
-def match_tests(before, after, new_mods):
-    """One-to-one pairing of before tests to after tests of the same name: (unmatched before, unmatched after)."""
+def match_keyed(before, after, new_mods):
+    """One-to-one pairing of before entries to after entries of the same key whose modules are `_compatible`.
+
+    Both are lists of (module path, key). Returns (indexes of the unmatched before entries, of the unmatched
+    after entries)."""
     groups = collections.defaultdict(lambda: ([], []))
-    for mp, ident in before:
-        groups[ident][0].append(mp)
-    for mp, ident in after:
-        groups[ident][1].append(mp)
+    for n, (_mp, key) in enumerate(before):
+        groups[key][0].append(n)
+    for n, (_mp, key) in enumerate(after):
+        groups[key][1].append(n)
     ub, ua = [], []
-    for ident, (bs, as_) in sorted(groups.items()):
+    for bi, ai in groups.values():
+        bs = [before[n][0] for n in bi]
+        as_ = [after[n][0] for n in ai]
         match = {}
         for i in range(len(bs)):
             _augment(i, set(), bs, as_, match, new_mods)
         matched_b = set(match.values())
-        ub += [(bs[i], ident) for i in range(len(bs)) if i not in matched_b]
-        ua += [(as_[j], ident) for j in range(len(as_)) if j not in match]
-    return ub, ua
+        ub += [bi[i] for i in range(len(bs)) if i not in matched_b]
+        ua += [ai[j] for j in range(len(as_)) if j not in match]
+    return sorted(ub), sorted(ua)
+
+
+def match_tests(before, after, new_mods):
+    """One-to-one pairing of before tests to after tests of the same name: (unmatched before, unmatched after)."""
+    ub, ua = match_keyed(before, after, new_mods)
+    return sorted((before[i] for i in ub), key=lambda e: e[1]), sorted((after[j] for j in ua), key=lambda e: e[1])
 
 
 def fmt_mod(mp):
     return "::".join(mp) if mp else "<root>"
+
+
+_DEFINING = frozenset(("fn", "let", "mut", "ref", "const", "static", "struct", "enum", "union", "trait", "type", "mod"))
+_MOVABLE = ("fn", "struct", "enum", "union", "trait", "type", "const", "static")
+_SUPER_GLOB = "use super::*;"
+
+
+def bare_uses(src, names):
+    """(name, line) of each identifier of `names` that reaches its item through no path: not behind `::` or
+    `.` (a method or field), not being defined or bound (`fn x`, `let x`), not a field or parameter name
+    (`x:`). Strings and comments are no identifiers."""
+    found = []
+    sig = src.sig
+    for k, i in enumerate(sig):
+        t = src.toks[i]
+        if t.kind != "ident":
+            continue
+        name = src.tx(i)
+        if name not in names:
+            continue
+        prev = src.tx(sig[k - 1]) if k else ""
+        nxt = src.tx(sig[k + 1]) if k + 1 < len(sig) else ""
+        if prev in ("::", ".") or prev in _DEFINING or nxt == ":":
+            continue
+        found.append((name, src.line_of(t.start)))
+    return found
+
+
+def _inherited_cfgs(c, mp):
+    """The squashed cfgs on the declarations and in the inner attributes of every module above `mp`."""
+    got = set()
+    for k in range(len(mp)):
+        got.update(squash(x) for x in c.inner_cfgs.get(mp[:k], []))
+        got.update(squash(x) for x in c.modcfgs.get(mp[:k], []))
+    return got
+
+
+def check_cfgs(before, after, new_mods):
+    """A cfg the host may not satisfy takes a module's tests out of the build while the static lists still
+    match, and so does a feature (a plain `cargo test` leaves it off). So a module the split adds may carry
+    `test` and what an ancestor module already carries, as its declaration's cfg and as its `#![cfg]` (D4);
+    a module the base had may gain a `#![cfg]` only where it repeats a cfg it had there, and may not lose one."""
+    problems = []
+    for mp in sorted(new_mods):
+        allowed = {"cfg(test)"} | _inherited_cfgs(after, mp)
+        decl = {squash(c) for c in after.modcfgs.get(mp, [])}
+        for c in after.modcfgs.get(mp, []):
+            if squash(c) not in allowed:
+                problems.append(
+                    "new module %s is declared under #[%s], which is neither `test` nor a cfg an ancestor module carries"
+                    % (fmt_mod(mp), c)
+                )
+        for c in after.inner_cfgs.get(mp, []):
+            if squash(c) not in allowed | decl:
+                problems.append(
+                    "new module %s carries #![%s], which is neither `test` nor a cfg its declaration or an ancestor carries"
+                    % (fmt_mod(mp), c)
+                )
+    for mp in sorted(set(before.inner_cfgs) | set(after.inner_cfgs)):
+        if mp in new_mods:
+            continue
+        had = collections.Counter(squash(c) for c in before.inner_cfgs.get(mp, []))
+        now = collections.Counter(squash(c) for c in after.inner_cfgs.get(mp, []))
+        allowed = {squash(c) for c in before.modcfgs.get(mp, [])} | set(had) | _inherited_cfgs(after, mp)
+        for c in after.inner_cfgs.get(mp, []):
+            if squash(c) not in allowed:
+                problems.append("module %s carries #![%s], which the base does not have there" % (fmt_mod(mp), c))
+        for c in sorted(had - now):
+            problems.append("module %s lost #![%s]" % (fmt_mod(mp), c))
+    return problems
+
+
+def check_inner_attrs(before, after, new_mods):
+    """Inner attributes but `#![cfg]` (`#![allow(..)]` ...): a module the base had keeps exactly its own, a module
+    the split adds carries none."""
+    problems = []
+    for mp in sorted(set(before.inner_attrs) | set(after.inner_attrs)):
+        b, a = collections.Counter(before.inner_attrs.get(mp, [])), collections.Counter(after.inner_attrs.get(mp, []))
+        if mp in new_mods:
+            for x in sorted(a):
+                problems.append(
+                    "new module %s carries the inner attribute %s; only a `#![cfg]` repeating its declaration's cfg is allowed"
+                    % (fmt_mod(mp), x)
+                )
+            continue
+        add, drop = a - b, b - a
+        if add or drop:
+            problems.append(
+                "module %s: inner attributes changed (%s)"
+                % (fmt_mod(mp), " ".join(["+" + x for x in sorted(add)] + ["-" + x for x in sorted(drop)]))
+            )
+    return problems
+
+
+def check_uses(before, after, new_mods, allow_use):
+    """(problems, admitted). A module the base had keeps its `use` lines, bar an added `use <new child>::*;`; a
+    module the split adds carries `use super::*;` and, with --allow-use, whatever else the compiler asked for."""
+    problems, admitted = [], []
+    for mp in sorted(set(before.uses) | set(after.uses)):
+        b, a = collections.Counter(before.uses.get(mp, [])), collections.Counter(after.uses.get(mp, []))
+        if mp in new_mods:
+            extra = a - collections.Counter([_SUPER_GLOB])
+            if extra:
+                lines = " ".join("+" + u for u in sorted(extra))
+                if allow_use:
+                    admitted.append("    %s: %s" % (fmt_mod(mp), lines))
+                else:
+                    problems.append(
+                        "new module %s carries use lines other than `%s` (%s); --allow-use admits them"
+                        % (fmt_mod(mp), _SUPER_GLOB, lines)
+                    )
+            continue
+        add, drop = a - b, b - a
+        for u in list(add):
+            m = re.match(r"use (?:self::)?(\w+)::\*;$", u)
+            if m and mp + (m.group(1),) in new_mods:
+                del add[u]
+        if add or drop:
+            problems.append(
+                "module %s: use lines changed (%s)"
+                % (fmt_mod(mp), " ".join(["+" + u for u in sorted(add)] + ["-" + u for u in sorted(drop)]))
+            )
+    return problems, admitted
+
+
+def _saw_before(at, home, new_mods):
+    """Did the module `at` see an item that now sits in the module `home` by its bare name? Yes for the module the
+    item came from (`home` without the modules the split added) and for everything below it, the new home aside."""
+    k = len(home)
+    while k and home[:k] in new_mods:
+        k -= 1
+    return at[:k] == home[:k] and at[: len(home)] != home
+
+
+def _reexported(after, at, home):
+    """Does an ancestor of the module `at` (or `at` itself) glob-import `home`, the module the item moved into?"""
+    parent = home[:-1]
+    if at[: len(parent)] != parent:
+        return False
+    pattern = re.compile(r"use (?:self::)?%s::\*;$" % re.escape(home[-1]))
+    return any(pattern.match(u) for u in after.uses.get(parent, []))
+
+
+def check_bare_uses(after, new_mods):
+    """An item that moved into a new module is no longer where its callers' glob imports found it: a caller of the
+    module it came from that neither defines nor imports the name may now resolve a same-named item `use super::*;`
+    brings, and compile. So every such caller outside the item's file reaches it through a path or an import."""
+    moved = collections.defaultdict(list)
+    for l in after.leaves:
+        if l.mod in new_mods and not l.is_test and l.kind in _MOVABLE and l.ident:
+            moved[l.ident].append(l)
+    if not moved:
+        return []
+    by_file = collections.defaultdict(list)
+    for l in after.leaves:
+        by_file[l.file].append(l)
+    problems = []
+    for label, src in after.files:
+        leaves = sorted(by_file.get(label, []), key=lambda l: l.line)
+        firsts = [l.line for l in leaves]
+        defined = {l.ident for l in leaves}
+        imports = after.file_uses.get(label, [])
+        seen = set()
+        for name, line in bare_uses(src, set(moved)):
+            if name in defined or name in seen:
+                continue
+            k = bisect.bisect_right(firsts, line) - 1
+            if k < 0 or leaves[k].last < line:
+                continue
+            at = leaves[k].mod
+            if not any(_saw_before(at, l.mod, new_mods) for l in moved[name]):
+                continue
+            if any(_reexported(after, at, l.mod) for l in moved[name]):
+                continue
+            homes = {l.mod[-1] for l in moved[name]}
+            named = re.compile(r"\b%s\b" % re.escape(name))
+            if any(named.search(u) or any(re.search(r"\b%s::\*;" % re.escape(h), u) for h in homes) for u in imports):
+                continue
+            seen.add(name)
+            problems.append(
+                "`%s` moved into %s but %s:%d uses it without a path, and that file neither defines nor imports it"
+                " (a glob import there may resolve a same-named item)"
+                % (name, ", ".join(sorted({fmt_mod(l.mod) + " (" + l.file + ")" for l in moved[name]})), label, line)
+            )
+    return problems
 
 
 def verify_file(path, args, root, rev):
@@ -1760,22 +2031,14 @@ def verify_file(path, args, root, rev):
     canonicalize(root, after.leaves, "after")
 
     problems = []
-    # 1-3: items and modules
-    cb = collections.Counter(l.canon for l in before.leaves)
-    ca = collections.Counter(l.canon for l in after.leaves)
-
-    def excess(leaves, other):
-        c = collections.Counter(other)
-        out = []
-        for l in leaves:
-            if c[l.canon] > 0:
-                c[l.canon] -= 1
-            else:
-                out.append(l)
-        return out
-
-    only_before = excess(before.leaves, ca)
-    only_after = excess(after.leaves, cb)
+    # 1-3: items and modules. An item is paired by its text and its module: the same module, or that module
+    # with one module the split adds inserted (the rule the tests follow, below).
+    new_mods = {mp for mp in after.mods if mp not in before.mods}
+    ub, ua = match_keyed(
+        [(l.mod, l.canon) for l in before.leaves], [(l.mod, l.canon) for l in after.leaves], new_mods
+    )
+    only_before = [before.leaves[i] for i in ub]
+    only_after = [after.leaves[j] for j in ua]
     report = []
     if only_before or only_after:
         problems.append("%d items differ (%d only before, %d only after)" % (len(only_before) + len(only_after), len(only_before), len(only_after)))
@@ -1789,6 +2052,8 @@ def verify_file(path, args, root, rev):
                 report.append("--- %s %s (before, %s)" % (b.kind, b.name, fmt_mod(b.mod)))
                 report.append("+++ %s %s (after, %s, %s:%d)" % (a.kind, a.name, fmt_mod(a.mod), a.file, a.line))
                 diff = list(difflib.unified_diff(b.canon.splitlines(), a.canon.splitlines(), lineterm="", n=2))
+                if not diff:
+                    report.append("    the same item, in a module that is neither its own nor its own with one new module inserted")
                 report.extend(diff[2:60])
                 if len(diff) > 60:
                     report.append("... (%d more diff lines)" % (len(diff) - 60))
@@ -1804,19 +2069,11 @@ def verify_file(path, args, root, rev):
     for mp in sorted(after.mods):
         if mp not in before.mods and mp[:-1] and mp[:-1] not in before.mods:
             problems.append("new module %s is not a child of an existing module" % fmt_mod(mp))
-    new_mods = {mp for mp in after.mods if mp not in before.mods}
-    # A cfg the host may not satisfy takes a module's tests out of the build while the static lists still
-    # match, so the cargo check exempts only what the base already conditioned: a module the split adds, and
-    # an inner `#![cfg]` the base module did not have (on its declaration or inside), may carry none.
-    for mp in sorted(new_mods):
-        for c in after.modcfgs.get(mp, []):
-            if is_conditional(c):
-                problems.append("new module %s is declared under #[%s], which the base does not have" % (fmt_mod(mp), c))
-    for mp, cfgs in sorted(after.inner_cfgs.items()):
-        had = {squash(c) for c in before.modcfgs.get(mp, []) + before.inner_cfgs.get(mp, [])}
-        for c in cfgs:
-            if is_conditional(c) and squash(c) not in had:
-                problems.append("module %s carries #![%s], which the base does not have there" % (fmt_mod(mp), c))
+    problems += check_cfgs(before, after, new_mods)
+    problems += check_inner_attrs(before, after, new_mods)
+    use_problems, admitted = check_uses(before, after, new_mods, getattr(args, "allow_use", False))
+    problems += use_problems
+    problems += check_bare_uses(after, new_mods)
 
     # 4: static test lists
     tb = [(l.mod, l.ident) for l in before.leaves if l.is_test]
@@ -1881,8 +2138,12 @@ def verify_file(path, args, root, rev):
         if add or drop:
             uses.append("    %s: %s" % (fmt_mod(mp), " ".join(["+" + u for u in sorted(add)] + ["-" + u for u in sorted(drop)])))
     if uses:
-        print("  use lines that differ (information):")
+        print("  use lines that differ:")
         for u in uses:
+            print(u)
+    if admitted:
+        print("  admitted by --allow-use (new modules that carry more than `%s`):" % _SUPER_GLOB)
+        for u in admitted:
             print(u)
     print("  tests: %d before, %d after" % (len(tb), len(ta)))
     for ln in report:
@@ -1965,6 +2226,9 @@ def build_parser():
     v.add_argument("--base", metavar="REV", help="default: git merge-base HEAD main")
     v.add_argument("--crate", metavar="PKG")
     v.add_argument("--no-cargo", action="store_true")
+    v.add_argument(
+        "--allow-use", action="store_true", help="admit use lines other than `use super::*;` in the modules the split adds"
+    )
     v.add_argument("files", nargs="+", metavar="FILE")
     v.set_defaults(fn=cmd_verify)
 
@@ -1984,6 +2248,9 @@ def main(argv=None):
     except BrokenPipeError:  # `... | head`
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 0
+    except (OSError, subprocess.CalledProcessError) as e:  # a file that will not open, git/rustfmt/cargo that is not there
+        print("split-rs: %s" % e, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
