@@ -407,13 +407,13 @@ impl TargetKind {
     /// `docker` runs on Linux (MOD-44), so its owner is read only where it does not: MOD-184, the
     /// Windows follow-up (MOD-44 M3 P45). macOS shares it until an item of its own is filed.
     /// `ssh` (MOD-131 M2 P30) and `ssh_docker` (MOD-131 M3 P45) run on Linux too; their owner,
-    /// read only off Linux, stays MOD-131 until that item files its D3 follow-up.
+    /// read only off Linux, is MOD-188, MOD-131's D3 follow-up (macOS, Windows and cross-arch).
     #[must_use]
     pub const fn owner(self) -> Option<&'static str> {
         match self {
             Self::Local => None,
             Self::Docker => Some("MOD-184"),
-            Self::Ssh | Self::SshDocker => Some("MOD-131"),
+            Self::Ssh | Self::SshDocker => Some("MOD-188"),
             Self::Enrolled => Some("MOD-47"),
         }
     }
@@ -913,9 +913,9 @@ mod tests {
         assert_eq!(TargetKind::Local.owner(), None);
         // MOD-44 M3 P45: read only where `docker` is not runnable, so the Windows follow-up.
         assert_eq!(TargetKind::Docker.owner(), Some("MOD-184"));
-        // MOD-131 M2 P30, M3 P45: read only off Linux, so the item until its D3 follow-up.
-        assert_eq!(TargetKind::Ssh.owner(), Some("MOD-131"));
-        assert_eq!(TargetKind::SshDocker.owner(), Some("MOD-131"));
+        // MOD-131 M2 P30, M3 P45: read only off Linux, so its D3 follow-up, MOD-188.
+        assert_eq!(TargetKind::Ssh.owner(), Some("MOD-188"));
+        assert_eq!(TargetKind::SshDocker.owner(), Some("MOD-188"));
         assert_eq!(TargetKind::Enrolled.owner(), Some("MOD-47"));
     }
 
@@ -1305,8 +1305,8 @@ mod tests {
         } else {
             &[
                 (TargetKind::Docker, "MOD-184"),
-                (TargetKind::Ssh, "MOD-131"),
-                (TargetKind::SshDocker, "MOD-131"),
+                (TargetKind::Ssh, "MOD-188"),
+                (TargetKind::SshDocker, "MOD-188"),
                 (TargetKind::Enrolled, "MOD-47"),
             ]
         };
@@ -1542,7 +1542,7 @@ mod tests {
 
     /// MOD-131 M2 P30: with this build's own runnable set, an `ssh` target runs on Linux, so
     /// one never probed is refused as not ready and a probed one starts; off Linux it is
-    /// `NotRunnable` and names MOD-131.
+    /// `NotRunnable` and names MOD-188.
     #[test]
     fn an_ssh_target_runs_on_linux_once_probed() {
         let here_box = a_box(&[], &[]);
@@ -1579,7 +1579,7 @@ mod tests {
                 Some(TargetRefusal::NotRunnable {
                     name: probed.name.clone(),
                     kind: TargetKind::Ssh,
-                    owner: "MOD-131"
+                    owner: "MOD-188"
                 })
             );
         }
@@ -1610,9 +1610,9 @@ mod tests {
                 TargetRefusal::NotRunnable {
                     name: "far".to_owned(),
                     kind: TargetKind::SshDocker,
-                    owner: "MOD-131",
+                    owner: "MOD-188",
                 },
-                "target far is ssh_docker, which this build cannot run yet; MOD-131 brings it",
+                "target far is ssh_docker, which this build cannot run yet; MOD-188 brings it",
             ),
             (
                 TargetRefusal::BoundElsewhere {
