@@ -17,13 +17,14 @@ use htui::ui::tabs::settings::memory::{
     CLASH_QUESTION, CLASH_QUESTION_AMEND, CLOSED_ELSEWHERE, MEMORY_NEEDS_THE_DATABASE,
     RUN_ENTRY_FACTS, UNAVAILABLE, UNCHANGED,
 };
+use htui::ui::tabs::settings::memory_detail::{NEAREST_LABEL, NOT_CHECKED};
 use htui::ui::tabs::settings::{AgentsSection, HierarchySection, SettingsSection, SettingsTab};
 use htui_core::fixtures::ids;
 use htui_core::model::{
     MEMORY_PIN_PATHS_MAX, MEMORY_STAMPS_MAX, MemoryBaseline, MemoryCitation, MemoryEntry,
-    MemoryEntryId, MemoryEvidence, MemoryKind, MemoryPin, MemoryRevision, MemoryShowing,
-    MemorySource, MemoryState, MemorySuspicion, MemoryUsage, ProjectId, RequirementStamp,
-    RunProvenance, RunStatus, SuspectReason,
+    MemoryEntryId, MemoryEvidence, MemoryKind, MemoryNeighbour, MemoryPin, MemoryRevision,
+    MemoryShowing, MemorySource, MemoryState, MemorySuspicion, MemoryUsage, ProjectId,
+    RequirementStamp, RunProvenance, RunStatus, SuspectReason,
 };
 use htui_core::store::{MemStore, ReadStore as _};
 use htui_store::Backend;
@@ -1642,7 +1643,8 @@ fn revision(
 }
 
 /// What the store answers for [`run_entry`]: its project's repo, its item's key, two runs that
-/// showed it (newest first) and its three revisions (oldest first, as the store answers).
+/// showed it (newest first), its three revisions (oldest first, as the store answers) and its two
+/// nearest entries (one retired).
 fn run_detail() -> MemoryDetail {
     let e = run_entry();
     MemoryDetail {
@@ -1676,6 +1678,20 @@ fn run_detail() -> MemoryDetail {
             "shaders-repo".to_owned(),
         )],
         item_key: Some("VK-12".to_owned()),
+        neighbours: Some(vec![
+            MemoryNeighbour {
+                entry: uid("a4000000-0000-7000-8000-000000000004"),
+                subject: "Asset dir".to_owned(),
+                state: MemoryState::Retired,
+                cosine: 0.912,
+            },
+            MemoryNeighbour {
+                entry: uid("a5000000-0000-7000-8000-000000000005"),
+                subject: "Error crates".to_owned(),
+                state: MemoryState::Active,
+                cosine: 0.7,
+            },
+        ]),
     }
 }
 
@@ -1695,8 +1711,8 @@ fn detail_reply(entry: &MemoryEntry, detail: MemoryDetail) -> StoreReply {
     }
 }
 
-/// MOD-166 M3 D9: `Enter` opens the cursor row's detail and reads it; the two reply-fed
-/// sections (shown in, revisions) say "reading..." until the answer lands.
+/// MOD-166 M3 D9: `Enter` opens the cursor row's detail and reads it; the three reply-fed
+/// sections (nearest entries, shown in, revisions) say "reading..." until the answer lands.
 #[tokio::test]
 async fn enter_opens_the_detail_and_reads_it() {
     let (bench, mut section) = opened(Some(with_run_entry())).await;
@@ -1723,7 +1739,56 @@ async fn enter_opens_the_detail_and_reads_it() {
 
     let shown = frame(&bench, &section);
     assert!(!shows(&shown, "reading..."), "{shown}");
+    assert!(shows(&shown, NEAREST_LABEL), "{shown}");
     insta::assert_snapshot!("detail_run", shown);
+}
+
+/// MOD-167 M2 S10: an entry no indexer pass has checked says so, rather than listing nothing.
+#[tokio::test]
+async fn the_detail_says_when_the_nearest_entries_were_not_checked() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    keys(&bench, &mut section, &["j", "j"]);
+    bench.key(&mut section, "enter");
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, NEAREST_LABEL), "{shown}");
+    assert!(shows(&shown, "reading..."), "{shown}");
+
+    let unchecked = MemoryDetail {
+        neighbours: None,
+        ..run_detail()
+    };
+    bench.reply(&mut section, &detail_reply(&run_entry(), unchecked));
+
+    let shown = frame(&bench, &section);
+    assert!(shows(&shown, "nearest entries"), "{shown}");
+    assert!(shows(&shown, NEAREST_LABEL), "{shown}");
+    assert!(shows(&shown, NOT_CHECKED), "{shown}");
+    assert_eq!(NOT_CHECKED, "not checked yet");
+    assert!(!shows(&shown, "0.912"), "{shown}");
+}
+
+/// MOD-167 M2: the nearest entries push the revisions below the first screen of the `detail_run`
+/// snapshot; scrolling brings every row back.
+#[tokio::test]
+async fn the_revisions_scroll_into_view_below_the_nearest_entries() {
+    let (bench, mut section) = opened(Some(with_run_entry())).await;
+    keys(&bench, &mut section, &["j", "j", "enter"]);
+    bench.reply(&mut section, &detail_reply(&run_entry(), run_detail()));
+    let top = frame(&bench, &section);
+    assert!(!shows(&top, "v1 2026-11-02"), "{top}");
+
+    for _ in 0..10 {
+        bench.key(&mut section, "j");
+    }
+
+    let end = frame(&bench, &section);
+    for row in [
+        "v3 2026-11-04 suspected suspect by htui",
+        "v2 2026-11-03 reconfirmed active by person",
+        "v1 2026-11-02 created active by htui",
+    ] {
+        assert!(shows(&end, row), "{row}: {end}");
+    }
 }
 
 /// D9: a person's entry cites no step: its evidence reads `none`, its source a person.

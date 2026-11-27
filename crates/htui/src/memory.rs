@@ -18,10 +18,11 @@
 //!
 //! **MOD-166 M3 D5, D6: the detail, the person's verbs, and where a pin's commit comes from.**
 //! [`StoreRequest::MemoryDetail`] reads an entry's revisions, the runs that showed it, the
-//! project's repo names and the provenance item's key; it reads unmirrored rows, so offline it is
-//! refused before anything is sent, as a write is. A re-confirm, a trust mark and a person's pin
-//! and keys answer as the other writes do. A pin's commit is read here, never typed: the head of
-//! the repo's default branch in this box's checkout of it (`repo_box_path`), through
+//! project's repo names, the provenance item's key and (MOD-167 M2) its nearest entries, the
+//! indexer's near-duplicate candidates for a person to judge; it reads unmirrored rows, so offline
+//! it is refused before anything is sent, as a write is. A re-confirm, a trust mark and a person's
+//! pin and keys answer as the other writes do. A pin's commit is read here, never typed: the head
+//! of the repo's default branch in this box's checkout of it (`repo_box_path`), through
 //! `htui_orch::isolate::git`'s `gix` reads, run off the runtime. A re-confirm moves a pin to that
 //! head only when the head still holds every pinned path ([`PinMove`]); a person's pin goes to the
 //! repo whose head holds the most of the paths (a tie: the primary, then id order, the capture's
@@ -31,11 +32,14 @@
 use std::path::PathBuf;
 
 use htui_core::model::{
-    BoxId, MemoryEntry, MemoryEntryId, MemoryFacts, MemoryPatch, MemoryPin, MemoryPinChange,
-    MemoryReconfirm, MemoryRevision, MemoryShowing, MemoryState, MemorySupersede, MemoryUpdate,
-    NewMemoryEntry, NewMemoryPin, ProjectId, Repo, RepoId, memory_subject_key, normalise_pin_path,
+    BoxId, MemoryEntry, MemoryEntryId, MemoryFacts, MemoryNeighbour, MemoryPatch, MemoryPin,
+    MemoryPinChange, MemoryReconfirm, MemoryRevision, MemoryShowing, MemoryState, MemorySupersede,
+    MemoryUpdate, NewMemoryEntry, NewMemoryPin, ProjectId, Repo, RepoId, memory_subject_key,
+    normalise_pin_path,
 };
-use htui_core::store::{ReadStore as _, Result, StoreError, WriteStore as _};
+use htui_core::store::{
+    MemoryNeighbourStore as _, ReadStore as _, Result, StoreError, WriteStore as _,
+};
 use htui_orch::isolate::git;
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
 
@@ -164,6 +168,9 @@ pub struct MemoryDetail {
     /// The key of the entry's provenance item; `None` for a person's entry, or once the item is
     /// gone.
     pub item_key: Option<String>,
+    /// The current version's nearest entries across collections, candidates for a person to
+    /// judge; `None` before any check.
+    pub neighbours: Option<Vec<MemoryNeighbour>>,
 }
 
 /// What a landed memory write did, carried by [`StoreReply::MemoryWritten`] beside the re-read
@@ -398,6 +405,7 @@ pub async fn serve(backend: &Backend, request: &StoreRequest) -> Result<StoreRep
                     .map(|repo| (repo.id, repo.name))
                     .collect(),
                 item_key: item_key(backend, *project, *id).await?,
+                neighbours: backend.memory_neighbours(*id).await?,
             };
             Ok(StoreReply::MemoryDetail {
                 project: *project,
@@ -803,14 +811,16 @@ mod tests {
     use chrono::Utc;
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        BoxId, CAPTURE_KEY, MemoryBody, MemoryCitation, MemoryEntry, MemoryEntryId, MemoryEvidence,
-        MemoryFacts, MemoryKind, MemoryPin, MemoryPinChange, MemoryState, MemorySubject,
-        NewMemoryPin, NewRepo, NewRunMemory, NewRunStep, ProjectId, Repo, RepoBoxPath, RepoId,
-        RunMemoryWrite, StepId, StepRole,
+        BoxId, CAPTURE_KEY, IndexedCollection, MemoryBody, MemoryCitation, MemoryEntry,
+        MemoryEntryId, MemoryEvidence, MemoryFacts, MemoryKind, MemoryNeighbour,
+        MemoryNeighbourCheck, MemoryNeighbourScore, MemoryPin, MemoryPinChange, MemoryState,
+        MemorySubject, NewMemoryPin, NewRepo, NewRunMemory, NewRunStep, ProjectId, Repo,
+        RepoBoxPath, RepoId, RunMemoryWrite, StepId, StepRole,
     };
     use htui_core::scrub::MinimalScrubber;
     use htui_core::store::{
-        MEMORY_FACTS_PERSON_ONLY, MemStore, ReadStore as _, StepFence, StoreError, WriteStore as _,
+        MEMORY_FACTS_PERSON_ONLY, MemStore, MemoryNeighbourStore as _, ReadStore as _, StepFence,
+        StoreError, WriteStore as _,
     };
     use htui_orch::isolate::git::testkit::{commit_file, commit_removal, repo_with_one_commit};
     use htui_orch::isolate::git::{branch_target, repo_facts};
@@ -1625,6 +1635,49 @@ mod tests {
         };
         assert_eq!(answer.item_key, None, "a person's entry has no item");
         assert!(answer.showings.is_empty());
+    }
+
+    /// MOD-167 M2 S8, S10: the detail answers `neighbours: None` before any check of the entry's
+    /// version, then the neighbour's current subject, state and cosine once one is recorded.
+    #[tokio::test]
+    async fn detail_answers_the_nearest_entries_or_none_before_a_check() {
+        let backend = demo();
+        let entry = created(&backend, "Linker").await;
+        let near = created(&backend, "Shader dir").await;
+        let neighbours = |reply: Result<StoreReply, StoreError>| match reply {
+            Ok(StoreReply::MemoryDetail { detail, .. }) => detail.neighbours,
+            other => panic!("the detail answered {other:?}"),
+        };
+
+        assert_eq!(
+            neighbours(serve(&backend, &detail(entry.id)).await),
+            None,
+            "no check has run"
+        );
+
+        backend
+            .record_memory_neighbours(&MemoryNeighbourCheck {
+                entry: entry.id,
+                version: entry.version,
+                collection: IndexedCollection::Workspace(ids::WORKSPACE_PLATFORM),
+                embedder: json!({ "model": "mem-terms" }),
+                neighbours: vec![MemoryNeighbourScore {
+                    entry: near.id,
+                    cosine: 0.912,
+                }],
+            })
+            .await
+            .expect("the check lands");
+
+        assert_eq!(
+            neighbours(serve(&backend, &detail(entry.id)).await),
+            Some(vec![MemoryNeighbour {
+                entry: near.id,
+                subject: near.subject.clone(),
+                state: near.state,
+                cosine: 0.912,
+            }])
+        );
     }
 
     #[tokio::test]
