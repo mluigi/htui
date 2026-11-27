@@ -1,4 +1,4 @@
-//! Engine paths around concurrency that no case reaches (MOD-138 M3 T3)
+//! Engine paths around concurrency that no case reaches (MOD-138 M3 T3).
 
 use htui_core::fixtures::ids;
 use htui_core::model::{EdgeKind, GraphSnapshot, RunStatus, StepStatus};

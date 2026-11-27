@@ -1,4 +1,4 @@
-//! MOD-11 T8 queue exposure; MOD-12 M1 auto-mode, M2 spend guard; MOD-138 M1 T5 pinned resume
+//! MOD-11 T8 queue exposure; MOD-12 M1 auto-mode, M2 spend guard; MOD-138 M1 T5 pinned resume.
 
 use super::*;
 

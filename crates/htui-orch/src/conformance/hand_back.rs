@@ -1,4 +1,4 @@
-//! MOD-41 T9 hand-back; MOD-26 M1 personas
+//! MOD-41 T9 hand-back; MOD-26 M1 personas.
 
 use super::*;
 

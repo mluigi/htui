@@ -1,4 +1,4 @@
-//! MOD-132 M2 T3 driven runs
+//! MOD-132 M2 T3 driven runs.
 
 use super::*;
 

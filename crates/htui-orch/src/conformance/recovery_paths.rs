@@ -1,4 +1,4 @@
-//! Recovery paths no case reaches: an isolator that refuses the reset of a clean tree, a candidate whose artefacts all landed, and an exhausted part cut on recovery
+//! Recovery paths no case reaches (unit tests).
 
 use htui_core::fixtures::ids;
 use htui_core::model::{

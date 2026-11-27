@@ -1,4 +1,5 @@
-//! MOD-130 M1: item, project, graph and default targets, retire and delete, a run's target and driving box.
+//! MOD-130 M1: item, project, graph and default targets, retire and delete, a run's target and
+//! driving box.
 
 use super::*;
 

@@ -1,4 +1,4 @@
-//! What every case needs, written once, and the eleven cases of the first suite
+//! What every case needs, written once, and the eleven cases of the first suite.
 
 use super::*;
 

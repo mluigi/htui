@@ -1,4 +1,4 @@
-//! Fan-out paths no case reaches: the crash leftovers that select and fan steps resume from, judge failures, the winner's siblings and the shared serialized park note
+//! Fan-out paths no case reaches (unit tests).
 
 use htui_agent::conformance::{Script, ScriptEvent};
 use htui_agent::event::{DoneEvent, DriverEvent, StopReason, TextChunk};

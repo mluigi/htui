@@ -1,4 +1,4 @@
-//! MOD-139 M2 T3, T4, R1 divided runs
+//! MOD-139 M2 T3, T4, R1 divided runs.
 
 use super::*;
 

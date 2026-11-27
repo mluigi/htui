@@ -1,4 +1,4 @@
-//! MOD-138 M3 T3, T4, R1 concurrent branches
+//! MOD-138 M3 T3, T4, R1 concurrent branches.
 
 use super::*;
 

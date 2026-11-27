@@ -1,4 +1,4 @@
-//! MOD-4 M4 stage-1 walk and three candidates; M5 overlap and the engine's lease
+//! MOD-4 M4 stage-1 walk and three candidates; M5 overlap and the engine's lease.
 
 use super::*;
 

@@ -1,4 +1,4 @@
-//! MOD-139 M3 T3, R1 integrate
+//! MOD-139 M3 T3, R1 integrate.
 
 use super::*;
 

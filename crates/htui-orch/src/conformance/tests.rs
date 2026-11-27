@@ -1,4 +1,4 @@
-//! The suite's own tests: the case list is unique and counted, and every name in it dispatches
+//! The suite's own tests: the case list is unique and counted, and every name in it dispatches.
 
 use super::{CASES, CaseHarness, FakeOrchestrator, run_all};
 

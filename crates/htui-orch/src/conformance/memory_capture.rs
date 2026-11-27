@@ -1,4 +1,4 @@
-//! MOD-163 M2 memory; MOD-164 run-end capture
+//! MOD-163 M2 memory; MOD-164 run-end capture.
 
 use super::*;
 

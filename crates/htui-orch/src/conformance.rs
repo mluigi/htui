@@ -1,8 +1,8 @@
 //! The walk's transport-neutral conformance suite (plan D18), behind `test-support`.
 //!
 //! The shape is the one both existing suites already use
-//! (`crates/htui-agent/src/conformance.rs:146-238`,
-//! `crates/htui-core/src/store/conformance.rs:36-239`): a `CASES` list that is the suite's API, a
+//! (`htui-agent`'s `conformance.rs` and `htui-core`'s `store/conformance.rs`, each with its
+//! `CASES`, `run_case` and `run_all`): a `CASES` list that is the suite's API, a
 //! `run_case` dispatcher whose `match` panics on a name it does not know, a `run_all` that walks
 //! the list, and a unit test that runs every name through the dispatcher so the two cannot drift.
 //!
@@ -2324,7 +2324,8 @@ mod tests;
 mod fanout_paths;
 
 /// Recovery paths no [`CASES`] entry reaches: an isolator that refuses the reset of a clean tree
-/// (plan D93, D99, blueprint A-6) and a candidate whose artefacts all landed (plan D95, M4 D48).
+/// (plan D93, D99, blueprint A-6), a candidate whose artefacts all landed (plan D95, M4 D48) and
+/// an exhausted part whose pending sibling recovery cuts.
 ///
 /// Unit tests rather than cases: each seeds rows or scripts the fake isolator's answer, which no
 /// transport-neutral binding promises.

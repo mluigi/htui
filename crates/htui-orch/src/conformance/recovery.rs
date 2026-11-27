@@ -1,4 +1,4 @@
-//! MOD-4 M5 recovery sweep; M6 carried fixes, the maintainer drives
+//! MOD-4 M5 recovery sweep; M6 carried fixes, the maintainer drives.
 
 use super::*;
 

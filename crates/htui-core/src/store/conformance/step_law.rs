@@ -1,4 +1,5 @@
-//! Interrupt, step law, settle, gate answers, fan-out selection, trees, verify, documents, close-out law and transitions.
+//! Interrupt, step law, settle, gate answers, fan-out selection, trees, verify, documents,
+//! close-out law and transitions.
 
 use super::*;
 

@@ -1,4 +1,4 @@
-//! MOD-138 M2 T4 loops, T5 if and asks-you nodes
+//! MOD-138 M2 T4 loops, T5 if and asks-you nodes.
 
 use super::*;
 

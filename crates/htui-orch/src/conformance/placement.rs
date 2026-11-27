@@ -1,4 +1,4 @@
-//! MOD-44 M2 T8, M3 T8 a driven run works in its place
+//! MOD-44 M2 T8, M3 T8 a driven run works in its place.
 
 use super::*;
 

@@ -1483,7 +1483,7 @@ mod tests {
         };
 
         let mut checked = 0_usize;
-        // Inline-code spans, line by line: a span never wraps a line in this file, and taking the
+        // Inline-code spans, line by line: a span never wraps a line in these files, and taking the
         // odd fields of a line-local split keeps an unbalanced backtick from shifting every later
         // token by one.
         for token in own

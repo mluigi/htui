@@ -1,4 +1,4 @@
-//! MOD-166 M2 memory revalidation
+//! MOD-166 M2 memory revalidation.
 
 use super::*;
 

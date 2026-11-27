@@ -1,4 +1,4 @@
-//! MOD-125 M2, M3 T3, T4 stops and resumes
+//! MOD-125 M2, M3 T3, T4 stops and resumes.
 
 use super::*;
 
