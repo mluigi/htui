@@ -145,7 +145,7 @@ impl Corpus {
                 PointType::Requirement => counts.requirement += 1,
                 PointType::Document => counts.document += 1,
                 // The bench corpus builds item, document and requirement points only.
-                PointType::Note | PointType::Transcript => {}
+                PointType::Note | PointType::Transcript | PointType::Memory => {}
             }
         }
         counts

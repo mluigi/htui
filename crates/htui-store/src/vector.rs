@@ -4,9 +4,10 @@
 //! One collection holds every project (ANA-20 §3.4); the tenant is `project_id`, and a point's
 //! `type` says what it indexes: an item, a section of one of its documents, a requirement
 //! (MOD-50), or a section of a project's or a workspace's own document (MOD-147 M4), and an
-//! item's notes and its runs' transcript events (MOD-112 M3). Postgres stays the source of truth
-//! (`R-STO-1`): every point can be rebuilt from an item, document, requirement, note or session
-//! event row, and [`crate::vector_sync::Indexer`] is what keeps the two in
+//! item's notes and its runs' transcript events (MOD-112 M3), and a project's or a workspace's
+//! active memory entries (MOD-167 M1). Postgres stays the source of truth
+//! (`R-STO-1`): every point can be rebuilt from an item, document, requirement, note, session
+//! event or memory entry row, and [`crate::vector_sync::Indexer`] is what keeps the two in
 //! step. Qdrant errors are [`StoreError::Backend`], never [`StoreError::Unreachable`], so
 //! nothing that reads the latter as "Postgres went away" can mistake a down vector store for it.
 use crate::bm25::{self, SparseVector};
@@ -14,8 +15,9 @@ use crate::embed::{DenseEmbedder, EmbedderIdentity};
 use crate::qdrant_settings::QdrantSettings;
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, NoteId, Priority,
-    ProjectId, RequirementId, RequirementState, Resolution, RunId, Status, StepId,
+    DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, MemoryEntryId,
+    MemoryKind, MemoryScope, NoteId, Priority, ProjectId, RequirementId, RequirementState,
+    Resolution, RunId, Status, StepId,
 };
 use htui_core::store::StoreError;
 use qdrant_client::qdrant::{
@@ -102,6 +104,13 @@ const SEQ: &str = "seq";
 const TURN: &str = "turn";
 const EVENT_KIND: &str = "event_kind";
 const ROLE: &str = "role";
+const MEMORY_ID: &str = "memory_id";
+const MEMORY_KIND: &str = "memory_kind";
+/// Its own key, not `state`: that one parses as a [`RequirementState`], and `"active"` is one.
+const MEMORY_STATE: &str = "memory_state";
+const SCOPE: &str = "scope";
+const SUBJECT: &str = "subject";
+const BODY: &str = "body";
 
 /// What a point indexes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,6 +127,9 @@ pub enum PointType {
     /// One section of a transcript event of an item's run step: a prompt, a follow-up, agent
     /// text, or a turn's newest plan (MOD-112 M3 D1).
     Transcript,
+    /// A project's or a workspace's active memory entry: its subject and body, one point per
+    /// entry (MOD-167 M1 S2).
+    Memory,
 }
 
 impl PointType {
@@ -130,6 +142,7 @@ impl PointType {
             Self::Requirement => "requirement",
             Self::Note => "note",
             Self::Transcript => "transcript",
+            Self::Memory => "memory",
         }
     }
 
@@ -140,6 +153,7 @@ impl PointType {
             "requirement" => Some(Self::Requirement),
             "note" => Some(Self::Note),
             "transcript" => Some(Self::Transcript),
+            "memory" => Some(Self::Memory),
             _ => None,
         }
     }
@@ -215,6 +229,24 @@ pub enum Subject {
         /// Section number within the event's text, from 0; always 0 on a plan.
         chunk: u32,
     },
+    /// A memory entry (MOD-167 M1 S1): one point per entry, so it has no section. No status,
+    /// resolution or requirement state, so a status or resolution filter leaves it out; its
+    /// `version` is what the indexer compares.
+    Memory {
+        /// `memory_entry.id`.
+        id: MemoryEntryId,
+        /// `memory_entry.kind`.
+        kind: MemoryKind,
+        /// [`MemoryScope::Workspace`] exactly when the entry's project row is a workspace's scope
+        /// row.
+        scope: MemoryScope,
+        /// `memory_entry.version`, what the indexer compares.
+        version: i32,
+        /// `memory_entry.subject`, whole.
+        subject: String,
+        /// `memory_entry.body`, whole.
+        body: String,
+    },
 }
 
 impl Subject {
@@ -227,10 +259,12 @@ impl Subject {
             Self::OwnerDocument { id } => Owner::Document(*id),
             Self::Note { id, .. } => Owner::Note(*id),
             Self::Transcript { step, .. } => Owner::Step(*step),
+            Self::Memory { id, .. } => Owner::Memory(*id),
         }
     }
 
-    /// The item's status; `None` for a requirement, an owner document, a note and a transcript.
+    /// The item's status; `None` for a requirement, an owner document, a note, a transcript and a
+    /// memory entry.
     #[must_use]
     pub const fn status(&self) -> Option<Status> {
         match self {
@@ -238,12 +272,13 @@ impl Subject {
             Self::Requirement { .. }
             | Self::OwnerDocument { .. }
             | Self::Note { .. }
-            | Self::Transcript { .. } => None,
+            | Self::Transcript { .. }
+            | Self::Memory { .. } => None,
         }
     }
 
     /// The item's resolution; `None` for an item that is not closed, a requirement, an owner
-    /// document, a note and a transcript.
+    /// document, a note, a transcript and a memory entry.
     #[must_use]
     pub const fn resolution(&self) -> Option<Resolution> {
         match self {
@@ -251,11 +286,13 @@ impl Subject {
             Self::Requirement { .. }
             | Self::OwnerDocument { .. }
             | Self::Note { .. }
-            | Self::Transcript { .. } => None,
+            | Self::Transcript { .. }
+            | Self::Memory { .. } => None,
         }
     }
 
-    /// The requirement's state; `None` for every other subject.
+    /// The requirement's state; `None` for every other subject (a memory entry's state is its own
+    /// payload key, `memory_state`).
     #[must_use]
     pub const fn state(&self) -> Option<RequirementState> {
         match self {
@@ -263,15 +300,16 @@ impl Subject {
             Self::Item { .. }
             | Self::OwnerDocument { .. }
             | Self::Note { .. }
-            | Self::Transcript { .. } => None,
+            | Self::Transcript { .. }
+            | Self::Memory { .. } => None,
         }
     }
 
-    /// The requirement's version; `None` for every other subject.
+    /// The requirement's or the memory entry's version; `None` for every other subject.
     #[must_use]
     pub const fn version(&self) -> Option<i32> {
         match self {
-            Self::Requirement { version, .. } => Some(*version),
+            Self::Requirement { version, .. } | Self::Memory { version, .. } => Some(*version),
             Self::Item { .. }
             | Self::OwnerDocument { .. }
             | Self::Note { .. }
@@ -287,12 +325,13 @@ impl Subject {
             Self::Item { .. }
             | Self::Requirement { .. }
             | Self::OwnerDocument { .. }
-            | Self::Note { .. } => None,
+            | Self::Note { .. }
+            | Self::Memory { .. } => None,
         }
     }
 
-    /// What a hit of this subject says about its note or event (MOD-112 M3 D1); `None` for an
-    /// item, a requirement and an owner document.
+    /// What a hit of this subject says about its note, event or memory entry (MOD-112 M3 D1,
+    /// MOD-167 M1 S10); `None` for an item, a requirement and an owner document.
     #[must_use]
     pub fn about(&self) -> Option<HitAbout> {
         match self {
@@ -318,6 +357,18 @@ impl Subject {
                 kind: *kind,
                 role: *role,
             }),
+            Self::Memory {
+                kind,
+                scope,
+                subject,
+                body,
+                ..
+            } => Some(HitAbout::Memory {
+                kind: *kind,
+                scope: *scope,
+                subject: subject.clone(),
+                body: body.clone(),
+            }),
             Self::Item { .. } | Self::Requirement { .. } | Self::OwnerDocument { .. } => None,
         }
     }
@@ -339,15 +390,22 @@ pub enum Owner {
     /// A run step: a transcript's points belong to the step, so the indexer groups, confirms and
     /// deletes them per step (MOD-112 M3 D1).
     Step(StepId),
+    /// A memory entry: its one point belongs to the entry (MOD-167 M1 S3).
+    Memory(MemoryEntryId),
 }
 
 impl Owner {
-    /// The item, when the owner is one; `None` for a note's and a step's points too.
+    /// The item, when the owner is one; `None` for a note's, a step's and a memory entry's points
+    /// too.
     #[must_use]
     pub const fn item(self) -> Option<ItemId> {
         match self {
             Self::Item(id) => Some(id),
-            Self::Requirement(_) | Self::Document(_) | Self::Note(_) | Self::Step(_) => None,
+            Self::Requirement(_)
+            | Self::Document(_)
+            | Self::Note(_)
+            | Self::Step(_)
+            | Self::Memory(_) => None,
         }
     }
 
@@ -356,7 +414,11 @@ impl Owner {
     pub const fn requirement(self) -> Option<RequirementId> {
         match self {
             Self::Requirement(id) => Some(id),
-            Self::Item(_) | Self::Document(_) | Self::Note(_) | Self::Step(_) => None,
+            Self::Item(_)
+            | Self::Document(_)
+            | Self::Note(_)
+            | Self::Step(_)
+            | Self::Memory(_) => None,
         }
     }
 
@@ -365,7 +427,24 @@ impl Owner {
     pub const fn document(self) -> Option<DocumentId> {
         match self {
             Self::Document(id) => Some(id),
-            Self::Item(_) | Self::Requirement(_) | Self::Note(_) | Self::Step(_) => None,
+            Self::Item(_)
+            | Self::Requirement(_)
+            | Self::Note(_)
+            | Self::Step(_)
+            | Self::Memory(_) => None,
+        }
+    }
+
+    /// The memory entry, when the owner is one (MOD-167 M1 S3).
+    #[must_use]
+    pub const fn memory(self) -> Option<MemoryEntryId> {
+        match self {
+            Self::Memory(id) => Some(id),
+            Self::Item(_)
+            | Self::Requirement(_)
+            | Self::Document(_)
+            | Self::Note(_)
+            | Self::Step(_) => None,
         }
     }
 }
@@ -386,10 +465,12 @@ pub struct DocumentRef {
 /// One point to write: the text to embed plus what the payload says about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConceptPoint {
-    /// The item, requirement, owner document, note or transcript event the point was built from.
+    /// The item, requirement, owner document, note, transcript event or memory entry the point
+    /// was built from.
     pub subject: Subject,
-    /// The item's or the requirement's key, e.g. `MOD-34` or `R-STO-8`; on an owner document,
-    /// the owning project's slug, e.g. `htui` or `@platform` (MOD-147 M4 D4).
+    /// The item's or the requirement's key, e.g. `MOD-34` or `R-STO-8`; on an owner document or a
+    /// memory entry, the owning project's slug, e.g. `htui` or `@platform` (MOD-147 M4 D4,
+    /// MOD-167 M1 S1).
     pub key: String,
     /// The row's project.
     pub project_id: ProjectId,
@@ -404,13 +485,14 @@ pub struct ConceptPoint {
 
 impl ConceptPoint {
     /// What the point indexes: a requirement, a document section (an item's or an owner's), an
-    /// item, a note section or a transcript event section.
+    /// item, a note section, a transcript event section or a memory entry.
     #[must_use]
     pub const fn point_type(&self) -> PointType {
         match (&self.subject, &self.document) {
             (Subject::Requirement { .. }, _) => PointType::Requirement,
             (Subject::Note { .. }, _) => PointType::Note,
             (Subject::Transcript { .. }, _) => PointType::Transcript,
+            (Subject::Memory { .. }, _) => PointType::Memory,
             (Subject::Item { .. }, Some(_)) | (Subject::OwnerDocument { .. }, _) => {
                 PointType::Document
             }
@@ -422,13 +504,14 @@ impl ConceptPoint {
     /// 8) derived from SHA-256 of the document ID and section number, the same derivation for an
     /// item's document and an owner document (MOD-147 M4 D1); for a requirement, one derived the
     /// same way from its ID; for a note section, [`note_point_id`]; for a transcript event's
-    /// section, [`event_point_id`], or [`plan_point_id`] for a plan, one per turn (MOD-112 M3 D2).
-    /// All stable forever.
+    /// section, [`event_point_id`], or [`plan_point_id`] for a plan, one per turn (MOD-112 M3 D2);
+    /// for a memory entry, [`memory_point_id`] (MOD-167 M1 S3). All stable forever.
     #[must_use]
     pub fn id(&self) -> Uuid {
         match (&self.subject, &self.document) {
             (Subject::Requirement { id, .. }, _) => requirement_point_id(*id),
             (Subject::Note { id, chunk, .. }, _) => note_point_id(*id, *chunk),
+            (Subject::Memory { id, .. }, _) => memory_point_id(*id),
             (
                 Subject::Transcript {
                     step,
@@ -518,14 +601,28 @@ pub fn plan_point_id(step: StepId, turn: i32) -> Uuid {
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
+/// The ID of memory entry `id`'s point (MOD-167 M1 S3): its own prefix, so it never meets an
+/// item's, a document's, a requirement's, a note's or an event's, and never the entry's own UUID.
+/// One point per entry, so nothing else is keyed.
+#[must_use]
+pub fn memory_point_id(id: MemoryEntryId) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"htui-concepts/memory\0");
+    hasher.update(id.0.as_bytes());
+    let digest = hasher.finalize();
+    let bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
 /// What the index holds for one point, as the indexer needs it to decide what changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedPoint {
     /// Point ID.
     pub id: Uuid,
-    /// Item, document section, requirement, note section or transcript event section.
+    /// Item, document section, requirement, note section, transcript event section or memory
+    /// entry.
     pub point_type: PointType,
-    /// The item, requirement, owner document, note or step it belongs to.
+    /// The item, requirement, owner document, note, step or memory entry it belongs to.
     pub owner: Owner,
     /// The row's `updated_at` when the point was built.
     pub updated_at: DateTime<Utc>,
@@ -533,7 +630,8 @@ pub struct IndexedPoint {
     /// `None` on an owner document's. Compared on its own because a status move
     /// (`WriteStore::transition`) does not touch `updated_at`.
     pub status: Option<Status>,
-    /// The requirement's version when the point was built, on requirement points.
+    /// The requirement's or the memory entry's version when the point was built, on requirement
+    /// and memory points.
     pub version: Option<i32>,
     /// Set on document points.
     pub document_id: Option<DocumentId>,
@@ -575,8 +673,8 @@ pub enum SearchArms {
     Sparse,
 }
 
-/// What a note or transcript hit says about its row, so a surface can reveal and label it without
-/// a store read (MOD-112 M3 D1).
+/// What a note, transcript or memory hit says about its row, so a surface can reveal and label it
+/// without a store read (MOD-112 M3 D1, MOD-167 M1 S10).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HitAbout {
     /// A note of `item`.
@@ -603,19 +701,33 @@ pub enum HitAbout {
         /// The event's role.
         role: EventRole,
     },
+    /// A memory entry (MOD-167 M1 S10): the whole subject and body, so an agent's answer needs no
+    /// store read.
+    Memory {
+        /// The entry's kind.
+        kind: MemoryKind,
+        /// Whose memory it is.
+        scope: MemoryScope,
+        /// The entry's subject.
+        subject: String,
+        /// The entry's body.
+        body: String,
+    },
 }
 
 /// One search result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
-    /// Item, document section, requirement, note section or transcript event section.
+    /// Item, document section, requirement, note section, transcript event section or memory
+    /// entry.
     pub point_type: PointType,
     /// The item, the requirement, the owner document itself (MOD-147 M4), the note or the step
-    /// (MOD-112 M3).
+    /// (MOD-112 M3), or the memory entry (MOD-167 M1).
     pub owner: Owner,
     /// The point's project (MOD-112 M4 D5): an agent search qualifies keys by it.
     pub project_id: ProjectId,
-    /// The item's or the requirement's key; the owning project's slug on an owner document.
+    /// The item's or the requirement's key; the owning project's slug on an owner document and a
+    /// memory entry.
     pub key: String,
     /// The document and its kind, on document hits.
     pub document: Option<(DocumentId, String)>,
@@ -627,8 +739,8 @@ pub struct Hit {
     pub score: f32,
     /// The start of the indexed text.
     pub snippet: String,
-    /// The note's or the event's row, on note and transcript hits; `None` on item, document and
-    /// requirement hits.
+    /// The note's, the event's or the memory entry's row, on note, transcript and memory hits;
+    /// `None` on item, document and requirement hits.
     pub about: Option<HitAbout>,
 }
 
@@ -929,6 +1041,25 @@ fn payload(point: &ConceptPoint) -> HashMap<String, Value> {
             p.insert(ROLE.to_owned(), Value::from(role.as_str()));
             p.insert(CHUNK.to_owned(), Value::from(i64::from(*chunk)));
         }
+        // MOD-167 M1 S1: the entry, its version, kind and scope, and the whole subject and body;
+        // no `item_id`, `status`, `resolution` or `state` (`memory_state` is its own key), so a
+        // status or resolution filter leaves it out as it does a note.
+        Subject::Memory {
+            id,
+            kind,
+            scope,
+            version,
+            subject,
+            body,
+        } => {
+            p.insert(MEMORY_ID.to_owned(), Value::from(id.0.to_string()));
+            p.insert(VERSION.to_owned(), Value::from(i64::from(*version)));
+            p.insert(MEMORY_KIND.to_owned(), Value::from(kind.as_str()));
+            p.insert(MEMORY_STATE.to_owned(), Value::from("active"));
+            p.insert(SCOPE.to_owned(), Value::from(scope.as_str()));
+            p.insert(SUBJECT.to_owned(), Value::from(subject.clone()));
+            p.insert(BODY.to_owned(), Value::from(body.clone()));
+        }
     }
     p
 }
@@ -958,8 +1089,8 @@ fn point_uuid(id: Option<&PointId>) -> Option<Uuid> {
 
 /// The owner a payload names, by its type: a requirement point names a requirement, an item point
 /// an item, a document point its item when it has an `item_id`, else the document itself
-/// (MOD-147 M4 D2: a project's or a workspace's own document), a note point its note and a
-/// transcript point its step (MOD-112 M3 D1).
+/// (MOD-147 M4 D2: a project's or a workspace's own document), a note point its note, a
+/// transcript point its step (MOD-112 M3 D1) and a memory point its entry (MOD-167 M1 S1).
 fn owner_of(point_type: PointType, payload: &HashMap<String, Value>) -> Option<Owner> {
     Some(match point_type {
         PointType::Requirement => {
@@ -973,6 +1104,7 @@ fn owner_of(point_type: PointType, payload: &HashMap<String, Value>) -> Option<O
         },
         PointType::Note => Owner::Note(NoteId(uuid_of(payload, NOTE_ID)?)),
         PointType::Transcript => Owner::Step(StepId(uuid_of(payload, STEP_ID)?)),
+        PointType::Memory => Owner::Memory(MemoryEntryId(uuid_of(payload, MEMORY_ID)?)),
     })
 }
 
@@ -980,23 +1112,28 @@ fn integer_of(payload: &HashMap<String, Value>, key: &str) -> Option<i32> {
     i32::try_from(payload.get(key)?.as_integer()?).ok()
 }
 
-/// What a note or transcript payload says about its row; `None` for every other type, and for a
-/// note or transcript payload missing a key it always writes.
+/// What a note, transcript or memory payload says about its row; `None` for every other type, and
+/// for a payload missing a key its type always writes.
 fn about_of(point_type: PointType, payload: &HashMap<String, Value>) -> Option<HitAbout> {
-    let item = ItemId(uuid_of(payload, ITEM_ID)?);
     match point_type {
         PointType::Note => Some(HitAbout::Note {
-            item,
+            item: ItemId(uuid_of(payload, ITEM_ID)?),
             by_step: uuid_of(payload, VIA_STEP_ID).map(StepId),
         }),
         PointType::Transcript => Some(HitAbout::Transcript {
-            item,
+            item: ItemId(uuid_of(payload, ITEM_ID)?),
             run: RunId(uuid_of(payload, RUN_ID)?),
             step: StepId(uuid_of(payload, STEP_ID)?),
             phase: text_of(payload, PHASE)?.to_owned(),
             seq: integer_of(payload, SEQ)?,
             kind: parsed(payload, EVENT_KIND)?,
             role: parsed(payload, ROLE)?,
+        }),
+        PointType::Memory => Some(HitAbout::Memory {
+            kind: parsed(payload, MEMORY_KIND)?,
+            scope: parsed(payload, SCOPE)?,
+            subject: text_of(payload, SUBJECT)?.to_owned(),
+            body: text_of(payload, BODY)?.to_owned(),
         }),
         PointType::Item | PointType::Document | PointType::Requirement => None,
     }
@@ -1010,16 +1147,21 @@ fn indexed_point(id: Option<&PointId>, payload: &HashMap<String, Value>) -> Opti
     let point_type = PointType::parse(text_of(payload, TYPE)?)?;
     let owner = owner_of(point_type, payload)?;
     // An item's points carry its status; an owner document has none (MOD-147 M4 D2).
-    // Notes and transcripts have neither (MOD-112 M3 D1).
+    // Notes and transcripts have neither (MOD-112 M3 D1); a memory entry has a version
+    // (MOD-167 M1 S1).
     let (status, version) = match owner {
-        Owner::Requirement(_) => (None, Some(integer_of(payload, VERSION)?)),
+        Owner::Requirement(_) | Owner::Memory(_) => (None, Some(integer_of(payload, VERSION)?)),
         Owner::Item(_) => (Some(parsed(payload, STATUS)?), None),
         Owner::Document(_) | Owner::Note(_) | Owner::Step(_) => (None, None),
     };
     // A transcript point always carries its event's `seq` (MOD-112 M3 D1).
     let seq = match point_type {
         PointType::Transcript => Some(integer_of(payload, SEQ)?),
-        PointType::Item | PointType::Document | PointType::Requirement | PointType::Note => None,
+        PointType::Item
+        | PointType::Document
+        | PointType::Requirement
+        | PointType::Note
+        | PointType::Memory => None,
     };
     Some(IndexedPoint {
         id: point_uuid(id)?,
@@ -1042,7 +1184,9 @@ fn hit(payload: &HashMap<String, Value>, score: f32) -> Option<Hit> {
     };
     let point_type = PointType::parse(text_of(payload, TYPE)?)?;
     let about = match point_type {
-        PointType::Note | PointType::Transcript => Some(about_of(point_type, payload)?),
+        PointType::Note | PointType::Transcript | PointType::Memory => {
+            Some(about_of(point_type, payload)?)
+        }
         PointType::Item | PointType::Document | PointType::Requirement => None,
     };
     Some(Hit {
@@ -2131,6 +2275,7 @@ mod tests {
             transcript(EventKind::AssistantText, 4, 1, 0).point_type(),
             PointType::Transcript
         );
+        assert_eq!(memory().point_type(), PointType::Memory);
         // MOD-112 M3 D1: a stray document reference never turns either into a document point.
         let odd = ConceptPoint {
             document: Some(doc(0)),
@@ -2143,11 +2288,13 @@ mod tests {
             PointType::Requirement,
             PointType::Note,
             PointType::Transcript,
+            PointType::Memory,
         ] {
             assert_eq!(PointType::parse(t.as_str()), Some(t));
         }
         assert_eq!(PointType::Note.as_str(), "note");
         assert_eq!(PointType::Transcript.as_str(), "transcript");
+        assert_eq!(PointType::Memory.as_str(), "memory");
     }
 
     const NOTE: NoteId = NoteId(Uuid::from_u128(7));
@@ -2191,6 +2338,27 @@ mod tests {
             updated_at: at(),
             document: None,
             text: "reading the qdrant seam before the change".into(),
+        }
+    }
+
+    const MEMORY: MemoryEntryId = MemoryEntryId(Uuid::from_u128(11));
+
+    /// A project memory entry (a gotcha, version 3) of project 2, under the slug `htui`.
+    fn memory() -> ConceptPoint {
+        ConceptPoint {
+            subject: Subject::Memory {
+                id: MEMORY,
+                kind: MemoryKind::Gotcha,
+                scope: MemoryScope::Project,
+                version: 3,
+                subject: "Qdrant create flakes".into(),
+                body: "Retry the create once under load.".into(),
+            },
+            key: "htui".into(),
+            project_id: ProjectId(Uuid::from_u128(2)),
+            updated_at: at(),
+            document: None,
+            text: "Qdrant create flakes\n\nRetry the create once under load.".into(),
         }
     }
 
@@ -2384,6 +2552,146 @@ mod tests {
         assert_ne!(ours[1], ours[2]);
     }
 
+    /// MOD-167 M1 S3: a memory point's ID is stable, version 8, keyed on the entry alone, and
+    /// never the entry's own UUID nor another kind's ID built from the same UUID.
+    #[test]
+    fn memory_point_ids_are_stable_distinct_and_never_the_raw_uuid() {
+        let id = memory().id();
+        assert_eq!(id, memory_point_id(MEMORY));
+        assert_eq!(id, memory().id());
+        assert_eq!(id.get_version_num(), 8);
+        assert_ne!(id, MEMORY.0, "never the raw UUID");
+        assert_ne!(id, memory_point_id(MemoryEntryId(Uuid::from_u128(12))));
+        // Neither the version nor the text is keyed: a rewrite overwrites the point.
+        let edited = ConceptPoint {
+            text: "another".into(),
+            ..memory()
+        };
+        assert_eq!(edited.id(), id);
+
+        let u = MEMORY.0;
+        for other in [
+            u,
+            document_point_id(DocumentId(u), 0),
+            requirement_point_id(RequirementId(u)),
+            note_point_id(NoteId(u), 0),
+            event_point_id(StepId(u), 0, 0),
+            plan_point_id(StepId(u), 0),
+        ] {
+            assert_ne!(id, other);
+        }
+    }
+
+    /// MOD-167 M1 S1: a memory payload names the entry, its kind, scope and version, and carries
+    /// the whole subject and body; it has no `item_id`, `status`, `resolution` or `state`.
+    #[test]
+    fn memory_payload_round_trips_to_an_indexed_point_and_a_hit() {
+        let p = memory();
+        let payload = payload(&p);
+        assert_eq!(text_of(&payload, TYPE), Some("memory"));
+        assert_eq!(text_of(&payload, KEY), Some("htui"));
+        assert_eq!(
+            text_of(&payload, MEMORY_ID),
+            Some(MEMORY.0.to_string().as_str())
+        );
+        assert_eq!(payload.get(VERSION).and_then(Value::as_integer), Some(3));
+        assert_eq!(text_of(&payload, MEMORY_KIND), Some("gotcha"));
+        assert_eq!(text_of(&payload, MEMORY_STATE), Some("active"));
+        assert_eq!(text_of(&payload, SCOPE), Some("project"));
+        assert_eq!(text_of(&payload, SUBJECT), Some("Qdrant create flakes"));
+        assert_eq!(
+            text_of(&payload, BODY),
+            Some("Retry the create once under load.")
+        );
+        for absent in [
+            ITEM_ID,
+            STATUS,
+            RESOLUTION,
+            STATE,
+            KIND_ID,
+            DOCUMENT_ID,
+            CHUNK,
+        ] {
+            assert!(!payload.contains_key(absent), "{absent} is absent");
+        }
+        let point_id = PointId::from(p.id().to_string());
+        let indexed = indexed_point(Some(&point_id), &payload).unwrap();
+        assert_eq!(indexed.id, p.id());
+        assert_eq!(indexed.point_type, PointType::Memory);
+        assert_eq!(indexed.owner, Owner::Memory(MEMORY));
+        assert_eq!(indexed.updated_at, at());
+        assert_eq!(indexed.status, None);
+        assert_eq!(indexed.version, Some(3));
+        assert_eq!(indexed.document_id, None);
+        assert_eq!(indexed.seq, None);
+        let h = hit(&payload, 0.5).unwrap();
+        assert_eq!(h.point_type, PointType::Memory);
+        assert_eq!(h.owner, Owner::Memory(MEMORY));
+        assert_eq!(h.key, "htui");
+        assert_eq!(h.project_id, p.project_id);
+        assert_eq!(h.document, None);
+        assert_eq!(h.resolution, None);
+        assert_eq!(h.state, None, "`state` is a requirement's, not `memory_state`");
+        let about = HitAbout::Memory {
+            kind: MemoryKind::Gotcha,
+            scope: MemoryScope::Project,
+            subject: "Qdrant create flakes".into(),
+            body: "Retry the create once under load.".into(),
+        };
+        assert_eq!(h.about, Some(about.clone()));
+        assert_eq!(p.subject.about(), Some(about));
+        // A workspace scope row's entry carries its scope and the `@platform` key.
+        let scope_row = ConceptPoint {
+            subject: Subject::Memory {
+                id: MEMORY,
+                kind: MemoryKind::Decision,
+                scope: MemoryScope::Workspace,
+                version: 1,
+                subject: "s".into(),
+                body: "b".into(),
+            },
+            key: "@platform".into(),
+            ..memory()
+        };
+        let payload = super::payload(&scope_row);
+        assert_eq!(text_of(&payload, SCOPE), Some("workspace"));
+        assert_eq!(text_of(&payload, KEY), Some("@platform"));
+        assert!(matches!(
+            hit(&payload, 0.5).unwrap().about,
+            Some(HitAbout::Memory {
+                kind: MemoryKind::Decision,
+                scope: MemoryScope::Workspace,
+                ..
+            })
+        ));
+        // A memory payload missing a key it always writes reads as no hit and no indexed point.
+        for missing in [MEMORY_ID, MEMORY_KIND, SCOPE, SUBJECT, BODY] {
+            let mut cut = super::payload(&p);
+            cut.remove(missing);
+            assert!(hit(&cut, 0.5).is_none(), "a hit without {missing}");
+        }
+        for missing in [MEMORY_ID, VERSION] {
+            let mut cut = super::payload(&p);
+            cut.remove(missing);
+            assert!(
+                indexed_point(Some(&point_id), &cut).is_none(),
+                "an indexed point without {missing}"
+            );
+        }
+        // The owner is not an item, a requirement or a document; its subject has no status.
+        assert_eq!(Owner::Memory(MEMORY).item(), None);
+        assert_eq!(Owner::Memory(MEMORY).requirement(), None);
+        assert_eq!(Owner::Memory(MEMORY).document(), None);
+        assert_eq!(Owner::Memory(MEMORY).memory(), Some(MEMORY));
+        assert_eq!(Owner::Note(NOTE).memory(), None);
+        assert_eq!(p.subject.status(), None);
+        assert_eq!(p.subject.resolution(), None);
+        assert_eq!(p.subject.state(), None);
+        assert_eq!(p.subject.version(), Some(3));
+        assert_eq!(p.subject.seq(), None);
+        assert_eq!(p.subject.owner(), Owner::Memory(MEMORY));
+    }
+
     /// MOD-112 M3 D1: neither type carries a status or a resolution, so either filter leaves
     /// both out; a type filter keeps them.
     #[tokio::test]
@@ -2434,6 +2742,60 @@ mod tests {
         assert_eq!(hits[0].owner, Owner::Note(NOTE));
     }
 
+    /// MOD-167 M1 S1, S7: a memory point carries no status or resolution, so either filter leaves
+    /// it out; an empty `types` returns it and a `Memory` type keeps only memory points.
+    #[tokio::test]
+    async fn mem_store_filters_keep_memory_by_type_and_leave_it_out_under_status_or_resolution() {
+        let store = MemVectorStore::new();
+        store
+            .upsert(vec![
+                point(None),
+                open_item(),
+                note(None, 0),
+                ConceptPoint {
+                    text: "Qdrant create flakes\n\nRetry the create once under load.".into(),
+                    ..memory()
+                },
+            ])
+            .await
+            .unwrap();
+        let is_memory = |h: &Hit| h.owner == Owner::Memory(MEMORY);
+        let all = store.search(&scoped("qdrant")).await.unwrap();
+        assert_eq!(all.iter().filter(|h| is_memory(h)).count(), 1, "{all:?}");
+        let found = all.iter().find(|h| is_memory(h)).unwrap();
+        assert_eq!(found.point_type, PointType::Memory);
+        assert_eq!(found.state, None);
+        assert_eq!(found.resolution, None);
+        assert!(matches!(found.about, Some(HitAbout::Memory { .. })));
+
+        let only = SearchQuery {
+            types: vec![PointType::Memory],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&only).await.unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(is_memory(&hits[0]));
+        let others = SearchQuery {
+            types: vec![PointType::Item, PointType::Note],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&others).await.unwrap();
+        assert!(hits.iter().all(|h| !is_memory(h)), "{hits:?}");
+
+        let statuses = SearchQuery {
+            statuses: vec![Status::Closed, Status::Open],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&statuses).await.unwrap();
+        assert!(hits.iter().all(|h| !is_memory(h)), "{hits:?}");
+        let resolutions = SearchQuery {
+            resolutions: vec![Resolution::Rejected, Resolution::Done],
+            ..scoped("qdrant")
+        };
+        let hits = store.search(&resolutions).await.unwrap();
+        assert!(hits.iter().all(|h| !is_memory(h)), "{hits:?}");
+    }
+
     /// MOD-112 M3 D10: `indexed_of` keeps the named types only (here the default body, over the
     /// fake's `indexed`), with `seq` on transcript points.
     #[tokio::test]
@@ -2448,6 +2810,7 @@ mod tests {
                 note(None, 0),
                 transcript(EventKind::Prompt, 0, 0, 0),
                 transcript(EventKind::Plan, 3, 0, 0),
+                memory(),
             ])
             .await
             .unwrap();
@@ -2456,7 +2819,7 @@ mod tests {
             t.sort_unstable();
             t
         };
-        assert_eq!(types(store.indexed(project).await.unwrap()).len(), 6);
+        assert_eq!(types(store.indexed(project).await.unwrap()).len(), 7);
         assert_eq!(
             types(
                 store
@@ -2482,6 +2845,15 @@ mod tests {
         seqs.sort_unstable();
         assert_eq!(seqs, [Some(0), Some(3)]);
         assert!(transcripts.iter().all(|p| p.owner == Owner::Step(STEP)));
+        // MOD-167 M1 S1: a memory point keeps its entry as owner and its version.
+        let memories = store
+            .indexed_of(project, &[PointType::Memory])
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].owner, Owner::Memory(MEMORY));
+        assert_eq!(memories[0].version, Some(3));
+        assert_eq!(memories[0].status, None);
         assert!(store.indexed_of(project, &[]).await.unwrap().is_empty());
         assert!(
             store

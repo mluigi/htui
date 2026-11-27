@@ -543,6 +543,8 @@ impl Held {
                 Owner::Document(id) => held.documents.entry(id).or_default().push(point),
                 Owner::Note(id) => held.notes.entry(id).or_default().push(point),
                 Owner::Step(id) => held.steps.entry(id).or_default().push(point),
+                // MOD-167 M1 T3 replaces this with `held.memory`.
+                Owner::Memory(_) => {}
             }
         }
         held
