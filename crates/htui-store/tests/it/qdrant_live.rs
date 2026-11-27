@@ -18,7 +18,7 @@ use htui_core::model::{
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::StoreError;
-use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
+use htui_core::store::{MemStore, MemoryNeighbourStore as _, ReadStore as _, WriteStore as _};
 use htui_store::embed::{DENSE_DIM, DenseEmbedder, EmbedderIdentity, HashEmbedder};
 use htui_store::qdrant_settings::QdrantSettings;
 use htui_store::testkit::{QdrantTurn, qdrant_turn};
@@ -1640,6 +1640,98 @@ async fn a_note_and_a_transcript_event_are_found_after_a_sync() {
                 .all(|h| !matches!(h.owner, Owner::Note(_) | Owner::Step(_))),
             "{hits:?}"
         );
+    }
+    store.drop_collection().await.expect("drop");
+}
+
+/// A plain active entry of the platform's `htui` project, for the near-duplicate checks.
+async fn plain_memory_entry(
+    read: &MemStore,
+    subject: &str,
+    body: &str,
+) -> htui_core::model::MemoryEntry {
+    let scrubber = MinimalScrubber::new(Vec::<String>::new());
+    read.create_memory_entry(
+        ids::PROJECT_HTUI,
+        NewMemoryEntry {
+            id: MemoryEntryId::new(),
+            kind: MemoryKind::Fact,
+            subject: MemorySubject::new(subject, &scrubber).expect("a plain subject"),
+            body: MemoryBody::new(body, &scrubber).expect("a plain body"),
+            created_by: ids::USER,
+            box_id: None,
+        },
+    )
+    .await
+    .expect("create")
+}
+
+/// MOD-167 M2 T4: after `Indexer::sync`, each of three entries has a check made with the store's
+/// embedder in the workspace's collection. Of two near-identical entries each lists the other
+/// first, with a cosine in (0.5, 1.0001] above the unrelated entry's.
+#[tokio::test]
+async fn memory_neighbour_checks_are_recorded_after_a_sync() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    let read = MemStore::demo();
+    let twin = plain_memory_entry(
+        &read,
+        "Quokka cache",
+        "Clear the quokka cache when the sqlx data goes stale.",
+    )
+    .await;
+    let other = plain_memory_entry(
+        &read,
+        "Quokka cache reset",
+        "Clear the quokka cache when the sqlx data turns stale.",
+    )
+    .await;
+    let unrelated = plain_memory_entry(
+        &read,
+        "Release notes",
+        "Release notes are drafted on Friday afternoon by the docs rota.",
+    )
+    .await;
+    Indexer::sync(&read, &scope(), &store, &Unguarded)
+        .await
+        .expect("sync");
+
+    let identity = serde_json::to_value(HashEmbedder::new(DENSE_DIM).identity()).expect("json");
+    let all = [twin.id, other.id, unrelated.id];
+    let checks = read
+        .memory_neighbour_checks(
+            &IndexedCollection::Workspace(ids::WORKSPACE_PLATFORM),
+            &identity,
+            &all,
+        )
+        .await
+        .expect("checks");
+    assert_eq!(
+        checks,
+        std::collections::BTreeSet::from([
+            (twin.id, twin.version),
+            (other.id, other.version),
+            (unrelated.id, unrelated.version),
+        ])
+    );
+    for (entry, near) in [(&twin, &other), (&other, &twin)] {
+        let rows = read
+            .memory_neighbours(entry.id)
+            .await
+            .expect("neighbours")
+            .expect("a checked entry");
+        let first = rows.first().expect("a neighbour");
+        assert_eq!(first.entry, near.id, "{rows:?}");
+        assert!(
+            first.cosine > 0.5 && first.cosine <= 1.0001,
+            "the cosine of near-identical entries: {rows:?}"
+        );
+        let far = rows
+            .iter()
+            .find(|row| row.entry == unrelated.id)
+            .unwrap_or_else(|| panic!("the unrelated entry is listed too: {rows:?}"));
+        assert!(far.cosine < first.cosine, "{rows:?}");
     }
     store.drop_collection().await.expect("drop");
 }

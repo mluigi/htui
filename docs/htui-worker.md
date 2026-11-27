@@ -747,7 +747,14 @@ for now).
   (`Ctrl+R`, `htui --index-items`, a takeover) checks the entry's text against the credential
   rules again, so a rule added since removes the point of an entry the amend never reached; a
   transcript event's point, in step by its `seq` alone, is not checked again. The first reconcile
-  after the upgrade that added them indexes every active entry.
+  after the upgrade that added them indexes every active entry. Each active memory entry version
+  is also checked once per collection: after every project's rows, and before the transcripts, the
+  reconcile looks up the entry's 5 nearest entries in the workspace and records them with their
+  raw cosine, for the Memory pane and for MOD-169. The first reconcile after the upgrade that
+  added the check checks every active entry, and a collection rebuilt under another embedding
+  model is checked again. A check never changes an entry: its neighbours are candidates for a
+  person to judge. A pass that loses its lease records no check, and a check that fails fails the
+  pass, which looks for it again the next time.
 - **Between reconciles, every 60 seconds, it indexes what was written since its last pass** of that
   collection: new and edited items, items with a new document version, amended requirements, new
   project documents and new notes. It reads them a little further back than its last pass, by the
@@ -767,7 +774,9 @@ for now).
   that reconcile is retried every 60 seconds until one completes. A workspace that only lost a
   project keeps its passes; the next reconcile removes that project's points. A pass also indexes
   a new or amended memory entry, and removes the point of one retired, superseded, flagged suspect
-  or deleted since (the store has just listed that row, so no re-listing is needed).
+  or deleted since (the store has just listed that row, so no re-listing is needed). It checks
+  those entries as a reconcile does, and any entry it is given that was indexed before the check
+  existed.
 - **Known cost: each pass reads every item run step's last event.** To find the steps with new
   transcript events, a pass reads the last `seq` of every item run step of the workspace's projects
   and sends the whole per-step list it remembers along, so its Postgres work grows with the number

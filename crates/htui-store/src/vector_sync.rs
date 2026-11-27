@@ -64,6 +64,19 @@
 //! reconcile (`Ctrl+R`, `--index-items`), as a note's. The incremental pass does not: it lists
 //! only the entries that changed, and rebuilds one only when its `version` differs.
 //!
+//! Neighbour checks follow (MOD-167 M2 S3-S6): once a pass has written the rows, each memory
+//! entry whose point holds its current `version` (built in the pass, or in step and not refused
+//! by a credential rule) is looked up by its own point among the active entries of the scope
+//! ([`VectorStore::memory_neighbours`]: the dense arm only, raw cosine, [`MEMORY_NEIGHBOURS`] of
+//! them, no score floor), and the answer is recorded per `(entry, version, collection)` with the
+//! embedder it was made with ([`MemoryNeighbourStore`]). An entry is looked up when no check of
+//! that `(entry, version)` exists for the collection and embedder, so the first reconcile after
+//! the upgrade that added the check covers every active entry, and a collection rebuilt under
+//! another model is checked again. The check runs after every project's rows, before the
+//! transcripts, never after an abandon, and only here, so only a lease holder writes one. A
+//! neighbour is a candidate for a person to judge: no code path reads a cosine to write an
+//! entry's state, kind or text (D3).
+//!
 //! The credential check (D7) runs when a point is built, and the two kinds are re-checked
 //! unequally (M3 R1). A note's points are rebuilt from its text at every reconcile, so a rule
 //! added to the scrubber removes a note it now matches at the next reconcile. A held transcript
@@ -77,14 +90,14 @@ use crate::vector::{
     memory_point_id,
 };
 use htui_core::model::{
-    Document, DocumentId, EventKind, IndexChanges, Item, ItemFilter, ItemId, MemoryEntry,
-    MemoryEntryId, MemoryScope, MemoryState, Note, NoteId, OwnerDocument, Project, ProjectId,
-    Requirement, RequirementFilter, RequirementId, Scope, SessionEvent, Status, StepId,
-    StepTranscript, TranscriptKey,
+    Document, DocumentId, EventKind, IndexChanges, IndexedCollection, Item, ItemFilter, ItemId,
+    MemoryEntry, MemoryEntryId, MemoryNeighbourCheck, MemoryNeighbourScore, MemoryScope,
+    MemoryState, Note, NoteId, OwnerDocument, Project, ProjectId, Requirement, RequirementFilter,
+    RequirementId, Scope, SessionEvent, Status, StepId, StepTranscript, TranscriptKey,
 };
 use htui_core::reads::{token_run_end, token_safe_end};
 use htui_core::scrub::{MinimalScrubber, Scrubber};
-use htui_core::store::{IndexChangesStore, ReadStore, StoreError};
+use htui_core::store::{IndexChangesStore, MemoryNeighbourStore, ReadStore, StoreError};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
@@ -99,6 +112,12 @@ const UPSERT_BATCH: usize = 256;
 /// Longest note or transcript-event text indexed, in UTF-8 bytes (MOD-112 M3 D4), as
 /// `transcript_read` cuts an event.
 pub const INDEXED_TEXT_BYTES: usize = 8 * 1024;
+
+/// How many nearest entries one near-duplicate check records per memory entry (MOD-167 M2 D4,
+/// S5). MOD-169 tunes it: a larger value lists more candidates, and a check already recorded
+/// stays as it was made until its entry's `version` moves or the collection is rebuilt under
+/// another embedder.
+pub const MEMORY_NEIGHBOURS: u64 = 5;
 
 /// The point types the incremental pass reads (MOD-112 M3 D10): every type but transcripts, so
 /// its per-cycle read does not grow with the transcript volume.
@@ -346,10 +365,16 @@ impl Indexer {
     /// confirms. A second loop over the projects then does the same for their transcripts
     /// (MOD-112 M3 D10), with one batch per project of its own.
     ///
+    /// After every project's rows and deletes, and before the transcripts, each memory entry
+    /// whose point holds its current version and has no check for this collection and embedder
+    /// is looked up among its nearest entries, and the answer is recorded (MOD-167 M2 S4, the
+    /// module's neighbour checks). An abandoned pass returns before it; a failed query or record
+    /// fails the pass, and the next one checks the entry again.
+    ///
     /// # Errors
-    /// The first failed store read, vector-store call or guard check.
+    /// The first failed store read, vector-store call, guard check or neighbour check.
     pub async fn sync(
-        read: &(impl ReadStore + IndexChangesStore),
+        read: &(impl ReadStore + IndexChangesStore + MemoryNeighbourStore),
         scope: &Scope,
         store: &impl VectorStore,
         guard: &impl DeleteGuard,
@@ -358,6 +383,8 @@ impl Indexer {
         // Every listed item's key, for the transcripts loop (MOD-112 M3 D10).
         let mut keys: HashMap<ItemId, Option<String>> = HashMap::new();
         let mut transcripts: Vec<(ProjectId, HashMap<StepId, Vec<IndexedPoint>>)> = Vec::new();
+        // The memory entries whose point holds their current version (MOD-167 M2 S4).
+        let mut checkable: Vec<(MemoryEntryId, i32)> = Vec::new();
         for &project in &scope.project_ids {
             let one = one_project(scope, project);
             let items = read.items(&one, &ItemFilter::default()).await?;
@@ -394,7 +421,15 @@ impl Indexer {
             // MOD-147 M4 D5: owner-document points are never among the item orphans.
             report += sync_owner_documents(read, project, owner_points, store, &mut doomed).await?;
             report += sync_notes(read, project, &listed, note_points, store, &mut doomed).await?;
-            report += sync_memory(read, project, memory_points, store, &mut doomed).await?;
+            report += sync_memory(
+                read,
+                project,
+                memory_points,
+                store,
+                &mut doomed,
+                &mut checkable,
+            )
+            .await?;
             keys.extend(listed.into_iter().map(|(id, key)| (id, Some(key))));
             doomed.items = indexed
                 .into_iter()
@@ -408,6 +443,7 @@ impl Indexer {
                 return Ok(report);
             }
         }
+        check_memory_neighbours(read, scope, &checkable, store).await?;
 
         for (project, held) in transcripts {
             let mut doomed = Doomed::default();
@@ -443,11 +479,14 @@ impl Indexer {
     /// points of what was rebuilt (no orphan: deleting a row's points is the full reconcile's,
     /// which confirms them), and `guard` is asked right before it, as in `sync`; a refusal ends
     /// the pass with [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted.
+    /// After the projects, a listed memory entry whose point holds its current version and has
+    /// no check yet is checked as in `sync` (MOD-167 M2 S4), one built in this pass and one in
+    /// step alike; an abandoned pass records none.
     ///
     /// # Errors
-    /// The first failed store read, vector-store call or guard check.
+    /// The first failed store read, vector-store call, guard check or neighbour check.
     pub async fn sync_changes(
-        read: &(impl ReadStore + IndexChangesStore),
+        read: &(impl ReadStore + IndexChangesStore + MemoryNeighbourStore),
         scope: &Scope,
         changes: &IndexChanges,
         store: &impl VectorStore,
@@ -455,6 +494,7 @@ impl Indexer {
     ) -> Result<SyncReport, StoreError> {
         let mut report = SyncReport::default();
         let mut keys: HashMap<ItemId, Option<String>> = HashMap::new();
+        let mut checkable: Vec<(MemoryEntryId, i32)> = Vec::new();
         for &project in &scope.project_ids {
             let Some(listed) = changes.projects.get(&project) else {
                 continue;
@@ -466,13 +506,16 @@ impl Indexer {
                 && listed.noted_items.is_empty()
                 && listed.memory_entries.is_empty())
             {
-                report += sync_listed_rows(read, project, listed, store, &mut doomed).await?;
+                report +=
+                    sync_listed_rows(read, project, listed, store, &mut doomed, &mut checkable)
+                        .await?;
             }
             report += write_new_transcripts(read, &listed.transcripts, &mut keys, store).await?;
             if !delete_guarded(doomed.stale, store, guard, &mut report).await? {
                 return Ok(report);
             }
         }
+        check_memory_neighbours(read, scope, &checkable, store).await?;
         Ok(report)
     }
 }
@@ -488,13 +531,15 @@ fn one_project(scope: &Scope, project: ProjectId) -> Scope {
 /// The rows half of one project's incremental pass (MOD-159 M2 D7): one read of the project's
 /// points but its transcripts, then each listed item, requirement, owner document, noted item and
 /// memory entry.
-/// Only stale points of what it rebuilds join `doomed`.
+/// Only stale points of what it rebuilds join `doomed`. The listed memory entries whose point
+/// holds their current version are pushed to `indexed` (MOD-167 M2 S4).
 async fn sync_listed_rows(
     read: &impl ReadStore,
     project: ProjectId,
     listed: &htui_core::model::ProjectChanges,
     store: &impl VectorStore,
     doomed: &mut Doomed,
+    indexed: &mut Vec<(MemoryEntryId, i32)>,
 ) -> Result<SyncReport, StoreError> {
     let mut report = SyncReport::default();
     let Held {
@@ -571,6 +616,7 @@ async fn sync_listed_rows(
             memory_points,
             store,
             doomed,
+            indexed,
         )
         .await?;
     }
@@ -710,12 +756,17 @@ async fn built_memory(
 /// embedding (F1 R2): when a credential rule added since now refuses it, the point is stale, as a
 /// note's is. A store that cannot list memory ("not available here") indexes nothing and dooms
 /// nothing.
+///
+/// `indexed` gains the entries whose point holds their current version when the half is done
+/// (MOD-167 M2 S4): each built one with a point, and each in step whose text no rule refuses.
+/// Nothing is pushed for a store that cannot list memory or a project row gone since the listing.
 async fn sync_memory(
     read: &impl ReadStore,
     project: ProjectId,
     mut held: HashMap<MemoryEntryId, Vec<IndexedPoint>>,
     store: &impl VectorStore,
     doomed: &mut Doomed,
+    indexed: &mut Vec<(MemoryEntryId, i32)>,
 ) -> Result<SyncReport, StoreError> {
     let mut report = SyncReport::default();
     let Some(active) = read
@@ -727,17 +778,24 @@ async fn sync_memory(
     let mut build = Vec::new();
     // The held points of an entry in step whose text a credential rule now refuses (F1 R2).
     let mut refused = Vec::new();
+    // The entries in step whose text no rule refuses: their point holds their version.
+    let mut in_step = Vec::new();
     for entry in active {
         let old = held.remove(&entry.id).unwrap_or_default();
         if !memory_in_step(&entry, &old) {
             build.push((entry, old));
         } else if memory_text(&entry).is_none() {
             refused.extend(old.into_iter().map(|p| p.id));
+        } else {
+            in_step.push((entry.id, entry.version));
         }
     }
+    let built = versions_of(&build);
     let Some(points) = built_memory(read, project, build, doomed).await? else {
         return Ok(report);
     };
+    indexed.extend(in_step);
+    indexed.extend(with_points(built, &points));
     doomed.stale.extend(refused);
     for (id, old) in held {
         doomed
@@ -754,6 +812,10 @@ async fn sync_memory(
 /// differs from its held point's. A listed entry that is not active, or is gone, has its held
 /// points put in `doomed.stale`: the store has just answered for that row, and an entry never
 /// moves project, so there is no orphan to confirm.
+///
+/// `indexed` gains the listed entries whose point holds their current version (MOD-167 M2 S4):
+/// each built one with a point, and each in step. It computes no refused set, as the full
+/// reconcile does, so an in-step entry still holds its point until the next one.
 async fn sync_listed_memory(
     read: &impl ReadStore,
     project: ProjectId,
@@ -761,6 +823,7 @@ async fn sync_listed_memory(
     mut held: HashMap<MemoryEntryId, Vec<IndexedPoint>>,
     store: &impl VectorStore,
     doomed: &mut Doomed,
+    indexed: &mut Vec<(MemoryEntryId, i32)>,
 ) -> Result<SyncReport, StoreError> {
     let mut report = SyncReport::default();
     let Some(active) = read
@@ -772,20 +835,96 @@ async fn sync_listed_memory(
     let mut active: HashMap<MemoryEntryId, MemoryEntry> =
         active.into_iter().map(|entry| (entry.id, entry)).collect();
     let mut build = Vec::new();
+    let mut in_step = Vec::new();
     for &id in listed {
         let old = held.remove(&id).unwrap_or_default();
         match active.remove(&id) {
-            Some(entry) if memory_in_step(&entry, &old) => {}
+            Some(entry) if memory_in_step(&entry, &old) => in_step.push((entry.id, entry.version)),
             Some(entry) => build.push((entry, old)),
             None => doomed.stale.extend(old.into_iter().map(|p| p.id)),
         }
     }
+    let built = versions_of(&build);
     let Some(points) = built_memory(read, project, build, doomed).await? else {
         return Ok(report);
     };
+    indexed.extend(in_step);
+    indexed.extend(with_points(built, &points));
     report.points_upserted += points.len();
     upsert_in_batches(&points, store).await?;
     Ok(report)
+}
+
+/// The `(id, version)` of each entry in `build`.
+fn versions_of(build: &[(MemoryEntry, Vec<IndexedPoint>)]) -> Vec<(MemoryEntryId, i32)> {
+    build
+        .iter()
+        .map(|(entry, _)| (entry.id, entry.version))
+        .collect()
+}
+
+/// The entries of `built` that have a point among `points`: [`built_memory`] answers points only,
+/// and an entry whose text a credential rule refuses has none, so it is paired back by
+/// [`memory_point_id`].
+fn with_points(
+    built: Vec<(MemoryEntryId, i32)>,
+    points: &[ConceptPoint],
+) -> Vec<(MemoryEntryId, i32)> {
+    let present: HashSet<Uuid> = points.iter().map(ConceptPoint::id).collect();
+    built
+        .into_iter()
+        .filter(|&(id, _)| present.contains(&memory_point_id(id)))
+        .collect()
+}
+
+/// The near-duplicate check (MOD-167 M2 S3-S6, S9): for each `(entry, version)` of `indexed`
+/// with no check yet in the workspace's collection under `store`'s embedder, the entry's nearest
+/// [`MEMORY_NEIGHBOURS`] among the active entries of the scope's projects, recorded with their raw
+/// cosine. Nothing is asked for an empty `indexed`. A check is a candidate list for a person to
+/// judge: nothing here reads a cosine to write an entry (D3).
+///
+/// # Errors
+/// A failed read of the checks, neighbour query or record: the pass fails, no row is written for
+/// the entry it failed on, and the next pass looks for the missing check again.
+async fn check_memory_neighbours(
+    read: &impl MemoryNeighbourStore,
+    scope: &Scope,
+    indexed: &[(MemoryEntryId, i32)],
+    store: &impl VectorStore,
+) -> Result<(), StoreError> {
+    if indexed.is_empty() {
+        return Ok(());
+    }
+    let collection = IndexedCollection::Workspace(scope.workspace_id);
+    let embedder = serde_json::to_value(store.embedder())
+        .map_err(|err| StoreError::Backend(format!("the embedder identity: {err}")))?;
+    let entries: Vec<MemoryEntryId> = indexed.iter().map(|&(id, _)| id).collect();
+    let done = read
+        .memory_neighbour_checks(&collection, &embedder, &entries)
+        .await?;
+    for &(entry, version) in indexed {
+        if done.contains(&(entry, version)) {
+            continue;
+        }
+        let neighbours = store
+            .memory_neighbours(entry, &scope.project_ids, MEMORY_NEIGHBOURS)
+            .await?
+            .into_iter()
+            .map(|near| MemoryNeighbourScore {
+                entry: near.entry,
+                cosine: near.cosine,
+            })
+            .collect();
+        read.record_memory_neighbours(&MemoryNeighbourCheck {
+            entry,
+            version,
+            collection,
+            embedder: embedder.clone(),
+            neighbours,
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// The transcript half of one project's reconcile (MOD-112 M3 D10): every step of the project's
@@ -2534,6 +2673,29 @@ mod tests {
         }
     }
 
+    /// The inner store's: the checks are recorded and read there (MOD-167 M2 T4).
+    impl MemoryNeighbourStore for Unlisted<'_> {
+        async fn memory_neighbour_checks(
+            &self,
+            collection: &IndexedCollection,
+            embedder: &serde_json::Value,
+            entries: &[MemoryEntryId],
+        ) -> StoreResult<BTreeSet<(MemoryEntryId, i32)>> {
+            self.inner
+                .memory_neighbour_checks(collection, embedder, entries)
+                .await
+        }
+        async fn record_memory_neighbours(&self, check: &MemoryNeighbourCheck) -> StoreResult<()> {
+            self.inner.record_memory_neighbours(check).await
+        }
+        async fn memory_neighbours(
+            &self,
+            entry: MemoryEntryId,
+        ) -> StoreResult<Option<Vec<htui_core::model::MemoryNeighbour>>> {
+            self.inner.memory_neighbours(entry).await
+        }
+    }
+
     /// The inner store's, but the first `index_notes` misses `note` (MOD-112 M3 D10) and the first
     /// `index_transcripts` misses `step` (M3 R1 L6).
     impl IndexChangesStore for Unlisted<'_> {
@@ -3729,11 +3891,18 @@ mod tests {
         assert_eq!(point.text, "An incremental note about chunking.");
     }
 
-    /// A vector store that counts its index reads and the types `indexed_of` is asked for.
+    /// A vector store that counts its index reads and the types `indexed_of` is asked for, and its
+    /// neighbour queries (MOD-167 M2 T4).
     struct Counting<'a> {
         inner: &'a MemVectorStore,
         indexed: AtomicUsize,
         indexed_of: Mutex<Vec<BTreeSet<&'static str>>>,
+        /// Every `memory_neighbours` call, answered or failed.
+        neighbour_queries: AtomicUsize,
+        /// `memory_neighbours` fails while this is set.
+        neighbours_fail: AtomicBool,
+        /// What `embedder` answers, instead of the inner store's.
+        embedder: Option<crate::embed::EmbedderIdentity>,
     }
 
     impl<'a> Counting<'a> {
@@ -3742,6 +3911,9 @@ mod tests {
                 inner,
                 indexed: AtomicUsize::new(0),
                 indexed_of: Mutex::new(Vec::new()),
+                neighbour_queries: AtomicUsize::new(0),
+                neighbours_fail: AtomicBool::new(false),
+                embedder: None,
             }
         }
 
@@ -3776,7 +3948,9 @@ mod tests {
             self.inner.search(query).await
         }
         fn embedder(&self) -> crate::embed::EmbedderIdentity {
-            self.inner.embedder()
+            self.embedder
+                .clone()
+                .unwrap_or_else(|| self.inner.embedder())
         }
         async fn memory_neighbours(
             &self,
@@ -3784,6 +3958,10 @@ mod tests {
             projects: &[ProjectId],
             limit: u64,
         ) -> Result<Vec<crate::vector::Neighbour>, StoreError> {
+            self.neighbour_queries.fetch_add(1, Ordering::SeqCst);
+            if self.neighbours_fail.load(Ordering::SeqCst) {
+                return Err(StoreError::Backend("the neighbour query failed".to_owned()));
+            }
             self.inner.memory_neighbours(entry, projects, limit).await
         }
     }
@@ -4329,6 +4507,545 @@ mod tests {
         let report = Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
         assert!(!report.abandoned);
         assert_eq!(memory_owners(&store), BTreeSet::from([kept.id]));
+    }
+
+    // MOD-167 M2 T4: the near-duplicate check, after the rows.
+
+    /// The `(entry, version)` pairs among `entries` that `read` holds a check for, in the
+    /// collection of `s`, made with `embedder` (plan S2, S6, S7).
+    async fn checks_of(
+        read: &MemStore,
+        s: &Scope,
+        embedder: &crate::embed::EmbedderIdentity,
+        entries: &[MemoryEntryId],
+    ) -> BTreeSet<(MemoryEntryId, i32)> {
+        read.memory_neighbour_checks(
+            &IndexedCollection::Workspace(s.workspace_id),
+            &serde_json::to_value(embedder).unwrap(),
+            entries,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// S4, S6, S7: the first sync records one check per active entry of the scope at its version,
+    /// keyed by the workspace's collection and the vector store's embedder. Each lists at most
+    /// [`MEMORY_NEIGHBOURS`] neighbours, never itself, and a scope-row entry is among a project
+    /// entry's.
+    #[tokio::test]
+    async fn the_first_sync_records_one_neighbour_check_per_active_entry() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let asked = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "Build cache",
+            "Clear target when the sqlx offline data goes stale.",
+        )
+        .await;
+        let twin = add_memory(
+            &read,
+            ids::PROJECT_SCOPE_PLATFORM,
+            MemoryKind::Decision,
+            "Build cache reset",
+            "Clear target when the sqlx offline data goes stale on any box.",
+        )
+        .await;
+        let mut all = vec![asked.clone(), twin.clone()];
+        for (project, subject, body) in [
+            (
+                ids::PROJECT_HTUI,
+                "Error crates",
+                "Library crates use thiserror.",
+            ),
+            (
+                ids::PROJECT_HTUI,
+                "Test runner",
+                "Run nextest for the gate.",
+            ),
+            (ids::PROJECT_AGY, "Agy hosts", "agy runs elsewhere."),
+            (ids::PROJECT_AGY, "Pane keys", "Every key is configurable."),
+            (
+                ids::PROJECT_AGY,
+                "Postgres port",
+                "The test database listens on 5440.",
+            ),
+        ] {
+            all.push(add_memory(&read, project, MemoryKind::Fact, subject, body).await);
+        }
+        let wide =
+            workspace_search_scope(&read, &scope(vec![ids::PROJECT_HTUI, ids::PROJECT_AGY])).await;
+        assert!(wide.project_ids.contains(&ids::PROJECT_SCOPE_PLATFORM));
+
+        Indexer::sync(&read, &wide, &store, &Unguarded)
+            .await
+            .unwrap();
+        let identity = MemVectorStore::embedder_identity();
+        let every: Vec<MemoryEntryId> = all.iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            checks_of(&read, &wide, &identity, &every).await,
+            all.iter().map(|entry| (entry.id, entry.version)).collect()
+        );
+        // The key is the workspace's collection and the store's embedder, nothing else.
+        let other = crate::embed::EmbedderIdentity::hash(384);
+        assert!(checks_of(&read, &wide, &other, &every).await.is_empty());
+        assert!(
+            read.memory_neighbour_checks(
+                &IndexedCollection::Global,
+                &serde_json::to_value(&identity).unwrap(),
+                &every,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        for entry in &all {
+            let rows = read
+                .memory_neighbours(entry.id)
+                .await
+                .unwrap()
+                .expect("a checked entry");
+            assert_eq!(
+                rows.len(),
+                usize::try_from(MEMORY_NEIGHBOURS).unwrap(),
+                "{rows:?}"
+            );
+            assert!(rows.iter().all(|row| row.entry != entry.id), "never itself");
+        }
+        let rows = read.memory_neighbours(asked.id).await.unwrap().unwrap();
+        assert!(
+            rows.iter().any(|row| row.entry == twin.id),
+            "the scope row's entry is a neighbour: {rows:?}"
+        );
+    }
+
+    /// S4: a check once made for `(entry, version)` is not made again: a second sync makes no
+    /// neighbour query and leaves the rows as they were.
+    #[tokio::test]
+    async fn a_second_sync_makes_no_neighbour_query() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let one = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "One", "First.").await;
+        let two = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = (
+            read.memory_neighbours(one.id).await.unwrap(),
+            read.memory_neighbours(two.id).await.unwrap(),
+        );
+        assert!(before.0.is_some() && before.1.is_some());
+
+        let counting = Counting::over(&store);
+        let report = Indexer::sync(&read, &s, &counting, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, 0, "{report:?}");
+        assert_eq!(counting.neighbour_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            before,
+            (
+                read.memory_neighbours(one.id).await.unwrap(),
+                read.memory_neighbours(two.id).await.unwrap(),
+            )
+        );
+    }
+
+    /// S2, S4: an amended entry is checked again at its new version, alone, and the old
+    /// version's check stays.
+    #[tokio::test]
+    async fn an_amended_entry_is_checked_again_and_the_old_versions_check_stays() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let amended = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        let steady = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let head = amend_memory_body(&read, &amended, "An amended body.").await;
+        assert!(head.version > amended.version);
+
+        let counting = Counting::over(&store);
+        Indexer::sync(&read, &s, &counting, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(
+            counting.neighbour_queries.load(Ordering::SeqCst),
+            1,
+            "the amended entry alone"
+        );
+        assert_eq!(
+            checks_of(
+                &read,
+                &s,
+                &MemVectorStore::embedder_identity(),
+                &[amended.id, steady.id]
+            )
+            .await,
+            BTreeSet::from([
+                (amended.id, amended.version),
+                (amended.id, head.version),
+                (steady.id, steady.version),
+            ])
+        );
+    }
+
+    /// S4: a suspect, a retired and a superseded entry, and one whose text a credential rule
+    /// refuses (no point is built), are not checked; the live entry and the superseding one are.
+    #[tokio::test]
+    async fn an_entry_without_a_point_is_not_checked() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let live = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Live",
+            "In force.",
+        )
+        .await;
+        let suspect = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Doubted",
+            "A pin moved.",
+        )
+        .await;
+        let retired = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Retired",
+            "A person retired it.",
+        )
+        .await;
+        let old = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Replaced",
+            "The old text.",
+        )
+        .await;
+        let leaked = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "Leaked",
+            "Looks plain when it is written.",
+        )
+        .await;
+        read.flag_memory_suspect(
+            suspect.id,
+            suspect.version,
+            SuspectReason::Pin,
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("an active entry can be flagged");
+        retire_memory(&read, &retired).await;
+        let MemorySupersede::Superseded { new, .. } = read
+            .supersede_memory_entry(
+                old.id,
+                old.version,
+                new_memory(MemoryKind::Fact, "Replaced", "The new text."),
+            )
+            .await
+            .expect("the old entry is live")
+        else {
+            panic!("the version is the entry's");
+        };
+
+        // A rule added since refuses the leaked entry's text, so no point is built for it.
+        let refusing = Unlisted {
+            memory_tainted: Some((leaked.id, 0)),
+            ..Unlisted::over(&read)
+        };
+        Indexer::sync(&refusing, &s, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(memory_owners(&store), BTreeSet::from([live.id, new.id]));
+        let every = [live.id, suspect.id, retired.id, old.id, new.id, leaked.id];
+        assert_eq!(
+            checks_of(&read, &s, &MemVectorStore::embedder_identity(), &every).await,
+            BTreeSet::from([(live.id, live.version), (new.id, new.version)])
+        );
+    }
+
+    /// S4: the incremental pass checks a new entry in the pass that builds it, and a listed
+    /// in-step entry that has no check (one an M1 reconcile indexed); an entry it is not given
+    /// stays unchecked.
+    #[tokio::test]
+    async fn sync_changes_checks_a_new_entry_and_a_listed_in_step_one_with_no_check() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let era = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Era",
+            "Indexed before checks existed.",
+        )
+        .await;
+        let owner = read.project(ids::PROJECT_HTUI).await.unwrap().unwrap();
+        store
+            .upsert(vec![memory_point(&owner, &era).expect("a plain text")])
+            .await
+            .unwrap();
+        let fresh = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Lesson,
+            "Fresh",
+            "Written after the last pass.",
+        )
+        .await;
+        let unlisted = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Unlisted",
+            "No pass was told about it.",
+        )
+        .await;
+        let changes = IndexChanges {
+            projects: BTreeMap::from([(
+                ids::PROJECT_HTUI,
+                htui_core::model::ProjectChanges {
+                    memory_entries: BTreeSet::from([era.id, fresh.id]),
+                    ..htui_core::model::ProjectChanges::default()
+                },
+            )]),
+        };
+
+        let counting = Counting::over(&store);
+        let report = Indexer::sync_changes(&read, &s, &changes, &counting, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, 1, "{report:?}");
+        assert_eq!(counting.neighbour_queries.load(Ordering::SeqCst), 2);
+        let identity = MemVectorStore::embedder_identity();
+        assert_eq!(
+            checks_of(&read, &s, &identity, &[era.id, fresh.id, unlisted.id]).await,
+            BTreeSet::from([(era.id, era.version), (fresh.id, fresh.version)])
+        );
+        let rows = read.memory_neighbours(era.id).await.unwrap().unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.entry).collect::<Vec<_>>(),
+            vec![fresh.id],
+            "the check runs after the pass's own upserts"
+        );
+
+        let again = Indexer::sync_changes(&read, &s, &changes, &counting, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(again.points_upserted, 0, "{again:?}");
+        assert_eq!(counting.neighbour_queries.load(Ordering::SeqCst), 2);
+    }
+
+    /// S4: a pass its guard abandons records no check, on the full reconcile and on the
+    /// incremental pass; the next granted pass does.
+    #[tokio::test]
+    async fn an_abandoned_pass_records_no_neighbour_check() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let identity = MemVectorStore::embedder_identity();
+        let one = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "One", "First.").await;
+        let two = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        plant_ghost_item(&read, &store, ids::PROJECT_HTUI).await;
+
+        let guard = CountingGuard::answering(false);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert!(report.abandoned);
+        assert_eq!(memory_owners(&store), BTreeSet::from([one.id, two.id]));
+        assert!(
+            checks_of(&read, &s, &identity, &[one.id, two.id])
+                .await
+                .is_empty()
+        );
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert_eq!(
+            checks_of(&read, &s, &identity, &[one.id, two.id])
+                .await
+                .len(),
+            2
+        );
+
+        let since = clock(&read).await;
+        let three = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Three",
+            "Third.",
+        )
+        .await;
+        retire_memory(&read, &two).await;
+        let changes = changes_since(&read, &s.project_ids, since).await;
+        let guard = CountingGuard::answering(false);
+        let report = Indexer::sync_changes(&read, &s, &changes, &store, &guard)
+            .await
+            .unwrap();
+        assert!(report.abandoned);
+        assert!(
+            checks_of(&read, &s, &identity, &[three.id])
+                .await
+                .is_empty()
+        );
+        Indexer::sync_changes(&read, &s, &changes, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(
+            checks_of(&read, &s, &identity, &[three.id]).await,
+            BTreeSet::from([(three.id, three.version)])
+        );
+    }
+
+    /// S2, S7: a store whose embedder differs holds a collection built under another model, so
+    /// every entry is checked again and the rows are replaced; the same embedder then checks
+    /// nothing more.
+    #[tokio::test]
+    async fn a_store_with_another_embedder_checks_every_entry_again() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let one = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "One", "First.").await;
+        let two = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        let both = [one.id, two.id];
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let first = MemVectorStore::embedder_identity();
+        assert_eq!(checks_of(&read, &s, &first, &both).await.len(), 2);
+
+        let other = crate::embed::EmbedderIdentity::hash(384);
+        let swapped = Counting {
+            embedder: Some(other.clone()),
+            ..Counting::over(&store)
+        };
+        let report = Indexer::sync(&read, &s, &swapped, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, 0, "{report:?}");
+        assert_eq!(swapped.neighbour_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            checks_of(&read, &s, &other, &both).await,
+            BTreeSet::from([(one.id, one.version), (two.id, two.version)])
+        );
+        assert!(
+            checks_of(&read, &s, &first, &both).await.is_empty(),
+            "the rows were replaced, not added"
+        );
+
+        Indexer::sync(&read, &s, &swapped, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(swapped.neighbour_queries.load(Ordering::SeqCst), 2);
+    }
+
+    /// D3: two near-identical entries are each other's neighbour, and the sync changes neither:
+    /// state, version, subject and body are as they were.
+    #[tokio::test]
+    async fn a_check_never_changes_an_entry() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let one = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "Build cache",
+            "Clear target when the sqlx offline data goes stale.",
+        )
+        .await;
+        let two = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "Build cache reset",
+            "Clear target when the sqlx offline data goes stale!",
+        )
+        .await;
+        let before = read
+            .memory_entries(ids::PROJECT_HTUI, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let changes = listing_memory(ids::PROJECT_HTUI, &[one.id, two.id]);
+        Indexer::sync_changes(&read, &s, &changes, &store, &Unguarded)
+            .await
+            .unwrap();
+
+        let after = read
+            .memory_entries(ids::PROJECT_HTUI, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before, after);
+        let rows = read.memory_neighbours(one.id).await.unwrap().unwrap();
+        assert_eq!(rows.first().map(|row| row.entry), Some(two.id), "{rows:?}");
+        assert!(rows[0].cosine > 0.9, "{rows:?}");
+    }
+
+    /// A hand-built change set: `project` with these memory entries.
+    fn listing_memory(project: ProjectId, entries: &[MemoryEntryId]) -> IndexChanges {
+        IndexChanges {
+            projects: BTreeMap::from([(
+                project,
+                htui_core::model::ProjectChanges {
+                    memory_entries: entries.iter().copied().collect(),
+                    ..htui_core::model::ProjectChanges::default()
+                },
+            )]),
+        }
+    }
+
+    /// S9: a failing neighbour query fails the pass with no row written for that entry, and the
+    /// next sync, which looks for the missing check, records it.
+    #[tokio::test]
+    async fn a_failing_neighbour_query_fails_the_pass_and_the_next_sync_checks() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let one = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "One", "First.").await;
+        let two = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        let both = [one.id, two.id];
+        let identity = MemVectorStore::embedder_identity();
+
+        let counting = Counting::over(&store);
+        counting.neighbours_fail.store(true, Ordering::SeqCst);
+        let err = Indexer::sync(&read, &s, &counting, &Unguarded)
+            .await
+            .expect_err("the failed query fails the pass");
+        assert!(matches!(err, StoreError::Backend(_)), "{err:?}");
+        assert_eq!(memory_owners(&store), BTreeSet::from(both));
+        assert!(checks_of(&read, &s, &identity, &both).await.is_empty());
+
+        // The failed pass ended before the transcripts loop, so the next one still writes those.
+        counting.neighbours_fail.store(false, Ordering::SeqCst);
+        let queries = counting.neighbour_queries.load(Ordering::SeqCst);
+        Indexer::sync(&read, &s, &counting, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(
+            counting.neighbour_queries.load(Ordering::SeqCst),
+            queries + 2
+        );
+        assert_eq!(
+            checks_of(&read, &s, &identity, &both).await,
+            BTreeSet::from([(one.id, one.version), (two.id, two.version)])
+        );
     }
 
     /// S6: the incremental pass indexes a new entry, rebuilds an amended one and removes a retired

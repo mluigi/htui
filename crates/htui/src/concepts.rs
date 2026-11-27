@@ -39,7 +39,8 @@ use htui_core::model::{
     LeaseTurn, ProjectId, RequirementState, Resolution, Scope, StepId,
 };
 use htui_core::store::{
-    IndexChangesStore, IndexerLeaseStore, MemStore, ReadStore, StoreError, take_or_request_pass,
+    IndexChangesStore, IndexerLeaseStore, MemStore, MemoryNeighbourStore, ReadStore, StoreError,
+    take_or_request_pass,
 };
 use htui_orch::recover::LeaseTimes;
 use htui_store::embed::DenseEmbedder;
@@ -409,7 +410,7 @@ pub async fn index_under_leases<S, I>(
     note: &mut impl FnMut(String),
 ) -> anyhow::Result<SyncReport>
 where
-    S: ReadStore + IndexChangesStore + IndexerLeaseStore,
+    S: ReadStore + IndexChangesStore + MemoryNeighbourStore + IndexerLeaseStore,
     I: JobIndex,
 {
     let mut report = SyncReport::default();
@@ -534,9 +535,10 @@ pub fn overlap_window(app: &BTreeMap<String, Value>) -> Duration {
 
 /// What the worker's index job reads besides [`ReadStore`] and the change read of its incremental
 /// passes ([`IndexChangesStore`], MOD-159 M2 plan D10): both are inherent on the stores, not on a
-/// trait (MOD-41 plan D19).
+/// trait (MOD-41 plan D19). The job also records the near-duplicate checks its passes make
+/// ([`MemoryNeighbourStore`], MOD-167 M2 S3), which only a lease holder writes.
 #[allow(async_fn_in_trait, reason = "no dyn IndexSource is formed")]
-pub trait IndexSource: ReadStore + IndexChangesStore {
+pub trait IndexSource: ReadStore + IndexChangesStore + MemoryNeighbourStore {
     /// Every workspace's scope, its scope row first and then its members (MOD-147 M4 D7), a
     /// workspace with neither left out.
     async fn index_scopes(&self) -> anyhow::Result<Vec<Scope>>;
