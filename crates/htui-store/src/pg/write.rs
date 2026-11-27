@@ -184,146 +184,6 @@ use htui_core::store::traits::{
     repo_patch_refusal, step_has_trees, successor_not_live,
 };
 
-/// The existence check the two batch upserts shared, on **their own transaction** (MOD-4 T2); since
-/// MOD-41 plan D1 they run [`step_fence`] instead, and this serves `record_command_run`,
-/// `interrupt_step`, `close_out` and [`fenced_or_missing`].
-///
-/// `run_step_tree` and `run_step_commit` both hang off `run_step` by a foreign key, so an unknown
-/// step would already be a `23503` - but that is [`StoreError::Constraint`] where the contract says
-/// [`StoreError::NotFound`], and an **empty** batch inserts nothing and so would raise nothing at
-/// all. One `SELECT 1` inside the transaction answers both, and answers them the same way for a
-/// batch of zero rows as for a batch of ten.
-async fn step_exists(conn: &mut PgConnection, step: StepId) -> Result<()> {
-    sqlx::query_scalar!("SELECT 1 FROM run_step WHERE id = $1", step.as_uuid())
-        .fetch_optional(conn)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "run_step",
-            id: step.to_string(),
-        })?;
-    Ok(())
-}
-
-/// MOD-77 plan D1: the lock [`step_fence`] takes on the step's row. The run's is always
-/// `FOR SHARE`, and is always taken **after** the step's.
-///
-/// `FOR KEY SHARE` (review L1) is the lock an insert's foreign key takes on the step anyway. It
-/// still conflicts with a park's `FOR UPDATE OF s`, so the writer queues at the step before it
-/// touches the run (the step → run order), and it does not conflict with `FOR NO KEY UPDATE`, so a
-/// reader-inserter does not serialise behind the step's own usage, settle and transition writes.
-/// [`step_scope`] keeps MOD-11's `FOR SHARE OF s, r`: it is out of MOD-77's scope, and the
-/// stronger step lock changes no lock order, only how much it waits.
-#[derive(Clone, Copy, Debug)]
-enum StepLock {
-    /// `FOR KEY SHARE OF s FOR SHARE OF r`: the caller reads the step and inserts rows whose
-    /// foreign key names it, and never updates it (`record_commits`, [`fenced_miss`]).
-    KeyShare,
-    /// `FOR NO KEY UPDATE OF s FOR SHARE OF r`: the caller goes on to `UPDATE run_step`
-    /// (`upsert_step_tree`'s `isolation_path`), so it takes the update lock up front. A share
-    /// lock upgraded later would deadlock two such writers of one step against each other.
-    Update,
-}
-
-/// MOD-41 plan D1: `step` exists and its run carries `fence`'s lease, read under row locks on the
-/// step and then the run, inside the caller's transaction, so an adoption cannot commit between
-/// this check and the batch's writes. [`StoreError::NotFound`] first, then
-/// [`StoreError::Fenced`]: `append_events`' order. The fenced twin of [`step_exists`], for
-/// `upsert_step_tree`, `record_commits` and [`fenced_miss`]; `close_out` keeps the unfenced
-/// check (blueprint B-1).
-///
-/// MOD-77 plan D1: the step is locked **before** the run, `park_step`'s `FOR UPDATE OF s, r`
-/// order. MOD-41 locked the run alone (`FOR SHARE OF r`) and left the step to the writes that
-/// follow: an insert's foreign key takes `FOR KEY SHARE` on it, and `upsert_step_tree`'s
-/// `UPDATE run_step` a row lock. Against a park that held the step and waited for the run, that
-/// closed a cycle and Postgres aborted one side (`40P01`). Holding the step first makes
-/// whichever of the two reaches it first run to its commit. The clause order is load-bearing:
-/// Postgres locks a joined row in the order the locking clauses are written. `lock` chooses the
-/// step's mode ([`StepLock`]); `pg_criteria.rs`'s `upsert_step_tree_takes_the_step_first` and
-/// `record_commits_takes_the_step_first` pin the order.
-async fn step_fence(
-    conn: &mut PgConnection,
-    step: StepId,
-    fence: StepFence,
-    lock: StepLock,
-) -> Result<()> {
-    // Two statements, not one with a spliced clause: `query_scalar!` needs literal SQL.
-    let owner = match lock {
-        StepLock::KeyShare => {
-            sqlx::query_scalar!(
-                r#"SELECT r.lease_owner AS "lease_owner?"
-                     FROM run_step s JOIN run r ON r.id = s.run_id
-                    WHERE s.id = $1
-                      FOR KEY SHARE OF s FOR SHARE OF r"#,
-                step.as_uuid(),
-            )
-            .fetch_optional(conn)
-            .await
-        }
-        StepLock::Update => {
-            sqlx::query_scalar!(
-                r#"SELECT r.lease_owner AS "lease_owner?"
-                     FROM run_step s JOIN run r ON r.id = s.run_id
-                    WHERE s.id = $1
-                      FOR NO KEY UPDATE OF s FOR SHARE OF r"#,
-                step.as_uuid(),
-            )
-            .fetch_optional(conn)
-            .await
-        }
-    }
-    .map_err(map_sqlx)?
-    .ok_or_else(|| StoreError::NotFound {
-        entity: "run_step",
-        id: step.to_string(),
-    })?;
-    if owner == fence.owner() {
-        Ok(())
-    } else {
-        Err(StoreError::Fenced { step })
-    }
-}
-
-/// MOD-132 M2 P5: the fence of a `run_collect` write, in one transaction with the write. The run
-/// is read `FOR SHARE` (`insert_run_plan`'s statement, so an adoption cannot commit between the
-/// check and the write); [`StoreError::NotFound`] for an unknown run, and on another owner's lease
-/// [`StoreError::Fenced`] naming the run's `key` stage row, or the nil step when it has none
-/// (MemStore's `stage_step_or_nil`).
-async fn collect_fence(
-    conn: &mut PgConnection,
-    fence: StepFence,
-    run: RunId,
-    key: &str,
-) -> Result<()> {
-    let owner = sqlx::query_scalar!(
-        r#"SELECT lease_owner AS "lease_owner?" FROM run WHERE id = $1 FOR SHARE"#,
-        run.as_uuid(),
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_sqlx)?
-    .ok_or_else(|| StoreError::NotFound {
-        entity: "run",
-        id: run.to_string(),
-    })?;
-    if owner == fence.owner() {
-        return Ok(());
-    }
-    let step = sqlx::query_scalar!(
-        r#"SELECT id AS "id: StepId" FROM run_step
-            WHERE run_id = $1 AND role = 'stage' AND node_key = $2
-            ORDER BY attempt DESC, id
-            LIMIT 1"#,
-        run.as_uuid(),
-        key,
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_sqlx)?
-    .unwrap_or_else(|| StepId::from_uuid(Uuid::nil()));
-    Err(StoreError::Fenced { step })
-}
-
 /// A `run_collect` row as Postgres answers it, `consent` still JSON.
 struct RunCollectRow {
     run_id: RunId,
@@ -1847,24 +1707,6 @@ async fn tally_memory_usage(conn: &mut PgConnection, run: RunId) -> Result<()> {
 }
 
 // ------------------------------------------------------------------------------------------------
-// MOD-139 helpers (plan D4).
-// ------------------------------------------------------------------------------------------------
-
-/// MOD-139 D4: `insert_run_plan`'s two `23505`s in `MemStore`'s sentences: `run_plan_pkey` is the
-/// id, `uq_run_plan_revision` the revision; anything else through [`map_sqlx`].
-fn run_plan_insert_refused(err: sqlx::Error, plan: &NewRunPlan) -> StoreError {
-    match &err {
-        sqlx::Error::Database(db) if db.constraint() == Some("run_plan_pkey") => {
-            StoreError::Constraint(already_exists("run_plan", plan.id))
-        }
-        sqlx::Error::Database(db) if db.constraint() == Some("uq_run_plan_revision") => {
-            StoreError::Constraint(plan_revision_taken(plan.run_id, plan.revision))
-        }
-        _ => map_sqlx(err),
-    }
-}
-
-// ------------------------------------------------------------------------------------------------
 // MOD-38 helpers (ANA-11 §5.1, plan D9, D10).
 // ------------------------------------------------------------------------------------------------
 
@@ -1883,506 +1725,6 @@ pub(super) struct RequirementEdit {
     pub(super) reason: String,
     pub(super) decided_by: ItemId,
     pub(super) kind: CitationKind,
-}
-
-/// Mints a requirement: the refusals, the counter upsert, the row and revision 1 in one
-/// transaction (MOD-149 D5; MOD-38 plan D8's single statement before it).
-///
-/// Every refusal is decided before a counter moves, in MOD-149 D4's order: the area (joined
-/// to its project, which says whether the key is `W-`), then with `refines_id` the parent
-/// (found; in reach, nested in its own project or across owners from a workspace's scope row
-/// the project is a member of; in its own area when nested; not withdrawn). The parent is
-/// read `FOR SHARE`, so a withdraw cannot slip between that check and the insert. A nested
-/// row takes its `child_number` from `requirement_child_counter` and no `number`; any other
-/// takes its `number` from `requirement_key_counter`. The key is assembled here with
-/// [`Requirement::top_level_key`] / [`Requirement::child_key`] and written explicitly.
-///
-/// A refusal from an insert (`23503` on `created_by` / `box_id`, `23505` on the id) drops the
-/// transaction, counter upsert included, so no number is burned.
-///
-/// # Errors
-///
-/// [`StoreError::NotFound`] `{ entity: "requirement_area" }` for an unknown area and
-/// `{ entity: "requirement" }` for an unknown parent; [`StoreError::Constraint`] for a parent
-/// out of reach ([`requirement_refines_outside_reach`]), a nested child in another area
-/// ([`requirement_child_area`]), a withdrawn parent ([`requirement_withdrawn`]), a duplicate
-/// id or a `created_by` / `box_id` that names no row.
-pub(super) async fn mint_in(
-    conn: &mut PgConnection,
-    area: RequirementAreaId,
-    new: NewRequirement,
-) -> Result<Requirement> {
-    let Some(area_row) = sqlx::query!(
-        r#"
-            SELECT a.project_id AS "project_id: ProjectId",
-                   a.code,
-                   p.owner_workspace_id IS NOT NULL AS "scope_row!"
-              FROM requirement_area a
-              JOIN project p ON p.id = a.project_id
-             WHERE a.id = $1
-            "#,
-        area.as_uuid(),
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_sqlx)?
-    else {
-        return Err(StoreError::NotFound {
-            entity: "requirement_area",
-            id: area.to_string(),
-        });
-    };
-
-    // `Some((parent id, parent key))` nests the row; `None` keeps it top-level, with or
-    // without a cross-owner `refines_id`.
-    let mut nested_under = None;
-    if let Some(parent_id) = new.refines_id {
-        let Some(parent) = sqlx::query!(
-            r#"
-                SELECT project_id AS "project_id: ProjectId",
-                       area_id    AS "area_id: RequirementAreaId",
-                       area_code,
-                       key        AS "key!",
-                       state      AS "state: RequirementState"
-                  FROM requirement WHERE id = $1 FOR SHARE
-                "#,
-            parent_id.as_uuid(),
-        )
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_sqlx)?
-        else {
-            return Err(StoreError::NotFound {
-                entity: "requirement",
-                id: parent_id.to_string(),
-            });
-        };
-        let nested = parent.project_id == area_row.project_id;
-        let reaches = nested
-            || (!area_row.scope_row
-                && sqlx::query_scalar!(
-                    r#"
-                        SELECT EXISTS (
-                            SELECT 1 FROM project t
-                              JOIN workspace_project wp ON wp.workspace_id = t.owner_workspace_id
-                             WHERE t.id = $1 AND wp.project_id = $2
-                        ) AS "reaches!"
-                        "#,
-                    parent.project_id.as_uuid(),
-                    area_row.project_id.as_uuid(),
-                )
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(map_sqlx)?);
-        if !reaches {
-            return Err(StoreError::Constraint(requirement_refines_outside_reach(
-                &parent.key,
-            )));
-        }
-        if nested && parent.area_id != area {
-            return Err(StoreError::Constraint(requirement_child_area(
-                &parent.key,
-                &parent.area_code,
-            )));
-        }
-        if parent.state == RequirementState::Withdrawn {
-            return Err(StoreError::Constraint(requirement_withdrawn(&parent.key)));
-        }
-        if nested {
-            nested_under = Some((parent_id, parent.key));
-        }
-    }
-
-    let (number, child_number, key) = if let Some((parent_id, parent_key)) = nested_under {
-        let child = sqlx::query_scalar!(
-            "INSERT INTO requirement_child_counter (parent_id, last_value) VALUES ($1, 1)
-                 ON CONFLICT (parent_id)
-                 DO UPDATE SET last_value = requirement_child_counter.last_value + 1
-                 RETURNING last_value",
-            parent_id.as_uuid(),
-        )
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(map_sqlx)?;
-        (
-            None,
-            Some(child),
-            Requirement::child_key(&parent_key, child),
-        )
-    } else {
-        let number = sqlx::query_scalar!(
-            "INSERT INTO requirement_key_counter (area_id, last_value) VALUES ($1, 1)
-                 ON CONFLICT (area_id)
-                 DO UPDATE SET last_value = requirement_key_counter.last_value + 1
-                 RETURNING last_value",
-            area.as_uuid(),
-        )
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(map_sqlx)?;
-        (
-            Some(number),
-            None,
-            Requirement::top_level_key(area_row.scope_row, &area_row.code, number),
-        )
-    };
-
-    let minted = sqlx::query_as!(
-        Requirement,
-        r#"
-            INSERT INTO requirement (id, project_id, area_id, area_code, number, key, refines_id,
-                                     child_number, body, rationale, priority, created_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            RETURNING id         AS "id: RequirementId",
-                      project_id AS "project_id: ProjectId",
-                      area_id    AS "area_id: RequirementAreaId",
-                      area_code,
-                      number,
-                      key        AS "key!",
-                      refines_id AS "refines_id: RequirementId",
-                      child_number,
-                      body,
-                      rationale,
-                      priority   AS "priority: Priority",
-                      state      AS "state: RequirementState",
-                      version,
-                      created_by AS "created_by: UserId",
-                      created_at,
-                      updated_at
-            "#,
-        new.id.as_uuid(),
-        area_row.project_id.as_uuid(),
-        area.as_uuid(),
-        area_row.code,
-        number,
-        key,
-        new.refines_id.map(RequirementId::as_uuid),
-        child_number,
-        new.body,
-        new.rationale,
-        new.priority.as_str(),
-        new.created_by.as_uuid(),
-    )
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(map_sqlx)?;
-
-    sqlx::query!(
-        "INSERT INTO requirement_revision (requirement_id, version, body, rationale, priority,
-                                               state, author_id, box_id, reason)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'created')",
-        minted.id.as_uuid(),
-        minted.version,
-        minted.body,
-        minted.rationale,
-        minted.priority.as_str(),
-        minted.state.as_str(),
-        new.created_by.as_uuid(),
-        new.box_id.map(BoxId::as_uuid),
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(map_sqlx)?;
-
-    Ok(minted)
-}
-
-/// The compare-and-set of an amend or a withdraw, one transaction (plan D9, PRD D3).
-///
-/// The row is locked `FOR UPDATE` first, so the three refusals are decided against the version
-/// the write will move, in the seam's order: NotFound, divergence, then a withdrawn requirement
-/// ([`requirement_withdrawn`]). Under that lock one statement moves the row to `version + 1`,
-/// inserts its revision and upserts the deciding item's citation at the new version, reviving a
-/// tombstone. An `amended_by` / author / box that names no row fails that statement with `23503`,
-/// and the transaction is dropped unwritten.
-///
-/// A divergence answers the revision at `expected_version` as its ancestor; a token newer than
-/// the head has no such revision and is `NotFound { entity: "requirement_revision" }`, as
-/// `update_item`'s is for `item_revision`.
-async fn revise_requirement(
-    pool: &sqlx::PgPool,
-    id: RequirementId,
-    expected_version: i32,
-    edit: RequirementEdit,
-) -> Result<RequirementUpdate> {
-    let mut tx = pool.begin().await.map_err(map_sqlx)?;
-    let update = revise_in(&mut tx, id, expected_version, edit).await?;
-    if matches!(update, RequirementUpdate::Updated(_)) {
-        tx.commit().await.map_err(map_sqlx)?;
-    }
-    Ok(update)
-}
-
-/// [`revise_requirement`]'s statements on the caller's transaction `conn`, without the commit
-/// (MOD-118 M4 D7): a requirement-draft accept revises in the same transaction that marks the
-/// draft. The caller commits on [`RequirementUpdate::Updated`] and drops `conn`'s transaction on
-/// anything else: a divergence or a refusal has written nothing, but the row lock it took is held
-/// until then.
-///
-/// # Errors
-///
-/// As [`revise_requirement`].
-pub(super) async fn revise_in(
-    conn: &mut PgConnection,
-    id: RequirementId,
-    expected_version: i32,
-    edit: RequirementEdit,
-) -> Result<RequirementUpdate> {
-    let Some(head) = sqlx::query_as!(
-        Requirement,
-        r#"
-        SELECT id         AS "id: RequirementId",
-               project_id AS "project_id: ProjectId",
-               area_id    AS "area_id: RequirementAreaId",
-               area_code,
-               number,
-               key        AS "key!",
-               refines_id AS "refines_id: RequirementId",
-               child_number,
-               body,
-               rationale,
-               priority   AS "priority: Priority",
-               state      AS "state: RequirementState",
-               version,
-               created_by AS "created_by: UserId",
-               created_at,
-               updated_at
-          FROM requirement WHERE id = $1 FOR UPDATE
-        "#,
-        id.as_uuid(),
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_sqlx)?
-    else {
-        return Err(StoreError::NotFound {
-            entity: "requirement",
-            id: id.to_string(),
-        });
-    };
-
-    if head.version != expected_version {
-        let ancestor = sqlx::query_as!(
-            RequirementRevision,
-            r#"
-            SELECT requirement_id     AS "requirement_id: RequirementId",
-                   version,
-                   body,
-                   rationale,
-                   priority           AS "priority: Priority",
-                   state              AS "state: RequirementState",
-                   author_id          AS "author_id: UserId",
-                   box_id             AS "box_id: BoxId",
-                   reason,
-                   amended_by_item_id AS "amended_by_item_id: ItemId",
-                   created_at
-              FROM requirement_revision WHERE requirement_id = $1 AND version = $2
-            "#,
-            id.as_uuid(),
-            expected_version,
-        )
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "requirement_revision",
-            id: format!("{id}@{expected_version}"),
-        })?;
-        return Ok(RequirementUpdate::Diverged { head, ancestor });
-    }
-    if head.state == RequirementState::Withdrawn {
-        return Err(StoreError::Constraint(requirement_withdrawn(&head.key)));
-    }
-
-    let updated = sqlx::query_as!(
-        Requirement,
-        r#"
-        WITH u AS (
-            UPDATE requirement SET
-                body      = COALESCE($2, body),
-                rationale = COALESCE($3, rationale),
-                priority  = COALESCE($4, priority),
-                state     = COALESCE($5, state),
-                version   = version + 1
-             WHERE id = $1
-            RETURNING id, project_id, area_id, area_code, number, key, refines_id, child_number,
-                      body, rationale, priority, state, version, created_by, created_at,
-                      updated_at
-        ), v AS (
-            INSERT INTO requirement_revision (requirement_id, version, body, rationale, priority,
-                                              state, author_id, box_id, reason,
-                                              amended_by_item_id)
-            SELECT id, version, body, rationale, priority, state, $6, $7, $8, $9 FROM u
-            RETURNING requirement_id
-        ), c AS (
-            INSERT INTO item_requirement (item_id, requirement_id, kind, requirement_version)
-            SELECT $9, id, $10, version FROM u
-            ON CONFLICT (item_id, requirement_id, kind)
-            DO UPDATE SET requirement_version = EXCLUDED.requirement_version, deleted_at = NULL
-            RETURNING item_id
-        )
-        SELECT u.id         AS "id!: RequirementId",
-               u.project_id AS "project_id!: ProjectId",
-               u.area_id    AS "area_id!: RequirementAreaId",
-               u.area_code  AS "area_code!",
-               u.number       AS "number?",
-               u.key          AS "key!",
-               u.refines_id   AS "refines_id?: RequirementId",
-               u.child_number AS "child_number?",
-               u.body       AS "body!",
-               u.rationale  AS "rationale!",
-               u.priority   AS "priority!: Priority",
-               u.state      AS "state!: RequirementState",
-               u.version    AS "version!",
-               u.created_by AS "created_by!: UserId",
-               u.created_at AS "created_at!",
-               u.updated_at AS "updated_at!"
-          FROM u, v, c
-        "#,
-        id.as_uuid(),
-        edit.body,
-        edit.rationale,
-        edit.priority.map(Priority::as_str),
-        edit.state.map(RequirementState::as_str),
-        edit.author_id.as_uuid(),
-        edit.box_id.map(BoxId::as_uuid),
-        edit.reason,
-        edit.decided_by.as_uuid(),
-        edit.kind.as_str(),
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_sqlx)?;
-
-    let Some(updated) = updated else {
-        // Impossible for `close_out`'s reason: the row has been locked `FOR UPDATE` since this
-        // transaction's first statement, and the `UPDATE` has no other conjunct.
-        return Err(StoreError::Backend(format!(
-            "requirement `{id}` did not move from version {expected_version} under the row lock \
-             this transaction holds"
-        )));
-    };
-
-    Ok(RequirementUpdate::Updated(updated))
-}
-
-/// [`WriteStore::finish_run`]'s whole body on `conn`, inside the caller's transaction: the run's
-/// terminal move, the run taken `FOR UPDATE`. The item is not written (MOD-144): its progress is
-/// the latest graph run's. `finish_run` wraps it in a transaction of its own; MOD-12's
-/// [`close_batch`](PgStore::close_batch) runs it for each still-`queued` run of the batch, in the
-/// close's transaction (review H2).
-async fn finish_run_on(
-    conn: &mut PgConnection,
-    run: RunId,
-    to: RunStatus,
-    failure: Option<&str>,
-    at: DateTime<Utc>,
-) -> Result<()> {
-    let Some(status) = sqlx::query_scalar!(
-        r#"SELECT status AS "status: RunStatus" FROM run WHERE id = $1 FOR UPDATE"#,
-        run.as_uuid(),
-    )
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(map_sqlx)?
-    else {
-        return Err(StoreError::NotFound {
-            entity: "run",
-            id: run.to_string(),
-        });
-    };
-
-    if !to.is_terminal() {
-        return Err(StoreError::Constraint(finish_run_needs_a_terminal_status(
-            run, to,
-        )));
-    }
-    if failure.is_some() != (to == RunStatus::Failed) {
-        return Err(StoreError::Constraint(failure_disagrees_with_status(
-            run,
-            to,
-            failure.is_some(),
-        )));
-    }
-    // A terminal row reaches nothing, so `legal_move` is the whole refusal: `run_is_terminal`
-    // would only say the same thing in a second sentence.
-    legal_move(status, to)?;
-    // MOD-164 D5: the terminal move happens once (the run is held `FOR UPDATE`), so the usage
-    // tally does too.
-    tally_memory_usage(conn, run).await?;
-
-    sqlx::query!(
-        "UPDATE run \
-            SET status      = $2, \
-                failure     = COALESCE($3, failure), \
-                finished_at = COALESCE(finished_at, $4) \
-          WHERE id = $1",
-        run.as_uuid(),
-        to as RunStatus,
-        failure,
-        at,
-    )
-    .execute(&mut *conn)
-    .await
-    .map_err(map_sqlx)?;
-
-    // MOD-133 D4: a `done` run's integration records, in the same transaction.
-    if to == RunStatus::Done {
-        write_integrations(conn, run).await?;
-    }
-
-    Ok(())
-}
-
-/// MOD-133 D4: `finish_run(Done)`'s records, on the caller's transaction with the run held
-/// `FOR UPDATE`: one `pending` row per `graph_snapshot.integrate` entry whose mode is not `local`
-/// and whose repo has a `run_step_commit` with an `after_hash` in this run, carrying the entry's
-/// mode, remote and target and the run's project; an existing row is left (`ON CONFLICT DO
-/// NOTHING`). A malformed snapshot is not a path production reaches (the snapshot is serialised
-/// from a typed map), and the two stores differ on one: here an `integrate` that is not an object
-/// writes nothing, the entries are filtered one by one (one whose `mode` is not `push` or
-/// `pull_request`, or whose `remote` or `target_branch` is not a string, is skipped while the
-/// others are written), and an otherwise well-formed entry whose key is not a UUID fails the cast
-/// `e.key::uuid` and with it `finish_run(Done)`. `MemStore` decodes the whole map at once, so one
-/// bad entry, key or field, leaves the run with no records at all.
-///
-/// MOD-132 M2 P9: a driven run (`Run::is_driven`: a target, and an executing box that is not the
-/// target's box) lands what its collect brought home, so only the commits of its `collect` stage
-/// row count; its walk's commits do not.
-async fn write_integrations(conn: &mut PgConnection, run: RunId) -> Result<()> {
-    sqlx::query!(
-        r#"
-        INSERT INTO integration (run_id, repo_id, project_id, mode, remote, target_branch)
-        SELECT r.id, e.key::uuid, r.project_id,
-               e.value->>'mode', e.value->>'remote', e.value->>'target_branch'
-          FROM run r
-         CROSS JOIN LATERAL jsonb_each(
-                   CASE WHEN jsonb_typeof(r.graph_snapshot->'integrate') = 'object'
-                        THEN r.graph_snapshot->'integrate'
-                        ELSE '{}'::jsonb END) e
-         WHERE r.id = $1
-           AND e.value->>'mode' IN ('push', 'pull_request')
-           AND jsonb_typeof(e.value->'remote') = 'string'
-           AND jsonb_typeof(e.value->'target_branch') = 'string'
-           AND EXISTS (SELECT 1 FROM run_step_commit c
-                         JOIN run_step s ON s.id = c.run_step_id
-                        WHERE s.run_id = r.id
-                          AND c.repo_id = e.key::uuid
-                          AND c.after_hash IS NOT NULL
-                          AND (NOT (r.target_id IS NOT NULL
-                                    AND r.executing_box_id IS NOT NULL
-                                    AND r.executing_box_id <> r.target_box_id)
-                               OR (s.role = 'stage' AND s.node_key = $2)))
-         ORDER BY 2
-        ON CONFLICT DO NOTHING
-        "#,
-        run.as_uuid(),
-        COLLECT_KEY,
-    )
-    .execute(conn)
-    .await
-    .map_err(map_sqlx)?;
-    Ok(())
 }
 
 impl WriteStore for PgStore {
@@ -3168,2664 +2510,384 @@ impl WriteStore for PgStore {
         self.pending_stops_impl(owner)
     }
 
-    /// A `run_step` at `pending` with every settle column `NULL`; `fanout_index = -1` is the judge
-    /// and is accepted, because no `CHECK` on that column exists or may be added (ANA-2 risk 12).
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Constraint`] on an unknown run or agent (foreign key), a repeated `id`
-    /// (primary key) or a repeated `(run_id, position, attempt, fanout_index)` — the table's own
-    /// `UNIQUE`, which is why this writer has no guard of its own. A parent that is no step of the
-    /// run (`(run_id, parent_step_id)`'s key, MOD-139 M1 F1) is refused in `MemStore`'s sentence
-    /// through `parent_fk_refused`. [`run_step_refusal`] first,
-    /// before any statement (MOD-139 blueprint P-7), so both stores refuse a part without its
-    /// parent or key, a step that names itself as its parent (MOD-139 M1 R1; 0029's self-parent
-    /// CHECK is the database's backstop), or a stage off its reserved positions, in one sentence.
-    async fn create_step(&self, new: NewRunStep) -> Result<RunStep> {
-        if let Some(refusal) = run_step_refusal(&new) {
-            return Err(StoreError::Constraint(refusal));
-        }
-        let (parent, run) = (new.parent_step_id, new.run_id);
-        sqlx::query_as!(
-            RunStep,
-            r#"
-            INSERT INTO run_step (id, run_id, position, attempt, fanout_index, phase_name,
-                                  agent_id, model, status, role, parent_step_id, node_key)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $11)
-            RETURNING id                  AS "id: StepId",
-                      run_id              AS "run_id: RunId",
-                      position,
-                      attempt,
-                      fanout_index,
-                      phase_name,
-                      agent_id            AS "agent_id: AgentId",
-                      model,
-                      status              AS "status: StepStatus",
-                      gate_outcome        AS "gate_outcome: GateOutcome",
-                      gate_note,
-                      selected,
-                      exit_code,
-                      prompt_digest,
-                      trim_record,
-                      usage,
-                      isolation_path,
-                      started_at,
-                      finished_at,
-                      verify_outcome      AS "verify_outcome: VerifyOutcome",
-                      verify_exit_code,
-                      promoted_at,
-                      branch,
-                      role                AS "role: StepRole",
-                      parent_step_id      AS "parent_step_id: StepId",
-                      node_key,
-                      updated_at
-            "#,
-            new.id.as_uuid(),
-            new.run_id.as_uuid(),
-            new.position,
-            new.attempt,
-            new.fanout_index,
-            new.phase_name,
-            new.agent_id.map(AgentId::as_uuid),
-            new.model,
-            new.role.as_str(),
-            new.parent_step_id.map(StepId::as_uuid),
-            new.node_key,
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|err| parent_fk_refused(err, parent, run))
+    fn create_step(&self, new: NewRunStep) -> impl Future<Output = Result<RunStep>> {
+        self.create_step_impl(new)
     }
 
-    /// §4.3's compare-and-set on `run.status`, in [`WriteStore::transition`]'s shape with §4.3's
-    /// two stamps: `started_at` on the move to `running`, `finished_at` on a move to a terminal
-    /// status, both `COALESCE`d so a second arrival never re-stamps.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run" }`; [`StoreError::Constraint`] for a pair outside
-    /// [`RunStatus::can_move_to`], refused before the `UPDATE` (plan D14/D15).
-    async fn transition_run(
+    fn transition_run(
         &self,
         run: RunId,
         from: RunStatus,
         to: RunStatus,
         at: DateTime<Utc>,
-    ) -> Result<bool> {
-        if let Err(refusal) = legal_move(from, to) {
-            let exists = sqlx::query_scalar!("SELECT 1 FROM run WHERE id = $1", run.as_uuid())
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(map_sqlx)?
-                .is_some();
-            return refuse_illegal_move::<RunStatus, _>(exists, run, refusal);
-        }
-
-        let moved = sqlx::query!(
-            "UPDATE run \
-                SET status      = $3, \
-                    started_at  = CASE WHEN $3 = 'running' \
-                                       THEN COALESCE(started_at, $4) ELSE started_at END, \
-                    finished_at = CASE WHEN $3 IN ('done','failed','cancelled') \
-                                       THEN COALESCE(finished_at, $4) ELSE finished_at END \
-              WHERE id = $1 AND status = $2",
-            run.as_uuid(),
-            from.as_str(),
-            to.as_str(),
-            at,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if moved == 1 {
-            return Ok(true);
-        }
-
-        let exists = sqlx::query_scalar!("SELECT 1 FROM run WHERE id = $1", run.as_uuid())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx)?
-            .is_some();
-
-        if exists {
-            Ok(false)
-        } else {
-            Err(StoreError::NotFound {
-                entity: "run",
-                id: run.to_string(),
-            })
-        }
+    ) -> impl Future<Output = Result<bool>> {
+        self.transition_run_impl(run, from, to, at)
     }
 
-    /// The `run_step` twin of [`transition_run`](WriteStore::transition_run). Its terminal set is
-    /// the narrower one of [`StepStatus::is_terminal`]: `failed` is **not** in it, because a
-    /// failed step can still be promoted to a gate (§4.8).
-    ///
-    /// `awaiting_approval -> awaiting_approval` is the one self-move §4.3 sanctions, and it goes
-    /// through this compare-and-set unremarkably: the `WHERE` matches the row it is already on.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }`; [`StoreError::Constraint`] for a pair
-    /// outside [`StepStatus::can_move_to`], refused before the `UPDATE`.
-    async fn transition_step(
+    fn transition_step(
         &self,
         step: StepId,
         from: StepStatus,
         to: StepStatus,
         at: DateTime<Utc>,
-    ) -> Result<bool> {
-        if let Err(refusal) = legal_move(from, to) {
-            let exists =
-                sqlx::query_scalar!("SELECT 1 FROM run_step WHERE id = $1", step.as_uuid())
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(map_sqlx)?
-                    .is_some();
-            return refuse_illegal_move::<StepStatus, _>(exists, step, refusal);
-        }
-
-        let moved = sqlx::query!(
-            "UPDATE run_step \
-                SET status      = $3, \
-                    started_at  = CASE WHEN $3 = 'running' \
-                                       THEN COALESCE(started_at, $4) ELSE started_at END, \
-                    finished_at = CASE WHEN $3 IN ('done','cancelled','superseded') \
-                                       THEN COALESCE(finished_at, $4) ELSE finished_at END \
-              WHERE id = $1 AND status = $2",
-            step.as_uuid(),
-            from.as_str(),
-            to.as_str(),
-            at,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if moved == 1 {
-            return Ok(true);
-        }
-
-        let exists = sqlx::query_scalar!("SELECT 1 FROM run_step WHERE id = $1", step.as_uuid())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx)?
-            .is_some();
-
-        if exists {
-            Ok(false)
-        } else {
-            Err(StoreError::NotFound {
-                entity: "run_step",
-                id: step.to_string(),
-            })
-        }
+    ) -> impl Future<Output = Result<bool>> {
+        self.transition_step_impl(step, from, to, at)
     }
 
-    /// The settle columns of [`StepOutcome`], and **never** `status`: a step's status is moved by
-    /// [`transition_step`](WriteStore::transition_step), by the gate or by the fan-out, and a
-    /// process that merely finished has not decided which of those it was.
-    ///
-    /// `usage` and `trim_record` are the two columns this writer does not own. The usage summer
-    /// ([`set_step_usage`](PgStore::set_step_usage)) and the prompt assembler
-    /// ([`set_step_prompt`](PgStore::set_step_prompt)) write them earlier in the step's life, so a
-    /// `None` here means "leave what they wrote" - `COALESCE($3, usage)`, the same idiom
-    /// `set_step_usage` uses for its digest. Every other field overwrites, `None` included:
-    /// `verify_outcome` of a re-run that did not verify is genuinely absent.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }` when the step does not exist and
-    /// [`StoreError::Fenced`] when it does and its run does not carry `fence`'s lease, told apart
-    /// by `step_exists`' follow-up read on a miss (`interrupt_step`'s shape). `set_step_usage`'s
-    /// locking CTE (MOD-40 blueprint B2, MOD-77 plan D2): the step, then its run.
-    async fn finish_step(
+    fn finish_step(
         &self,
         fence: StepFence,
         step: StepId,
         outcome: StepOutcome,
-    ) -> Result<()> {
-        let updated = sqlx::query!(
-            "WITH locked AS ( \
-                 SELECT s.id FROM run_step s JOIN run r ON r.id = s.run_id \
-                  WHERE s.id = $1 \
-                    AND r.lease_owner IS NOT DISTINCT FROM $8 \
-                    FOR NO KEY UPDATE OF s FOR SHARE OF r) \
-             UPDATE run_step \
-                SET exit_code        = $2, \
-                    usage            = COALESCE($3, usage), \
-                    trim_record      = COALESCE($4, trim_record), \
-                    verify_outcome   = $5, \
-                    verify_exit_code = $6, \
-                    finished_at      = $7 \
-               FROM locked \
-              WHERE run_step.id = locked.id",
-            step.as_uuid(),
-            outcome.exit_code,
-            outcome.usage,
-            outcome.trim_record,
-            outcome.verify_outcome.map(VerifyOutcome::as_str),
-            outcome.verify_exit_code,
-            outcome.finished_at,
-            fence.owner(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if updated == 1 {
-            return Ok(());
-        }
-        Err(Box::pin(fenced_or_missing(&self.pool, step)).await)
+    ) -> impl Future<Output = Result<()>> {
+        self.finish_step_impl(fence, step, outcome)
     }
 
-    /// Plan D89: one compare-and-set `UPDATE`, `running -> failed` with the note.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }` when there is no such step, told apart
-    /// from "not running" by `step_exists`' follow-up read.
-    async fn interrupt_step(&self, step: StepId, note: &str, at: DateTime<Utc>) -> Result<bool> {
-        let moved = sqlx::query!(
-            "UPDATE run_step \
-                SET status = 'failed', gate_note = $2, finished_at = COALESCE(finished_at, $3) \
-              WHERE id = $1 AND status = 'running'",
-            step.as_uuid(),
-            note,
-            at,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if moved == 1 {
-            return Ok(true);
-        }
-        let mut conn = self.pool.acquire().await.map_err(map_sqlx)?;
-        step_exists(&mut conn, step).await?;
-        Ok(false)
+    fn interrupt_step(
+        &self,
+        step: StepId,
+        note: &str,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<bool>> {
+        self.interrupt_step_impl(step, note, at)
     }
 
-    /// `R-ORCH-2`'s four answers, a compare-and-set on `awaiting_approval` rather than on the
-    /// caller's idea of the status: the gate is answered from a pane that may have been open a
-    /// while, and a step that moved on in the meantime must say `Ok(false)`, not overwrite.
-    ///
-    /// The status each answer settles the step at is decided in Rust, so §4.3's table and this
-    /// mapping stay one sentence each: `Approved | Skipped -> done`, `Rejected -> failed`,
-    /// `Retried -> superseded`. `gate_note` is assigned rather than `COALESCE`d - a second answer
-    /// carrying no note clears the first one's - while `finished_at` is `COALESCE`d, because a step
-    /// that already finished keeps the instant it finished at.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }` when no row has that id; the "not
-    /// awaiting" answer is `Ok(false)`, which is why the miss needs the follow-up read.
-    async fn answer_gate(
+    fn answer_gate(
         &self,
         step: StepId,
         outcome: GateOutcome,
         note: Option<String>,
         at: DateTime<Utc>,
-    ) -> Result<bool> {
-        let settled = match outcome {
-            GateOutcome::Approved | GateOutcome::Skipped => StepStatus::Done,
-            GateOutcome::Rejected => StepStatus::Failed,
-            GateOutcome::Retried => StepStatus::Superseded,
-        };
-
-        let answered = sqlx::query!(
-            "UPDATE run_step \
-                SET status       = $2, \
-                    gate_outcome = $3, \
-                    gate_note    = $4, \
-                    finished_at  = COALESCE(finished_at, $5) \
-              WHERE id = $1 AND status = 'awaiting_approval'",
-            step.as_uuid(),
-            settled.as_str(),
-            outcome.as_str(),
-            note.as_deref(),
-            at,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if answered == 1 {
-            return Ok(true);
-        }
-
-        let exists = sqlx::query_scalar!("SELECT 1 FROM run_step WHERE id = $1", step.as_uuid())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx)?
-            .is_some();
-
-        if exists {
-            Ok(false)
-        } else {
-            Err(StoreError::NotFound {
-                entity: "run_step",
-                id: step.to_string(),
-            })
-        }
+    ) -> impl Future<Output = Result<bool>> {
+        self.answer_gate_impl(step, outcome, note, at)
     }
 
-    /// ANA-2 §4.5's bookkeeping, one transaction (plan D6): the whole slot is locked and validated
-    /// before the first candidate is touched, so a refused selection writes nothing at all.
-    ///
-    /// The lock is taken over the **slot** in `id` order rather than over the winner first: two
-    /// selections racing on one `(run, position, attempt)` with different winners would otherwise
-    /// each hold the other's row and deadlock. A winner that is not in the slot at all is therefore
-    /// looked up by a second, unlocked probe, which is the only way to tell plan D14's two answers
-    /// apart - an id that names nothing is [`StoreError::NotFound`], an id that names a step of
-    /// another position is [`StoreError::Constraint`].
-    ///
-    /// The losers' `CASE` is blueprint hazard H-13: `selected = false` is recorded for every
-    /// candidate, but only `pending`, `awaiting_approval` and `done` move to `superseded` - a
-    /// `failed` or `cancelled` loser keeps the status that says *why* it lost. The judge row
-    /// (`fanout_index = -1`) gets the same treatment for the same reason: it is settled directly
-    /// rather than through [`legal_move`], because §4.5 makes its `done` part of the winner's
-    /// outcome and a judge still at `pending` - a human who answered the fan-out themselves - must
-    /// not turn the selection into a refusal; but only `pending`, `running` and
-    /// `awaiting_approval` are settled. §4.5's judge-failure path (`docs/ANA-2.md:858-862`) is why:
-    /// a failed judge parks the run at `awaiting_approval` with the reason in `gate_note`, and
-    /// *this method is the human's pick*, so settling it would be the `failed -> done` §4.3 rejects
-    /// over the top of the reason that pick was made from. "Nothing is lost" is that sentence.
-    ///
-    /// The status set is in the `WHERE` rather than a `CASE` over both columns so an unsettleable
-    /// judge is not written at all: `run_step` carries the `set_updated_at` trigger
-    /// (`0001_init.sql:564-580`), a no-op `UPDATE` would still bump the column the §4.4 cache
-    /// cursor rides on, and `MemStore`'s guard leaves the row whole.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }` for an unknown `winner`;
-    /// [`StoreError::Constraint`] when `winner` is not a candidate of that `(run, position,
-    /// attempt)` - the judge row included, `fanout_index >= 0` being what a candidate is - or is
-    /// not yet `awaiting_approval | done`.
-    async fn select_fanout(
+    fn select_fanout(
         &self,
         run: RunId,
         position: i32,
         attempt: i32,
         winner: StepId,
         reason: Option<String>,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-
-        let slot = sqlx::query!(
-            r#"
-            SELECT id     AS "id: StepId",
-                   status AS "status: StepStatus",
-                   fanout_index
-              FROM run_step
-             WHERE run_id = $1 AND position = $2 AND attempt = $3
-             ORDER BY id
-               FOR UPDATE
-            "#,
-            run.as_uuid(),
-            position,
-            attempt,
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        let Some(row) = slot.iter().find(|row| row.id == winner) else {
-            let exists =
-                sqlx::query_scalar!("SELECT 1 FROM run_step WHERE id = $1", winner.as_uuid())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(map_sqlx)?
-                    .is_some();
-            return if exists {
-                Err(StoreError::Constraint(not_a_fanout_candidate(
-                    winner, run, position, attempt,
-                )))
-            } else {
-                Err(StoreError::NotFound {
-                    entity: "run_step",
-                    id: winner.to_string(),
-                })
-            };
-        };
-        if row.fanout_index < 0 {
-            return Err(StoreError::Constraint(not_a_fanout_candidate(
-                winner, run, position, attempt,
-            )));
-        }
-        if !matches!(row.status, StepStatus::AwaitingApproval | StepStatus::Done) {
-            return Err(StoreError::Constraint(winner_is_not_settled(
-                winner, row.status,
-            )));
-        }
-
-        sqlx::query!(
-            "UPDATE run_step SET selected = true, status = 'done' WHERE id = $1",
-            winner.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query!(
-            "UPDATE run_step \
-                SET selected = false, \
-                    status   = CASE WHEN status IN ('pending','awaiting_approval','done','stopped') \
-                                    THEN 'superseded' ELSE status END \
-              WHERE run_id = $1 AND position = $2 AND attempt = $3 \
-                AND fanout_index >= 0 AND id <> $4",
-            run.as_uuid(),
-            position,
-            attempt,
-            winner.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query!(
-            "UPDATE run_step \
-                SET status    = CASE WHEN status = 'stopped' THEN 'superseded' ELSE 'done' END, \
-                    gate_note = $4 \
-              WHERE run_id = $1 AND position = $2 AND attempt = $3 AND fanout_index < 0 \
-                AND status IN ('pending','running','awaiting_approval','stopped')",
-            run.as_uuid(),
-            position,
-            attempt,
-            reason.as_deref(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        tx.commit().await.map_err(map_sqlx)
+    ) -> impl Future<Output = Result<()>> {
+        self.select_fanout_impl(run, position, attempt, winner, reason)
     }
 
-    /// §4.4's loop half: `pending | awaiting_approval | done -> superseded`, plus M3's
-    /// fresh-rerun fallback `stopped -> superseded` (MOD-125 D1), and nothing else: the list is
-    /// the law's `-> superseded` column.
-    ///
-    /// The refusal is the law's table and not a stale compare-and-set, so the follow-up read has
-    /// to fetch the *status* rather than a bare `SELECT 1`: it is what
-    /// [`illegal_move`] names in the sentence.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }`; [`StoreError::Constraint`] from any
-    /// other status.
-    async fn supersede_step(&self, step: StepId) -> Result<()> {
-        let moved = sqlx::query!(
-            "UPDATE run_step SET status = 'superseded' \
-              WHERE id = $1 AND status IN ('pending','awaiting_approval','stopped','done')",
-            step.as_uuid(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if moved == 1 {
-            return Ok(());
-        }
-
-        let current = sqlx::query_scalar!(
-            r#"SELECT status AS "status: StepStatus" FROM run_step WHERE id = $1"#,
-            step.as_uuid(),
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-
-        match current {
-            Some(status) => Err(StoreError::Constraint(illegal_move(
-                "run_step",
-                status,
-                StepStatus::Superseded,
-            ))),
-            None => Err(StoreError::NotFound {
-                entity: "run_step",
-                id: step.to_string(),
-            }),
-        }
+    fn supersede_step(&self, step: StepId) -> impl Future<Output = Result<()>> {
+        self.supersede_step_impl(step)
     }
 
-    /// `run_step_tree` upserted on the table's own `(run_step_id, repo_id)` key (ANA-2 §4.6): a
-    /// step re-preparing a tree it already has replaces the row rather than raising `23505`.
-    ///
-    /// The step is looked up **before** the batch is judged (plan D14: `NotFound` beats
-    /// `Constraint`, the row first and legality second), which is the order
-    /// [`MemStore`](htui_core::store::MemStore)'s `check_step_batch` uses: an unknown step carrying
-    /// a stray row is `NotFound`, not the `Constraint` the row alone would earn.
-    ///
-    /// The batch is then checked whole before the first insert, [`WriteStore::append_events`]-style:
-    /// a row naming another step is refused in Rust, because `run_step_tree.run_step_id` is bound
-    /// from `step` and a stray row would otherwise be written *under the argument's key*, silently
-    /// re-homing it. An unknown `repo_id` is the foreign key's `23503`, which [`map_sqlx`] turns
-    /// into the same [`StoreError::Constraint`]; the transaction is what makes it write nothing.
-    ///
-    /// One statement per row rather than one `UNNEST`: a batch naming the same repo twice would be
-    /// `ON CONFLICT DO UPDATE`'s "cannot affect row a second time", where
-    /// [`MemStore`](htui_core::store::MemStore)'s map simply keeps the last. Batches are one row
-    /// per repo in scope.
-    ///
-    /// An empty slice still runs the existence and fence check (`step_fence`) and writes nothing.
-    /// The fence takes the step's update lock (`StepLock::Update`, MOD-77 plan D1), because this
-    /// transaction may go on to update `run_step.isolation_path`. It is taken before the run's
-    /// share lock, `park_step`'s order.
-    ///
-    /// The transaction also writes `run_step.isolation_path` (ANA-2 `:903`, plan D33), because a
-    /// step has many trees and one isolation path and this is the only call that sees both. The
-    /// batch's primary repo wins, else its lowest `repo_id`; the `is_primary` flag is read inside
-    /// the same transaction, so a repo promoted concurrently cannot change the answer halfway
-    /// through. An empty batch names no tree and the `UPDATE` is skipped, which is what keeps
-    /// `upsert_step_tree(step, &[])` a check rather than a write.
-    ///
-    /// `updated_at` is the `trg_run_step_updated_at` trigger's (`0001_init.sql:574-580`); no write
-    /// path sets it by hand, because the §4.4 cache cursor rides on it.
-    ///
-    /// # Errors
-    ///
-    /// In this order: [`StoreError::NotFound`] `{ entity: "run_step" }`; [`StoreError::Fenced`]
-    /// when the step's run has a `lease_owner` other than `fence`'s (MOD-41 plan D1);
-    /// [`StoreError::Constraint`] when a row's `run_step_id` is not `step` or names an unknown
-    /// repo.
-    async fn upsert_step_tree(
+    fn upsert_step_tree(
         &self,
         fence: StepFence,
         step: StepId,
         trees: &[RunStepTree],
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        step_fence(&mut tx, step, fence, StepLock::Update).await?;
-
-        for row in trees {
-            if row.run_step_id != step {
-                return Err(StoreError::Constraint(row_names_another_step(
-                    "run_step_tree",
-                    row.run_step_id,
-                    step,
-                )));
-            }
-        }
-
-        for row in trees {
-            sqlx::query!(
-                "INSERT INTO run_step_tree (run_step_id, repo_id, mode, path, base_ref, dirty) \
-                 VALUES ($1, $2, $3, $4, $5, $6) \
-                 ON CONFLICT (run_step_id, repo_id) DO UPDATE \
-                    SET mode     = EXCLUDED.mode, \
-                        path     = EXCLUDED.path, \
-                        base_ref = EXCLUDED.base_ref, \
-                        dirty    = EXCLUDED.dirty",
-                step.as_uuid(),
-                row.repo_id.as_uuid(),
-                row.mode.as_str(),
-                row.path,
-                row.base_ref,
-                row.dirty,
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        }
-
-        // `run_step.isolation_path` (plan D33). The batch's primary repo wins, else its lowest
-        // `repo_id`; both halves of that rule are one sort key, `(not primary, repo_id)`, so a
-        // project carrying two primaries - which the schema permits - resolves the same way here
-        // as it does on `MemStore` rather than to whichever row the caller listed first.
-        if !trees.is_empty() {
-            let repo_ids: Vec<Uuid> = trees.iter().map(|row| row.repo_id.as_uuid()).collect();
-            let primaries = sqlx::query_scalar!(
-                "SELECT id FROM repo WHERE id = ANY($1) AND is_primary",
-                &repo_ids,
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-
-            if let Some(row) = trees
-                .iter()
-                .min_by_key(|row| (!primaries.contains(&row.repo_id.as_uuid()), row.repo_id))
-            {
-                sqlx::query!(
-                    "UPDATE run_step SET isolation_path = $2 WHERE id = $1",
-                    step.as_uuid(),
-                    row.path,
-                )
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
-            }
-        }
-
-        tx.commit().await.map_err(map_sqlx)
+    ) -> impl Future<Output = Result<()>> {
+        self.upsert_step_tree_impl(fence, step, trees)
     }
 
-    /// MOD-145 P15: the fence of [`upsert_step_tree`](WriteStore::upsert_step_tree) (the step's
-    /// update lock, then the run's share lock), then the column, unless the step has a tree
-    /// (MOD-145 F1 S-L4: the step's update lock holds off `upsert_step_tree`, so no tree slips
-    /// in between); `updated_at` is the trigger's.
-    ///
-    /// # Errors
-    ///
-    /// As [`WriteStore::set_isolation_path`].
-    async fn set_isolation_path(&self, fence: StepFence, step: StepId, path: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        step_fence(&mut tx, step, fence, StepLock::Update).await?;
-        let written = sqlx::query!(
-            "UPDATE run_step SET isolation_path = $2 \
-              WHERE id = $1 \
-                AND NOT EXISTS (SELECT 1 FROM run_step_tree WHERE run_step_id = $1)",
-            step.as_uuid(),
-            path,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        // The fence proved the step is here, so no row written is a step with trees.
-        if written == 0 {
-            return Err(StoreError::Constraint(step_has_trees(step)));
-        }
-        tx.commit().await.map_err(map_sqlx)
+    fn set_isolation_path(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        path: &str,
+    ) -> impl Future<Output = Result<()>> {
+        self.set_isolation_path_impl(fence, step, path)
     }
 
-    /// MOD-145 P8: under the fence (the step's update lock), the count's sign is judged in Rust
-    /// (`chk_run_step_tree_files_changed` is the backstop), the `copy` row of a folder repo is
-    /// updated (MOD-145 F1 S-L4: a git repo's `copy` row is [`no_folder_copy`]), and the
-    /// step row is touched so `trg_run_step_updated_at` moves the mirror's cursor, as
-    /// [`upsert_step_tree`](WriteStore::upsert_step_tree)'s `isolation_path` write does.
-    ///
-    /// # Errors
-    ///
-    /// As [`WriteStore::record_folder_sync`].
-    async fn record_folder_sync(
+    fn record_folder_sync(
         &self,
         fence: StepFence,
         step: StepId,
         repo: RepoId,
         files_changed: i32,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        step_fence(&mut tx, step, fence, StepLock::Update).await?;
-        if files_changed < 0 {
-            return Err(StoreError::Constraint(files_changed_negative(
-                files_changed,
-            )));
-        }
-        let written = sqlx::query!(
-            "UPDATE run_step_tree SET files_changed = $3 \
-              WHERE run_step_id = $1 AND repo_id = $2 AND mode = 'copy' \
-                AND repo_id IN (SELECT id FROM repo WHERE vcs = 'folder')",
-            step.as_uuid(),
-            repo.as_uuid(),
-            files_changed,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        if written == 0 {
-            return Err(StoreError::Constraint(no_folder_copy(step, repo)));
-        }
-        sqlx::query!(
-            "UPDATE run_step SET updated_at = updated_at WHERE id = $1",
-            step.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        tx.commit().await.map_err(map_sqlx)
+    ) -> impl Future<Output = Result<()>> {
+        self.record_folder_sync_impl(fence, step, repo, files_changed)
     }
 
-    /// `R-ORCH-11`'s two hashes, on the same key and with the same refusals as
-    /// [`upsert_step_tree`](WriteStore::upsert_step_tree) - see its doc for why the batch is
-    /// checked whole and written row by row.
-    ///
-    /// `after_hash` is nullable and is assigned rather than `COALESCE`d: the git driver records the
-    /// `before` hash when it takes the tree and the `after` hash when it commits, and a second call
-    /// carrying `None` means the step produced no commit after all.
-    ///
-    /// The fence key-share-locks the step and then share-locks its run (`StepLock::KeyShare`,
-    /// MOD-77 plan D1, review L1): the lock the inserts' foreign keys take on the step anyway.
-    ///
-    /// # Errors
-    ///
-    /// In this order: [`StoreError::NotFound`] `{ entity: "run_step" }`; [`StoreError::Fenced`]
-    /// when the step's run has a `lease_owner` other than `fence`'s (MOD-41 plan D1);
-    /// [`StoreError::Constraint`] when a row's `run_step_id` is not `step` or names an unknown
-    /// repo.
-    async fn record_commits(
+    fn record_commits(
         &self,
         fence: StepFence,
         step: StepId,
         commits: &[RunStepCommit],
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        step_fence(&mut tx, step, fence, StepLock::KeyShare).await?;
-
-        for row in commits {
-            if row.run_step_id != step {
-                return Err(StoreError::Constraint(row_names_another_step(
-                    "run_step_commit",
-                    row.run_step_id,
-                    step,
-                )));
-            }
-        }
-
-        for row in commits {
-            sqlx::query!(
-                "INSERT INTO run_step_commit (run_step_id, repo_id, before_hash, after_hash) \
-                 VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (run_step_id, repo_id) DO UPDATE \
-                    SET before_hash = EXCLUDED.before_hash, \
-                        after_hash  = EXCLUDED.after_hash",
-                step.as_uuid(),
-                row.repo_id.as_uuid(),
-                row.before_hash,
-                row.after_hash,
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        }
-
-        tx.commit().await.map_err(map_sqlx)
+    ) -> impl Future<Output = Result<()>> {
+        self.record_commits_impl(fence, step, commits)
     }
 
-    /// MOD-138 M2 D5: `pass_step`'s one-statement shape. The value is judged in Rust first
-    /// (`branch_refusal`, `MemStore`'s words), so `chk_run_step_branch` is only the backstop. The
-    /// locking CTE takes the step for update and shares its run (MOD-77's step-then-run order),
-    /// matching only a `done` step with no decision under `fence`'s lease; the `UPDATE` repeats
-    /// `branch IS NULL`, so of two racing decisions the second matches no row. `updated_at` is the
-    /// trigger's.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Constraint`], then [`StoreError::NotFound`] `{ entity: "run_step" }`, then
-    /// [`StoreError::Fenced`], told apart from "not done or already decided" by `fenced_miss` on a
-    /// miss.
-    async fn record_branch(&self, fence: StepFence, step: StepId, branch: &Value) -> Result<bool> {
-        if let Some(refusal) = branch_refusal(step, branch) {
-            return Err(StoreError::Constraint(refusal));
-        }
-        let written = sqlx::query!(
-            "WITH locked AS ( \
-                 SELECT s.id FROM run_step s JOIN run r ON r.id = s.run_id \
-                  WHERE s.id = $1 AND s.status = 'done' AND s.branch IS NULL \
-                    AND r.lease_owner IS NOT DISTINCT FROM $3 \
-                    FOR NO KEY UPDATE OF s FOR SHARE OF r) \
-             UPDATE run_step SET branch = $2 \
-               FROM locked \
-              WHERE run_step.id = locked.id AND run_step.branch IS NULL",
-            step.as_uuid(),
-            branch,
-            fence.owner(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if written == 1 {
-            return Ok(true);
-        }
-        Box::pin(fenced_miss(&self.pool, step, fence)).await
+    fn record_branch(
+        &self,
+        fence: StepFence,
+        step: StepId,
+        branch: &Value,
+    ) -> impl Future<Output = Result<bool>> {
+        self.record_branch_impl(fence, step, branch)
     }
 
-    /// MOD-139 D4 (blueprint §1, P-8): one transaction. The planner step is read `FOR KEY SHARE`
-    /// and then the run `FOR SHARE`, the step → run order of MOD-77 (`step_fence`), so an adoption
-    /// cannot commit between the fence check and the insert, and a park holding the step cannot
-    /// deadlock it. The decisions are made in MemStore's order on what was read; the two `23505`s
-    /// map through `run_plan_insert_refused`.
-    async fn insert_run_plan(&self, fence: StepFence, plan: NewRunPlan) -> Result<RunPlan> {
-        if let Some(refusal) = run_plan_refusal(&plan) {
-            return Err(StoreError::Constraint(refusal));
-        }
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let planner_run = sqlx::query_scalar!(
-            r#"SELECT run_id AS "run_id: RunId" FROM run_step WHERE id = $1 FOR KEY SHARE"#,
-            plan.planner_step_id.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let owner = sqlx::query_scalar!(
-            r#"SELECT lease_owner AS "lease_owner?" FROM run WHERE id = $1 FOR SHARE"#,
-            plan.run_id.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "run",
-            id: plan.run_id.to_string(),
-        })?;
-        if owner != fence.owner() {
-            return Err(StoreError::Fenced {
-                step: plan.planner_step_id,
-            });
-        }
-        if planner_run != Some(plan.run_id) {
-            return Err(StoreError::Constraint(planner_not_in_run(
-                plan.planner_step_id,
-                plan.run_id,
-            )));
-        }
-        let row = sqlx::query_as!(
-            RunPlan,
-            r#"
-            INSERT INTO run_plan (id, run_id, revision, planner_step_id, scope, base_position,
-                                  body, digest)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING id              AS "id: RunPlanId",
-                      run_id          AS "run_id: RunId",
-                      revision,
-                      planner_step_id AS "planner_step_id: StepId",
-                      scope           AS "scope: PlanScope",
-                      status          AS "status: PlanStatus",
-                      base_position,
-                      base_refs,
-                      body,
-                      digest,
-                      created_at,
-                      updated_at
-            "#,
-            plan.id.as_uuid(),
-            plan.run_id.as_uuid(),
-            plan.revision,
-            plan.planner_step_id.as_uuid(),
-            plan.scope.as_str(),
-            plan.base_position,
-            &plan.body,
-            &plan.digest,
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|err| run_plan_insert_refused(err, &plan))?;
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(row)
+    fn insert_run_plan(
+        &self,
+        fence: StepFence,
+        plan: NewRunPlan,
+    ) -> impl Future<Output = Result<RunPlan>> {
+        self.insert_run_plan_impl(fence, plan)
     }
 
-    /// MOD-139 M2 D9 (blueprint §1.5): one transaction, every refusal before the first write. The
-    /// planner is read first and alone under the update lock, then the run under a share lock
-    /// (byte-identical to `insert_run_plan`'s run read), so the step → run order holds and the
-    /// update lock is taken up front: `pg_criteria.rs::admit_plan_takes_the_step_first` and
-    /// `pg_criteria.rs::admit_plan_locks_the_step_for_update_up_front` pin both. The part rows'
-    /// foreign key then takes a key-share lock on the planner, which conflicts with nothing this
-    /// transaction holds.
-    async fn admit_plan(&self, fence: StepFence, admission: PlanAdmission) -> Result<RunPlan> {
-        if let Some(refusal) = plan_admission_refusal(&admission) {
-            return Err(StoreError::Constraint(refusal));
-        }
-        let (run, planner) = (admission.run_id, admission.planner_step_id);
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let planner_row = sqlx::query!(
-            r#"SELECT run_id AS "run_id: RunId", status AS "status: StepStatus"
-                 FROM run_step WHERE id = $1 FOR NO KEY UPDATE"#,
-            planner.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let owner = sqlx::query_scalar!(
-            r#"SELECT lease_owner AS "lease_owner?" FROM run WHERE id = $1 FOR SHARE"#,
-            run.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "run",
-            id: run.to_string(),
-        })?;
-        if owner != fence.owner() {
-            return Err(StoreError::Fenced { step: planner });
-        }
-        let status = match planner_row {
-            Some(row) if row.run_id == run => row.status,
-            _ => {
-                return Err(StoreError::Constraint(planner_not_in_run(planner, run)));
-            }
-        };
-        if status != StepStatus::Running {
-            return Err(StoreError::Constraint(planner_not_running(planner, status)));
-        }
-        if let PlanToAdmit::Proposed(id) = &admission.plan {
-            let proposed = sqlx::query!(
-                r#"SELECT run_id AS "run_id: RunId", planner_step_id AS "planner_step_id: StepId",
-                          status AS "status: PlanStatus"
-                     FROM run_plan WHERE id = $1 FOR UPDATE"#,
-                id.as_uuid(),
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            match proposed {
-                Some(row) if row.run_id == run && row.planner_step_id == planner => {
-                    if !row.status.can_move_to(PlanStatus::Admitted) {
-                        return Err(StoreError::Constraint(plan_not_proposed(*id, row.status)));
-                    }
-                }
-                _ => {
-                    return Err(StoreError::Constraint(plan_not_this_planners(*id, planner)));
-                }
-            }
-        }
-        let admitted = sqlx::query_scalar!(
-            r#"SELECT MIN(revision) AS "revision" FROM run_plan
-                WHERE planner_step_id = $1 AND status = 'admitted'"#,
-            planner.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        if let Some(revision) = admitted {
-            return Err(StoreError::Constraint(planner_already_admitted(
-                planner, revision,
-            )));
-        }
-        for (i, part) in admission.parts.iter().enumerate() {
-            // An earlier part of this admission holds its slot as surely as a stored row does
-            // (MemStore's rule); the unique index would refuse it at the insert, worded raw.
-            let earlier = admission.parts[..i].iter().any(|row| {
-                (row.run_id, row.position, row.attempt, row.fanout_index)
-                    == (part.run_id, part.position, part.attempt, part.fanout_index)
-            });
-            let taken = earlier
-                || sqlx::query_scalar!(
-                    r#"SELECT EXISTS (SELECT 1 FROM run_step WHERE run_id = $1 AND position = $2
-                                         AND attempt = $3 AND fanout_index = $4) AS "taken!""#,
-                    part.run_id.as_uuid(),
-                    part.position,
-                    part.attempt,
-                    part.fanout_index,
-                )
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
-            if taken {
-                return Err(StoreError::Constraint(step_slot_is_taken(
-                    part.run_id,
-                    part.position,
-                    part.attempt,
-                    part.fanout_index,
-                )));
-            }
-        }
-
-        let row = match admission.plan {
-            PlanToAdmit::New(plan) => sqlx::query_as!(
-                RunPlan,
-                r#"
-                INSERT INTO run_plan (id, run_id, revision, planner_step_id, scope, status,
-                                      base_position, base_refs, body, digest)
-                VALUES ($1, $2, $3, $4, $5, 'admitted', $6, $7, $8, $9)
-                RETURNING id              AS "id: RunPlanId",
-                          run_id          AS "run_id: RunId",
-                          revision,
-                          planner_step_id AS "planner_step_id: StepId",
-                          scope           AS "scope: PlanScope",
-                          status          AS "status: PlanStatus",
-                          base_position,
-                          base_refs,
-                          body,
-                          digest,
-                          created_at,
-                          updated_at
-                "#,
-                plan.id.as_uuid(),
-                plan.run_id.as_uuid(),
-                plan.revision,
-                plan.planner_step_id.as_uuid(),
-                plan.scope.as_str(),
-                plan.base_position,
-                &admission.base_refs,
-                &plan.body,
-                &plan.digest,
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|err| run_plan_insert_refused(err, &plan))?,
-            PlanToAdmit::Proposed(id) => sqlx::query_as!(
-                RunPlan,
-                r#"
-                UPDATE run_plan SET status = 'admitted', base_refs = $2 WHERE id = $1
-                RETURNING id              AS "id: RunPlanId",
-                          run_id          AS "run_id: RunId",
-                          revision,
-                          planner_step_id AS "planner_step_id: StepId",
-                          scope           AS "scope: PlanScope",
-                          status          AS "status: PlanStatus",
-                          base_position,
-                          base_refs,
-                          body,
-                          digest,
-                          created_at,
-                          updated_at
-                "#,
-                id.as_uuid(),
-                &admission.base_refs,
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx)?,
-        };
-        for new in admission.parts {
-            // `create_step`'s statement verbatim, so its offline entry serves both.
-            sqlx::query_as!(
-                RunStep,
-                r#"
-            INSERT INTO run_step (id, run_id, position, attempt, fanout_index, phase_name,
-                                  agent_id, model, status, role, parent_step_id, node_key)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $11)
-            RETURNING id                  AS "id: StepId",
-                      run_id              AS "run_id: RunId",
-                      position,
-                      attempt,
-                      fanout_index,
-                      phase_name,
-                      agent_id            AS "agent_id: AgentId",
-                      model,
-                      status              AS "status: StepStatus",
-                      gate_outcome        AS "gate_outcome: GateOutcome",
-                      gate_note,
-                      selected,
-                      exit_code,
-                      prompt_digest,
-                      trim_record,
-                      usage,
-                      isolation_path,
-                      started_at,
-                      finished_at,
-                      verify_outcome      AS "verify_outcome: VerifyOutcome",
-                      verify_exit_code,
-                      promoted_at,
-                      branch,
-                      role                AS "role: StepRole",
-                      parent_step_id      AS "parent_step_id: StepId",
-                      node_key,
-                      updated_at
-            "#,
-                new.id.as_uuid(),
-                new.run_id.as_uuid(),
-                new.position,
-                new.attempt,
-                new.fanout_index,
-                new.phase_name,
-                new.agent_id.map(AgentId::as_uuid),
-                new.model,
-                new.role.as_str(),
-                new.parent_step_id.map(StepId::as_uuid),
-                new.node_key,
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        }
-        let moved = sqlx::query!(
-            "UPDATE run_step SET status = 'done', finished_at = COALESCE(finished_at, $2) \
-              WHERE id = $1 AND status = 'running'",
-            planner.as_uuid(),
-            admission.at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        if moved != 1 {
-            return Err(StoreError::Backend(format!(
-                "planner step {planner} moved under its admission lock"
-            )));
-        }
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(row)
+    fn admit_plan(
+        &self,
+        fence: StepFence,
+        admission: PlanAdmission,
+    ) -> impl Future<Output = Result<RunPlan>> {
+        self.admit_plan_impl(fence, admission)
     }
 
-    /// MOD-139 M2 D9, D11: the planner under `step_fence`'s update lock (not found, then fenced),
-    /// then one `UPDATE` of its proposed and admitted plans; `trg_run_plan_updated_at` moves each
-    /// `updated_at`.
-    async fn abandon_plans(&self, fence: StepFence, planner_step: StepId) -> Result<u32> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        step_fence(&mut tx, planner_step, fence, StepLock::Update).await?;
-        let moved = sqlx::query!(
-            "UPDATE run_plan SET status = 'abandoned' \
-              WHERE planner_step_id = $1 AND status IN ('proposed', 'admitted')",
-            planner_step.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(u32::try_from(moved).unwrap_or(u32::MAX))
+    fn abandon_plans(
+        &self,
+        fence: StepFence,
+        planner_step: StepId,
+    ) -> impl Future<Output = Result<u32>> {
+        self.abandon_plans_impl(fence, planner_step)
     }
 
-    /// One `command_run` row, every column the caller's (plan D31).
-    ///
-    /// A transaction for one insert, and not the bare `execute` a single statement would allow,
-    /// because the step check is a second statement and the contract orders the two: an unknown
-    /// step must be [`StoreError::NotFound`] and not the `23503` the insert alone would raise.
-    /// `step_exists` is the same check the two batch upserts run, in the same place and for the
-    /// same reason.
-    ///
-    /// No `RETURNING`: the row has no column the server fills in - `queued_at`'s `DEFAULT now()`
-    /// is never reached, because the seam takes that instant from the caller like every other one
-    /// (blueprint F-S) - so the stored row *is* the argument. Building it in Rust is both cheaper
-    /// than a round trip and the only way to promise that `MemStore` answers identically.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }`; [`StoreError::Constraint`] for an
-    /// unknown `box_id` (`23503`) and for an `id` the table already holds (`23505`).
-    async fn record_command_run(&self, new: NewCommandRun) -> Result<CommandRun> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        step_exists(&mut tx, new.run_step_id).await?;
-
-        sqlx::query!(
-            "INSERT INTO command_run (id, run_step_id, box_id, class, command, cwd, status, \
-             exit_code, output, queued_at, started_at, finished_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-            new.id.as_uuid(),
-            new.run_step_id.as_uuid(),
-            new.box_id.as_uuid(),
-            new.class,
-            new.command,
-            new.cwd,
-            new.status.as_str(),
-            new.exit_code,
-            new.output,
-            new.queued_at,
-            new.started_at,
-            new.finished_at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(CommandRun::from(new))
+    fn record_command_run(&self, new: NewCommandRun) -> impl Future<Output = Result<CommandRun>> {
+        self.record_command_run_impl(new)
     }
 
-    /// A step's `command_run` rows in `(queued_at, id)` order; an unknown step reads empty.
-    ///
-    /// A `SELECT` in `pg::write` rather than beside its twin `step_trees` in `pg::read`, because
-    /// the trait puts it on [`WriteStore`]: `command_run` is not a mirrored table, so there was
-    /// nowhere else to carry a read the conformance suite - written against `WriteStore` alone -
-    /// can reach.
-    ///
-    /// The `id` tiebreak is load-bearing. Two verify runs of one step can share a `queued_at`
-    /// truncated to microseconds, and ids are UUIDv7, so ordering by `(queued_at, id)` breaks that
-    /// tie by mint time rather than by whatever order the heap hands back.
-    ///
-    /// # Errors
-    ///
-    /// The backend's own failures only.
-    async fn command_runs(&self, step: StepId) -> Result<Vec<CommandRun>> {
-        sqlx::query_as!(
-            CommandRun,
-            r#"
-            SELECT id          AS "id: CommandRunId",
-                   run_step_id AS "run_step_id: StepId",
-                   box_id      AS "box_id: BoxId",
-                   class,
-                   command,
-                   cwd,
-                   status      AS "status: CommandRunStatus",
-                   exit_code,
-                   output,
-                   queued_at,
-                   started_at,
-                   finished_at
-              FROM command_run WHERE run_step_id = $1 ORDER BY queued_at, id
-            "#,
-            step.as_uuid(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)
+    fn command_runs(&self, step: StepId) -> impl Future<Output = Result<Vec<CommandRun>>> {
+        self.command_runs_impl(step)
     }
 
-    /// The document at `max(version) + 1` for its `(item, kind)`, allocated **under the item's row
-    /// lock** (plan D6): two writers arriving together serialise on that lock, so the second one's
-    /// `MAX(version)` already sees the first one's row and no version is ever handed out twice.
-    ///
-    /// The lock is on `item` rather than on `document`, because the row the second writer must wait
-    /// for does not exist yet - there is nothing in `document` to lock. `SELECT ... FOR UPDATE` on
-    /// the parent is the only row both writers are guaranteed to contend on.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "item" }`; [`StoreError::Constraint`] on a duplicate id
-    /// or a `created_by` / `produced_by_step_id` that names no row (`23503`).
-    async fn write_document(&self, new: NewDocument) -> Result<Document> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-
-        sqlx::query_scalar!(
-            "SELECT 1 FROM item WHERE id = $1 FOR UPDATE",
-            new.item_id.as_uuid()
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "item",
-            id: new.item_id.to_string(),
-        })?;
-
-        let written = insert_document(&mut tx, new).await?;
-
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(written)
+    fn write_document(&self, new: NewDocument) -> impl Future<Output = Result<Document>> {
+        self.write_document_impl(new)
     }
 
-    /// MOD-147 D2: the owner document at `max(version) + 1` for its `(project, kind)` among the
-    /// project's owner documents, allocated under the project's row lock as
-    /// [`write_document`](WriteStore::write_document) allocates under the item's. `FOR NO KEY
-    /// UPDATE` serialises two owner-document writers without blocking a concurrent `mint_item`'s
-    /// `FOR KEY SHARE` on the same row.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "project" }`; [`StoreError::Constraint`] on a duplicate
-    /// id (`23505`, any document) or a `created_by` that names no row (`23503`).
-    async fn write_owner_document(&self, new: NewOwnerDocument) -> Result<OwnerDocument> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-
-        sqlx::query_scalar!(
-            "SELECT 1 FROM project WHERE id = $1 FOR NO KEY UPDATE",
-            new.project_id.as_uuid()
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "project",
-            id: new.project_id.to_string(),
-        })?;
-
-        let written = sqlx::query_as!(
-            OwnerDocument,
-            r#"
-            INSERT INTO document (id, project_id, item_id, kind, version, title, body,
-                                  produced_by_step_id, created_by, created_at)
-            SELECT $1, $2, NULL, $3, COALESCE(MAX(version), 0) + 1, $4, $5, NULL, $6, $7
-              FROM document WHERE project_id = $2 AND item_id IS NULL AND kind = $3
-            RETURNING id                  AS "id: htui_core::model::DocumentId",
-                      project_id          AS "project_id: ProjectId",
-                      kind,
-                      version,
-                      title,
-                      body,
-                      produced_by_step_id AS "produced_by_step_id: StepId",
-                      created_by          AS "created_by: UserId",
-                      created_at
-            "#,
-            new.id.as_uuid(),
-            new.project_id.as_uuid(),
-            new.kind,
-            new.title,
-            new.body,
-            new.created_by.as_uuid(),
-            new.created_at,
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(written)
+    fn write_owner_document(
+        &self,
+        new: NewOwnerDocument,
+    ) -> impl Future<Output = Result<OwnerDocument>> {
+        self.write_owner_document_impl(new)
     }
 
-    /// §4.8's promotion, one transaction (plan D6): the step and its run are lifted to
-    /// `awaiting_approval` together, so no reader sees a gated step under a running run; the
-    /// item's `needs you` is derived from the run (MOD-144).
-    ///
-    /// The refusal is **this writer's own rule, not §4.3's table**: `running -> awaiting_approval`
-    /// is a legal step move, but a step still running has produced nothing to promote. Only `failed`
-    /// and `awaiting_approval` promote - the first is `R-ORCH-5`'s "take this one over by hand", the
-    /// second is idempotence for a second click. [`step_is_not_promotable`] is the sentence, which
-    /// is why [`legal_move`] is not called here.
-    ///
-    /// The run is moved by compare-and-set rather than unconditionally: a run already at
-    /// `awaiting_approval` (a second promotion in the same gate) matches nothing and is left
-    /// alone, the same zero-rows-tolerated shape as the `open -> blocked` of
-    /// [`claim_run`](WriteStore::claim_run)'s missing-tags branch, the one item write `claim_run`
-    /// has left since MOD-144.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }`; [`StoreError::Constraint`] when the step
-    /// is at any other status, or its run is terminal. Both are decided under the two row locks and
-    /// before the first write.
-    async fn promote_step(&self, step: StepId, at: DateTime<Utc>) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-
-        let Some(row) = sqlx::query!(
-            r#"
-            SELECT s.status  AS "step_status: StepStatus",
-                   r.id      AS "run_id: RunId",
-                   r.status  AS "run_status: RunStatus"
-              FROM run_step s JOIN run r ON r.id = s.run_id
-             WHERE s.id = $1
-               FOR UPDATE OF s, r
-            "#,
-            step.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        else {
-            return Err(StoreError::NotFound {
-                entity: "run_step",
-                id: step.to_string(),
-            });
-        };
-
-        if !matches!(
-            row.step_status,
-            StepStatus::Failed | StepStatus::AwaitingApproval
-        ) {
-            return Err(StoreError::Constraint(step_is_not_promotable(
-                step,
-                row.step_status,
-            )));
-        }
-        if row.run_status.is_terminal() {
-            return Err(StoreError::Constraint(run_is_terminal(
-                row.run_id,
-                row.run_status,
-            )));
-        }
-
-        sqlx::query!(
-            "UPDATE run_step SET status = 'awaiting_approval', promoted_at = $2 WHERE id = $1",
-            step.as_uuid(),
-            at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query!(
-            "UPDATE run SET status = 'awaiting_approval' WHERE id = $1 AND status = 'running'",
-            row.run_id.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        tx.commit().await.map_err(map_sqlx)
+    fn promote_step(&self, step: StepId, at: DateTime<Utc>) -> impl Future<Output = Result<()>> {
+        self.promote_step_impl(step, at)
     }
 
-    /// MOD-37 M5: one `UPDATE`; `trg_run_step_updated_at` moves `updated_at`.
-    ///
-    /// # Errors
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }` when no row has that id.
-    async fn record_opening(&self, step: StepId, opening: StepOpening) -> Result<()> {
-        let written = sqlx::query!(
-            "UPDATE run_step SET opening = $2 WHERE id = $1",
-            step.as_uuid(),
-            opening.as_str(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        if written == 1 {
-            Ok(())
-        } else {
-            Err(StoreError::NotFound {
-                entity: "run_step",
-                id: step.to_string(),
-            })
-        }
+    fn record_opening(
+        &self,
+        step: StepId,
+        opening: StepOpening,
+    ) -> impl Future<Output = Result<()>> {
+        self.record_opening_impl(step, opening)
     }
 
-    /// MOD-37 R-5: one fenced compare-and-set, `running -> done` with `gate_outcome = 'skipped'`.
-    /// `finish_step`'s locking CTE (MOD-77 plan D2), with `status = 'running'` in the CTE, so a
-    /// park committed first matches no row.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }`, then [`StoreError::Fenced`], told apart
-    /// from "not running" by `fenced_miss` on a miss.
-    async fn pass_step(
+    fn pass_step(
         &self,
         fence: StepFence,
         step: StepId,
         note: Option<&str>,
         at: DateTime<Utc>,
-    ) -> Result<bool> {
-        let moved = sqlx::query!(
-            "WITH locked AS ( \
-                 SELECT s.id FROM run_step s JOIN run r ON r.id = s.run_id \
-                  WHERE s.id = $1 AND s.status = 'running' \
-                    AND r.lease_owner IS NOT DISTINCT FROM $4 \
-                    FOR NO KEY UPDATE OF s FOR SHARE OF r) \
-             UPDATE run_step \
-                SET status = 'done', gate_outcome = 'skipped', \
-                    gate_note = COALESCE($2, gate_note), \
-                    finished_at = COALESCE(finished_at, $3) \
-               FROM locked \
-              WHERE run_step.id = locked.id AND run_step.status = 'running'",
-            step.as_uuid(),
-            note,
-            at,
-            fence.owner(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if moved == 1 {
-            return Ok(true);
-        }
-        Box::pin(fenced_miss(&self.pool, step, fence)).await
+    ) -> impl Future<Output = Result<bool>> {
+        self.pass_step_impl(fence, step, note, at)
     }
 
-    /// MOD-37 R-5: the gate's park, one transaction in `promote_step`'s shape. The step and its
-    /// run are read under `FOR UPDATE`, and every refusal is decided before the first `UPDATE`,
-    /// so a refused park rolls back having written nothing. The run statement is
-    /// `promote_step`'s; the item is not written (MOD-144: its `needs you` is the run's).
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run_step" }`; [`StoreError::Fenced`].
-    async fn park_step(&self, fence: StepFence, step: StepId) -> Result<ParkOutcome> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-
-        let Some(row) = sqlx::query!(
-            r#"
-            SELECT s.status      AS "step_status: StepStatus",
-                   r.id          AS "run_id: RunId",
-                   r.status      AS "run_status: RunStatus",
-                   r.lease_owner AS "lease_owner?"
-              FROM run_step s JOIN run r ON r.id = s.run_id
-             WHERE s.id = $1
-               FOR UPDATE OF s, r
-            "#,
-            step.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        else {
-            return Err(StoreError::NotFound {
-                entity: "run_step",
-                id: step.to_string(),
-            });
-        };
-
-        if row.lease_owner != fence.owner() {
-            return Err(StoreError::Fenced { step });
-        }
-        if row.step_status != StepStatus::Running {
-            return Ok(ParkOutcome::StepMoved);
-        }
-        if row.run_status != RunStatus::Running {
-            return Ok(ParkOutcome::RunMoved);
-        }
-
-        sqlx::query!(
-            "UPDATE run_step SET status = 'awaiting_approval' WHERE id = $1",
-            step.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        sqlx::query!(
-            "UPDATE run SET status = 'awaiting_approval' WHERE id = $1 AND status = 'running'",
-            row.run_id.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(ParkOutcome::Parked)
+    fn park_step(
+        &self,
+        fence: StepFence,
+        step: StepId,
+    ) -> impl Future<Output = Result<ParkOutcome>> {
+        self.park_step_impl(fence, step)
     }
 
-    /// §4.3's failure row: `queued | running | awaiting_approval | stopped | waiting -> failed`,
-    /// with the reason and the caller's instant.
-    ///
-    /// `finished_at` is `COALESCE`d rather than assigned, so a run that already stamped a finish
-    /// (a `cancelled` racing a `failed` is not possible under the law, but a re-`finish` is) keeps
-    /// the first instant. `failure` is assigned: the newest reason is the one the pane shows.
-    ///
-    /// The five statuses in the `WHERE` are exactly [`RunStatus::can_move_to`]'s `-> Failed`
-    /// column, so the compare-and-set *is* the law, and like
-    /// [`supersede_step`](WriteStore::supersede_step) the follow-up read fetches the **status**
-    /// rather than a bare `SELECT 1`: it is what [`illegal_move`] names in the sentence.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run" }`; [`StoreError::Constraint`] when the run is
-    /// already terminal.
-    async fn fail_run(&self, run: RunId, failure: &str, at: DateTime<Utc>) -> Result<()> {
-        let moved = sqlx::query!(
-            "UPDATE run SET status = 'failed', failure = $2, \
-                            finished_at = COALESCE(finished_at, $3) \
-              WHERE id = $1 AND status IN ('queued','running','awaiting_approval','stopped','waiting')",
-            run.as_uuid(),
-            failure,
-            at,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if moved == 1 {
-            return Ok(());
-        }
-
-        let current = sqlx::query_scalar!(
-            r#"SELECT status AS "status: RunStatus" FROM run WHERE id = $1"#,
-            run.as_uuid(),
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-
-        match current {
-            Some(status) => Err(StoreError::Constraint(illegal_move(
-                "run",
-                status,
-                RunStatus::Failed,
-            ))),
-            None => Err(StoreError::NotFound {
-                entity: "run",
-                id: run.to_string(),
-            }),
-        }
+    fn fail_run(
+        &self,
+        run: RunId,
+        failure: &str,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = Result<()>> {
+        self.fail_run_impl(run, failure, at)
     }
 
-    /// Plan M2 D7: the run's terminal move, one transaction (`finish_run_on`).
-    ///
-    /// [`promote_step`](WriteStore::promote_step) is the template: the run is taken `FOR UPDATE`
-    /// and every refusal is decided under the lock and before the `UPDATE`. The item is not
-    /// written (MOD-144): its progress is derived from its latest graph run.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "run" }`; [`StoreError::Constraint`] with
-    /// [`finish_run_needs_a_terminal_status`] for a non-terminal `to`, with
-    /// [`failure_disagrees_with_status`] when `failure` and `to` disagree, and with
-    /// [`illegal_move`]'s sentence when the run is already terminal.
-    async fn finish_run(
+    fn finish_run(
         &self,
         run: RunId,
         to: RunStatus,
         failure: Option<&str>,
         at: DateTime<Utc>,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        finish_run_on(&mut tx, run, to, failure, at).await?;
-        tx.commit().await.map_err(map_sqlx)
+    ) -> impl Future<Output = Result<()>> {
+        self.finish_run_impl(run, to, failure, at)
     }
 
-    /// MOD-133 D6: `run`'s records ordered by `repo_id` (Postgres orders `uuid` by its bytes, as
-    /// `MemStore`'s `RepoId` key does).
-    ///
-    /// # Errors
-    ///
-    /// Whatever the driver reports, through [`map_sqlx`].
-    async fn integrations(&self, run: RunId) -> Result<Vec<Integration>> {
-        sqlx::query_as!(
-            Integration,
-            r#"
-            SELECT run_id        AS "run_id: RunId",
-                   repo_id       AS "repo_id: RepoId",
-                   project_id    AS "project_id: ProjectId",
-                   mode          AS "mode: IntegrateMode",
-                   remote,
-                   target_branch,
-                   state         AS "state: IntegrationState",
-                   refusal,
-                   landed_hash,
-                   pr_ref,
-                   pr_url,
-                   created_at,
-                   updated_at
-              FROM integration
-             WHERE run_id = $1
-             ORDER BY repo_id
-            "#,
-            run.as_uuid(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)
+    fn integrations(&self, run: RunId) -> impl Future<Output = Result<Vec<Integration>>> {
+        self.integrations_impl(run)
     }
 
-    /// MOD-133 D6: one statement. Its first CTE locks every takeable record, the run joined for its
-    /// `executing_box_id`, in `(run_id, repo_id)` order `FOR UPDATE OF g SKIP LOCKED`; the `UPDATE`
-    /// then stamps the lease on exactly the rows it holds. Expiry is judged, and the new one
-    /// stamped, by `clock_timestamp()`, as [`take_lease`](WriteStore::take_lease) does.
-    ///
-    /// A take never waits on a row lock (the sweep rule of blueprint A-5): a record another take
-    /// holds is not this take's, so the walk's take of one run and the sweep's take of the whole box
-    /// cannot deadlock (`40P01`) over records of one run. A lock taken on a row a concurrent take
-    /// has just committed re-checks the `WHERE` against that committed row, so a record freshly
-    /// leased to another owner is not leased again: no record goes to two owners.
-    ///
-    /// MOD-133 M3 D5: a `pull_request` record with a `landed_hash` (its run branch pushed) is never
-    /// taken, whatever its lease: it waits for MOD-134 to open the pull request.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Constraint`] for a TTL out of range, before anything is read.
-    async fn take_integrations(
+    fn take_integrations(
         &self,
         box_id: BoxId,
         owner: Uuid,
         ttl: TimeDelta,
         run: Option<RunId>,
-    ) -> Result<Vec<Integration>> {
-        let ttl = lease_ttl_micros(ttl)?;
-        sqlx::query_as!(
-            Integration,
-            r#"
-            WITH c AS (
-                SELECT g.run_id, g.repo_id
-                  FROM integration g
-                  JOIN run r ON r.id = g.run_id
-                 WHERE r.executing_box_id = $1
-                   AND g.state = 'pending'
-                   AND NOT (g.mode = 'pull_request' AND g.landed_hash IS NOT NULL)
-                   AND ($4::uuid IS NULL OR g.run_id = $4)
-                   AND (g.lease_owner = $2 OR g.lease_owner IS NULL
-                        OR g.lease_expires_at IS NULL OR g.lease_expires_at <= clock_timestamp())
-                 ORDER BY g.run_id, g.repo_id
-                   FOR UPDATE OF g SKIP LOCKED
-            ),
-            taken AS (
-                UPDATE integration g
-                   SET lease_box_id     = $1,
-                       lease_owner      = $2,
-                       lease_expires_at = clock_timestamp() + $3::bigint * interval '1 microsecond'
-                  FROM c
-                 WHERE g.run_id = c.run_id
-                   AND g.repo_id = c.repo_id
-             RETURNING g.*
-            )
-            SELECT run_id        AS "run_id: RunId",
-                   repo_id       AS "repo_id: RepoId",
-                   project_id    AS "project_id: ProjectId",
-                   mode          AS "mode: IntegrateMode",
-                   remote,
-                   target_branch,
-                   state         AS "state: IntegrationState",
-                   refusal,
-                   landed_hash,
-                   pr_ref,
-                   pr_url,
-                   created_at,
-                   updated_at
-              FROM taken
-             ORDER BY run_id, repo_id
-            "#,
-            box_id.as_uuid(),
-            owner,
-            ttl,
-            run.map(RunId::as_uuid),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)
+    ) -> impl Future<Output = Result<Vec<Integration>>> {
+        self.take_integrations_impl(box_id, owner, ttl, run)
     }
 
-    /// MOD-133 D6: one `UPDATE` guarded by `state = 'pending' AND lease_owner = $3`; a row it
-    /// does not match (lost lease, settled, unknown) is `Ok(false)` with nothing written.
-    ///
-    /// MOD-133 M3 D5: [`LandOutcome::Pushed`] keeps the record `pending` with `landed_hash` set,
-    /// and its `UPDATE` also requires `mode = 'pull_request'` (`$7`), so a pushed outcome on any
-    /// other mode's record is `Ok(false)` too.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the driver reports, through [`map_sqlx`].
-    async fn settle_integration(
+    fn settle_integration(
         &self,
         run: RunId,
         repo: RepoId,
         owner: Uuid,
         outcome: &LandOutcome,
-    ) -> Result<bool> {
-        let pushed = matches!(outcome, LandOutcome::Pushed { .. });
-        let (state, landed_hash, refusal) = match outcome {
-            LandOutcome::Landed { hash } => (IntegrationState::Landed, Some(hash.as_str()), None),
-            LandOutcome::Pushed { hash } => (IntegrationState::Pending, Some(hash.as_str()), None),
-            LandOutcome::Refused { reason } => {
-                (IntegrationState::Refused, None, Some(reason.as_str()))
-            }
-        };
-        let settled = sqlx::query!(
-            "UPDATE integration \
-                SET state            = $4, \
-                    landed_hash      = $5, \
-                    refusal          = $6, \
-                    lease_box_id     = NULL, \
-                    lease_owner      = NULL, \
-                    lease_expires_at = NULL \
-              WHERE run_id = $1 AND repo_id = $2 \
-                AND state = 'pending' AND lease_owner = $3 \
-                AND (NOT $7::boolean OR mode = 'pull_request')",
-            run.as_uuid(),
-            repo.as_uuid(),
-            owner,
-            state as IntegrationState,
-            landed_hash,
-            refusal,
-            pushed,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        Ok(settled == 1)
+    ) -> impl Future<Output = Result<bool>> {
+        self.settle_integration_impl(run, repo, owner, outcome)
     }
 
-    /// MOD-133 M2 E5: one `UPDATE` of `run`'s `refused` records back to `pending`, `refusal` and
-    /// the lease cleared (`chk_integration_refusal` holds: no `refused` row is left with a null
-    /// refusal, no `pending` one with a reason); `trg_integration_updated_at` moves `updated_at`.
-    /// A run with nothing refused moves nothing and answers `0`.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the driver reports, through [`map_sqlx`].
-    async fn retry_landing(&self, run: RunId) -> Result<usize> {
-        let moved = sqlx::query!(
-            "UPDATE integration \
-                SET state            = 'pending', \
-                    refusal          = NULL, \
-                    lease_box_id     = NULL, \
-                    lease_owner      = NULL, \
-                    lease_expires_at = NULL \
-              WHERE run_id = $1 AND state = 'refused'",
-            run.as_uuid(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        Ok(usize::try_from(moved).unwrap_or(usize::MAX))
+    fn retry_landing(&self, run: RunId) -> impl Future<Output = Result<usize>> {
+        self.retry_landing_impl(run)
     }
 
-    /// MOD-132 M2 P5: one transaction: the run's fence (`collect_fence`, naming the prepare row),
-    /// the repo read `FOR KEY SHARE` (an unknown one is the shared sentence, not the driver's
-    /// `23503`), then the insert, `ON CONFLICT DO NOTHING`.
-    ///
-    /// # Errors
-    ///
-    /// The refusals [`WriteStore::record_prepared`] lists, and whatever the driver reports,
-    /// through [`map_sqlx`].
-    async fn record_prepared(&self, fence: StepFence, row: &NewRunCollect) -> Result<bool> {
-        if let Some(refusal) = row.refusal() {
-            return Err(StoreError::Constraint(refusal));
-        }
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        collect_fence(&mut tx, fence, row.run_id, PREPARE_KEY).await?;
-        let repo = sqlx::query_scalar!(
-            r#"SELECT id AS "id: RepoId" FROM repo WHERE id = $1 FOR KEY SHARE"#,
-            row.repo_id.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        if repo.is_none() {
-            return Err(StoreError::Constraint(references_no_row(
-                "run_collect.repo_id",
-                row.repo_id,
-                "repo",
-            )));
-        }
-        let inserted = sqlx::query!(
-            "INSERT INTO run_collect (run_id, repo_id, target_dir, run_branch, base, local_branch) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (run_id, repo_id) DO NOTHING",
-            row.run_id.as_uuid(),
-            row.repo_id.as_uuid(),
-            row.target_dir,
-            row.run_branch,
-            row.base,
-            row.local_branch,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(inserted == 1)
+    fn record_prepared(
+        &self,
+        fence: StepFence,
+        row: &NewRunCollect,
+    ) -> impl Future<Output = Result<bool>> {
+        self.record_prepared_impl(fence, row)
     }
 
-    /// MOD-132 M2 P5: `run`'s rows ordered by `repo_id` (Postgres orders `uuid` by its bytes, as
-    /// `MemStore`'s `RepoId` key does). Read on the pool.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the driver reports, through [`map_sqlx`]; [`StoreError::Backend`] for a stored
-    /// consent that does not decode.
-    async fn run_collects(&self, run: RunId) -> Result<Vec<RunCollect>> {
-        sqlx::query_as!(
-            RunCollectRow,
-            r#"
-            SELECT run_id         AS "run_id: RunId",
-                   repo_id        AS "repo_id: RepoId",
-                   target_dir,
-                   run_branch,
-                   base,
-                   local_branch,
-                   state          AS "state: CollectState",
-                   tip,
-                   rewritten_from,
-                   local_tip,
-                   config_paths,
-                   refusal,
-                   consent,
-                   requested_by   AS "requested_by: UserId",
-                   requested_at,
-                   updated_at
-              FROM run_collect
-             WHERE run_id = $1
-             ORDER BY repo_id
-            "#,
-            run.as_uuid(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .into_iter()
-        .map(RunCollectRow::into_model)
-        .collect()
+    fn run_collects(&self, run: RunId) -> impl Future<Output = Result<Vec<RunCollect>>> {
+        self.run_collects_impl(run)
     }
 
-    /// MOD-132 M2 P8: one transaction: the fence (naming the collect row), then `prepared ->
-    /// waiting`, stamped at the store's clock.
-    ///
-    /// # Errors
-    ///
-    /// The refusals [`WriteStore::await_collect`] lists, and whatever the driver reports, through
-    /// [`map_sqlx`].
-    async fn await_collect(&self, fence: StepFence, run: RunId) -> Result<usize> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        collect_fence(&mut tx, fence, run, COLLECT_KEY).await?;
-        let moved = sqlx::query!(
-            "UPDATE run_collect SET state = 'waiting', updated_at = clock_timestamp() \
-              WHERE run_id = $1 AND state = 'prepared'",
-            run.as_uuid(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(usize::try_from(moved).unwrap_or(usize::MAX))
+    fn await_collect(&self, fence: StepFence, run: RunId) -> impl Future<Output = Result<usize>> {
+        self.await_collect_impl(fence, run)
     }
 
-    /// MOD-132 M2 P10: one transaction in MemStore's order: the run read `FOR SHARE` (a park or
-    /// an unpark racing the request waits for it), its status, the user, then the one `UPDATE`.
-    /// The consents travel as one JSON object keyed by repo id, the first consent naming a repo
-    /// winning; `->` answers `NULL` for a repo with none.
-    ///
-    /// # Errors
-    ///
-    /// The refusals [`WriteStore::request_collect`] lists, and whatever the driver reports,
-    /// through [`map_sqlx`].
-    async fn request_collect(
+    fn request_collect(
         &self,
         run: RunId,
         consents: &[(RepoId, CollectConsent)],
         user: UserId,
         at: DateTime<Utc>,
-    ) -> Result<RequestCollect> {
-        let mut by_repo = serde_json::Map::new();
-        for (repo, consent) in consents {
-            let key = repo.as_uuid().to_string();
-            if !by_repo.contains_key(&key) {
-                let value = serde_json::to_value(consent).map_err(|error| {
-                    StoreError::Backend(format!("a collect consent does not encode: {error}"))
-                })?;
-                by_repo.insert(key, value);
-            }
-        }
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let status = sqlx::query_scalar!(
-            r#"SELECT status AS "status: RunStatus" FROM run WHERE id = $1 FOR SHARE"#,
-            run.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "run",
-            id: run.to_string(),
-        })?;
-        if status != RunStatus::AwaitingApproval {
-            return Ok(RequestCollect::RunNotWaiting);
-        }
-        let known = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM app_user WHERE id = $1) AS "known!""#,
-            user.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        if !known {
-            return Err(StoreError::Constraint(references_no_row(
-                "run_collect.requested_by",
-                user,
-                "app_user",
-            )));
-        }
-        let moved = sqlx::query!(
-            "UPDATE run_collect \
-                SET state        = 'requested', \
-                    refusal      = NULL, \
-                    consent      = $2::jsonb -> repo_id::text, \
-                    requested_by = $3, \
-                    requested_at = $4, \
-                    updated_at   = $4 \
-              WHERE run_id = $1 AND state IN ('waiting', 'needs_consent', 'refused')",
-            run.as_uuid(),
-            Value::Object(by_repo),
-            user.as_uuid(),
-            at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(if moved == 0 {
-            RequestCollect::NothingToCollect
-        } else {
-            RequestCollect::Requested(usize::try_from(moved).unwrap_or(usize::MAX))
-        })
+    ) -> impl Future<Output = Result<RequestCollect>> {
+        self.request_collect_impl(run, consents, user, at)
     }
 
-    /// MOD-132 M2 P10: the box's parked runs with a `requested` row, by `(queued_at, id)`; the
-    /// first `EXISTS` is served by `idx_run_collect_requested`. R1 F2: also a parked run with at
-    /// least one row and every row home (`collected` or `nothing`), read through the primary
-    /// key's `run_id` prefix. Read on the pool.
-    ///
-    /// # Errors
-    ///
-    /// The backend's own failures only.
-    async fn pending_collects(&self, box_id: BoxId) -> Result<Vec<RunId>> {
-        sqlx::query_scalar!(
-            r#"
-            SELECT r.id AS "id: RunId"
-              FROM run r
-             WHERE r.status = 'awaiting_approval' AND r.executing_box_id = $1
-               AND (EXISTS (SELECT 1 FROM run_collect c
-                             WHERE c.run_id = r.id AND c.state = 'requested')
-                    OR (EXISTS (SELECT 1 FROM run_collect c WHERE c.run_id = r.id)
-                        AND NOT EXISTS (SELECT 1 FROM run_collect c
-                                         WHERE c.run_id = r.id
-                                           AND c.state NOT IN ('collected', 'nothing'))))
-             ORDER BY r.queued_at, r.id
-            "#,
-            box_id.as_uuid(),
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)
+    fn pending_collects(&self, box_id: BoxId) -> impl Future<Output = Result<Vec<RunId>>> {
+        self.pending_collects_impl(box_id)
     }
 
-    /// MOD-132 M2 P9: one transaction: the fence (naming the collect row), then the `requested`
-    /// row's move with every outcome fact overwritten and the consent cleared.
-    ///
-    /// # Errors
-    ///
-    /// The refusals [`WriteStore::settle_collect`] lists, and whatever the driver reports,
-    /// through [`map_sqlx`].
-    async fn settle_collect(
+    fn settle_collect(
         &self,
         fence: StepFence,
         run: RunId,
         repo: RepoId,
         outcome: &CollectSettle,
         at: DateTime<Utc>,
-    ) -> Result<bool> {
-        if let Some(refusal) = outcome.refusal() {
-            return Err(StoreError::Constraint(refusal));
-        }
-        let (tip, rewritten_from, config_paths, refusal): (
-            Option<&str>,
-            Option<&str>,
-            &[String],
-            Option<&str>,
-        ) = match outcome {
-            CollectSettle::Collected { tip } => (Some(tip), None, &[], None),
-            CollectSettle::Nothing => (None, None, &[], None),
-            CollectSettle::NeedsConsent {
-                tip,
-                rewritten_from,
-                config_paths,
-                ..
-            } => (Some(tip), rewritten_from.as_deref(), config_paths, None),
-            CollectSettle::Refused { reason } => (None, None, &[], Some(reason)),
-        };
-        // MOD-132 M3 P1: only `needs_consent` holds a local tip; every other settle clears it.
-        let local_tip = match outcome {
-            CollectSettle::NeedsConsent { local_tip, .. } => local_tip.as_deref(),
-            CollectSettle::Collected { .. }
-            | CollectSettle::Nothing
-            | CollectSettle::Refused { .. } => None,
-        };
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        collect_fence(&mut tx, fence, run, COLLECT_KEY).await?;
-        let moved = sqlx::query!(
-            "UPDATE run_collect \
-                SET state          = $3, \
-                    tip            = $4, \
-                    rewritten_from = $5, \
-                    local_tip      = $6, \
-                    config_paths   = $7, \
-                    refusal        = $8, \
-                    consent        = NULL, \
-                    updated_at     = $9 \
-              WHERE run_id = $1 AND repo_id = $2 AND state = 'requested'",
-            run.as_uuid(),
-            repo.as_uuid(),
-            outcome.state().as_str(),
-            tip,
-            rewritten_from,
-            local_tip,
-            config_paths,
-            refusal,
-            at,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(moved == 1)
+    ) -> impl Future<Output = Result<bool>> {
+        self.settle_collect_impl(fence, run, repo, outcome, at)
     }
 
-    /// `R-TUI-9`'s close-out: [`close_out_accepted`](WriteStore::close_out_accepted) with no
-    /// re-confirmations (MOD-135 S8), whose body this is.
-    ///
-    /// # Errors
-    ///
-    /// Every error of [`close_out_accepted`](WriteStore::close_out_accepted) but its citation
-    /// refusals.
-    async fn close_out(
+    fn close_out(
         &self,
         item: ItemId,
         resolution: Resolution,
         names: Option<ItemId>,
         summary: NewDocument,
         commits: &[RunStepCommit],
-    ) -> Result<Document> {
-        Box::pin(self.close_out_accepted(
-            item,
-            &CloseOutAccept::new(resolution, names),
-            summary,
-            commits,
-        ))
-        .await
+    ) -> impl Future<Output = Result<Document>> {
+        self.close_out_impl(item, resolution, names, summary, commits)
     }
 
-    /// `R-TUI-9`'s close-out as a person accepted it on the checklist (MOD-135 S8): the summary,
-    /// the commits, the link, the re-confirmed citations and the item's move to `closed`, one
-    /// transaction (plan D6), refused while any run of the item is still active.
-    ///
-    /// The item's row is taken `FOR UPDATE` before any read the close-out decides on (after the
-    /// named `duplicate`'s advisory lock and, in id order, the named item's `FOR KEY SHARE`:
-    /// MOD-150 M2 D4, review L1) and held to the commit, which is what makes the
-    /// three effects one act rather than three: it is the lock
-    /// [`write_document`](WriteStore::write_document) needs to allocate the summary's version, and
-    /// it is also what stops a [`create_run`](WriteStore::create_run) from starting a run of this
-    /// item between the live-run probe and the `UPDATE` (MOD-144: `create_run` takes the same
-    /// lock), so the latest graph run the law reads cannot move under it either.
-    ///
-    /// The live-run probe orders by `(queued_at, id)` rather than taking any row, so the run the
-    /// sentence names is the same one [`MemStore`](htui_core::store::MemStore) names: with two
-    /// live runs the backends would otherwise disagree about which is "in the way".
-    ///
-    /// Every commit row's step is probed by `step_exists`, because the foreign key would make an
-    /// unknown step [`StoreError::Constraint`] where the contract says [`StoreError::NotFound`].
-    /// An unknown **repo** is left to the key (`23503`), which [`map_sqlx`] turns into
-    /// `Constraint`; it is raised at the insert rather than before it, and the transaction is what
-    /// makes the difference unobservable - nothing has been committed when it fires.
-    ///
-    /// The insert is `insert_document` and not the trait method, which would open a transaction
-    /// of its own; the closing `UPDATE` is [`transition`](WriteStore::transition)'s statement with
-    /// `closed_at` fixed, since `closed` is terminal by construction here. Its `AND status = $2`
-    /// cannot miss under the row lock, and is kept as the assertion that it cannot.
-    ///
-    /// Guard order, every guard before any write (S8): `NotFound` item, live run, summary kind,
-    /// summary item, `closes_from`, landed work (S4: the latest graph run's records, read under
-    /// the item lock; nothing moves a record out of `landed`, so they need no lock of their own),
-    /// the MOD-150 link rule, each accepted citation in the order given, then the commit steps.
-    /// Each citation is read as [`reconfirm`](WriteStore::reconfirm) reads it, the requirement
-    /// `FOR SHARE`, so a concurrent amend's `FOR UPDATE` either waits for this commit or commits
-    /// first and this answers [`reconfirm_saw_another_version`]. Those share locks are taken in id
-    /// order **before** the item row (MOD-135 R1a): an amend decided by this very item holds the
-    /// requirement `FOR UPDATE` and then takes `FOR KEY SHARE` on the item for its inserts' foreign
-    /// keys, so the item-first order deadlocked against it (`40P01`). Writes, in order: the
-    /// document, the commits, the link, the re-stamps (each to the version the person saw) and the
-    /// item.
-    ///
-    /// That order opens a cycle with [`delete_project`](WriteStore::delete_project) (MOD-135 R2a):
-    /// it holds the project's items, then its cascade needs the requirements `FOR UPDATE`, and
-    /// Postgres aborts the close-out waiting on its item. Up to `CLOSE_OUT_ATTEMPTS` runs of the
-    /// whole transaction, which writes nothing before its commit; the next one waits for the
-    /// delete and answers `NotFound` for the item. The constant is named rather than linked: it is
-    /// private and this doc comment is public.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "item" }`, `{ entity: "item_requirement" }` for an
-    /// accepted citation that is not live ([`citation_key`]), or `{ entity: "run_step" }` for a
-    /// commit row naming a step that does not exist; [`StoreError::Constraint`] when a run of the
-    /// item is live (`queued | running | awaiting_approval | stopped`), when `summary.kind` is not
-    /// `summary`, when `summary.item_id` is not `item`, when `resolution` does not close the item
-    /// under ANA-35 §7.1's law ([`Resolution::closes_from`]: `done`/`concluded` need an `open`
-    /// item whose latest graph run is `done`; [`resolution_not_closable`] names its
-    /// [`ItemState`]), when `done`/`concluded` would close over an unlanded record of that run
-    /// ([`close_out_landed_refusal`]), on the MOD-150 link rule, for an accepted `addresses` /
-    /// `reserves` citation of a withdrawn requirement ([`withdrawn_requirement_cited`]) or of a
-    /// requirement now at another version than the one seen
-    /// ([`reconfirm_saw_another_version`]), when a commit row names an unknown repo, or when the
-    /// summary duplicates a document id or names an unknown `created_by` /
-    /// `produced_by_step_id`. No refusal writes anything. [`StoreError::Backend`] with the
-    /// driver's `40P01` when every attempt lost a deadlock.
-    async fn close_out_accepted(
+    fn close_out_accepted(
         &self,
         item: ItemId,
         accept: &CloseOutAccept,
         summary: NewDocument,
         commits: &[RunStepCommit],
-    ) -> Result<Document> {
-        let mut attempt = 1;
-        loop {
-            match Box::pin(self.close_out_accepted_once(item, accept, summary.clone(), commits))
-                .await?
-            {
-                Ok(written) => return Ok(written),
-                Err(_) if attempt < CLOSE_OUT_ATTEMPTS => attempt += 1,
-                Err(err) => return Err(map_sqlx(err)),
-            }
-        }
+    ) -> impl Future<Output = Result<Document>> {
+        self.close_out_accepted_impl(item, accept, summary, commits)
     }
 
-    /// One `item_note`: ANA-2 invariant 7's refusal note, and the one thing a refusing gate always
-    /// leaves behind.
-    ///
-    /// No guard of its own. Every refusal [`MemStore`](htui_core::store::MemStore) spells out is a
-    /// key of the table - `item_note_pkey` on a repeated id, and the three foreign keys on
-    /// `item_id`, `created_by` and `via_step_id` (the last added at `0001_init.sql:591`, which is
-    /// what makes a dangling step a `23503` here rather than a silently stored orphan). [`map_sqlx`]
-    /// turns all four into [`StoreError::Constraint`].
-    ///
-    /// `created_at` is the caller's (F-S), so the note a chat writes and the note the pane shows
-    /// carry the instant the author wrote at rather than the instant the row landed.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Constraint`] on an unknown item, author, box or step, or a duplicate id.
-    async fn add_note(&self, note: NewNote) -> Result<Note> {
-        sqlx::query_as!(
-            Note,
-            r#"
-            INSERT INTO item_note (id, item_id, body, created_by, box_id, via_step_id, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            RETURNING id          AS "id: htui_core::model::NoteId",
-                      item_id     AS "item_id: ItemId",
-                      body,
-                      created_by  AS "created_by: UserId",
-                      box_id      AS "box_id: BoxId",
-                      via_step_id AS "via_step_id: StepId",
-                      created_at
-            "#,
-            note.id.as_uuid(),
-            note.item_id.as_uuid(),
-            note.body,
-            note.created_by.as_uuid(),
-            note.box_id.map(BoxId::as_uuid),
-            note.via_step_id.map(StepId::as_uuid),
-            note.created_at,
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_sqlx)
+    fn add_note(&self, note: NewNote) -> impl Future<Output = Result<Note>> {
+        self.add_note_impl(note)
     }
 
-    // ---- ANA-11 §5.1 (MOD-38) ----
-
-    /// The spec header's compare-and-set (plan D9), one statement per branch plus
-    /// `cas_miss`'s follow-up read on a miss.
-    ///
-    /// `None` is an `INSERT ... ON CONFLICT DO NOTHING`, so a header that already exists is
-    /// untouched and answered `Stale`; `Some(v)` is an `UPDATE ... WHERE version = v`, and a miss
-    /// with no row at all is `NotFound`. `updated_at` is the column default on the insert and the
-    /// trigger's on the update.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "requirement_spec" }` for `Some(_)` with no header;
-    /// [`StoreError::Constraint`] for a project or owner that names no row (`23503`).
-    async fn set_requirement_spec(
+    fn set_requirement_spec(
         &self,
         project: ProjectId,
         expected_version: Option<i32>,
         owner_id: UserId,
         preamble: String,
-    ) -> Result<CasOutcome<RequirementSpec>> {
-        let written = match expected_version {
-            None => sqlx::query_as!(
-                RequirementSpec,
-                r#"
-                INSERT INTO requirement_spec (project_id, owner_id, preamble)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (project_id) DO NOTHING
-                RETURNING project_id AS "project_id: ProjectId",
-                          owner_id   AS "owner_id: UserId",
-                          preamble,
-                          version,
-                          updated_at
-                "#,
-                project.as_uuid(),
-                owner_id.as_uuid(),
-                preamble,
-            )
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx)?,
-            Some(version) => sqlx::query_as!(
-                RequirementSpec,
-                r#"
-                UPDATE requirement_spec
-                   SET owner_id = $3, preamble = $4, version = version + 1
-                 WHERE project_id = $1 AND version = $2
-                RETURNING project_id AS "project_id: ProjectId",
-                          owner_id   AS "owner_id: UserId",
-                          preamble,
-                          version,
-                          updated_at
-                "#,
-                project.as_uuid(),
-                version,
-                owner_id.as_uuid(),
-                preamble,
-            )
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx)?,
-        };
-
-        match written {
-            Some(row) => Ok(CasOutcome::Applied(row)),
-            None => cas_miss(
-                self.requirement_spec(project).await?,
-                "requirement_spec",
-                project,
-            ),
-        }
+    ) -> impl Future<Output = Result<CasOutcome<RequirementSpec>>> {
+        self.set_requirement_spec_impl(project, expected_version, owner_id, preamble)
     }
 
-    /// One `requirement_area` row. The code is checked here, before the insert, so the refusal
-    /// is [`invalid_area_code`]'s sentence on both stores rather than the `CHECK`'s own text.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Constraint`] for a code outside `^[A-Z][A-Z0-9]{1,15}$`, a code the project
-    /// already has or a duplicate id (`23505`), or an unknown project (`23503`).
-    async fn create_requirement_area(&self, new: NewRequirementArea) -> Result<RequirementArea> {
-        if !RequirementArea::code_is_valid(&new.code) {
-            return Err(StoreError::Constraint(invalid_area_code(&new.code)));
-        }
-        sqlx::query_as!(
-            RequirementArea,
-            r#"
-            INSERT INTO requirement_area (id, project_id, code, title, description, position)
-            VALUES ($1, $2, $3, $4, $5, $6)
-            RETURNING id         AS "id: RequirementAreaId",
-                      project_id AS "project_id: ProjectId",
-                      code,
-                      title,
-                      description,
-                      position,
-                      updated_at
-            "#,
-            new.id.as_uuid(),
-            new.project_id.as_uuid(),
-            new.code,
-            new.title,
-            new.description,
-            new.position,
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_sqlx)
+    fn create_requirement_area(
+        &self,
+        new: NewRequirementArea,
+    ) -> impl Future<Output = Result<RequirementArea>> {
+        self.create_requirement_area_impl(new)
     }
 
-    /// Mints a requirement in one transaction: `mint_in` between a begin and a commit.
-    ///
-    /// # Errors
-    ///
-    /// `mint_in`'s: [`StoreError::NotFound`] for an unknown area or parent,
-    /// [`StoreError::Constraint`] for a parent out of reach, a nested child in another area, a
-    /// withdrawn parent, a duplicate id or a `created_by` / `box_id` that names no row.
-    async fn mint_requirement(
+    fn mint_requirement(
         &self,
         area: RequirementAreaId,
         new: NewRequirement,
-    ) -> Result<Requirement> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let minted = mint_in(&mut tx, area, new).await?;
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(minted)
+    ) -> impl Future<Output = Result<Requirement>> {
+        self.mint_requirement_impl(area, new)
     }
 
-    /// MOD-118 M3 D1: `mint_in` per element, in batch order, in one transaction. The first
-    /// refusal returns before the commit, so the dropped transaction takes every row, revision
-    /// and counter of the batch with it. A later element's `FOR SHARE` read of a parent minted
-    /// earlier in the batch sees it, the same transaction having written it; counter rows are
-    /// locked in batch order (D3).
-    ///
-    /// # Errors
-    ///
-    /// `mint_in`'s, for the first element refused; [`StoreError::Constraint`]
-    /// ([`requirement_batch_empty`]) for an empty batch.
-    async fn mint_requirements(
+    fn mint_requirements(
         &self,
         batch: Vec<(RequirementAreaId, NewRequirement)>,
-    ) -> Result<Vec<Requirement>> {
-        if batch.is_empty() {
-            return Err(StoreError::Constraint(requirement_batch_empty()));
-        }
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let mut minted = Vec::with_capacity(batch.len());
-        for (area, new) in batch {
-            minted.push(mint_in(&mut tx, area, new).await?);
-        }
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(minted)
+    ) -> impl Future<Output = Result<Vec<Requirement>>> {
+        self.mint_requirements_impl(batch)
     }
 
-    /// `revise_requirement` with the patch's columns and reason, and an `amends` citation.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "requirement" }`; [`StoreError::Constraint`] for a
-    /// withdrawn requirement ([`requirement_withdrawn`]) or an `amended_by` / author / box that
-    /// names no row.
-    async fn amend_requirement(
+    fn amend_requirement(
         &self,
         id: RequirementId,
         expected_version: i32,
         patch: RequirementPatch,
         amended_by: ItemId,
-    ) -> Result<RequirementUpdate> {
-        revise_requirement(
-            &self.pool,
-            id,
-            expected_version,
-            RequirementEdit {
-                body: patch.body,
-                rationale: patch.rationale,
-                priority: patch.priority,
-                state: None,
-                author_id: patch.author_id,
-                box_id: patch.box_id,
-                reason: patch.reason,
-                decided_by: amended_by,
-                kind: CitationKind::Amends,
-            },
-        )
-        .await
+    ) -> impl Future<Output = Result<RequirementUpdate>> {
+        self.amend_requirement_impl(id, expected_version, patch, amended_by)
     }
 
-    /// `revise_requirement` to `state = withdrawn`, reason `withdrawn`, and a `withdraws`
-    /// citation.
-    ///
-    /// # Errors
-    ///
-    /// As [`amend_requirement`](WriteStore::amend_requirement), an already-withdrawn requirement
-    /// included.
-    async fn withdraw_requirement(
+    fn withdraw_requirement(
         &self,
         id: RequirementId,
         expected_version: i32,
         withdrawn_by: ItemId,
         author_id: UserId,
         box_id: Option<BoxId>,
-    ) -> Result<RequirementUpdate> {
-        revise_requirement(
-            &self.pool,
-            id,
-            expected_version,
-            RequirementEdit {
-                body: None,
-                rationale: None,
-                priority: None,
-                state: Some(RequirementState::Withdrawn),
-                author_id,
-                box_id,
-                reason: "withdrawn".to_owned(),
-                decided_by: withdrawn_by,
-                kind: CitationKind::Withdraws,
-            },
-        )
-        .await
+    ) -> impl Future<Output = Result<RequirementUpdate>> {
+        self.withdraw_requirement_impl(id, expected_version, withdrawn_by, author_id, box_id)
     }
 
-    /// Upserts a live citation at the requirement's current version (plan D10), one transaction.
-    ///
-    /// The requirement is read `FOR SHARE`, which a concurrent amend or withdraw's `FOR UPDATE`
-    /// waits on: the state the withdrawn rule is decided against and the version the row is
-    /// stamped with are the ones the citation commits beside. The upsert revives a tombstone and
-    /// overwrites `proposed_by_step_id`.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "item" }` then `{ entity: "requirement" }`;
-    /// [`StoreError::Constraint`] for an `addresses` / `reserves` citation of a withdrawn
-    /// requirement ([`withdrawn_requirement_cited`]) or a step that names no row (`23503`).
-    async fn cite(
+    fn cite(
         &self,
         item: ItemId,
         requirement: RequirementId,
         kind: CitationKind,
         proposed_by: Option<StepId>,
-    ) -> Result<ItemRequirement> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-
-        sqlx::query_scalar!("SELECT 1 FROM item WHERE id = $1", item.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-            .ok_or_else(|| StoreError::NotFound {
-                entity: "item",
-                id: item.to_string(),
-            })?;
-        let Some(cited) = sqlx::query!(
-            r#"
-            SELECT key     AS "key!",
-                   state   AS "state: RequirementState",
-                   version
-              FROM requirement WHERE id = $1 FOR SHARE
-            "#,
-            requirement.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        else {
-            return Err(StoreError::NotFound {
-                entity: "requirement",
-                id: requirement.to_string(),
-            });
-        };
-        if cited.state == RequirementState::Withdrawn
-            && matches!(kind, CitationKind::Addresses | CitationKind::Reserves)
-        {
-            return Err(StoreError::Constraint(withdrawn_requirement_cited(
-                &cited.key, kind,
-            )));
-        }
-
-        let row = sqlx::query_as!(
-            ItemRequirement,
-            r#"
-            INSERT INTO item_requirement (item_id, requirement_id, kind, requirement_version,
-                                          proposed_by_step_id)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (item_id, requirement_id, kind) DO UPDATE
-               SET requirement_version = EXCLUDED.requirement_version,
-                   proposed_by_step_id = EXCLUDED.proposed_by_step_id,
-                   deleted_at          = NULL
-            RETURNING item_id             AS "item_id: ItemId",
-                      requirement_id      AS "requirement_id: RequirementId",
-                      kind                AS "kind: CitationKind",
-                      requirement_version,
-                      proposed_by_step_id AS "proposed_by_step_id: StepId",
-                      created_at,
-                      updated_at,
-                      deleted_at
-            "#,
-            item.as_uuid(),
-            requirement.as_uuid(),
-            kind.as_str(),
-            cited.version,
-            proposed_by.map(StepId::as_uuid),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(row)
+    ) -> impl Future<Output = Result<ItemRequirement>> {
+        self.cite_impl(item, requirement, kind, proposed_by)
     }
 
-    /// Tombstones a live citation: `deleted_at` is set, the row stays (plan D10).
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "item_requirement", id: citation_key(..) }` when no
-    /// live row matches, a tombstone included.
-    async fn uncite(
+    fn uncite(
         &self,
         item: ItemId,
         requirement: RequirementId,
         kind: CitationKind,
-    ) -> Result<()> {
-        let tombstoned = sqlx::query!(
-            "UPDATE item_requirement SET deleted_at = clock_timestamp() \
-              WHERE item_id = $1 AND requirement_id = $2 AND kind = $3 AND deleted_at IS NULL",
-            item.as_uuid(),
-            requirement.as_uuid(),
-            kind.as_str(),
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if tombstoned == 0 {
-            return Err(StoreError::NotFound {
-                entity: "item_requirement",
-                id: citation_key(item, requirement, kind),
-            });
-        }
-        Ok(())
+    ) -> impl Future<Output = Result<()>> {
+        self.uncite_impl(item, requirement, kind)
     }
 
-    /// Re-stamps a live citation at the requirement's current version, which clears `suspect`
-    /// (plan D11), one transaction.
-    ///
-    /// The requirement is read `FOR SHARE`, as in [`cite`](WriteStore::cite), so the withdrawn
-    /// rule is decided against the state the re-stamp commits beside.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] `{ entity: "item_requirement", id: citation_key(..) }` when no
-    /// live row matches, a tombstone included; then [`StoreError::Constraint`] for an
-    /// `addresses` / `reserves` citation of a withdrawn requirement
-    /// ([`withdrawn_requirement_cited`]), which `cite` would not stamp either (plan D10).
-    async fn reconfirm(
+    fn reconfirm(
         &self,
         item: ItemId,
         requirement: RequirementId,
         kind: CitationKind,
-    ) -> Result<ItemRequirement> {
-        let not_found = || StoreError::NotFound {
-            entity: "item_requirement",
-            id: citation_key(item, requirement, kind),
-        };
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-
-        let cited = sqlx::query!(
-            r#"
-            SELECT r.key   AS "key!",
-                   r.state AS "state: RequirementState"
-              FROM item_requirement ir
-              JOIN requirement r ON r.id = ir.requirement_id
-             WHERE ir.item_id = $1 AND ir.requirement_id = $2 AND ir.kind = $3
-               AND ir.deleted_at IS NULL
-               FOR SHARE OF r
-            "#,
-            item.as_uuid(),
-            requirement.as_uuid(),
-            kind.as_str(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(not_found)?;
-        if cited.state == RequirementState::Withdrawn
-            && matches!(kind, CitationKind::Addresses | CitationKind::Reserves)
-        {
-            return Err(StoreError::Constraint(withdrawn_requirement_cited(
-                &cited.key, kind,
-            )));
-        }
-
-        let row = sqlx::query_as!(
-            ItemRequirement,
-            r#"
-            UPDATE item_requirement ir
-               SET requirement_version = r.version
-              FROM requirement r
-             WHERE r.id = ir.requirement_id
-               AND ir.item_id = $1 AND ir.requirement_id = $2 AND ir.kind = $3
-               AND ir.deleted_at IS NULL
-            RETURNING ir.item_id             AS "item_id!: ItemId",
-                      ir.requirement_id      AS "requirement_id!: RequirementId",
-                      ir.kind                AS "kind!: CitationKind",
-                      ir.requirement_version AS "requirement_version!",
-                      ir.proposed_by_step_id AS "proposed_by_step_id?: StepId",
-                      ir.created_at          AS "created_at!",
-                      ir.updated_at          AS "updated_at!",
-                      ir.deleted_at          AS "deleted_at?"
-            "#,
-            item.as_uuid(),
-            requirement.as_uuid(),
-            kind.as_str(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .ok_or_else(not_found)?;
-
-        tx.commit().await.map_err(map_sqlx)?;
-        Ok(row)
+    ) -> impl Future<Output = Result<ItemRequirement>> {
+        self.reconfirm_impl(item, requirement, kind)
     }
 
     // -- MOD-42: the permission and control relay (plan D1-D5, D12-D14); the bodies are
@@ -7679,376 +4741,23 @@ impl PgStore {
         tx.commit().await.map_err(map_sqlx)?;
         Ok(Some(reach))
     }
-
-    /// One attempt of [`close_out_accepted`](WriteStore::close_out_accepted), whose doc is the
-    /// contract (MOD-135 R2a). `Ok(Err(_))` is the driver's `40P01`/`40001` at the item lock: the
-    /// transaction was rolled back with nothing written, and the caller may run it again.
-    ///
-    /// # Errors
-    ///
-    /// Every refusal and failure of `close_out_accepted` but that one.
-    async fn close_out_accepted_once(
-        &self,
-        item: ItemId,
-        accept: &CloseOutAccept,
-        summary: NewDocument,
-        commits: &[RunStepCommit],
-    ) -> Result<std::result::Result<Document, sqlx::Error>> {
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        match Box::pin(Self::close_out_on(&mut tx, item, accept, summary, commits)).await? {
-            Ok(written) => {
-                tx.commit().await.map_err(map_sqlx)?;
-                Ok(Ok(written))
-            }
-            Err(err) => Ok(Err(err)),
-        }
-    }
-
-    /// The close-out's statements on the caller's transaction `tx`, from its first lock to the
-    /// item's close, without the commit (MOD-135 M3): `close_out_accepted_once` commits it, and
-    /// `pg/draft.rs`'s `close_out_with_follow_ups` mints and links the accepted drafts after it in
-    /// the same transaction. `Ok(Err(_))` is the driver's `40P01`/`40001` at the item lock, which
-    /// the caller rolls back and may run again. A refusal answers before any write, so a caller
-    /// that drops `tx` on it writes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Every refusal and failure of `close_out_accepted` but the retryable one.
-    pub(super) async fn close_out_on(
-        tx: &mut PgConnection,
-        item: ItemId,
-        accept: &CloseOutAccept,
-        summary: NewDocument,
-        commits: &[RunStepCommit],
-    ) -> Result<std::result::Result<Document, sqlx::Error>> {
-        let (resolution, names) = (accept.resolution, accept.names);
-
-        // MOD-150 M2 D4: a named `duplicate` takes `propose_link`'s per-item advisory lock, so a
-        // concurrent agent proposal of another canonical meets the second-canonical check rather
-        // than `uq_item_link_one_canonical` (23505). It is taken first, before the item row lock:
-        // the proposal takes the advisory lock and then, inserting, a `FOR KEY SHARE` lock on this
-        // item row; the other order would deadlock against it.
-        if resolution == Resolution::Duplicate && names.is_some() {
-            Box::pin(advisory_xact_lock(
-                tx,
-                format!("item_link:duplicates:{item}"),
-            ))
-            .await?;
-        }
-
-        // MOD-135 R1a (review F1): the accepted requirements are share-locked, in id order,
-        // before the item row. `revise_requirement` (amend, withdraw) locks its requirement
-        // `FOR UPDATE` and then, inserting its revision and citation, takes `FOR KEY SHARE` on the
-        // deciding item; when that item is this one, holding it `FOR UPDATE` while waiting here
-        // closed a cycle (`40P01`). Nothing is refused here: an unknown id locks no row, and the
-        // guards below still decide each citation in the order given, under these same locks.
-        // R2a: this order opens a cycle with `delete_project` instead (it holds the item, then
-        // its cascade needs these rows `FOR UPDATE`); that one aborts the close-out at the item
-        // lock below, and `close_out_accepted` retries ([`CLOSE_OUT_ATTEMPTS`]).
-        let reconfirmed: Vec<Uuid> = accept
-            .reconfirm
-            .iter()
-            .map(|accepted| accepted.requirement.as_uuid())
-            .collect();
-        if !reconfirmed.is_empty() {
-            sqlx::query!(
-                "SELECT id FROM requirement WHERE id = ANY($1) ORDER BY id FOR SHARE",
-                &reconfirmed[..],
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        }
-
-        // Review L1: with a name, the two item rows are locked in id order, the closing one
-        // `FOR UPDATE` and the named one `FOR KEY SHARE` (its link insert's foreign-key lock,
-        // taken early). Two close-outs naming each other would otherwise each hold their own row
-        // and wait on the other's (`40P01`).
-        let named = names.filter(|named| *named != item);
-        if let Some(named) = named.filter(|named| named.as_uuid() < item.as_uuid()) {
-            Box::pin(key_share_item(tx, named)).await?;
-        }
-        // MOD-135 R2a: the likeliest wait of this transaction a cycle closes on. A
-        // `delete_project` holds the item `FOR NO KEY UPDATE` and its cascade then waits on a
-        // requirement locked above; Postgres aborts this side, and `close_out_accepted` runs it
-        // again. Narrower windows against the same delete are not retried and surface `40P01`:
-        // the requirements' `FOR SHARE` with several re-confirms (the cascade takes them in scan
-        // order), the named item's `key_share_item` mid-cascade, and the commit upsert against
-        // `release_repo_references`. Each needs a project delete during this close-out. With
-        // follow-ups (`pg/draft.rs`, MOD-135 M3 D4), two more: a `delete_project` cascading over
-        // a draft this write holds, met at `lock_pending`; a `delete_item_kind` setting an
-        // accepted draft's kind `NULL` while the mint waits on that kind.
-        let locked = match sqlx::query!(
-            r#"SELECT status     AS "status: Status",
-                      project_id AS "project_id: ProjectId"
-                 FROM item WHERE id = $1 FOR UPDATE"#,
-            item.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        {
-            Ok(locked) => locked,
-            Err(err) if is_serialization_failure(&err) => return Ok(Err(err)),
-            Err(err) => return Err(map_sqlx(err)),
-        };
-        let Some(locked) = locked else {
-            return Err(StoreError::NotFound {
-                entity: "item",
-                id: item.to_string(),
-            });
-        };
-        let status = locked.status;
-        if let Some(named) = named.filter(|named| named.as_uuid() > item.as_uuid()) {
-            Box::pin(key_share_item(tx, named)).await?;
-        }
-
-        if let Some(live) = sqlx::query!(
-            r#"
-            SELECT id     AS "id: RunId",
-                   status AS "status: RunStatus"
-              FROM run
-             WHERE item_id = $1 AND status IN ('queued','running','awaiting_approval','stopped','waiting')
-             ORDER BY queued_at, id
-             LIMIT 1
-            "#,
-            item.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        {
-            return Err(StoreError::Constraint(item_has_a_live_run(
-                item,
-                live.id,
-                live.status,
-            )));
-        }
-
-        if summary.kind != "summary" {
-            return Err(StoreError::Constraint(close_out_needs_a_summary(
-                &summary.kind,
-            )));
-        }
-        if summary.item_id != item {
-            return Err(StoreError::Constraint(summary_names_another_item(
-                item,
-                summary.item_id,
-            )));
-        }
-        // MOD-144: `done`/`concluded` need a finished item: its latest graph run, `cancelled`
-        // skipped, is `done`. Read under the item lock; no run can go live meanwhile (`create_run`
-        // takes the same lock).
-        let latest_run = sqlx::query!(
-            r#"SELECT id     AS "id: RunId",
-                      status AS "status: RunStatus"
-                 FROM run
-                WHERE item_id = $1 AND kind = 'graph' AND status <> 'cancelled'
-                ORDER BY queued_at DESC, id DESC
-                LIMIT 1"#,
-            item.as_uuid(),
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let latest = latest_run.as_ref().map(|run| run.status);
-        // ANA-35 §7.1's law, not §4.3's table: close-out is the only way into `closed` (MOD-38
-        // PRD D1). `chk_item_resolution_iff_closed` would refuse a missing resolution; this refuses
-        // a wrong one, before the first write.
-        if !resolution.closes_from(status, latest == Some(RunStatus::Done)) {
-            return Err(StoreError::Constraint(resolution_not_closable(
-                item,
-                ItemState::of(status, latest),
-                resolution,
-            )));
-        }
-        // MOD-135 S4: `closes_from` passed, so `done` and `concluded` stand over a `done` run;
-        // every record of it must have landed. Only those two ask, so only they read.
-        if let Some(run) = latest_run.as_ref().map(|run| run.id)
-            && resolution.needs_landed_work()
-        {
-            let records = sqlx::query!(
-                r#"SELECT repo_id AS "repo_id: RepoId",
-                          state   AS "state: IntegrationState"
-                     FROM integration WHERE run_id = $1"#,
-                run.as_uuid(),
-            )
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            if let Some(why) = close_out_landed_refusal(
-                item,
-                resolution,
-                run,
-                records.into_iter().map(|row| (row.repo_id, row.state)),
-            ) {
-                return Err(StoreError::Constraint(why));
-            }
-        }
-        // MOD-150 M2 D2: the link a `duplicate` or `superseded` close-out names or needs. Boxed,
-        // as are the lock and the upsert, for `propose_link`'s stack reason.
-        let link = Box::pin(close_out_link(
-            tx,
-            item,
-            locked.project_id,
-            resolution,
-            names,
-        ))
-        .await?;
-
-        // MOD-135 S8: each accepted citation, in the order given, as `reconfirm` decides it (live,
-        // then withdrawn), then the stale check against the version the person saw. The
-        // requirement is already share-locked (R1a, above); `FOR SHARE OF r` re-takes that lock.
-        for accepted in &accept.reconfirm {
-            let kind = accepted.kind;
-            let cited = sqlx::query!(
-                r#"
-                SELECT r.key     AS "key!",
-                       r.state   AS "state: RequirementState",
-                       r.version AS "version!"
-                  FROM item_requirement ir
-                  JOIN requirement r ON r.id = ir.requirement_id
-                 WHERE ir.item_id = $1 AND ir.requirement_id = $2 AND ir.kind = $3
-                   AND ir.deleted_at IS NULL
-                   FOR SHARE OF r
-                "#,
-                item.as_uuid(),
-                accepted.requirement.as_uuid(),
-                kind.as_str(),
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-            .ok_or_else(|| StoreError::NotFound {
-                entity: "item_requirement",
-                id: citation_key(item, accepted.requirement, kind),
-            })?;
-            if cited.state == RequirementState::Withdrawn
-                && matches!(kind, CitationKind::Addresses | CitationKind::Reserves)
-            {
-                return Err(StoreError::Constraint(withdrawn_requirement_cited(
-                    &cited.key, kind,
-                )));
-            }
-            if cited.version != accepted.version {
-                return Err(StoreError::Constraint(reconfirm_saw_another_version(
-                    &cited.key,
-                    kind,
-                    accepted.version,
-                    cited.version,
-                )));
-            }
-        }
-
-        let mut probed: Vec<StepId> = Vec::new();
-        for row in commits {
-            if !probed.contains(&row.run_step_id) {
-                step_exists(tx, row.run_step_id).await?;
-                probed.push(row.run_step_id);
-            }
-        }
-
-        let written = insert_document(tx, summary).await?;
-
-        for row in commits {
-            sqlx::query!(
-                "INSERT INTO run_step_commit (run_step_id, repo_id, before_hash, after_hash) \
-                 VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (run_step_id, repo_id) DO UPDATE \
-                    SET before_hash = EXCLUDED.before_hash, \
-                        after_hash  = EXCLUDED.after_hash",
-                row.run_step_id.as_uuid(),
-                row.repo_id.as_uuid(),
-                row.before_hash,
-                row.after_hash,
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        }
-
-        if let Some((from, to, kind)) = link {
-            Box::pin(upsert_link(tx, from, to, kind, None)).await?;
-        }
-
-        // MOD-135 S8: the re-stamps, each to the version the person saw (checked current above,
-        // and held so by the `FOR SHARE` lock).
-        for accepted in &accept.reconfirm {
-            sqlx::query!(
-                "UPDATE item_requirement SET requirement_version = $4 \
-                  WHERE item_id = $1 AND requirement_id = $2 AND kind = $3 \
-                    AND deleted_at IS NULL",
-                item.as_uuid(),
-                accepted.requirement.as_uuid(),
-                accepted.kind.as_str(),
-                accepted.version,
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        }
-
-        let closed = sqlx::query!(
-            "UPDATE item SET status = 'closed', resolution = $3, closed_at = clock_timestamp() \
-              WHERE id = $1 AND status = $2",
-            item.as_uuid(),
-            status.as_str(),
-            resolution.as_str(),
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?
-        .rows_affected();
-
-        if closed != 1 {
-            // Impossible: the item was locked `FOR UPDATE` before any read the close-out was
-            // decided on, so the status it was decided against is still the row's.
-            return Err(StoreError::Backend(format!(
-                "item `{item}` did not move `{status}` -> `closed` under the row lock this \
-                 transaction holds: no rule of ANA-2 §4.3 can produce this"
-            )));
-        }
-
-        // MOD-154 D4: settle every pending status request of `item` atomically with close-out.
-        let rejected_reason = format!("item closed as {resolution}");
-        sqlx::query!(
-            "UPDATE status_request
-                SET status = CASE
-                        WHEN requested_status = 'closed'
-                         AND (resolution IS NULL OR resolution = $3)
-                        THEN 'accepted'
-                        ELSE 'rejected'
-                    END,
-                    decided_by = $2,
-                    decided_at = clock_timestamp(),
-                    decision_reason = CASE
-                        WHEN requested_status = 'closed'
-                         AND (resolution IS NULL OR resolution = $3)
-                        THEN NULL
-                        ELSE $4
-                    END
-              WHERE item_id = $1 AND status = 'pending'",
-            item.as_uuid(),
-            written.created_by.as_uuid(),
-            resolution.as_str(),
-            rejected_reason,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-
-        Ok(Ok(written))
-    }
 }
 
 mod catalogue;
 mod graphs;
 mod hierarchy;
 mod items_agents;
+mod landing;
+mod requirements;
 mod runs;
 mod settings;
+mod steps;
 mod targets;
 pub(super) use catalogue::*;
 pub(super) use graphs::*;
 pub(crate) use hierarchy::*;
 pub(super) use items_agents::*;
+use landing::*;
+pub(super) use requirements::*;
+use steps::*;
 use targets::*;
