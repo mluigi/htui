@@ -1074,6 +1074,9 @@ impl PgStore {
     /// [`ReadStore::run`](htui_core::store::ReadStore::run) reads them, in `(queued_at, id)` order,
     /// served by `idx_run_workspace_status` (`0019_stop_runs.sql`). Read on the pool.
     ///
+    /// MOD-136 S5: not a coordinator turn. A workspace stop never stops one, so neither
+    /// `htui stop --wait` nor the stop report has any business listing it.
+    ///
     /// # Errors
     ///
     /// The backend's own failures only.
@@ -1110,6 +1113,7 @@ impl PgStore {
               FROM run
              WHERE workspace_id = $1
                AND status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
+               AND kind <> 'coordinator'
              ORDER BY queued_at, id
             "#,
             workspace.as_uuid(),
@@ -1122,7 +1126,8 @@ impl PgStore {
     /// MOD-116 M1 D3: one query on the pool, every `workspace` row `LEFT JOIN`ed to its unfinished
     /// runs (served by `idx_run_workspace_status`, `0019_stop_runs.sql`, or one scan of `run`) and
     /// its `workspace_stop` row (its primary key, so `s.*` depends on the `GROUP BY`). A stop is read
-    /// only when its three columns are all present.
+    /// only when its three columns are all present. MOD-136 S5: a coordinator turn is not counted
+    /// (see [`Self::workspace_live_runs_impl`]).
     ///
     /// # Errors
     ///
@@ -1142,6 +1147,7 @@ impl PgStore {
               FROM workspace w
               LEFT JOIN run r ON r.workspace_id = w.id
                              AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
+                             AND r.kind <> 'coordinator'
               LEFT JOIN workspace_stop s ON s.workspace_id = w.id
              GROUP BY w.id, s.workspace_id
              ORDER BY w.id

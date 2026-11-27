@@ -1604,4 +1604,131 @@ impl State {
         }
         Ok(())
     }
+
+    /// A coordinator turn's `run` / `run_step` pair (MOD-136 S4), with `PgStore`'s checks in its
+    /// order: the project, the owner (S3), the box, the author and the agent. Then the run: a new
+    /// id that finds the owner's live turn (`uq_run_coordinator_live`) writes nothing and answers
+    /// [`CoordinatorStart::Live`]; an id already stored is a replay, which writes the step only if it
+    /// is missing.
+    pub(super) fn start_coordinator_run(
+        &mut self,
+        spec: &CoordinatorRunSpec,
+    ) -> Result<CoordinatorStart> {
+        let project = spec.owner.project();
+        let Some(row) = self.projects.get(&project) else {
+            return Err(StoreError::Constraint(format!(
+                "run.project_id `{project}` references no project"
+            )));
+        };
+        match spec.owner {
+            CoordinatorOwner::Project(_) if row.owner_workspace_id.is_some() => {
+                return Err(StoreError::Constraint(coordinator_owner_is_a_scope_row(
+                    &row.slug,
+                )));
+            }
+            CoordinatorOwner::Workspace { workspace, .. }
+                if row.owner_workspace_id != Some(workspace) =>
+            {
+                return Err(StoreError::Constraint(coordinator_owner_not_the_scope_row(
+                    &row.slug, workspace,
+                )));
+            }
+            CoordinatorOwner::Project(_) | CoordinatorOwner::Workspace { .. } => {}
+        }
+        if !self.boxes.contains_key(&spec.target_box_id) {
+            return Err(StoreError::Constraint(format!(
+                "run.target_box_id `{}` references no box",
+                spec.target_box_id
+            )));
+        }
+        require_author(spec.started_by, "run.started_by")?;
+        if !self.agents.contains_key(&spec.agent_id) {
+            return Err(StoreError::Constraint(format!(
+                "run_step.agent_id `{}` references no agent",
+                spec.agent_id
+            )));
+        }
+
+        if !self.runs.contains_key(&spec.run_id) {
+            let live = self
+                .runs
+                .values()
+                .find(|run| {
+                    run.kind == RunKind::Coordinator
+                        && run.project_id == project
+                        && !run.status.is_terminal()
+                })
+                .map(|run| run.id);
+            if let Some(run) = live {
+                let step = self
+                    .steps
+                    .values()
+                    .find(|step| step.run_id == run && step.position == 0)
+                    .map(|step| step.id)
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "run_step",
+                        id: run.to_string(),
+                    })?;
+                return Ok(CoordinatorStart::Live { run, step });
+            }
+            self.runs.insert(
+                spec.run_id,
+                Run {
+                    workspace_id: spec.owner.workspace(),
+                    id: spec.run_id,
+                    project_id: project,
+                    item_id: None,
+                    kind: RunKind::Coordinator,
+                    mode: RunMode::Manual,
+                    status: RunStatus::Running,
+                    target_box_id: spec.target_box_id,
+                    executing_box_id: Some(spec.target_box_id),
+                    graph_snapshot: None,
+                    started_by: spec.started_by,
+                    queued_at: spec.started_at,
+                    started_at: Some(spec.started_at),
+                    finished_at: None,
+                    failure: None,
+                    repo_scope: Vec::new(),
+                    lease_box_id: None,
+                    lease_expires_at: None,
+                    updated_at: spec.started_at,
+                    target_id: None,
+                    target_source: None,
+                    parent_run_id: None,
+                    parent_step_id: None,
+                },
+            );
+        }
+        self.steps.entry(spec.step_id).or_insert_with(|| RunStep {
+            id: spec.step_id,
+            run_id: spec.run_id,
+            position: 0,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: COORDINATOR_PHASE.to_owned(),
+            agent_id: Some(spec.agent_id),
+            model: Some(spec.model.clone()),
+            status: StepStatus::Running,
+            gate_outcome: None,
+            gate_note: None,
+            selected: None,
+            exit_code: None,
+            prompt_digest: None,
+            trim_record: None,
+            usage: None,
+            isolation_path: None,
+            started_at: Some(spec.started_at),
+            finished_at: None,
+            verify_outcome: None,
+            verify_exit_code: None,
+            promoted_at: None,
+            branch: None,
+            role: StepRole::Step,
+            parent_step_id: None,
+            node_key: None,
+            updated_at: spec.started_at,
+        });
+        Ok(CoordinatorStart::Started)
+    }
 }

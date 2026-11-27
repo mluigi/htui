@@ -862,6 +862,137 @@ impl PgStore {
         tx.commit().await.map_err(map_sqlx)
     }
 
+    /// A coordinator turn's `run` / `run_step` pair (MOD-136 S4), in one transaction.
+    ///
+    /// The project's `owner_workspace_id` and slug are read first (no row: the `run.project_id`
+    /// reference sentence `start_chat_run` answers with) and the owner is checked against them (S3).
+    /// The run is inserted `ON CONFLICT DO NOTHING RETURNING id`, without a conflict target, so the
+    /// one statement covers its primary key and `uq_run_coordinator_live`: `kind 'coordinator'`,
+    /// `mode 'manual'`, `status 'running'`, `item_id NULL`, `workspace_id` and `project_id` the owner's,
+    /// `executing_box_id` = the target box, no lease. With a row back the step follows (position 0,
+    /// attempt 1, fanout 0, [`COORDINATOR_PHASE`], the spec's agent and model, `running`) and the
+    /// answer is [`CoordinatorStart::Started`]. Without one the same `run_id` already stored is a
+    /// replay (the step is inserted `ON CONFLICT (id) DO NOTHING`, so a pair half-written by an
+    /// earlier attempt is completed) and answers `Started`; any other conflict is the owner's live
+    /// turn, read with its position-0 step and answered as [`CoordinatorStart::Live`]. A live turn
+    /// that finished between the two statements leaves nothing to answer with, so the insert is
+    /// tried once more (a statement of a `READ COMMITTED` transaction sees what has committed since).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`] for an owner that is wrong (S3) or a project, box, user or agent
+    /// that does not exist (`23503`); [`StoreError::Backend`] if the owner's turns keep ending
+    /// under the insert.
+    pub(super) async fn start_coordinator_run_impl(
+        &self,
+        spec: &CoordinatorRunSpec,
+    ) -> Result<CoordinatorStart> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let project = spec.owner.project();
+
+        let owner = sqlx::query!(
+            r#"SELECT slug,
+                      owner_workspace_id AS "owner_workspace_id: WorkspaceId"
+                 FROM project WHERE id = $1"#,
+            project.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| {
+            StoreError::Constraint(format!("run.project_id `{project}` references no project"))
+        })?;
+        match spec.owner {
+            CoordinatorOwner::Project(_) if owner.owner_workspace_id.is_some() => {
+                return Err(StoreError::Constraint(coordinator_owner_is_a_scope_row(
+                    &owner.slug,
+                )));
+            }
+            CoordinatorOwner::Workspace { workspace, .. }
+                if owner.owner_workspace_id != Some(workspace) =>
+            {
+                return Err(StoreError::Constraint(coordinator_owner_not_the_scope_row(
+                    &owner.slug,
+                    workspace,
+                )));
+            }
+            CoordinatorOwner::Project(_) | CoordinatorOwner::Workspace { .. } => {}
+        }
+
+        for _attempt in 0..2 {
+            let inserted = sqlx::query!(
+                r#"INSERT INTO run (id, project_id, workspace_id, item_id, kind, mode, status,
+                                    target_box_id, executing_box_id, started_by, queued_at,
+                                    started_at, finished_at)
+                   VALUES ($1, $2, $3, NULL, 'coordinator', 'manual', 'running', $4, $4, $5, $6, $6, NULL)
+                   ON CONFLICT DO NOTHING
+                   RETURNING id AS "id!: RunId""#,
+                spec.run_id.as_uuid(),
+                project.as_uuid(),
+                spec.owner.workspace().map(WorkspaceId::as_uuid),
+                spec.target_box_id.as_uuid(),
+                spec.started_by.as_uuid(),
+                spec.started_at,
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            let stored = inserted.is_some()
+                || sqlx::query_scalar!(
+                    r#"SELECT 1 AS "one!" FROM run WHERE id = $1"#,
+                    spec.run_id.as_uuid(),
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?
+                .is_some();
+            if stored {
+                sqlx::query!(
+                    "INSERT INTO run_step (id, run_id, position, attempt, fanout_index, phase_name, \
+                                           agent_id, model, status, started_at, finished_at) \
+                     VALUES ($1, $2, 0, 1, 0, $3, $4, $5, 'running', $6, NULL) \
+                     ON CONFLICT (id) DO NOTHING",
+                    spec.step_id.as_uuid(),
+                    spec.run_id.as_uuid(),
+                    COORDINATOR_PHASE,
+                    spec.agent_id.as_uuid(),
+                    spec.model.as_str(),
+                    spec.started_at,
+                )
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+                tx.commit().await.map_err(map_sqlx)?;
+                return Ok(CoordinatorStart::Started);
+            }
+
+            let live = sqlx::query!(
+                r#"SELECT r.id AS "run!: RunId", s.id AS "step!: StepId"
+                     FROM run r
+                     JOIN run_step s ON s.run_id = r.id AND s.position = 0
+                    WHERE r.project_id = $1
+                      AND r.kind = 'coordinator'
+                      AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')
+                    ORDER BY r.queued_at, r.id, s.attempt, s.fanout_index
+                    LIMIT 1"#,
+                project.as_uuid(),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            if let Some(live) = live {
+                tx.commit().await.map_err(map_sqlx)?;
+                return Ok(CoordinatorStart::Live {
+                    run: live.run,
+                    step: live.step,
+                });
+            }
+        }
+        Err(StoreError::Backend(format!(
+            "the coordinator turns of project {project} keep ending while a new one starts"
+        )))
+    }
+
     /// Closes both rows of a chat run in one transaction (plan D4, assumption A1).
     ///
     /// Without it `active_runs` would count a finished chat forever. The step takes the status of

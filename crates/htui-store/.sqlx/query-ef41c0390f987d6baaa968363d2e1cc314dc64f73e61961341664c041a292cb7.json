@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT w.id AS \"workspace_id!: WorkspaceId\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'queued')            AS \"queued!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'running')           AS \"running!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'awaiting_approval') AS \"awaiting_approval!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'stopped')           AS \"stopped!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'waiting')           AS \"waiting!\",\n                   s.mode         AS \"mode?: StopMode\",\n                   s.requested_by AS \"requested_by?: UserId\",\n                   s.requested_at AS \"requested_at?\"\n              FROM workspace w\n              LEFT JOIN run r ON r.workspace_id = w.id\n                             AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')\n              LEFT JOIN workspace_stop s ON s.workspace_id = w.id\n             GROUP BY w.id, s.workspace_id\n             ORDER BY w.id\n            ",
+  "query": "\n            SELECT w.id AS \"workspace_id!: WorkspaceId\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'queued')            AS \"queued!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'running')           AS \"running!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'awaiting_approval') AS \"awaiting_approval!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'stopped')           AS \"stopped!\",\n                   COUNT(r.id) FILTER (WHERE r.status = 'waiting')           AS \"waiting!\",\n                   s.mode         AS \"mode?: StopMode\",\n                   s.requested_by AS \"requested_by?: UserId\",\n                   s.requested_at AS \"requested_at?\"\n              FROM workspace w\n              LEFT JOIN run r ON r.workspace_id = w.id\n                             AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')\n                             AND r.kind <> 'coordinator'\n              LEFT JOIN workspace_stop s ON s.workspace_id = w.id\n             GROUP BY w.id, s.workspace_id\n             ORDER BY w.id\n            ",
   "describe": {
     "columns": [
       {
@@ -93,5 +93,5 @@
       false
     ]
   },
-  "hash": "f216595735035ab8e1ad19785a49882b800672b674b7ffc06000c6a2be60a39a"
+  "hash": "ef41c0390f987d6baaa968363d2e1cc314dc64f73e61961341664c041a292cb7"
 }

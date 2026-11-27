@@ -129,6 +129,10 @@ impl WriteStore for MemStore {
         self.write(|state| state.finish_chat_run(run, step, status, finished_at, now))
     }
 
+    async fn start_coordinator_run(&self, spec: &CoordinatorRunSpec) -> Result<CoordinatorStart> {
+        self.write(|state| state.start_coordinator_run(spec))
+    }
+
     async fn set_step_prompt(
         &self,
         fence: StepFence,
@@ -679,7 +683,11 @@ impl WriteStore for MemStore {
             let mut rows: Vec<Run> = state
                 .runs
                 .values()
-                .filter(|row| row.workspace_id == Some(workspace) && !row.status.is_terminal())
+                .filter(|row| {
+                    row.workspace_id == Some(workspace)
+                        && !row.status.is_terminal()
+                        && row.kind != RunKind::Coordinator
+                })
                 .cloned()
                 .collect();
             rows.sort_unstable_by_key(|row| (row.queued_at, row.id));
@@ -698,7 +706,10 @@ impl WriteStore for MemStore {
                         state
                             .runs
                             .values()
-                            .filter(|run| run.workspace_id == Some(workspace))
+                            .filter(|run| {
+                                run.workspace_id == Some(workspace)
+                                    && run.kind != RunKind::Coordinator
+                            })
                             .map(|run| run.status),
                         state.workspace_stops.get(&workspace).cloned(),
                     )

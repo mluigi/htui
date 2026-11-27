@@ -33,24 +33,25 @@ use htui_core::fixtures::ids;
 use htui_core::model::{
     Agent, AgentBox, AgentId, AnswerOutcome, Billing, Binding, BindingChange, BindingKey, BoxEdit,
     BoxId, BoxProbe, BoxRecord, BoxRow, CancelRequest, ChatRunSpec, CitationKind, Claim,
-    CommandRun, CoverageRow, Document, DocumentHead, DocumentId, EventKind, EventRole,
-    FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
-    ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement, ItemSummary, LinkGraph, MemoryEntry,
-    MemoryEntryId, MemoryPatch, MemoryRevision, MemoryState, MemorySupersede, MemoryUpdate,
-    NewCommandRun, NewDocument, NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote,
-    NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
-    NewRunMemory, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace, Note,
-    OpenPermission, PendingStop, PermissionChoice, PermissionId, PermissionStatus, PhaseAgent,
-    PhaseId, PhasePatch, Project, ProjectId, ProjectPatch, PromptScope, PromptTemplate,
-    QueuedFollowUp, Quota, QuotaSource, RelaySessionId, RelayView, Repo, RepoBoxPath, RepoId,
-    RepoPatch, Requirement, RequirementArea, RequirementAreaId, RequirementFilter, RequirementId,
-    RequirementPatch, RequirementRevision, RequirementSpec, RequirementUpdate, Resolution,
-    ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite,
-    RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
-    Skill, SkillId, SkillPatch, SkillVersion, Status, StepGraph, StepGraphId, StepGraphPatch,
-    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StepTail,
-    ToolCallCount, UpstreamEntry, UserId, WaitingCandidate, WaitingPermission, Workspace,
-    WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject, normalize,
+    CommandRun, CoordinatorRunSpec, CoordinatorStart, CoverageRow, Document, DocumentHead,
+    DocumentId, EventKind, EventRole, FollowUpRequest, FollowUpSettle, GateOutcome, Item,
+    ItemCitation, ItemFilter, ItemId, ItemKind, ItemKindId, ItemKindPatch, ItemPatch,
+    ItemRequirement, ItemSummary, LinkGraph, MemoryEntry, MemoryEntryId, MemoryPatch,
+    MemoryRevision, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument,
+    NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewProject, NewPromptTemplate,
+    NewRepo, NewRequirement, NewRequirementArea, NewRun, NewRunMemory, NewRunStep, NewSkill,
+    NewSkillVersion, NewStepGraph, NewWorkspace, Note, OpenPermission, PendingStop,
+    PermissionChoice, PermissionId, PermissionStatus, PhaseAgent, PhaseId, PhasePatch, Project,
+    ProjectId, ProjectPatch, PromptScope, PromptTemplate, QueuedFollowUp, Quota, QuotaSource,
+    RelaySessionId, RelayView, Repo, RepoBoxPath, RepoId, RepoPatch, Requirement, RequirementArea,
+    RequirementAreaId, RequirementFilter, RequirementId, RequirementPatch, RequirementRevision,
+    RequirementSpec, RequirementUpdate, Resolution, ResolvedInput, Run, RunCommand, RunCommandId,
+    RunCommandStatus, RunId, RunMemoryWrite, RunStatus, RunStep, RunStepCommit, RunStepTree,
+    RunSummary, Scope, SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch, SkillVersion,
+    Status, StepGraph, StepGraphId, StepGraphPatch, StepGraphPhase, StepId, StepOpening,
+    StepOutcome, StepPermission, StepStatus, StepTail, ToolCallCount, UpstreamEntry, UserId,
+    WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
+    WorkspaceProject, normalize,
 };
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::prompt::settings::SettingKey;
@@ -725,6 +726,12 @@ impl WriteStore for SpyStore {
         self.inner
             .finish_chat_run(run, step, status, finished_at)
             .await
+    }
+    async fn start_coordinator_run(
+        &self,
+        spec: &CoordinatorRunSpec,
+    ) -> StoreResult<CoordinatorStart> {
+        self.inner.start_coordinator_run(spec).await
     }
     async fn set_step_prompt(
         &self,

@@ -214,13 +214,19 @@ impl MemStore {
         })
     }
 
-    /// How many runs of the scope are on the top bar (`RunStatus::on_top_bar`, MOD-125 D2).
+    /// How many runs of the scope are on the top bar (`RunStatus::on_top_bar`, MOD-125 D2). A
+    /// coordinator turn (MOD-136 S5) does not count, though a free-standing chat run does:
+    /// `WaitingView::working` leaves it out the same way.
     pub async fn active_runs(&self, scope: &Scope) -> Result<usize> {
         Ok(self.read(|state| {
             state
                 .runs
                 .values()
-                .filter(|run| run.status.on_top_bar() && scope.contains(run.project_id))
+                .filter(|run| {
+                    run.status.on_top_bar()
+                        && scope.contains(run.project_id)
+                        && run.kind != RunKind::Coordinator
+                })
                 .count()
         }))
     }

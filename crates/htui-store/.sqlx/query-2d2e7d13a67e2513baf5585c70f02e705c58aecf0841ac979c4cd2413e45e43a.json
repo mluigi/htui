@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id AS \"run!: RunId\", s.id AS \"step!: StepId\"\n                     FROM run r\n                     JOIN run_step s ON s.run_id = r.id AND s.position = 0\n                    WHERE r.project_id = $1\n                      AND r.kind = 'coordinator'\n                      AND r.status IN ('queued', 'running', 'awaiting_approval', 'stopped', 'waiting')\n                    ORDER BY r.queued_at, r.id, s.attempt, s.fanout_index\n                    LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run!: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "step!: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "2d2e7d13a67e2513baf5585c70f02e705c58aecf0841ac979c4cd2413e45e43a"
+}

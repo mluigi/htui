@@ -110,15 +110,16 @@ use htui_store::testkit as common;
 /// and MOD-131 M1 F1's bound-ssh-target delete case makes it 465,
 /// and MOD-131 M3 T3's three remote-container cases (P37) make it 468,
 /// and MOD-145 T3's twenty repo-law, archive and folder-write cases (P4) make it 488,
-/// and MOD-145 F1's three `files_changed` and folder-write precondition cases make it 491.
-const EXPECTED_CASES: usize = 491;
+/// and MOD-145 F1's three `files_changed` and folder-write precondition cases make it 491,
+/// and MOD-136 M1 T2's five coordinator-turn cases (S3-S5) make it 496.
+const EXPECTED_CASES: usize = 496;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (491 since MOD-145 F1's three `files_changed` and folder-write precondition cases, 488 since MOD-145 T3's twenty repo-law cases, 468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (496 since MOD-136 M1 T2's five coordinator-turn cases, 491 since MOD-145 F1's three `files_changed` and folder-write precondition cases, 488 since MOD-145 T3's twenty repo-law cases, 468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \
@@ -266,8 +267,8 @@ async fn pg_store_activity_conformance() {
 
     assert_eq!(
         conformance::ACTIVITY_CASES.len(),
-        12,
-        "MOD-122 M3's twelve activity cases, as `mem_store.rs` pins them"
+        13,
+        "MOD-122 M3's twelve activity cases and MOD-136 M1 T2's coordinator-turn event case, as `mem_store.rs` pins them"
     );
     for name in conformance::ACTIVITY_CASES {
         let Some(db) = Box::pin(common::demo_db()).await else {
@@ -277,6 +278,70 @@ async fn pg_store_activity_conformance() {
         conformance::run_activity_case(name, &db.store).await;
         db.drop_db().await;
     }
+}
+
+/// MOD-136 S5: the readers the generic suite cannot reach (they are `PgStore`'s own, not the
+/// traits') leave a live coordinator turn out: the top bar's count, the ready list and the queue
+/// rows answer as without it, while a free-standing chat run on the same project still counts.
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_run_readers_skip_a_coordinator_turn() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{ChatRunSpec, CoordinatorOwner, CoordinatorRunSpec, Scope};
+    use htui_core::store::WriteStore as _;
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return; // `common` printed the skip line already (plan D13).
+    };
+    let store = &db.store;
+    let scope = Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+    };
+    let without = (
+        store.active_runs(&scope).await.expect("active_runs"),
+        store
+            .ready_items(&scope, ids::BOX)
+            .await
+            .expect("ready_items"),
+        store.queue_rows(ids::BOX).await.expect("queue_rows"),
+    );
+
+    let turn = CoordinatorRunSpec::mint(
+        CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    store
+        .start_coordinator_run(&turn)
+        .await
+        .expect("the turn starts");
+    let with = (
+        store.active_runs(&scope).await.expect("active_runs"),
+        store
+            .ready_items(&scope, ids::BOX)
+            .await
+            .expect("ready_items"),
+        store.queue_rows(ids::BOX).await.expect("queue_rows"),
+    );
+    assert_eq!(with, without, "a live coordinator turn is in no run reader");
+
+    let chat = ChatRunSpec::mint(
+        ids::PROJECT_HTUI,
+        ids::BOX,
+        ids::USER,
+        Some(ids::AGENT_CLAUDE),
+        None,
+    );
+    store.start_chat_run(&chat).await.expect("the chat starts");
+    assert_eq!(
+        store.active_runs(&scope).await.expect("active_runs"),
+        without.0 + 1,
+        "a chat run on the same project still counts"
+    );
+    db.drop_db().await;
 }
 
 /// MOD-159 M1's indexer lease suite (`INDEXER_LEASE_CASES`, plan D2, D3) run against `PgStore`.

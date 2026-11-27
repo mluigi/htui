@@ -2164,7 +2164,8 @@ impl CacheStore {
     }
 
     /// How many runs of the scope are on the top bar's count (`RunStatus::on_top_bar`, MOD-125
-    /// D2: the live runs less `stopped`; `waiting` counts, MOD-143 S1).
+    /// D2: the live runs less `stopped`; `waiting` counts, MOD-143 S1). A coordinator turn
+    /// (MOD-136 S5) does not count, though a free-standing chat run does.
     ///
     /// # Errors
     ///
@@ -2175,7 +2176,8 @@ impl CacheStore {
         }
         let sql = format!(
             "SELECT COUNT(*) AS count FROM run WHERE project_id IN ({}) \
-              AND status IN ('queued','running','awaiting_approval','waiting')",
+              AND status IN ('queued','running','awaiting_approval','waiting') \
+              AND kind <> 'coordinator'",
             placeholders(scope.project_ids.len()),
         );
         let mut query = sqlx::query(AssertSqlSafe(sql));

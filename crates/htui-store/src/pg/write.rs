@@ -69,6 +69,7 @@ use htui_core::model::{
     RequestCollect, RunCollect,
 };
 use htui_core::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
+use htui_core::model::{COORDINATOR_PHASE, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart};
 use htui_core::model::{CloseOutAccept, IntegrateMode, Integration, IntegrationState, LandOutcome};
 use htui_core::model::{
     Command, CommandId, CommandPatch, EnvPreset, EnvPresetId, EnvPresetPatch, NewCommand,
@@ -115,6 +116,9 @@ use htui_core::store::traits::{
 };
 use htui_core::store::traits::{
     child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
+};
+use htui_core::store::traits::{
+    coordinator_owner_is_a_scope_row, coordinator_owner_not_the_scope_row,
 };
 use htui_core::store::traits::{
     document_already_pinned, document_outside_reach, document_ref_label,
@@ -612,6 +616,13 @@ impl WriteStore for PgStore {
         finished_at: DateTime<Utc>,
     ) -> impl Future<Output = Result<()>> {
         self.finish_chat_run_impl(run, step, status, finished_at)
+    }
+
+    fn start_coordinator_run(
+        &self,
+        spec: &CoordinatorRunSpec,
+    ) -> impl Future<Output = Result<CoordinatorStart>> {
+        self.start_coordinator_run_impl(spec)
     }
 
     fn set_step_prompt(

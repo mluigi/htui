@@ -29,20 +29,20 @@ use htui_core::model::link::{
 use htui_core::model::{
     Agent, AgentBox, AgentId, AnswerOutcome, Binding, BindingChange, BindingKey, BoxEdit, BoxId,
     BoxProbe, BoxRecord, BoxRow, CancelRequest, ChatRunSpec, CitationKind, Claim, CommandRun,
-    CoverageRow, Document, DocumentHead, DocumentId, FollowUpRequest, FollowUpSettle, GateOutcome,
-    Item, ItemCitation, ItemFilter, ItemId, ItemKind, ItemKindId, ItemKindPatch, ItemPatch,
-    ItemRequirement, ItemSummary, LinkGraph, MemoryEntry, MemoryEntryId, MemoryPatch,
-    MemoryRevision, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument,
-    NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewPersona, NewProject,
-    NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun, NewRunMemory,
-    NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace, Note, OpenPermission,
-    PendingStop, PermissionChoice, PermissionId, PermissionStatus, Persona, PersonaId,
-    PersonaPatch, PhaseAgent, PhaseId, PhasePatch, Project, ProjectId, ProjectPatch, PromptScope,
-    PromptTemplate, QueueSetting, QueuedFollowUp, RelaySessionId, RelayView, Repo, RepoBoxPath,
-    RepoId, RepoPatch, Requirement, RequirementArea, RequirementAreaId, RequirementFilter,
-    RequirementId, RequirementPatch, RequirementRevision, RequirementSpec, RequirementUpdate,
-    Resolution, ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId,
-    RunMemoryWrite, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope,
+    CoordinatorRunSpec, CoordinatorStart, CoverageRow, Document, DocumentHead, DocumentId,
+    FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
+    ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement, ItemSummary, LinkGraph, MemoryEntry,
+    MemoryEntryId, MemoryPatch, MemoryRevision, MemoryState, MemorySupersede, MemoryUpdate,
+    NewCommandRun, NewDocument, NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote,
+    NewPersona, NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
+    NewRunMemory, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace, Note,
+    OpenPermission, PendingStop, PermissionChoice, PermissionId, PermissionStatus, Persona,
+    PersonaId, PersonaPatch, PhaseAgent, PhaseId, PhasePatch, Project, ProjectId, ProjectPatch,
+    PromptScope, PromptTemplate, QueueSetting, QueuedFollowUp, RelaySessionId, RelayView, Repo,
+    RepoBoxPath, RepoId, RepoPatch, Requirement, RequirementArea, RequirementAreaId,
+    RequirementFilter, RequirementId, RequirementPatch, RequirementRevision, RequirementSpec,
+    RequirementUpdate, Resolution, ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus,
+    RunId, RunMemoryWrite, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope,
     SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch, SkillVersion, Status, StepGraph,
     StepGraphId, StepGraphPatch, StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission,
     StepStatus, StepTail, StopMode, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
@@ -747,6 +747,13 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.finish_chat_run(run, step, status, finished_at).await,
             Self::Online(pg) => pg.finish_chat_run(run, step, status, finished_at).await,
+        }
+    }
+
+    async fn start_coordinator_run(&self, spec: &CoordinatorRunSpec) -> Result<CoordinatorStart> {
+        match self {
+            Self::Memory(store) => store.start_coordinator_run(spec).await,
+            Self::Online(pg) => pg.start_coordinator_run(spec).await,
         }
     }
 

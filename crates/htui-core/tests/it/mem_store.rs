@@ -72,6 +72,64 @@ async fn mem_store_workspace_read_conformance() {
     conformance::run_all_workspace_reads(|| async { MemStore::demo() }).await;
 }
 
+/// MOD-136 S5: the readers the generic suite cannot reach (they are `MemStore`'s own, not the
+/// traits') leave a live coordinator turn out: the top bar's count, the ready list and the queue
+/// rows answer as without it, while a free-standing chat run on the same project still counts.
+#[tokio::test]
+async fn mem_store_run_readers_skip_a_coordinator_turn() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{ChatRunSpec, CoordinatorOwner, CoordinatorRunSpec, Scope};
+    use htui_core::store::WriteStore as _;
+
+    let store = MemStore::demo();
+    let scope = Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+    };
+    let read = || async {
+        (
+            store.active_runs(&scope).await.expect("active_runs"),
+            store
+                .ready_items(&scope, ids::BOX)
+                .await
+                .expect("ready_items"),
+            store.queue_rows(ids::BOX).await.expect("queue_rows"),
+        )
+    };
+    let without = read().await;
+
+    let turn = CoordinatorRunSpec::mint(
+        CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    store
+        .start_coordinator_run(&turn)
+        .await
+        .expect("the turn starts");
+    assert_eq!(
+        read().await,
+        without,
+        "a live coordinator turn is in no run reader"
+    );
+
+    let chat = ChatRunSpec::mint(
+        ids::PROJECT_HTUI,
+        ids::BOX,
+        ids::USER,
+        Some(ids::AGENT_CLAUDE),
+        None,
+    );
+    store.start_chat_run(&chat).await.expect("the chat starts");
+    assert_eq!(
+        store.active_runs(&scope).await.expect("active_runs"),
+        without.0 + 1,
+        "a chat run on the same project still counts"
+    );
+}
+
 #[tokio::test]
 async fn demo_store_loads_the_fixture() {
     let store = MemStore::demo();
@@ -82,7 +140,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        491,
+        496,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -181,7 +239,9 @@ async fn demo_store_loads_the_fixture() {
          and MOD-131 M3 T3's three for a remote machine and its container (P37), \
          and MOD-145 T3's twenty for the repo law, the archive and the folder writes (P4), \
          and MOD-145 F1's three for `upsert_step_tree`'s `files_changed` and the folder writes' \
-         preconditions (S-L3, S-L4)"
+         preconditions (S-L3, S-L4), \
+         and MOD-136 M1 T2's five for a coordinator turn's writer, its owner, its one live turn, \
+         the readers that skip it and the workspace delete (S3-S5)"
     );
     assert_eq!(
         conformance::READ_CASES.len(),
@@ -199,8 +259,9 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::ACTIVITY_CASES.len(),
-        12,
-        "MOD-122 M3's twelve activity cases (plan D1-D4, D7; blueprint F1)"
+        13,
+        "MOD-122 M3's twelve activity cases (plan D1-D4, D7; blueprint F1) and MOD-136 M1 T2's one \
+         for a coordinator turn's events (S6)"
     );
     assert_eq!(
         conformance::INDEXER_LEASE_CASES.len(),

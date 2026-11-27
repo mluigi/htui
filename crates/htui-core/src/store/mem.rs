@@ -93,6 +93,7 @@ use crate::model::{
     RequestCollect, RunCollect,
 };
 use crate::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
+use crate::model::{COORDINATOR_PHASE, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart};
 use crate::model::{DEFAULT_TARGET_KEY, DefaultTarget};
 use crate::model::{EdgeId, GraphBody, GraphScope, NodeBody, PhasePart, StepGraphEdge};
 use crate::model::{
@@ -172,6 +173,7 @@ use crate::store::traits::{
 use crate::store::traits::{
     child_run_exists, child_run_half_linked, child_run_not_subgraph, child_run_step_elsewhere,
 };
+use crate::store::traits::{coordinator_owner_is_a_scope_row, coordinator_owner_not_the_scope_row};
 use crate::store::traits::{
     graph_name_is_taken, override_outside_project, phase_name_is_taken, phase_position_is_taken,
     subgraph_graph_is_override, subgraph_graph_out_of_scope, workspace_graph_is_held,

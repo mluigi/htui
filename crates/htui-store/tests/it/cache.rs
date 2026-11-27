@@ -783,6 +783,76 @@ async fn the_mirror_counts_tool_calls_like_postgres() {
     teardown(db, &[&cache]).await;
 }
 
+/// MOD-136 S5: a coordinator turn is mirrored, as every run kind is, but the mirror's
+/// `active_runs` leaves it out as Postgres' does, while a free-standing chat run counts in both.
+#[tokio::test]
+async fn a_mirrored_coordinator_turn_is_not_an_active_run() {
+    use htui_core::model::{ChatRunSpec, CoordinatorOwner, CoordinatorRunSpec, RunKind};
+
+    let Some(db) = common::demo_db().await else {
+        return;
+    };
+    let scope = platform_scope().await;
+    let store = &db.store;
+    let baseline = store.active_runs(&scope).await.expect("pg active_runs");
+
+    let turn = CoordinatorRunSpec::mint(
+        CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    store
+        .start_coordinator_run(&turn)
+        .await
+        .expect("start_coordinator_run");
+    let cache = open_cache(&db).await;
+    run_pass(&db.pool, &cache, &all_projects(), &settings(&db, 20))
+        .await
+        .expect("one pass");
+    assert_eq!(
+        cache
+            .run(turn.run_id)
+            .await
+            .expect("mirror run")
+            .map(|run| (run.kind, run.item_id)),
+        Some((RunKind::Coordinator, None)),
+        "the mirror holds the turn, item-less"
+    );
+    assert_eq!(
+        store.active_runs(&scope).await.expect("pg active_runs"),
+        baseline,
+        "Postgres does not count the turn"
+    );
+    assert_eq!(
+        cache.active_runs(&scope).await.expect("mirror active_runs"),
+        baseline,
+        "nor does the mirror"
+    );
+
+    let chat = ChatRunSpec::mint(
+        ids::PROJECT_HTUI,
+        ids::BOX,
+        ids::USER,
+        Some(ids::AGENT_CLAUDE),
+        None,
+    );
+    store.start_chat_run(&chat).await.expect("start_chat_run");
+    run_pass(&db.pool, &cache, &all_projects(), &settings(&db, 20))
+        .await
+        .expect("a second pass");
+    assert_eq!(
+        (
+            store.active_runs(&scope).await.expect("pg active_runs"),
+            cache.active_runs(&scope).await.expect("mirror active_runs"),
+        ),
+        (baseline + 1, baseline + 1),
+        "a chat run on the same project counts in both"
+    );
+    teardown(db, &[&cache]).await;
+}
+
 /// MOD-69 plan D2: the mirror's `waiting_candidates` (three runtime reads over `item`, `run` and
 /// `run_step`) answers Postgres' rows whole after a pass: a gate park, a selection park on a
 /// minted item, a blocked minted item whose run is stopped (MOD-125 D2), FEAT-3 blocked behind its

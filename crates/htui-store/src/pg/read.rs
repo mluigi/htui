@@ -2284,7 +2284,9 @@ impl PgStore {
     }
 
     /// How many runs of the scope are on the top bar's count
-    /// ([`RunStatus::on_top_bar`](htui_core::model::RunStatus::on_top_bar), MOD-125 D2).
+    /// ([`RunStatus::on_top_bar`](htui_core::model::RunStatus::on_top_bar), MOD-125 D2). A
+    /// coordinator turn (MOD-136 S5) does not count, though a free-standing chat run does:
+    /// `WaitingView::working` leaves it out the same way.
     ///
     /// The status list is written out because `query!` needs a literal; the unit test below
     /// asserts it (`TOP_BAR_RUN_STATUSES`) against `RunStatus::ALL`.
@@ -2302,6 +2304,7 @@ impl PgStore {
             SELECT COUNT(*) AS "count!" FROM run
              WHERE project_id = ANY($1)
                AND status IN ('queued','running','awaiting_approval','waiting')
+               AND kind <> 'coordinator'
             "#,
             &projects[..],
         )

@@ -742,6 +742,12 @@ pub const CASES: &[&str] = &[
     "bind_remote_container_creates_binds_and_refuses",
     "remote_container_machines_stay_out_of_dispatch",
     "delete_target_refuses_an_ssh_docker_target_bound_to_its_container",
+    // MOD-136 M1 T2: coordinator turns, item-less runs of a project or a workspace's scope row (S4, S5)
+    "start_coordinator_run_mints_an_item_less_turn",
+    "one_live_coordinator_turn_per_owner",
+    "a_coordinator_turn_must_name_its_owner_rightly",
+    "coordinator_turns_skip_every_graph_run_reader",
+    "workspace_delete_refuses_while_a_coordinator_turn_is_live",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -967,6 +973,7 @@ pub const ACTIVITY_CASES: &[&str] = &[
     "prune",
     "delete_project_keeps_failures",
     "text_is_cut_at_a_char_boundary",
+    "a_coordinator_turns_events_read_as_a_conversation",
 ];
 
 /// Runs one [`ACTIVITY_CASES`] case by name against an already-loaded store. Every arm is boxed,
@@ -993,6 +1000,9 @@ async fn run_activity_case_inline<S: WriteStore + ActivityStore>(name: &str, sto
         "prune" => Box::pin(prune(store)).await,
         "delete_project_keeps_failures" => Box::pin(delete_project_keeps_failures(store)).await,
         "text_is_cut_at_a_char_boundary" => Box::pin(text_is_cut_at_a_char_boundary(store)).await,
+        "a_coordinator_turns_events_read_as_a_conversation" => {
+            Box::pin(a_coordinator_turns_events_read_as_a_conversation(store)).await
+        }
         other => {
             panic!("unknown activity case `{other}`; ACTIVITY_CASES and run_activity_case disagree")
         }
@@ -1722,6 +1732,7 @@ mod agent_writes;
 mod child_waits;
 mod close_out;
 mod collects;
+mod coordinator;
 mod dispatch;
 mod divided_fanout;
 mod graph_writers;
@@ -1756,6 +1767,7 @@ use agent_writes::*;
 use child_waits::*;
 use close_out::*;
 use collects::*;
+use coordinator::*;
 use dispatch::*;
 use divided_fanout::*;
 use graph_writers::*;

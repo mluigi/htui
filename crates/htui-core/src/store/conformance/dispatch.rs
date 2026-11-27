@@ -1643,6 +1643,25 @@ pub(super) async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
             )
             .await;
         }
+        "start_coordinator_run_mints_an_item_less_turn" => {
+            boxed(start_coordinator_run_mints_an_item_less_turn, store).await;
+        }
+        "one_live_coordinator_turn_per_owner" => {
+            boxed(one_live_coordinator_turn_per_owner, store).await;
+        }
+        "a_coordinator_turn_must_name_its_owner_rightly" => {
+            boxed(a_coordinator_turn_must_name_its_owner_rightly, store).await;
+        }
+        "coordinator_turns_skip_every_graph_run_reader" => {
+            boxed(coordinator_turns_skip_every_graph_run_reader, store).await;
+        }
+        "workspace_delete_refuses_while_a_coordinator_turn_is_live" => {
+            boxed(
+                workspace_delete_refuses_while_a_coordinator_turn_is_live,
+                store,
+            )
+            .await;
+        }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
 }

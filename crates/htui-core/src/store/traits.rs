@@ -74,27 +74,27 @@ use crate::model::{
     Activation, Agent, AgentBox, AgentId, AnswerOutcome, Attachment, Binding, BindingChange,
     BindingKey, BindingKind, BindingLevel, BindingRef, BoxEdit, BoxId, BoxProbe, BoxRecord, BoxRow,
     CancelRequest, ChatRunSpec, CitationKind, Claim, CommandLog, CommandRun, CommandRunId,
-    CommandRunStatus, CoverageRow, CoverageState, Document, DocumentHead, DocumentId,
-    FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation, ItemFilter, ItemId, ItemKind,
-    ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement, ItemRevision, ItemSummary, LinkGraph,
-    McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch, MemoryReconfirm, MemoryRevalidation,
-    MemoryRevision, MemorySource, MemoryState, MemorySupersede, MemoryUpdate, NewCommandRun,
-    NewDocument, NewFollowUp, NewItem, NewItemKind, NewMemoryEntry, NewNote, NewOwnerDocument,
-    NewPersona, NewProject, NewPromptTemplate, NewRepo, NewRequirement, NewRequirementArea, NewRun,
-    NewRunMemory, NewRunPlan, NewRunStep, NewSkill, NewSkillVersion, NewStepGraph, NewWorkspace,
-    Note, OpenPermission, OwnerDocument, PendingStop, PermissionChoice, PermissionId,
-    PermissionStatus, Persona, PersonaId, PersonaPatch, PhaseAgent, PhaseId, PhasePatch, Project,
-    ProjectId, ProjectPatch, ProjectType, PromptScope, PromptTemplate, QueueSetting,
-    QueuedFollowUp, RelaySessionId, RelayView, Repo, RepoBoxPath, RepoId, RepoPatch, Requirement,
-    RequirementArea, RequirementAreaId, RequirementFilter, RequirementId, RequirementPatch,
-    RequirementRevision, RequirementSpec, RequirementState, RequirementUpdate, Resolution,
-    ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus, RunId, RunMemoryWrite, RunPlan,
-    RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome,
-    Skill, SkillId, SkillPatch, SkillVersion, Status, StepGraph, StepGraphId, StepGraphPatch,
-    StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StepTail,
-    StopMode, SuspectReason, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
-    WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
-    WorkspaceRunCounts, WorkspaceStop,
+    CommandRunStatus, CoordinatorRunSpec, CoordinatorStart, CoverageRow, CoverageState, Document,
+    DocumentHead, DocumentId, FollowUpRequest, FollowUpSettle, GateOutcome, Item, ItemCitation,
+    ItemFilter, ItemId, ItemKind, ItemKindId, ItemKindPatch, ItemPatch, ItemRequirement,
+    ItemRevision, ItemSummary, LinkGraph, McpServerId, MemoryEntry, MemoryEntryId, MemoryPatch,
+    MemoryReconfirm, MemoryRevalidation, MemoryRevision, MemorySource, MemoryState,
+    MemorySupersede, MemoryUpdate, NewCommandRun, NewDocument, NewFollowUp, NewItem, NewItemKind,
+    NewMemoryEntry, NewNote, NewOwnerDocument, NewPersona, NewProject, NewPromptTemplate, NewRepo,
+    NewRequirement, NewRequirementArea, NewRun, NewRunMemory, NewRunPlan, NewRunStep, NewSkill,
+    NewSkillVersion, NewStepGraph, NewWorkspace, Note, OpenPermission, OwnerDocument, PendingStop,
+    PermissionChoice, PermissionId, PermissionStatus, Persona, PersonaId, PersonaPatch, PhaseAgent,
+    PhaseId, PhasePatch, Project, ProjectId, ProjectPatch, ProjectType, PromptScope,
+    PromptTemplate, QueueSetting, QueuedFollowUp, RelaySessionId, RelayView, Repo, RepoBoxPath,
+    RepoId, RepoPatch, Requirement, RequirementArea, RequirementAreaId, RequirementFilter,
+    RequirementId, RequirementPatch, RequirementRevision, RequirementSpec, RequirementState,
+    RequirementUpdate, Resolution, ResolvedInput, Run, RunCommand, RunCommandId, RunCommandStatus,
+    RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep, RunStepCommit, RunStepTree, RunSummary,
+    Scope, SessionEvent, SettleOutcome, Skill, SkillId, SkillPatch, SkillVersion, Status,
+    StepGraph, StepGraphId, StepGraphPatch, StepGraphPhase, StepId, StepOpening, StepOutcome,
+    StepPermission, StepStatus, StepTail, StopMode, SuspectReason, ToolCallCount, UpstreamEntry,
+    UserId, WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId,
+    WorkspacePatch, WorkspaceProject, WorkspaceRunCounts, WorkspaceStop,
 };
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
@@ -835,6 +835,32 @@ pub trait WriteStore: ReadStore {
         status: RunStatus,
         finished_at: DateTime<Utc>,
     ) -> Result<()>;
+
+    /// Starts a coordinator turn (`R-ORCH-14`, MOD-136 S4): in one transaction, the item-less
+    /// `run` of `kind 'coordinator'` and its one `run_step` (position 0, attempt 1, fanout 0,
+    /// [`COORDINATOR_PHASE`](crate::model::COORDINATOR_PHASE), the spec's agent and model), both
+    /// `running` with `finished_at NULL` and the run's `target_box_id` = `executing_box_id` = the
+    /// spec's box. The run carries the owner's `project_id` and `workspace_id`
+    /// ([`CoordinatorOwner::project`](crate::model::CoordinatorOwner::project) and
+    /// [`workspace`](crate::model::CoordinatorOwner::workspace)), `mode 'manual'` and no lease: the
+    /// host that runs the turn leases it, as a chat's host does. A turn ends through
+    /// [`finish_chat_run`](WriteStore::finish_chat_run) and its opening is
+    /// [`record_opening`](WriteStore::record_opening).
+    ///
+    /// An owner has one live turn (`uq_run_coordinator_live`): while its run is in a non-terminal
+    /// status a second spec writes nothing and answers [`CoordinatorStart::Live`] with the live run
+    /// and its step. The ids are the spec's, minted client-side, so a start retried after an
+    /// answer that never arrived finds its own run stored and answers [`CoordinatorStart::Started`]
+    /// (writing the step if only the run was stored), whatever the run's status by then.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) when the project, box,
+    /// user or agent the spec names does not exist; with
+    /// [`coordinator_owner_is_a_scope_row`] for a `Project` owner that is a workspace's scope
+    /// row, and with [`coordinator_owner_not_the_scope_row`] for a `Workspace` owner whose
+    /// `scope_row` is not that workspace's.
+    async fn start_coordinator_run(&self, spec: &CoordinatorRunSpec) -> Result<CoordinatorStart>;
 
     /// Writes `run_step.prompt_digest` and `run_step.trim_record`, both, and nothing else
     /// (`docs/ANA-5.md` §4.4): the pre-flight audit of `R-PRM-3` / `R-ORCH-11`, written at stage 3
@@ -1981,6 +2007,9 @@ pub trait WriteStore: ReadStore {
     /// read is total). Runs without a workspace never appear. Postgres serves it from
     /// `idx_run_workspace_status` (`0019_stop_runs.sql`).
     ///
+    /// MOD-136 S5: a coordinator turn is not listed. A workspace stop never stops one, so
+    /// `htui stop --wait` has nothing to wait on and the stop report no run to name. `delete_workspace` still refuses while one is live.
+    ///
     /// # Errors
     /// The backend's own failures only.
     async fn workspace_live_runs(&self, workspace: WorkspaceId) -> Result<Vec<Run>>;
@@ -1988,7 +2017,9 @@ pub trait WriteStore: ReadStore {
     /// MOD-116 M1 D3: one row per workspace, zeros included, in workspace-id byte order: its runs
     /// counted by non-terminal status (`queued`, `running`, `awaiting_approval`, `stopped`) and its
     /// `workspace_stop` row. Runs without a workspace never count. One query on Postgres, served
-    /// by `idx_run_workspace_status` (`0019_stop_runs.sql`) or one scan of `run`.
+    /// by `idx_run_workspace_status` (`0019_stop_runs.sql`) or one scan of `run`. MOD-136 S5: a
+    /// coordinator turn is not counted, for the reason [`workspace_live_runs`](WriteStore::workspace_live_runs)
+    /// does not list it.
     ///
     /// # Errors
     /// The backend's own failures only.
@@ -5456,6 +5487,20 @@ pub fn scope_row_slug_is_fixed(slug: &str) -> String {
 #[must_use]
 pub fn scope_row_joins_no_workspace(slug: &str) -> String {
     format!("project `{slug}` is a workspace's own scope row and joins no workspace")
+}
+
+/// MOD-136 S3: a coordinator turn names a workspace's scope row (`slug`, `@platform`) as a
+/// `Project` owner. A workspace's coordinator is the workspace's, owned through the `Workspace`
+/// variant.
+#[must_use]
+pub fn coordinator_owner_is_a_scope_row(slug: &str) -> String {
+    format!("`{slug}` is a workspace's scope row: its coordinator is the workspace's")
+}
+
+/// MOD-136 S3: a coordinator turn names `slug` as the scope row of `workspace`, and it is not.
+#[must_use]
+pub fn coordinator_owner_not_the_scope_row(slug: &str, workspace: WorkspaceId) -> String {
+    format!("project `{slug}` is not the scope row of workspace {workspace}")
 }
 
 /// MOD-147 A1: `delete_workspace` while `runs` (≥ 1) of its scope row's runs are live
