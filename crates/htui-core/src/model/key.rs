@@ -72,6 +72,17 @@ impl KeyQualifier {
             .map_or_else(|| key.to_owned(), |slug| format!("{slug}:{key}"))
     }
 
+    /// A coordinator turn's row key (MOD-136 S9): `<slug> coordinator`, `api coordinator` for a
+    /// project and `@platform coordinator` for a workspace's scope row. A project the set does not
+    /// hold prints `coordinator`. It holds no `:` and no `-`, so it cannot be read as an item key.
+    #[must_use]
+    pub fn coordinator(&self, project: ProjectId) -> String {
+        self.slug(project).map_or_else(
+            || "coordinator".to_owned(),
+            |slug| format!("{slug} coordinator"),
+        )
+    }
+
     /// The project's slug, if the set holds it (`--json`'s `project`).
     #[must_use]
     pub fn slug(&self, project: ProjectId) -> Option<&str> {
@@ -152,6 +163,18 @@ mod tests {
         assert_eq!(KeyQualifier::default().display(api, "FEAT-1"), "FEAT-1");
         assert_eq!(keys.qualified(id(9), "FEAT-1"), "FEAT-1");
         assert_eq!(keys.slug(id(9)), None);
+    }
+
+    /// MOD-136 S9: a coordinator row's key is `<slug> coordinator`, the scope row's slug being
+    /// `@<workspace>`; a project the set does not hold prints the bare word.
+    #[test]
+    fn coordinator_names_the_slug_and_the_word() {
+        let (api, shop) = (id(1), id(2));
+        let keys = KeyQualifier::new([row(api, "api", &["FEAT"]), row(shop, "@shop", &["WS"])]);
+        assert_eq!(keys.coordinator(api), "api coordinator");
+        assert_eq!(keys.coordinator(shop), "@shop coordinator");
+        assert_eq!(keys.coordinator(id(9)), "coordinator", "an unknown project");
+        assert_eq!(KeyQualifier::default().coordinator(api), "coordinator");
     }
 
     #[test]
