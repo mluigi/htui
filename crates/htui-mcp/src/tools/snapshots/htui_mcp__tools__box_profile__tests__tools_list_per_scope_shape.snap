@@ -2365,6 +2365,176 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         },
         "title": "QueryArgs"
       }
+    },
+    {
+      "name": "follow_up_propose",
+      "description": "Proposes a follow-up item for an item below this coordinator, as a draft a person accepts on that item's close-out checklist or the waiting list.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item this follow-up is for, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project by slug, below this coordinator; the project of the `for` item when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "for",
+          "title",
+          "kind"
+        ],
+        "title": "FollowUpArgs"
+      }
+    },
+    {
+      "name": "resolution_propose",
+      "description": "Proposes how an item below this coordinator should close, as a status request its close-out checklist shows as the proposed resolution.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item to close, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "resolution": {
+            "type": "string",
+            "enum": [
+              "done",
+              "concluded",
+              "rejected",
+              "withdrawn",
+              "superseded",
+              "duplicate"
+            ],
+            "description": "How the item should close."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the item should close this way, at most 2048 bytes; the person deciding reads it first."
+          }
+        },
+        "required": [
+          "for",
+          "resolution",
+          "reason"
+        ],
+        "title": "ResolutionArgs"
+      }
+    },
+    {
+      "name": "citation_propose",
+      "description": "Proposes re-confirming a suspect requirement citation of an item below this coordinator, or amending the requirement, for a person to decide at close-out.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item whose citation this is, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "requirement": {
+            "type": "string",
+            "description": "The cited requirement, by key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "addresses",
+              "amends",
+              "withdraws",
+              "reserves"
+            ],
+            "description": "How the item cites the requirement."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The version of the requirement as requirement_read answered it; a newer one is refused."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "reconfirm",
+              "amend"
+            ],
+            "description": "`reconfirm` keeps the requirement as it is; `amend` changes it, with `amend` naming the change."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "Why the coordinator proposes this, at most 2048 bytes; the person deciding reads it first."
+          },
+          "amend": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The requirement's new body, at most 16384 bytes.",
+                "default": null
+              },
+              "rationale": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The requirement's new rationale, at most 16384 bytes; empty clears it.",
+                "default": null
+              },
+              "priority": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "must",
+                  "later",
+                  null
+                ],
+                "description": "The requirement's new priority.",
+                "default": null
+              }
+            },
+            "description": "With action `amend`, and with it alone: the requirement's new body, rationale (empty clears it) or priority."
+          }
+        },
+        "required": [
+          "for",
+          "requirement",
+          "kind",
+          "version",
+          "action",
+          "rationale"
+        ],
+        "title": "CitationArgs"
+      }
     }
   ]
 }

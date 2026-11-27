@@ -1,5 +1,6 @@
-//! MOD-136 M2 T6: the coordinator's two reads, `run_query` and `waiting_query`, through
-//! `McpHost::client` (M2 S7, S8, S10; `R-ORCH-14`, `R-MCP-1`, `R-ID-6`).
+//! MOD-136 M2 T6, T7: the coordinator's two reads, `run_query` and `waiting_query`, and its three
+//! proposals, `follow_up_propose`, `resolution_propose` and `citation_propose`, through
+//! `McpHost::client` (M2 S4, S7, S8, S10; `R-ORCH-14`, `R-MCP-1`, `R-ID-6`).
 //!
 //! The host is `McpHost<Backend>` over a `MemStore::demo()`, as `tools_read.rs` hosts it. A
 //! coordinator's scope is a turn M1's `start_coordinator_run` minted on a demo project, opened with
@@ -10,11 +11,11 @@
 use chrono::{TimeDelta, Utc};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    Claim, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart, DraftId, GraphSnapshot,
-    IntegrateMode, IntegrateSnapshot, IntegrationState, Isolation, ItemId, ItemKindId, ItemState,
-    NewDraft, NewItem, NewRepo, NewRun, NewRunStep, NewStatusRequest, ProjectId, Repo, RepoId,
-    RunId, RunMode, RunStatus, RunStepCommit, SnapshotGraph, SnapshotSettings, Status,
-    StatusRequestId, StepId, StepRole, StepStatus, Transport, Vcs,
+    CitationAction, Claim, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart, DraftId,
+    GraphSnapshot, IntegrateMode, IntegrateSnapshot, IntegrationState, Isolation, ItemId,
+    ItemKindId, ItemState, NewDraft, NewItem, NewRepo, NewRun, NewRunStep, NewStatusRequest,
+    ProjectId, Repo, RepoId, Requirement, RunId, RunMode, RunStatus, RunStepCommit, SnapshotGraph,
+    SnapshotSettings, Status, StatusRequestId, StepId, StepRole, StepStatus, Transport, Vcs,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::store::{DraftStore, MemStore, ReadStore, StepFence, WriteStore};
@@ -726,5 +727,589 @@ async fn waiting_query_pages_by_cursor() {
     assert_eq!(
         refused(&call(&mut client, "waiting_query", json!({"limit": 0})).await),
         "invalid arguments: limit is 1 to 50"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The three proposals (T7)
+// ---------------------------------------------------------------------------------------------
+
+/// The coordinator's three proposal tools, in table order.
+const PROPOSALS: [&str; 3] = [
+    "follow_up_propose",
+    "resolution_propose",
+    "citation_propose",
+];
+
+/// `ENT-1`'s head: `ANA-1` cites it as `addresses` at an older version, so that citation is suspect.
+async fn ent_1(store: &MemStore) -> Requirement {
+    htui_core::store::WorkerStore::requirement(store, ids::REQ_ENT_1)
+        .await
+        .expect("a read")
+        .expect("ENT-1 exists")
+}
+
+/// A `citation_propose` call for `ANA-1`'s suspect `addresses` citation of `ENT-1`, as its reader saw it.
+fn citation_args(head: &Requirement, action: &str) -> Value {
+    json!({
+        "for": "ANA-1",
+        "requirement": head.key,
+        "kind": "addresses",
+        "version": head.version,
+        "action": action,
+        "rationale": "The citation still holds.",
+    })
+}
+
+/// S7: a coordinator's scope is offered the three proposal tools; an item step and a fresh chat
+/// are offered none, and a call from one is refused as a tool the session does not have.
+#[tokio::test]
+async fn the_three_proposals_are_offered_to_a_coordinator_turn_alone() {
+    let store = MemStore::demo();
+    let host = host(&store);
+
+    let (_turn, mut turn) = open(&host, coordinator_scope(&store, HTUI).await).await;
+    let names = turn.tool_names().await.expect("tools/list");
+    for tool in PROPOSALS {
+        assert!(names.iter().any(|name| name == tool), "{tool}: {names:?}");
+    }
+    let position = |tool: &str| names.iter().position(|name| name == tool).expect(tool);
+    assert!(
+        position("waiting_query") < position("follow_up_propose")
+            && position("follow_up_propose") < position("resolution_propose")
+            && position("resolution_propose") < position("citation_propose"),
+        "the table's order: {names:?}"
+    );
+
+    let fresh_chat = ToolScope {
+        item_id: None,
+        output_kind: None,
+        fence: StepFence::Unleased,
+        ..step_scope(ids::HTUI_ANA_2)
+    };
+    for (shape, scope) in [
+        ("item step", step_scope(ids::HTUI_ANA_2)),
+        ("fresh chat", fresh_chat),
+    ] {
+        let (_lease, mut client) = open(&host, scope).await;
+        let names = client.tool_names().await.expect("tools/list");
+        for tool in PROPOSALS {
+            assert!(!names.iter().any(|name| name == tool), "{shape}: {names:?}");
+            assert_eq!(
+                refused(&call(&mut client, tool, json!({})).await),
+                format!("unknown tool: {tool}"),
+                "{shape}"
+            );
+        }
+    }
+}
+
+/// S4, S7: each tool writes its one pending row for the item it names, in the shape S7 answers,
+/// and the close-out preview's reads find it; `slug:KEY` names the same item as `KEY`, and an amend
+/// answers its requirement draft's reference.
+#[tokio::test]
+async fn each_proposal_writes_its_pending_row_and_answers_its_shape() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+
+    let follow_up = ok(&call(
+        &mut client,
+        "follow_up_propose",
+        json!({"for": "ANA-2", "title": "  Add retries  ", "body": "Retry the fetch.", "kind": "feature"}),
+    )
+    .await);
+    let drafts = DraftStore::follow_ups_for(&store, ids::HTUI_ANA_2)
+        .await
+        .expect("follow-ups");
+    assert_eq!(drafts.len(), 1, "{drafts:?}");
+    assert_eq!(
+        follow_up,
+        json!({
+            "draft": drafts[0].reference().to_string(),
+            "draft_id": drafts[0].id,
+            "for": "ANA-2",
+            "project": "htui",
+            "kind": "FEAT",
+            "title": "Add retries",
+            "status": "pending",
+        })
+    );
+    assert_eq!(drafts[0].body, "Retry the fetch.");
+    assert_eq!(drafts[0].project_id, ids::PROJECT_HTUI);
+    let qualified = ok(&call(
+        &mut client,
+        "follow_up_propose",
+        json!({"for": "htui:ANA-2", "title": "And a backoff", "kind": "FEAT", "project": "htui"}),
+    )
+    .await);
+    assert_eq!(
+        qualified["for"], "ANA-2",
+        "the same item, keyed as item_query keys it"
+    );
+    assert_eq!(
+        DraftStore::follow_ups_for(&store, ids::HTUI_ANA_2)
+            .await
+            .expect("follow-ups")
+            .len(),
+        2
+    );
+
+    let resolution = ok(&call(
+        &mut client,
+        "resolution_propose",
+        json!({"for": "ANA-2", "resolution": "done", "reason": "  every follow-up is proposed  "}),
+    )
+    .await);
+    let requests = DraftStore::item_pending_status_requests(&store, ids::HTUI_ANA_2)
+        .await
+        .expect("requests");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        resolution,
+        json!({
+            "request_id": requests[0].id,
+            "for": "ANA-2",
+            "resolution": "done",
+            "status": "pending",
+        })
+    );
+    assert_eq!(requests[0].requested_status, Status::Closed);
+    assert_eq!(requests[0].reason, "every follow-up is proposed");
+    assert_eq!(requests[0].item_id, ids::HTUI_ANA_2);
+
+    let head = ent_1(&store).await;
+    let reconfirm = ok(&call(
+        &mut client,
+        "citation_propose",
+        citation_args(&head, "reconfirm"),
+    )
+    .await);
+    let proposals = DraftStore::item_citation_proposals(&store, ids::HTUI_ANA_1)
+        .await
+        .expect("proposals");
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(
+        reconfirm,
+        json!({
+            "proposal_id": proposals[0].id,
+            "for": "ANA-1",
+            "requirement": head.key,
+            "kind": "addresses",
+            "action": "reconfirm",
+            "status": "pending",
+        })
+    );
+    assert_eq!(proposals[0].version_seen, head.version);
+    assert_eq!(proposals[0].rationale, "The citation still holds.");
+
+    let mut amend = citation_args(&head, "amend");
+    amend["amend"] = json!({"body": "The citation no longer holds.", "priority": "later"});
+    let amended = ok(&call(&mut client, "citation_propose", amend).await);
+    let proposals = DraftStore::item_citation_proposals(&store, ids::HTUI_ANA_1)
+        .await
+        .expect("proposals");
+    assert_eq!(proposals.len(), 2, "{proposals:?}");
+    let stored = &proposals[1];
+    let draft = stored
+        .requirement_draft
+        .expect("an amend carries its draft");
+    assert_eq!(stored.action, CitationAction::Amend);
+    assert_eq!(amended["action"], "amend");
+    assert_eq!(amended["draft"], draft.to_string());
+    assert_eq!(amended["proposal_id"], json!(stored.id));
+    assert!(reconfirm.get("draft").is_none(), "{reconfirm}");
+}
+
+/// S4, S7: a key the coordinator has no claim on, a kind the project lacks, a word that is not a
+/// resolution, an over-cap title and a credential are refused in the tools' words, and nothing is
+/// written.
+#[tokio::test]
+async fn a_refused_follow_up_or_resolution_writes_nothing() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+    let credential = "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa";
+    let follow_up = |extra: Value| {
+        let mut args = json!({"for": "ANA-2", "title": "Add retries", "kind": "FEAT"});
+        for (field, value) in extra.as_object().expect("an object") {
+            args[field] = value.clone();
+        }
+        args
+    };
+
+    let elsewhere = refused(
+        &call(
+            &mut client,
+            "follow_up_propose",
+            follow_up(json!({"for": "agy:FEAT-1"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(elsewhere.starts_with("out of scope: "), "{elsewhere}");
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "follow_up_propose",
+                follow_up(json!({"for": "NOPE-9"}))
+            )
+            .await
+        ),
+        "out of scope: NOPE-9 is not an item of this workspace"
+    );
+    let other_project = refused(
+        &call(
+            &mut client,
+            "follow_up_propose",
+            follow_up(json!({"project": "agy"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(
+        other_project.starts_with("out of scope: project agy "),
+        "{other_project}"
+    );
+    let no_kind = refused(
+        &call(
+            &mut client,
+            "follow_up_propose",
+            follow_up(json!({"kind": "NOPE"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(
+        no_kind.starts_with("invalid arguments: htui has no kind NOPE; its kinds: "),
+        "{no_kind}"
+    );
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "follow_up_propose",
+                follow_up(json!({"title": "x".repeat(257)}))
+            )
+            .await
+        ),
+        "refused: title is 257 bytes, the limit is 256"
+    );
+    for extra in [
+        json!({"title": format!("Rotate {credential}")}),
+        json!({"body": credential}),
+    ] {
+        let text =
+            refused(&call(&mut client, "follow_up_propose", follow_up(extra)).await).to_owned();
+        assert!(
+            text.starts_with("refused: the text matched credential rule ")
+                && text.ends_with("nothing was written"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "follow_up_propose",
+                follow_up(json!({"for": "FIX-1"}))
+            )
+            .await
+        ),
+        "refused: item FIX-1 is closed",
+        "a closed item takes no proposal"
+    );
+    let own_run = refused(
+        &call(
+            &mut client,
+            "follow_up_propose",
+            follow_up(json!({"run_id": "r"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(
+        own_run.starts_with("invalid arguments: unknown field `run_id`"),
+        "{own_run}"
+    );
+
+    let resolution = |extra: Value| {
+        let mut args = json!({"for": "ANA-2", "resolution": "done", "reason": "all merged"});
+        for (field, value) in extra.as_object().expect("an object") {
+            args[field] = value.clone();
+        }
+        args
+    };
+    for word in ["abandoned", "open", "blocked"] {
+        let text = refused(
+            &call(
+                &mut client,
+                "resolution_propose",
+                resolution(json!({"resolution": word})),
+            )
+            .await,
+        )
+        .to_owned();
+        assert!(
+            text.starts_with(&format!("invalid arguments: unknown variant `{word}`")),
+            "{text}"
+        );
+    }
+    let status = refused(
+        &call(
+            &mut client,
+            "resolution_propose",
+            resolution(json!({"status": "open"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(
+        status.starts_with("invalid arguments: unknown field `status`"),
+        "open is not expressible: {status}"
+    );
+    let blank = refused(
+        &call(
+            &mut client,
+            "resolution_propose",
+            resolution(json!({"reason": "   "})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(blank.starts_with("refused: "), "{blank}");
+    let leaked = refused(
+        &call(
+            &mut client,
+            "resolution_propose",
+            resolution(json!({"reason": credential})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(
+        leaked.starts_with("refused: the text matched credential rule "),
+        "{leaked}"
+    );
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "resolution_propose",
+                resolution(json!({"for": "agy:FEAT-1"}))
+            )
+            .await
+        )
+        .split_once(' ')
+        .map(|(prefix, _)| prefix),
+        Some("out"),
+    );
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "resolution_propose",
+                resolution(json!({"reason": "r".repeat(2049)}))
+            )
+            .await
+        ),
+        "refused: reason is 2049 bytes, the limit is 2048"
+    );
+
+    for item in [ids::HTUI_ANA_2, ids::HTUI_FEAT_1] {
+        let drafts = DraftStore::follow_ups_for(&store, item)
+            .await
+            .expect("follow-ups");
+        assert!(drafts.is_empty(), "{drafts:?}");
+        let requests = DraftStore::item_pending_status_requests(&store, item)
+            .await
+            .expect("requests");
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+}
+
+/// S4, S7: a citation proposal names a live, suspect citation at the head the agent read, in the
+/// store's sentences; an unknown kind or action, a key that is no requirement, an amend that does
+/// not fit its action, a credential and an over-cap rationale are refused, and nothing is written.
+#[tokio::test]
+async fn a_refused_citation_proposal_writes_nothing() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+    let head = ent_1(&store).await;
+    let with = |extra: Value| {
+        let mut args = citation_args(&head, "reconfirm");
+        for (field, value) in extra.as_object().expect("an object") {
+            args[field] = value.clone();
+        }
+        args
+    };
+    let mut refuse = async |args: Value| -> String {
+        refused(&call(&mut client, "citation_propose", args).await).to_owned()
+    };
+
+    assert_eq!(
+        refuse(with(json!({"for": "ANA-2", "kind": "amends"}))).await,
+        format!(
+            "refused: `{}` `amends` is not suspect: nothing to re-confirm",
+            head.key
+        ),
+        "ANA-2 cites ENT-1 at its head"
+    );
+    for seen in [head.version - 1, head.version + 1] {
+        let text = refuse(with(json!({"version": seen}))).await;
+        assert_eq!(
+            text,
+            format!(
+                "refused: requirement {} is at version {}; the close-out accepted its `addresses` citation at version {seen}: read the checklist again (R-ENT-15)",
+                head.key, head.version
+            ),
+            "a version that is not the head"
+        );
+    }
+    let text = refuse(with(json!({"kind": "owns"}))).await;
+    assert!(
+        text.starts_with("invalid arguments: unknown variant `owns`"),
+        "{text}"
+    );
+    let text = refuse(with(json!({"action": "ignore"}))).await;
+    assert!(
+        text.starts_with("invalid arguments: unknown variant `ignore`"),
+        "{text}"
+    );
+    let text = refuse(with(json!({"requirement": "R-NOPE-9"}))).await;
+    assert!(text.starts_with("out of scope: "), "{text}");
+    let text = refuse(with(json!({"for": "agy:FEAT-1"}))).await;
+    assert!(text.starts_with("out of scope: "), "{text}");
+    assert_eq!(
+        refuse(with(json!({"for": "FIX-1"}))).await,
+        "refused: item FIX-1 is closed"
+    );
+    assert_eq!(
+        refuse(with(json!({"amend": {"body": "A new body."}}))).await,
+        "refused: an amend proposal carries the amend, a re-confirm none"
+    );
+    assert_eq!(
+        refuse(with(json!({"action": "amend"}))).await,
+        "refused: an amend proposal carries the amend, a re-confirm none"
+    );
+    let text = refuse(with(json!({"action": "amend", "amend": {"body": "   "}}))).await;
+    assert!(text.starts_with("refused: "), "{text}");
+    let text = refuse(with(
+        json!({"action": "amend", "amend": {"body": "x".repeat(16 * 1024 + 1)}}),
+    ))
+    .await;
+    assert_eq!(text, "refused: body is 16385 bytes, the limit is 16384");
+    let credential = "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa";
+    for args in [
+        with(json!({"rationale": credential})),
+        with(json!({"action": "amend", "amend": {"body": credential}})),
+        with(json!({"action": "amend", "amend": {"rationale": credential}})),
+    ] {
+        let text = refuse(args).await;
+        assert!(
+            text.starts_with("refused: the text matched credential rule ")
+                && text.ends_with("nothing was written"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        refuse(with(json!({"rationale": "r".repeat(2049)}))).await,
+        "refused: rationale is 2049 bytes, the limit is 2048"
+    );
+    let text = refuse(with(json!({"rationale": "   "}))).await;
+    assert!(text.starts_with("refused: "), "{text}");
+
+    for item in [ids::HTUI_ANA_1, ids::HTUI_ANA_2] {
+        let proposals = DraftStore::item_citation_proposals(&store, item)
+            .await
+            .expect("proposals");
+        assert!(proposals.is_empty(), "{proposals:?}");
+    }
+}
+
+/// S10 (`R-ID-6`): after the coordinator's three proposals, an item step's `item_read` of the target
+/// answers no draft, requirement draft or status request; the waiting list names the follow-up
+/// and the amend's requirement draft, by the coordinator, without their text.
+#[tokio::test]
+async fn a_coordinators_proposals_are_no_agents_reading_but_the_waiting_lists_names() {
+    const TITLE: &str = "TITLE-MARKER-71ac";
+    const BODY: &str = "BODY-MARKER-02d9";
+    const REASON: &str = "REASON-MARKER-b3e1";
+    const RATIONALE: &str = "RATIONALE-MARKER-5c44";
+    const AMENDED: &str = "AMENDED-MARKER-e8f0";
+    let store = MemStore::demo();
+    let host = host(&store);
+    let head = ent_1(&store).await;
+    let (_turn, mut turn) = open(&host, coordinator_scope(&store, HTUI).await).await;
+    ok(&call(
+        &mut turn,
+        "follow_up_propose",
+        json!({"for": "ANA-2", "title": TITLE, "body": BODY, "kind": "FEAT"}),
+    )
+    .await);
+    ok(&call(
+        &mut turn,
+        "resolution_propose",
+        json!({"for": "ANA-2", "resolution": "done", "reason": REASON}),
+    )
+    .await);
+    let mut amend = citation_args(&head, "amend");
+    amend["rationale"] = json!(RATIONALE);
+    amend["amend"] = json!({"body": AMENDED, "rationale": AMENDED});
+    ok(&call(&mut turn, "citation_propose", amend).await);
+
+    // An item step on ANA-2 reads ANA-2, and ANA-1, the item the amend is for.
+    let step = running_run(&store, ids::PROJECT_HTUI, ids::HTUI_ANA_2, &[], &[]).await;
+    let (_step, mut agent) = open(&host, step).await;
+    for key in [None, Some("ANA-2"), Some("ANA-1")] {
+        let args = key.map_or_else(|| json!({}), |key| json!({"key": key}));
+        let result = call(&mut agent, "item_read", args).await;
+        let answer = ok(&result);
+        for field in ["drafts", "requirement_drafts", "status_requests"] {
+            assert!(answer.get(field).is_none(), "{key:?} {field}: {answer}");
+        }
+        for marker in [TITLE, BODY, REASON, RATIONALE, AMENDED] {
+            assert!(
+                !result.text.contains(marker),
+                "{key:?} {marker}: {}",
+                result.text
+            );
+        }
+    }
+
+    let result = call(&mut turn, "waiting_query", json!({"limit": 50})).await;
+    let waiting = ok(&result);
+    for marker in [TITLE, BODY, REASON, RATIONALE, AMENDED] {
+        assert!(
+            !result.text.contains(marker),
+            "{marker} leaked: {}",
+            result.text
+        );
+    }
+    let lines: Vec<(&str, &str, Option<&str>)> = waiting["waiting"]
+        .as_array()
+        .expect("waiting")
+        .iter()
+        .map(|line| {
+            (
+                line["key"].as_str().expect("a key"),
+                line["reason"].as_str().expect("a reason"),
+                line.get("by").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    for reason in ["draft", "requirement draft"] {
+        assert!(
+            lines.contains(&("htui coordinator", reason, Some("htui coordinator"))),
+            "{reason}: {lines:?}"
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|(key, reason, _)| *key == "ANA-2" && *reason == "status request"),
+        "the resolution waits on its item: {lines:?}"
     );
 }

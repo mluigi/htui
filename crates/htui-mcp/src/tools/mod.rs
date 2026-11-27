@@ -1,18 +1,20 @@
-//! The tool table (MOD-11 blueprint §2.10): twenty-three tools, fixed here once (MOD-127 M3 D11
+//! The tool table (MOD-11 blueprint §2.10): twenty-six tools, fixed here once (MOD-127 M3 D11
 //! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`;
 //! MOD-112 M2 appends `document_read`, `requirement_query`, `requirement_read` and
 //! `transcript_read`; MOD-112 M5 appends `item_create`; MOD-118 M4 D6 appends
 //! `requirement_propose`; MOD-136 M2 S7 appends the coordinator's reads `run_query` and
-//! `waiting_query`, offered to a coordinator turn alone).
+//! `waiting_query` and its proposals `follow_up_propose`, `resolution_propose` and
+//! `citation_propose`, offered to a coordinator turn alone).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
 //! one. A tool whose `advertised` answers `false` for a scope is absent from that session's
 //! `tools/list` and refused by `tools/call` (I-7).
 
+use htui_core::model::{CoordinatorOwner, Item, ReadReach};
 use htui_core::reads::{self, ReadRefusal};
 use htui_core::scrub::Scrubber;
-use htui_core::store::StoreError;
+use htui_core::store::{StoreError, WorkerStore};
 use htui_orch::tools::ToolScope;
 use serde_json::Value;
 
@@ -21,11 +23,13 @@ use crate::protocol::Progress;
 pub(crate) use command_async::LiveCommands;
 
 mod box_profile;
+mod citation_propose;
 mod command;
 mod command_async;
 mod command_log;
 mod document;
 mod document_read;
+mod follow_up_propose;
 mod item_create;
 mod item_query;
 mod item_read;
@@ -35,6 +39,7 @@ mod permission;
 mod requirement_propose;
 mod requirement_query;
 mod requirement_read;
+mod resolution_propose;
 mod run_query;
 mod search;
 mod status;
@@ -62,7 +67,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 23] = [
+pub(crate) const ALL: [&ToolDef; 26] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -86,6 +91,9 @@ pub(crate) const ALL: [&ToolDef; 23] = [
     &requirement_propose::DEF,
     &run_query::DEF,
     &waiting_query::DEF,
+    &follow_up_propose::DEF,
+    &resolution_propose::DEF,
+    &citation_propose::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -141,6 +149,10 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         // MOD-136 M2 S7: boxed as the reads are, each awaits several store reads.
         "run_query" => Box::pin(run_query::call(ctx, args)).await,
         "waiting_query" => Box::pin(waiting_query::call(ctx, args)).await,
+        // MOD-136 M2 S7: boxed as the reads are, each awaits the key's reads and a store write.
+        "follow_up_propose" => Box::pin(follow_up_propose::call(ctx, args)).await,
+        "resolution_propose" => Box::pin(resolution_propose::call(ctx, args)).await,
+        "citation_propose" => Box::pin(citation_propose::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -175,6 +187,50 @@ pub(crate) fn scrubbed(s: &dyn Scrubber, text: String) -> Result<String, ToolErr
             "refused: the scrubber changed the text's type; nothing was written".to_owned(),
         )),
     }
+}
+
+/// The item a coordinator's tool names, below the turn's coordinator (MOD-136 M2 S7, S8).
+pub(crate) struct Below {
+    /// The coordinator the turn belongs to.
+    pub(crate) owner: CoordinatorOwner,
+    /// The reach the scope's project and workspace resolve to.
+    pub(crate) reach: ReadReach,
+    /// The item the key names.
+    pub(crate) item: Item,
+    /// The item's key as `item_query` prints it: bare in the owner's project, else `slug:KEY`.
+    pub(crate) key: String,
+}
+
+/// Resolves `key`, as the agent wrote it, to an item below the turn's coordinator: the reach's
+/// resolution, then the below check ([`reads::coordinator::resolve_below`]); `tool` is the tool
+/// asking, whose name a scope with no coordinator reads as missing (`advertised` keeps every
+/// such session out).
+pub(crate) async fn below<S: WorkerStore>(
+    store: &S,
+    scope: &ToolScope,
+    tool: &str,
+    key: &str,
+) -> Result<Below, ToolError> {
+    let owner = scope
+        .coordinator_owner()
+        .ok_or_else(|| ToolError(format!("unknown tool: {tool}")))?;
+    let reach = WorkerStore::read_reach(store, scope.project_id, scope.workspace_id)
+        .await
+        .map_err(store_error)?;
+    let item = reads::coordinator::resolve_below(store, &reach, owner, key)
+        .await
+        .map_err(read_refusal)?;
+    let key = reach.canonical_key(
+        item.project_id,
+        reach.slug(item.project_id).unwrap_or_default(),
+        &item.key,
+    );
+    Ok(Below {
+        owner,
+        reach,
+        item,
+        key,
+    })
 }
 
 /// A read's refusal as the agent reads it (MOD-112 D12): `out of scope: `, `invalid arguments: `
@@ -334,6 +390,9 @@ mod tests {
                 "requirement_propose",
                 "run_query",
                 "waiting_query",
+                "follow_up_propose",
+                "resolution_propose",
+                "citation_propose",
             ]
         );
     }
