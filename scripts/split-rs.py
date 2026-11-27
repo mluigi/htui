@@ -1941,8 +1941,9 @@ def replace_spans(src, repl):
 
 
 def add_mod_decl(text, path, topic, glob_line=None):
-    """M3-D4: `mod topic;` after the last `mod x;` without #[cfg(test)], else before the trailing group of `mod x;`
-    lines, else at the end; `glob_line` (a `use topic::*;` line) follows it."""
+    """M3-D4: `mod topic;` after the last `mod x;` without a `test` cfg (`cfg_has_test`: `cfg(test)`,
+    `cfg(all(test, ..))`), else before the trailing group of `mod x;` lines, else at the end; `glob_line` (a
+    `use topic::*;` line) follows it."""
     src = Source(text, path)
     items = parse_items(src, 0, len(src.toks))
     real = [i for i in items if i.kind != "trailing"]
@@ -1961,7 +1962,7 @@ def add_mod_decl(text, path, topic, glob_line=None):
         return add_mod_decl(text, path, topic)
     if not chunk:
         return text
-    nontest = [i for i in mods if not any(squash(c) == "cfg(test)" for c in i.cfgs)]
+    nontest = [i for i in mods if not any(cfg_has_test(c) for c in i.cfgs)]
     if nontest:
         last = nontest[-1]
         head = src.line_slice(1, last.last)
@@ -2514,6 +2515,35 @@ def squash(cfg):
     return re.sub(r"\s+", "", cfg)
 
 
+_CFG_TOKEN = re.compile(r'[A-Za-z_]\w*|[(),=]|"(?:[^"\\]|\\.)*"')
+_STRING_LIT = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def cfg_has_test(cfg):
+    """True when the attribute `cfg(..)` holds `test` as a predicate atom outside every `not(..)`: `cfg(test)`,
+    `cfg(all(test, feature = "x"))` and `cfg(any(test, ..))` do; `cfg(feature = "test-support")` and
+    `cfg(not(test))` do not. The one test of a test module, shared by the mod-line placement and by verify."""
+    toks = _CFG_TOKEN.findall(cfg)
+    if toks[:2] != ["cfg", "("]:
+        return False
+    negated = []  # one flag per open parenthesis: it sits under `not(..)` or an unknown predicate
+    for k, t in enumerate(toks):
+        if t == "(":
+            negated.append((bool(negated) and negated[-1]) or toks[k - 1] not in ("cfg", "all", "any"))
+        elif t == ")":
+            if negated:
+                negated.pop()
+        elif t == "test" and toks[k - 1] in ("(", ",") and toks[k + 1 : k + 2] in ([")"], [","]) and not negated[-1]:
+            return True
+    return False
+
+
+def cfg_attr_has_path(attr):
+    """True when the attribute `cfg_attr(..)` expands, at any depth, to a `path = ".."` attribute."""
+    s = _STRING_LIT.sub('""', attr)
+    return re.match(r"\s*cfg_attr\s*\(", s) is not None and re.search(r"\bpath\s*=", s) is not None
+
+
 def norm_use(text):
     """A `use` line without the line breaks, spaces inside braces and trailing comma rustfmt may move."""
     s = collapse(text)
@@ -2524,7 +2554,7 @@ def norm_use(text):
 class Leaf:
     __slots__ = (
         "kind", "name", "ident", "mod", "text", "canon", "is_test", "conditional", "file", "line", "last",
-        "vis", "block", "bkey", "delegated",
+        "vis", "block", "bkey", "delegated", "test_only",
     )  # fmt: skip
 
 
@@ -2540,6 +2570,7 @@ class Collected:
         self.mods = collections.defaultdict(list)  # module path -> headers
         self.uses = collections.defaultdict(list)  # module path -> normalised use lines
         self.modcfgs = {}  # module path -> cfgs of its declaration
+        self.decls = collections.defaultdict(list)  # module path -> (attributes, leading lines, vis) of each declaration
         self.inner_cfgs = collections.defaultdict(list)  # module path -> cfgs of its inner `#![cfg(..)]`
         self.opaque = []  # `mod x;` whose file is not part of the split: their tests are not listed
         self.inner_attrs = collections.defaultdict(list)  # module path -> its inner attributes but `#![cfg(..)]`
@@ -2564,7 +2595,7 @@ def leaf_lines(src, it, indent, strip):
     return lines
 
 
-def make_leaf(src, it, modpath, indent, label, cfgs, block=None, name=None):
+def make_leaf(src, it, modpath, indent, label, cfgs, block=None, name=None, test_only=False):
     leaf = Leaf()
     leaf.kind, leaf.name, leaf.ident = it.kind, name or it.name, it.ident
     leaf.mod = modpath
@@ -2575,6 +2606,7 @@ def make_leaf(src, it, modpath, indent, label, cfgs, block=None, name=None):
     leaf.text = placeholder_rewrite(text, modpath)
     leaf.canon = None
     leaf.is_test = it.is_test
+    leaf.test_only = test_only or it.is_test or any(cfg_has_test(c) for c in it.cfgs)
     leaf.conditional = any(is_conditional(c) for c in cfgs + it.cfgs)
     leaf.file, leaf.line, leaf.last = label, it.first, it.last
     leaf.vis = it.vis if it.kind in _VIS_KINDS else ""
@@ -2607,8 +2639,16 @@ def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
             continue
         if k in ("mod", "modfile"):
             mp = modpath + (it.ident,)
+            for a in it.attrs:
+                if cfg_attr_has_path(a):
+                    raise SplitError(
+                        "mod %s carries #[%s], which expands to a #[path]; verify does not follow it" % (it.ident, a),
+                        src.path,
+                        it.first,
+                    )
             out.mods[mp].append((it.lead_text, it.vis, it.ident))
             out.modcfgs[mp] = list(it.cfgs)
+            out.decls[mp].append((list(it.attrs), it.lead_text, it.vis))
             if k == "mod":
                 collect(src, body_items(src, it), mp, os.path.join(mod_dir, it.ident), depth + 1, label,
                         cfgs + it.cfgs, out, expand)  # fmt: skip
@@ -2631,9 +2671,12 @@ def collect(src, items, modpath, mod_dir, depth, label, cfgs, out, expand):
                 head.kind, head.name, head.ident, head.mod = "impl_header", it.name, "", modpath
                 head.file, head.line, head.last = label, it.first, info.open_line
                 out.spans.append(head)
+                block_test = any(cfg_has_test(c) for c in it.cfgs)
                 for m in info.real:
                     out.leaves.append(
-                        make_leaf(src, m, modpath, 4 * (depth + 1), label, cfgs, blk, "%s :: %s" % (it.name, m.name))
+                        make_leaf(
+                            src, m, modpath, 4 * (depth + 1), label, cfgs, blk, "%s :: %s" % (it.name, m.name), block_test
+                        )
                     )
                 continue
         out.leaves.append(make_leaf(src, it, modpath, 4 * depth, label, cfgs))
@@ -2880,6 +2923,54 @@ def check_inner_attrs(before, after, new_mods):
     return problems
 
 
+def _holds_test(c, mp):
+    """The `test`-holding cfg on the declaration or in the `#![cfg]` of module `mp`, else None."""
+    for x in c.modcfgs.get(mp, []) + c.inner_cfgs.get(mp, []):
+        if cfg_has_test(x):
+            return x
+    return None
+
+
+def check_new_decls(after, new_mods):
+    """A module the split adds is declared exactly `mod <area>;`: no docs or comments, no visibility, no attribute
+    (`#[allow]`, `#[macro_use]`, `#[doc(hidden)]`, `#[cfg_attr(..)]` ...). The one cfg it may carry is the one that
+    holds `test` (on the declaration, or as `#![cfg]` in its file), and then only where every item of the module
+    and of the modules below it is a test or is under a `test` cfg itself, or an ancestor module is under one
+    already: a `cfg(test)` over a production item takes it out of the build without any test list noticing.
+    Other cfgs are `check_cfgs`'s."""
+    problems = []
+    for mp in sorted(new_mods):
+        name = fmt_mod(mp)
+        for attrs, lead, vis in after.decls.get(mp, []):
+            if vis:
+                problems.append("new module %s is declared `%s mod`; a new module is declared `mod %s;`" % (name, vis, mp[-1]))
+            if squash(lead) != "".join("#[%s]" % squash(a) for a in attrs):
+                problems.append("new module %s is declared with docs or comments; a new module is declared `mod %s;`" % (name, mp[-1]))
+            for a in attrs:
+                if not re.match(r"cfg\s*\(", a):
+                    problems.append(
+                        "new module %s is declared under #[%s]; a new module is declared `mod %s;`" % (name, a, mp[-1])
+                    )
+        cfg = _holds_test(after, mp)
+        if cfg is None or any(_holds_test(after, mp[:k]) for k in range(len(mp))):
+            continue
+        prod = [
+            l
+            for l in after.leaves
+            if l.mod[: len(mp)] == mp
+            and not l.test_only
+            and not any(_holds_test(after, l.mod[:k]) for k in range(len(mp) + 1, len(l.mod) + 1))
+        ]
+        if prod:
+            names = ", ".join("%s (%s:%d)" % (l.name, l.file, l.line) for l in prod[:5])
+            more = " and %d more" % (len(prod) - 5) if len(prod) > 5 else ""
+            problems.append(
+                "new module %s is under #[%s] but holds production items (no `#[test]`, no test cfg): %s%s"
+                % (name, cfg, names, more)
+            )
+    return problems
+
+
 def check_uses(before, after, new_mods, allow_use):
     """(problems, admitted). A module the base had keeps its `use` lines, bar an added `use <new child>::*;`; a
     module the split adds carries `use super::*;` and, with --allow-use, whatever else the compiler asked for."""
@@ -3011,6 +3102,18 @@ def delegate_shape(text):
     return sig.name, words[2]
 
 
+def delegate_extras(text):
+    """What a delegate carries that the generator's never does and `norm_tokens` does not see (M3-D6): leading
+    docs, comments or attributes, or a comment anywhere in it. "" when it carries none."""
+    src = Source(text)
+    its = [i for i in parse_items(src, 0, len(src.toks)) if i.kind != "trailing"]
+    if its and its[0].lead_text:
+        return "leading lines (%s)" % collapse(its[0].lead_text)
+    if any(t.kind in ("line", "block") for t in src.toks):
+        return "a comment"
+    return ""
+
+
 def pair_delegations(after, new_mods):
     """M3-D8 (c): a trait member of the after side that equals the generator's delegate for an inherent member
     `<name><suffix>` of its derived block is paired with it. The body is renamed back (and counted as a member of
@@ -3043,6 +3146,11 @@ def pair_delegations(after, new_mods):
             if norm_tokens(make_delegate(isig, name, callee)) != norm_tokens(d.text):
                 continue
             i.delegated = True
+            extra = delegate_extras(d.text)
+            if extra:
+                problems.append(
+                    "the delegate %s (%s:%d) carries %s; a delegate carries none" % (name, d.file, d.line, extra)
+                )
             if i.vis != "pub(super)":
                 problems.append(
                     "the body %s (%s:%d) of a delegate must be `pub(super)`, it is `%s`"
@@ -3224,6 +3332,7 @@ def verify_file(path, args, root, rev):
         if mp not in before.mods and mp[:-1] and mp[:-1] not in before.mods:
             problems.append("new module %s is not a child of an existing module" % fmt_mod(mp))
     problems += check_cfgs(before, after, new_mods)
+    problems += check_new_decls(after, new_mods)
     problems += check_inner_attrs(before, after, new_mods)
     use_problems, admitted = check_uses(before, after, new_mods, getattr(args, "allow_use", False))
     problems += use_problems

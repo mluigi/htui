@@ -1942,6 +1942,47 @@ mod tests;
 '''
 
 
+class CfgHasTestTest(unittest.TestCase):
+    def test_test_as_a_predicate_atom_counts(self):
+        for cfg in (
+            "cfg(test)",
+            "cfg( test )",
+            'cfg(all(test, feature = "x"))',
+            'cfg(all(test, feature = "test-support"))',
+            "cfg(any(test, unix))",
+            'cfg(all(unix, any(feature = "x", test)))',
+        ):
+            with self.subTest(cfg=cfg):
+                self.assertTrue(S.cfg_has_test(cfg))
+
+    def test_other_predicates_and_a_negated_test_do_not(self):
+        for cfg in (
+            'cfg(feature = "test-support")',
+            'cfg(feature = "test")',
+            "cfg(not(test))",
+            "cfg(all(unix, not(test)))",
+            "cfg(unix)",
+            "cfg(test_support)",
+            "cfg(test = \"x\")",
+            "cfg_attr(test, allow(unused))",
+            "allow(test)",
+        ):
+            with self.subTest(cfg=cfg):
+                self.assertFalse(S.cfg_has_test(cfg))
+
+    def test_a_cfg_attr_whose_expansion_holds_a_path_is_found(self):
+        for attr in (
+            'cfg_attr(test, path = "evil.rs")',
+            'cfg_attr(all(unix, test), allow(x), path="evil.rs")',
+            'cfg_attr(unix, cfg_attr(test, path = "evil.rs"))',
+        ):
+            with self.subTest(attr=attr):
+                self.assertTrue(S.cfg_attr_has_path(attr))
+        for attr in ('cfg_attr(test, allow(unused))', 'cfg_attr(test, doc = "path = x")', 'path = "x.rs"', "cfg(test)"):
+            with self.subTest(attr=attr):
+                self.assertFalse(S.cfg_attr_has_path(attr))
+
+
 class VisTest(unittest.TestCase):
     def test_vis_down_table(self):
         for vis, base, want in (
@@ -2047,6 +2088,27 @@ class SplitVisTest(Tmp):
         path = self.write("engine.rs", "fn f() {}\n\nfn g() {}\n\n#[cfg(test)]\nmod tests;\n")
         self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "f")[0], 0)
         self.assertEqual(self.read("engine.rs"), "fn g() {}\n\nmod area;\nuse area::*;\n\n#[cfg(test)]\nmod tests;\n")
+
+    def test_a_test_mod_is_found_by_the_test_predicate_not_by_the_exact_cfg(self):
+        for cfg in ('all(test, feature = "test-support")', 'any(test, feature = "x")', "all(test, unix)"):
+            with self.subTest(cfg=cfg):
+                shutil.rmtree(self.p("engine"), ignore_errors=True)
+                path = self.write("engine.rs", "mod a;\nmod b;\n\nfn f() {}\n\n#[cfg(%s)]\nmod tests;\n" % cfg)
+                self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "f")[0], 0)
+                self.assertEqual(
+                    self.read("engine.rs"),
+                    "mod a;\nmod b;\nmod area;\nuse area::*;\n\n#[cfg(%s)]\nmod tests;\n" % cfg,
+                )
+
+    def test_the_mod_line_goes_before_a_trailing_mod_that_holds_test_among_other_predicates(self):
+        path = self.write(
+            "engine.rs", 'fn f() {}\n\nfn g() {}\n\n#[cfg(all(test, feature = "test-support"))]\nmod tests;\n'
+        )
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "f")[0], 0)
+        self.assertEqual(
+            self.read("engine.rs"),
+            'fn g() {}\n\nmod area;\nuse area::*;\n\n#[cfg(all(test, feature = "test-support"))]\nmod tests;\n',
+        )
 
     def test_the_mod_line_goes_to_the_end_without_any_mod(self):
         path = self.write("engine.rs", "fn f() {}\n\nfn g() {}\n")
@@ -2389,6 +2451,10 @@ class DelegateTest(Tmp):
         self.assertIn("split", err)
 
 
+# Production code beside tests and a helper that only the tests build.
+TEST_ONLY = "pub fn production() -> u32 {\n    1\n}\n\n#[test]\nfn t_one() {}\n\n#[test]\nfn t_two() {}\n\n#[cfg(test)]\nfn helper() {}\n"
+
+
 @unittest.skipUnless(HAVE_GIT and HAVE_RUSTFMT, "needs git and rustfmt")
 class M3VerifyTest(Tmp):
     def fmt_all(self):
@@ -2576,6 +2642,93 @@ class M3VerifyTest(Tmp):
         self.write("engine.rs", text + "\n#[cfg(unix)]\nimpl<'a, S> Engine<'a, S>\nwhere\n    S: Clone + fmt::Debug,\n    'a: 'static,\n{\n    fn extra(&self) {}\n}\n")
         code, out, err = self.verify(base)
         self.assertEqual(code, 1, out + err)
+
+    def test_fails_when_a_new_module_is_declared_under_test_but_holds_production_items(self):
+        base = self.vis_move()
+        original = self.read("engine.rs")
+        for decl in ("#[cfg(test)]\nmod area;", "#[cfg(all(test, unix))]\nmod area;"):
+            with self.subTest(decl=decl):
+                self.write("engine.rs", original)
+                report = self.fails_after(base, "engine.rs", "mod area;", decl)
+                self.assertIn("area", report)
+                self.assertIn("production", report)
+
+    def test_fails_when_a_new_module_is_declared_with_anything_but_mod_name(self):
+        base = self.vis_move()
+        original = self.read("engine.rs")
+        for decl in (
+            "pub mod area;",
+            "pub(crate) mod area;",
+            "pub(super) mod area;",
+            "#[allow(clippy::all, unused)]\nmod area;",
+            "#[macro_use]\nmod area;",
+            "#[doc(hidden)]\nmod area;",
+            '#[doc = "Docs."]\nmod area;',
+            '#[cfg_attr(test, path = "evil.rs")]\nmod area;',
+            "#[cfg_attr(unix, allow(unused))]\nmod area;",
+            "/// Docs.\nmod area;",
+            "// A note.\nmod area;",
+            "/* A note. */\nmod area;",
+        ):
+            with self.subTest(decl=decl):
+                self.write("engine.rs", original)
+                report = self.fails_after(base, "engine.rs", "mod area;", decl)
+                self.assertIn("area", report)
+
+    def test_a_cfg_attr_that_expands_to_a_path_is_refused_on_any_module(self):
+        # the base has it too, so the module header is unchanged and the file is the base's: only the attribute shows it
+        self.write("engine.rs", '#[cfg_attr(test, path = "early.rs")]\nmod early;\n\nfn f() {}\n')
+        self.write("engine/early.rs", "//! Early.\n")
+        base = self.commit_all()
+        code, out, err = self.verify(base)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("path", out + err)
+        self.assertIn("early", out + err)
+
+    def test_fails_when_a_new_module_file_carries_a_test_or_allow_inner_attribute_over_production_items(self):
+        base = self.vis_move()
+        original = self.read("engine/area.rs")
+        for attr in ("#![cfg(test)]", "#![cfg(all(test, unix))]", "#![allow(unused)]"):
+            with self.subTest(attr=attr):
+                self.write("engine/area.rs", original)
+                report = self.fails_after(base, "engine/area.rs", "use super::*;", attr + "\n\nuse super::*;")
+                self.assertIn("area", report)
+
+    def test_a_test_only_new_module_may_be_declared_or_marked_under_test(self):
+        self.write("engine.rs", TEST_ONLY)
+        base = self.commit_all()
+        self.assertEqual(run("split", self.p("engine.rs"), "--into", "area", "--span", "t_one..helper", "--doc", "T.")[0], 0)
+        self.passes(base)
+        decl = self.read("engine.rs")
+        self.write("engine.rs", decl.replace("mod area;", "#[cfg(test)]\nmod area;"))
+        self.passes(base)
+        self.write("engine.rs", decl)
+        area = self.read("engine/area.rs")
+        self.write("engine/area.rs", area.replace("use super::*;", "#![cfg(test)]\n\nuse super::*;", 1))
+        self.passes(base)
+
+    def test_a_new_module_under_test_with_a_plain_item_is_refused(self):
+        self.write("engine.rs", TEST_ONLY + "\nfn plain() {}\n")
+        base = self.commit_all()
+        self.assertEqual(run("split", self.p("engine.rs"), "--into", "area", "--span", "t_one..plain", "--doc", "T.")[0], 0)
+        self.passes(base)
+        report = self.fails_after(base, "engine.rs", "mod area;", "#[cfg(test)]\nmod area;")
+        self.assertIn("plain", report)
+
+    def test_fails_on_a_doc_comment_or_attribute_above_a_delegate(self):
+        base = self.delegation()
+        original = self.read("engine.rs")
+        for lead in ("    /// A doc.\n", "    // A note.\n", "    #[inline]\n", "    /** A doc. */\n"):
+            with self.subTest(lead=lead):
+                self.write("engine.rs", original)
+                report = self.fails_after(base, "engine.rs", "    fn name(&self) -> &str {", lead + "    fn name(&self) -> &str {")
+                self.assertIn("name", report)
+
+    def test_fails_on_a_comment_inside_a_delegate(self):
+        base = self.delegation()
+        report = self.fails_after(base, "engine.rs", "        self.name_impl()\n", "        // A note.\n        self.name_impl()\n")
+        self.assertIn("name", report)
+        self.assertIn("comment", report)
 
     def test_selfcheck_parses_every_impl_body(self):
         self.write("engine.rs", IMPLS)
