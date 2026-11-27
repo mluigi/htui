@@ -764,9 +764,11 @@ conflict. Their verdicts survive only where restated here.
   or the project when there is no workspace, whatever folder `htui` was started in, with the agent
   and model chosen when it starts. The tab lists every session in groups: the htui agent (R-AGT-11),
   the workspace coordinator, one coordinator per project (R-ORCH-14), item runs, and archived step
-  transcripts (read-only). Coordinators always take messages; an item run's chat is view-only while
+  transcripts (read-only). Coordinators always take messages: a message to a coordinator always opens a turn; its conversation
+  persists in the store and resumes, or is reseeded from the store, on the next message. An item run's chat is view-only while
   the agent works and writable only when it asks the person something. Permissions are answered with
-  `a` allow once, `A` always, `r` reject. Amended 2026-10-15 and 2026-10-17 (UI review, `docs/ui-redesign-findings-2026-10-15.md`).
+  `a` allow once, `A` always, `r` reject. Amended 2026-10-15 and 2026-10-17 (UI review, `docs/ui-redesign-findings-2026-10-15.md`); 2026-11-27
+  (ANA-34 §10.10, MOD-136).
 - **R-TUI-7 (must).** Toolbox tab: everything a run can use, grouped by kind — workflows (R-ORCH-1),
   skills (library, editor, version diff, a skill's resources, and a bindings matrix by workspace,
   project, item kind and phase), personas, templates (R-PRM-4), mods, MCP servers, hooks, commands,
