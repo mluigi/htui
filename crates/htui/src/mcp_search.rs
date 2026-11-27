@@ -5,8 +5,9 @@
 //! maps them to `SearchQuery` and back from `Hit` by hand. The query is scoped to the session's
 //! read reach by the tool (I-1, MOD-112 M4 D1): its projects, searched in its workspaces'
 //! collections and the global one, never asking for resolutions. A query naming no type asks
-//! for the six an agent may search, notes, transcripts and memory entries included. [`production`] searches the
-//! process-wide index the TUI's concepts runtime searches too ([`shared_index`], H-26).
+//! for the six an agent may search, notes, transcripts and memory entries included. [`production`]
+//! searches the process-wide index the TUI's concepts runtime searches too ([`shared_index`],
+//! H-26).
 //!
 //! [`shared_index`]: crate::concepts_worker::shared_index
 
@@ -139,6 +140,8 @@ fn concept_hit(hit: Hit) -> Option<ConceptHit> {
             Some(HitAbout::Memory {
                 kind,
                 scope,
+                source,
+                trust,
                 subject,
                 body,
             }),
@@ -148,6 +151,8 @@ fn concept_hit(hit: Hit) -> Option<ConceptHit> {
             Some(ConceptAbout::Memory {
                 kind,
                 scope,
+                source,
+                trust,
                 subject,
                 body,
             }),
@@ -202,8 +207,8 @@ mod tests {
     use chrono::{DateTime, Utc};
     use htui_core::model::{
         DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, MemoryEntryId,
-        MemoryKind, MemoryScope, NoteId, Priority, ProjectId, RequirementId, RequirementState,
-        Resolution, RunId, Status, StepId, WorkspaceId,
+        MemoryKind, MemoryScope, MemorySource, NoteId, Priority, ProjectId, RequirementId,
+        RequirementState, Resolution, RunId, Status, StepId, WorkspaceId,
     };
     use htui_mcp::search::{
         ConceptAbout, ConceptAnswer, ConceptHit, ConceptQuery, ConceptSearch, ConceptType,
@@ -308,6 +313,8 @@ mod tests {
                 kind,
                 scope,
                 version: 2,
+                source: MemorySource::Run,
+                trusted: true,
                 subject: format!("{slug} subject"),
                 body: format!("{slug} body"),
             },
@@ -511,6 +518,9 @@ mod tests {
                     about: Some(ConceptAbout::Memory {
                         kind: MemoryKind::Gotcha,
                         scope: MemoryScope::Workspace,
+                        // F1 R1: a run's entry a person marked trusted says both.
+                        source: MemorySource::Run,
+                        trust: "person-trusted".to_owned(),
                         subject: "mem subject".to_owned(),
                         body: "mem body".to_owned(),
                     }),
@@ -750,6 +760,8 @@ mod tests {
         let memory_about = HitAbout::Memory {
             kind: MemoryKind::Gotcha,
             scope: MemoryScope::Project,
+            source: MemorySource::Person,
+            trust: "person-written".to_owned(),
             subject: "subject".to_owned(),
             body: "body".to_owned(),
         };

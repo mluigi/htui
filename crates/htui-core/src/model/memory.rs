@@ -131,7 +131,23 @@ impl MemorySource {
             Self::Run => "model-written",
         }
     }
+
+    /// The `trust` an entry written by `self` carries (MOD-166 M3 D1): `person-trusted` when a
+    /// person marked it `trusted`, whoever wrote it, else [`trust`](Self::trust). The one rule the
+    /// prompt's `trust="…"` attribute and a memory search hit both follow.
+    #[must_use]
+    pub const fn trust_label(self, trusted: bool) -> &'static str {
+        if trusted {
+            PERSON_TRUSTED
+        } else {
+            self.trust()
+        }
+    }
 }
+
+/// MOD-166 M3 D1: the `trust` label of an entry a person marked trusted, whoever wrote it. Not
+/// `pinned`: a pin names paths, and the prompt must not call an entry pinned when it is not.
+const PERSON_TRUSTED: &str = "person-trusted";
 
 str_enum!(
     /// Why an entry was last doubted: `memory_entry.suspect_reason` (MOD-166 D1).
@@ -1102,6 +1118,17 @@ mod tests {
         assert_eq!(json, serde_json::json!("person"));
         let back: MemorySource = serde_json::from_value(json).expect("decode");
         assert_eq!(back, MemorySource::Person);
+    }
+
+    /// MOD-167 M1 F1 R1: the prompt's `trust` attribute and a memory hit's `trust` are one rule,
+    /// [`MemorySource::trust_label`]: a person-trusted entry says so whoever wrote it, any other
+    /// the source's label.
+    #[test]
+    fn trust_label_is_person_trusted_for_a_trusted_entry_else_the_sources_label() {
+        for source in MemorySource::ALL {
+            assert_eq!(source.trust_label(false), source.trust());
+            assert_eq!(source.trust_label(true), "person-trusted");
+        }
     }
 
     /// MOD-164 D2: a run's capture step writes `source = 'run'`, rendered `model-written`.

@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    EventKind, EventRole, ItemId, MemoryKind, MemoryScope, ProjectId, RunId, Status, StepId,
-    Transport, WorkspaceId, WorkspaceProject,
+    EventKind, EventRole, ItemId, MemoryKind, MemoryScope, MemorySource, ProjectId, RunId, Status,
+    StepId, Transport, WorkspaceId, WorkspaceProject,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::scrub::MinimalScrubber;
@@ -768,30 +768,35 @@ async fn a_project_document_hit_carries_owner_kind_project() {
     );
 }
 
-/// MOD-167 M1 S10: a memory hit is the project's (`owner_kind` `project`, `key` its slug) and
-/// carries the entry's kind, scope, whole subject and body; every other hit carries none of the
-/// four keys.
+/// MOD-167 M1 S10, F1 R1: a memory hit is the project's (`owner_kind` `project`, `key` its slug)
+/// and carries the entry's kind, scope, whole subject and body, and its source and trust, so an
+/// unverified entry is marked as such; every other hit carries none of the six keys.
 #[tokio::test]
-async fn a_memory_hit_carries_its_kind_scope_subject_and_body() {
-    let memory = |kind, scope, subject: &str, body: &str, key: &str| ConceptHit {
-        about: Some(ConceptAbout::Memory {
-            kind,
-            scope,
-            subject: subject.to_owned(),
-            body: body.to_owned(),
-        }),
-        snippet: format!("{subject}\n\n{body}"),
-        ..hit(
-            ConceptType::Memory,
-            OwnerKind::Project,
-            ids::PROJECT_HTUI,
-            key,
-        )
-    };
+async fn a_memory_hit_carries_its_kind_scope_source_trust_subject_and_body() {
+    let memory =
+        |kind, scope, source, trust: &str, subject: &str, body: &str, key: &str| ConceptHit {
+            about: Some(ConceptAbout::Memory {
+                kind,
+                scope,
+                source,
+                trust: trust.to_owned(),
+                subject: subject.to_owned(),
+                body: body.to_owned(),
+            }),
+            snippet: format!("{subject}\n\n{body}"),
+            ..hit(
+                ConceptType::Memory,
+                OwnerKind::Project,
+                ids::PROJECT_HTUI,
+                key,
+            )
+        };
     let index = Recording::hits(vec![
         memory(
             MemoryKind::Gotcha,
             MemoryScope::Project,
+            MemorySource::Run,
+            "model-written",
             "Qdrant create flakes",
             "Retry the create once under load.",
             "htui",
@@ -799,6 +804,8 @@ async fn a_memory_hit_carries_its_kind_scope_subject_and_body() {
         memory(
             MemoryKind::Decision,
             MemoryScope::Workspace,
+            MemorySource::Person,
+            "person-trusted",
             "One lease per box",
             "Only the lease holder writes.",
             "htui",
@@ -814,7 +821,7 @@ async fn a_memory_hit_carries_its_kind_scope_subject_and_body() {
         [ConceptType::Memory],
         "`memory` parses and reaches the index"
     );
-    let wire = |kind: &str, scope: &str, subject: &str, body: &str| {
+    let wire = |kind: &str, scope: &str, source: &str, trust: &str, subject: &str, body: &str| {
         json!({
             "point_type": "memory",
             "owner_kind": "project",
@@ -822,6 +829,8 @@ async fn a_memory_hit_carries_its_kind_scope_subject_and_body() {
             "project": "htui",
             "memory_kind": kind,
             "scope": scope,
+            "source": source,
+            "trust": trust,
             "subject": subject,
             "body": body,
             "score": 1.0,
@@ -835,18 +844,22 @@ async fn a_memory_hit_carries_its_kind_scope_subject_and_body() {
             wire(
                 "gotcha",
                 "project",
+                "run",
+                "model-written",
                 "Qdrant create flakes",
                 "Retry the create once under load."
             ),
             wire(
                 "decision",
                 "workspace",
+                "person",
+                "person-trusted",
                 "One lease per box",
                 "Only the lease holder writes."
             ),
         ]
     );
-    for key in ["memory_kind", "scope", "subject", "body"] {
+    for key in ["memory_kind", "scope", "source", "trust", "subject", "body"] {
         assert!(
             hits[2].get(key).is_none(),
             "a requirement hit has no `{key}`: {}",

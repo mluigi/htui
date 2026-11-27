@@ -1386,7 +1386,7 @@ mod tests {
     /// reveals.
     #[test]
     fn a_memory_hit_names_its_kind_and_opens_nothing() {
-        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope};
+        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope, MemorySource};
 
         let memory = Hit {
             point_type: PointType::Memory,
@@ -1395,6 +1395,8 @@ mod tests {
             about: Some(HitAbout::Memory {
                 kind: MemoryKind::Gotcha,
                 scope: MemoryScope::Project,
+                source: MemorySource::Person,
+                trust: "person-written".to_owned(),
                 subject: "Qdrant create flakes".to_owned(),
                 body: "Retry the create once under load.".to_owned(),
             }),

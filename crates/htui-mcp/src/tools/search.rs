@@ -12,8 +12,9 @@
 //! A hit is what the index carries, with no title or status lookups: its key qualified by the
 //! reach (bare at home, `slug:KEY` elsewhere; an owner document keeps its slug), its project's
 //! slug, a note's author, a transcript event's step and role (`R-ID-6`, D7) and a memory entry's
-//! kind, scope, subject and body (MOD-167 M1 S10). A hit outside
-//! the reach is dropped. The whole answer is scrubbed leaf by leaf, failing closed (D9). A
+//! kind, scope, source, trust, subject and body (MOD-167 M1 S10, F1 R1: `trust` is the prompt's
+//! label, so an entry no person vouched for is marked). A hit outside the reach is dropped. The
+//! whole answer is scrubbed leaf by leaf, failing closed (D9). A
 //! workspace whose collection failed while another answered is named under `unavailable` by its
 //! scope row's slug (D10).
 //!
@@ -22,7 +23,7 @@
 //! `knowledge search unavailable: <cause>` (R-STO-8, MOD-160 D6).
 
 use htui_core::model::{
-    EventKind, EventRole, MemoryKind, MemoryScope, ReadReach, RunId, Status, StepId,
+    EventKind, EventRole, MemoryKind, MemoryScope, MemorySource, ReadReach, RunId, Status, StepId,
 };
 use htui_core::qdrant::unavailable;
 use htui_core::reads::{Author, ReadRefusal};
@@ -142,13 +143,23 @@ struct WireHit {
     /// A transcript event's author mark (`R-ID-6`), as `transcript_read` gives it.
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<EventRole>,
-    /// A memory entry's kind, scope, subject and body (MOD-167 M1 S10), whole.
+    /// A memory entry's kind (MOD-167 M1 S10).
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_kind: Option<MemoryKind>,
+    /// Whose memory it is: the project's, or its workspace's.
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<MemoryScope>,
+    /// Who wrote the entry (F1 R1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<MemorySource>,
+    /// How far to trust it: the `trust` the prompt renders for it, `person-trusted`,
+    /// `person-written` or `model-written`; an entry a person has not vouched for says so (F1 R1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust: Option<String>,
+    /// The entry's subject, whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     subject: Option<String>,
+    /// The entry's body, whole.
     #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<String>,
     score: f32,
@@ -183,6 +194,8 @@ impl WireHit {
             role: None,
             memory_kind: None,
             scope: None,
+            source: None,
+            trust: None,
             subject: None,
             body: None,
             score: hit.score,
@@ -218,11 +231,15 @@ impl WireHit {
             Some(ConceptAbout::Memory {
                 kind,
                 scope,
+                source,
+                trust,
                 subject,
                 body,
             }) => {
                 wire.memory_kind = Some(kind);
                 wire.scope = Some(scope);
+                wire.source = Some(source);
+                wire.trust = Some(trust);
                 wire.subject = Some(subject);
                 wire.body = Some(body);
             }

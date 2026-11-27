@@ -2133,7 +2133,7 @@ mod tests {
     /// hit has no row. It has no resolution or state, so no suffix follows.
     #[test]
     fn a_memory_hit_prints_its_kind() {
-        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope};
+        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope, MemorySource};
         use htui_store::vector::HitAbout;
 
         let memory = |kind: MemoryKind| Hit {
@@ -2143,6 +2143,8 @@ mod tests {
             about: Some(HitAbout::Memory {
                 kind,
                 scope: MemoryScope::Project,
+                source: MemorySource::Person,
+                trust: "person-written".into(),
                 subject: "Qdrant create flakes".into(),
                 body: "Retry the create once under load.".into(),
             }),

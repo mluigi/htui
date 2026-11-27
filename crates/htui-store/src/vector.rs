@@ -16,8 +16,8 @@ use crate::qdrant_settings::QdrantSettings;
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, MemoryEntryId,
-    MemoryKind, MemoryScope, NoteId, Priority, ProjectId, RequirementId, RequirementState,
-    Resolution, RunId, Status, StepId,
+    MemoryKind, MemoryScope, MemorySource, NoteId, Priority, ProjectId, RequirementId,
+    RequirementState, Resolution, RunId, Status, StepId,
 };
 use htui_core::store::StoreError;
 use qdrant_client::qdrant::{
@@ -108,6 +108,11 @@ const MEMORY_ID: &str = "memory_id";
 const MEMORY_KIND: &str = "memory_kind";
 /// Its own key, not `state`: that one parses as a [`RequirementState`], and `"active"` is one.
 const MEMORY_STATE: &str = "memory_state";
+/// Who wrote the entry ([`MemorySource::as_str`]) and the `trust` label the prompt renders for it
+/// ([`MemorySource::trust_label`]), so a hit can say whether an entry is verified without a store
+/// read (MOD-167 M1 F1 R1).
+const MEMORY_SOURCE: &str = "memory_source";
+const MEMORY_TRUST: &str = "memory_trust";
 const SCOPE: &str = "scope";
 const SUBJECT: &str = "subject";
 const BODY: &str = "body";
@@ -240,8 +245,15 @@ pub enum Subject {
         /// [`MemoryScope::Workspace`] exactly when the entry's project row is a workspace's scope
         /// row.
         scope: MemoryScope,
-        /// `memory_entry.version`, what the indexer compares.
+        /// `memory_entry.version`, what the indexer compares. A write that moves `trusted` bumps it
+        /// (MOD-166's `apply_memory_edit`) and `source` never moves, so a rebuilt point is the only
+        /// way either changes.
         version: i32,
+        /// `memory_entry.source` (MOD-167 M1 F1 R1).
+        source: MemorySource,
+        /// `memory_entry.trusted`: a person marked the entry trusted, so its `trust` is
+        /// `person-trusted` ([`MemorySource::trust_label`]).
+        trusted: bool,
         /// `memory_entry.subject`, whole.
         subject: String,
         /// `memory_entry.body`, whole.
@@ -360,12 +372,16 @@ impl Subject {
             Self::Memory {
                 kind,
                 scope,
+                source,
+                trusted,
                 subject,
                 body,
                 ..
             } => Some(HitAbout::Memory {
                 kind: *kind,
                 scope: *scope,
+                source: *source,
+                trust: source.trust_label(*trusted).to_owned(),
                 subject: subject.clone(),
                 body: body.clone(),
             }),
@@ -700,12 +716,17 @@ pub enum HitAbout {
         role: EventRole,
     },
     /// A memory entry (MOD-167 M1 S10): the whole subject and body, so an agent's answer needs no
-    /// store read.
+    /// store read, and who wrote it and how far to trust it (F1 R1).
     Memory {
         /// The entry's kind.
         kind: MemoryKind,
         /// Whose memory it is.
         scope: MemoryScope,
+        /// Who wrote the entry.
+        source: MemorySource,
+        /// The prompt's `trust` label for the entry ([`MemorySource::trust_label`]):
+        /// `person-trusted`, `person-written` or `model-written`.
+        trust: String,
         /// The entry's subject.
         subject: String,
         /// The entry's body.
@@ -1040,13 +1061,16 @@ fn payload(point: &ConceptPoint) -> HashMap<String, Value> {
             p.insert(CHUNK.to_owned(), Value::from(i64::from(*chunk)));
         }
         // MOD-167 M1 S1: the entry, its version, kind and scope, and the whole subject and body;
-        // no `item_id`, `status`, `resolution` or `state` (`memory_state` is its own key), so a
-        // status or resolution filter leaves it out as it does a note.
+        // F1 R1: its source and `trust` label, as the prompt renders them; no `item_id`, `status`,
+        // `resolution` or `state` (`memory_state` is its own key), so a status or resolution filter
+        // leaves it out as it does a note.
         Subject::Memory {
             id,
             kind,
             scope,
             version,
+            source,
+            trusted,
             subject,
             body,
         } => {
@@ -1054,6 +1078,11 @@ fn payload(point: &ConceptPoint) -> HashMap<String, Value> {
             p.insert(VERSION.to_owned(), Value::from(i64::from(*version)));
             p.insert(MEMORY_KIND.to_owned(), Value::from(kind.as_str()));
             p.insert(MEMORY_STATE.to_owned(), Value::from("active"));
+            p.insert(MEMORY_SOURCE.to_owned(), Value::from(source.as_str()));
+            p.insert(
+                MEMORY_TRUST.to_owned(),
+                Value::from(source.trust_label(*trusted)),
+            );
             p.insert(SCOPE.to_owned(), Value::from(scope.as_str()));
             p.insert(SUBJECT.to_owned(), Value::from(subject.clone()));
             p.insert(BODY.to_owned(), Value::from(body.clone()));
@@ -1130,6 +1159,8 @@ fn about_of(point_type: PointType, payload: &HashMap<String, Value>) -> Option<H
         PointType::Memory => Some(HitAbout::Memory {
             kind: parsed(payload, MEMORY_KIND)?,
             scope: parsed(payload, SCOPE)?,
+            source: parsed(payload, MEMORY_SOURCE)?,
+            trust: text_of(payload, MEMORY_TRUST)?.to_owned(),
             subject: text_of(payload, SUBJECT)?.to_owned(),
             body: text_of(payload, BODY)?.to_owned(),
         }),
@@ -2349,6 +2380,8 @@ mod tests {
                 kind: MemoryKind::Gotcha,
                 scope: MemoryScope::Project,
                 version: 3,
+                source: MemorySource::Person,
+                trusted: false,
                 subject: "Qdrant create flakes".into(),
                 body: "Retry the create once under load.".into(),
             },
@@ -2633,21 +2666,29 @@ mod tests {
             h.state, None,
             "`state` is a requirement's, not `memory_state`"
         );
+        // MOD-167 M1 F1 R1: the entry's source and its trust label, as the prompt renders them.
+        assert_eq!(text_of(&payload, MEMORY_SOURCE), Some("person"));
+        assert_eq!(text_of(&payload, MEMORY_TRUST), Some("person-written"));
         let about = HitAbout::Memory {
             kind: MemoryKind::Gotcha,
             scope: MemoryScope::Project,
+            source: MemorySource::Person,
+            trust: "person-written".into(),
             subject: "Qdrant create flakes".into(),
             body: "Retry the create once under load.".into(),
         };
         assert_eq!(h.about, Some(about.clone()));
         assert_eq!(p.subject.about(), Some(about));
-        // A workspace scope row's entry carries its scope and the `@platform` key.
+        // A workspace scope row's entry carries its scope and the `@platform` key; a run's entry a
+        // person marked trusted says `run` and `person-trusted`, an untrusted one `model-written`.
         let scope_row = ConceptPoint {
             subject: Subject::Memory {
                 id: MEMORY,
                 kind: MemoryKind::Decision,
                 scope: MemoryScope::Workspace,
                 version: 1,
+                source: MemorySource::Run,
+                trusted: true,
                 subject: "s".into(),
                 body: "b".into(),
             },
@@ -2657,16 +2698,47 @@ mod tests {
         let payload = super::payload(&scope_row);
         assert_eq!(text_of(&payload, SCOPE), Some("workspace"));
         assert_eq!(text_of(&payload, KEY), Some("@platform"));
+        assert_eq!(text_of(&payload, MEMORY_SOURCE), Some("run"));
+        assert_eq!(text_of(&payload, MEMORY_TRUST), Some("person-trusted"));
         assert!(matches!(
             hit(&payload, 0.5).unwrap().about,
             Some(HitAbout::Memory {
                 kind: MemoryKind::Decision,
                 scope: MemoryScope::Workspace,
+                source: MemorySource::Run,
+                ref trust,
                 ..
-            })
+            }) if trust == "person-trusted"
         ));
-        // A memory payload missing a key it always writes reads as no hit and no indexed point.
-        for missing in [MEMORY_ID, MEMORY_KIND, SCOPE, SUBJECT, BODY] {
+        let untrusted_run = ConceptPoint {
+            subject: Subject::Memory {
+                id: MEMORY,
+                kind: MemoryKind::Fact,
+                scope: MemoryScope::Project,
+                version: 1,
+                source: MemorySource::Run,
+                trusted: false,
+                subject: "s".into(),
+                body: "b".into(),
+            },
+            ..memory()
+        };
+        assert!(matches!(
+            untrusted_run.subject.about(),
+            Some(HitAbout::Memory { source: MemorySource::Run, ref trust, .. })
+                if trust == "model-written"
+        ));
+        // A memory payload missing a key it always writes reads as no hit and no indexed point:
+        // an unlabelled hit is dropped, never shown without its trust.
+        for missing in [
+            MEMORY_ID,
+            MEMORY_KIND,
+            SCOPE,
+            SUBJECT,
+            BODY,
+            MEMORY_SOURCE,
+            MEMORY_TRUST,
+        ] {
             let mut cut = super::payload(&p);
             cut.remove(missing);
             assert!(hit(&cut, 0.5).is_none(), "a hit without {missing}");

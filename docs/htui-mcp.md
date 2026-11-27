@@ -168,9 +168,12 @@ reach by slug (`api`, or `@shop` for workspace `shop`'s own items); a project ou
   `htui` on a prompt or follow-up, `agent` on agent text or a plan. A `memory` hit is an active
   memory entry of the project (or of the workspace's `@slug` scope row, for a workspace-wide one):
   its `owner_kind` is `project`, its `key` the project's slug, and it carries `memory_kind`
-  (`fact`, `decision`, `gotcha` or `lesson`), `scope` (`project` or `workspace`), and the entry's
-  whole `subject` and `body`, which no other hit carries. A hit is what the index holds: the
-  search looks nothing else up.
+  (`fact`, `decision`, `gotcha` or `lesson`), `scope` (`project` or `workspace`), `source` (`person`
+  or `run`), `trust` and the entry's whole `subject` and `body`, which no other hit carries. `trust`
+  is the label the prompt's `<entry>` block carries for the same entry: `person-trusted` when a
+  person marked it trusted, else `person-written` or `model-written`, so an entry no person has
+  vouched for is marked as unverified in a search answer as it is in a prompt. A hit is what the
+  index holds: the search looks nothing else up.
 - **Following a hit up.** `item_read` reads the `key` of any hit, the note's phase, attempt and
   agent included. `transcript_read` reads a hit's `step_id` only when the step is one of the
   session's own item; another item's transcript stays a snippet (`R-PRM-1`).

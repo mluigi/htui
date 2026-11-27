@@ -11,7 +11,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use htui_core::model::{
-    EventKind, EventRole, MemoryKind, MemoryScope, ProjectId, RunId, Status, StepId, WorkspaceId,
+    EventKind, EventRole, MemoryKind, MemoryScope, MemorySource, ProjectId, RunId, Status, StepId,
+    WorkspaceId,
 };
 
 /// The concept index, as `search_concepts` sees it, scoped to the session's read reach by the
@@ -169,12 +170,18 @@ pub enum ConceptAbout {
         role: EventRole,
     },
     /// A memory entry of the hit's project (a workspace's scope row for a workspace entry): the
-    /// whole entry, so the answer needs no store read.
+    /// whole entry, so the answer needs no store read, and who wrote it and how far to trust it
+    /// (MOD-167 M1 F1 R1).
     Memory {
         /// The entry's kind.
         kind: MemoryKind,
         /// Whose memory it is.
         scope: MemoryScope,
+        /// Who wrote the entry.
+        source: MemorySource,
+        /// The `trust` the prompt renders for it: `person-trusted`, `person-written` or
+        /// `model-written`, so an unverified entry is marked as one.
+        trust: String,
         /// The entry's subject.
         subject: String,
         /// The entry's body.

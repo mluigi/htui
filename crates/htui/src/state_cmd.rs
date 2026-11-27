@@ -2000,7 +2000,7 @@ mod tests {
     /// is `memory`, and `by`, `phase` and `event_kind` print as null. No new key.
     #[test]
     fn search_json_of_a_memory_hit_keeps_the_fields() {
-        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope};
+        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope, MemorySource};
         use htui_store::vector::HitAbout;
         use serde_json::{Value::Null, json};
 
@@ -2010,6 +2010,8 @@ mod tests {
             about: Some(HitAbout::Memory {
                 kind: MemoryKind::Gotcha,
                 scope: MemoryScope::Project,
+                source: MemorySource::Person,
+                trust: "person-written".into(),
                 subject: "Qdrant create flakes".into(),
                 body: "Retry the create once under load.".into(),
             }),

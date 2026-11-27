@@ -743,7 +743,11 @@ for now).
   nothing, and leaves the collection to the new holder. Memory entries are indexed too, one point
   each, active ones only: an entry that is retired, superseded or suspect has no point, and its
   point is removed. A store that cannot list memory (the offline mirror) indexes none and removes
-  none. The first reconcile after the upgrade that added them indexes every active entry.
+  none. A held point is kept while its entry's `version` is unchanged, but each full reconcile
+  (`Ctrl+R`, `htui --index-items`, a takeover) checks the entry's text against the credential
+  rules again, so a rule added since removes the point of an entry the amend never reached; a
+  transcript event's point, in step by its `seq` alone, is not checked again. The first reconcile
+  after the upgrade that added them indexes every active entry.
 - **Between reconciles, every 60 seconds, it indexes what was written since its last pass** of that
   collection: new and edited items, items with a new document version, amended requirements, new
   project documents and new notes. It reads them a little further back than its last pass, by the
@@ -762,8 +766,8 @@ for now).
   where they are, instead of a pass that would read all of its transcripts and none of its items;
   that reconcile is retried every 60 seconds until one completes. A workspace that only lost a
   project keeps its passes; the next reconcile removes that project's points. A pass also indexes
-  a new or amended memory entry, and removes the point of one retired, superseded or gone suspect
-  since (the store has just listed that row, so no re-listing is needed).
+  a new or amended memory entry, and removes the point of one retired, superseded, flagged suspect
+  or deleted since (the store has just listed that row, so no re-listing is needed).
 - **Known cost: each pass reads every item run step's last event.** To find the steps with new
   transcript events, a pass reads the last `seq` of every item run step of the workspace's projects
   and sends the whole per-step list it remembers along, so its Postgres work grows with the number

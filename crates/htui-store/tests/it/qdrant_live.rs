@@ -12,9 +12,9 @@ use htui_core::fixtures::ids;
 use htui_core::model::document::GOALS_KIND;
 use htui_core::model::{
     DocumentId, EventKind, EventRole, IndexedCollection, ItemFilter, ItemId, MemoryBody,
-    MemoryEntryId, MemoryKind, MemoryScope, MemorySubject, NewMemoryEntry, NewOwnerDocument,
-    NoteId, RequirementFilter, RequirementState, Resolution, RunId, Scope, Status, StepId,
-    WorkspaceId,
+    MemoryEntryId, MemoryKind, MemoryScope, MemorySource, MemorySubject, MemoryUpdate,
+    NewMemoryEntry, NewOwnerDocument, NoteId, RequirementFilter, RequirementState, Resolution,
+    RunId, Scope, Status, StepId, WorkspaceId,
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::StoreError;
@@ -1646,7 +1646,8 @@ async fn a_note_and_a_transcript_event_are_found_after_a_sync() {
 
 /// MOD-167 M1 T3: `Indexer::sync` writes an active memory entry into Qdrant, a `Memory`-typed
 /// search finds it with the entry as its `about`, a decisions search does not, and after a retire
-/// and a sync it is gone.
+/// and a sync it is gone. F1 R1: the stored payload carries the entry's source and trust, and a
+/// person marking it trusted moves `trust` at the next sync.
 #[tokio::test]
 async fn an_active_memory_entry_is_found_and_leaves_with_its_retire() {
     let Some((_turn, store)) = throwaway().await else {
@@ -1691,6 +1692,8 @@ async fn an_active_memory_entry_is_found_and_leaves_with_its_retire() {
         Some(HitAbout::Memory {
             kind: MemoryKind::Gotcha,
             scope: MemoryScope::Project,
+            source: MemorySource::Person,
+            trust: "person-written".to_owned(),
             subject: entry.subject.clone(),
             body: entry.body.clone(),
         })
@@ -1709,7 +1712,34 @@ async fn an_active_memory_entry_is_found_and_leaves_with_its_retire() {
         "a decisions search leaves memory out: {hits:?}"
     );
 
-    read.retire_memory_entry(entry.id, entry.version, ids::USER, None)
+    // A trust change moves the entry's version, so the next sync rebuilds the point under the new
+    // mark: the stored payload, not a cached hit, answers `person-trusted`.
+    let MemoryUpdate::Updated(head) = read
+        .set_memory_trusted(entry.id, entry.version, true, ids::USER, None)
+        .await
+        .expect("the entry is live")
+    else {
+        panic!("the version is the entry's");
+    };
+    let report = Indexer::sync(&read, &scope(), &store, &Unguarded)
+        .await
+        .expect("sync");
+    assert_eq!(report.points_upserted, 1, "{report:?}");
+    let hits = store.search(&memory).await.expect("search");
+    let hit = hits
+        .iter()
+        .find(|h| h.owner == Owner::Memory(entry.id))
+        .unwrap_or_else(|| panic!("the entry is found: {hits:?}"));
+    assert!(
+        matches!(
+            &hit.about,
+            Some(HitAbout::Memory { source: MemorySource::Person, trust, .. })
+                if trust == "person-trusted"
+        ),
+        "{hit:?}"
+    );
+
+    read.retire_memory_entry(entry.id, head.version, ids::USER, None)
         .await
         .expect("the entry is live");
     let report = Indexer::sync(&read, &scope(), &store, &Unguarded)

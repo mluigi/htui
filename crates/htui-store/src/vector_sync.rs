@@ -58,16 +58,19 @@
 //! entries it is given: a listed entry that is active is rebuilt when its version differs, one
 //! that is not, or is gone, has its held points deleted without an orphan check (the store has
 //! just answered for that row, and an entry never moves project). A memory entry's text was
-//! scrubbed when it was written, and the credential check runs again when its point is built; a
-//! held point is in step by its `version` alone, so a rule added to the scrubber since reaches it
-//! at the entry's next amend or at a manual reindex, as it does a transcript's.
+//! scrubbed when it was written, and the credential check runs again when its point is built. The
+//! full reconcile also runs it over the text of every entry whose point is in step by `version`
+//! (no embedding), so a rule added to the scrubber since removes that point at the next full
+//! reconcile (`Ctrl+R`, `--index-items`), as a note's. The incremental pass does not: it lists
+//! only the entries that changed, and rebuilds one only when its `version` differs.
 //!
 //! The credential check (D7) runs when a point is built, and the two kinds are re-checked
 //! unequally (M3 R1). A note's points are rebuilt from its text at every reconcile, so a rule
 //! added to the scrubber removes a note it now matches at the next reconcile. A held transcript
-//! event is in step by its `seq` alone and is never rebuilt, so a new rule reaches the transcript
-//! points only at the next [`PAYLOAD_SCHEMA`](crate::vector::PAYLOAD_SCHEMA) bump (which refills
-//! the collection) or a manual reindex. A cut inside a token run is checked over the whole run,
+//! event is in step by its `seq` alone and is never rebuilt or checked again (a manual reindex runs
+//! the same sync, so it does not reach them either), so a new rule reaches the transcript points
+//! only at the next [`PAYLOAD_SCHEMA`](crate::vector::PAYLOAD_SCHEMA) bump (which refills the
+//! collection). A cut inside a token run is checked over the whole run,
 //! and a plan's one section is checked again after its cut.
 use crate::vector::{
     ConceptPoint, DocumentRef, IndexedPoint, Owner, PointType, Subject, VectorStore,
@@ -702,8 +705,11 @@ async fn built_memory(
 /// The memory half of one project's reconcile (MOD-167 M1 S5, S6): one listing of the project's
 /// active entries, each rebuilt (in one upsert per [`UPSERT_BATCH`]) when its held points do not
 /// hold [`memory_point_id`] at its `version`, and the points of the entries the listing missed
-/// made orphans, deleted only when a re-listing of the active entries confirms them gone. A store
-/// that cannot list memory ("not available here") indexes nothing and dooms nothing.
+/// made orphans, deleted only when a re-listing of the active entries confirms them gone. A held
+/// point in step by `version` is not rebuilt, but its text goes through [`indexable`] again with no
+/// embedding (F1 R2): when a credential rule added since now refuses it, the point is stale, as a
+/// note's is. A store that cannot list memory ("not available here") indexes nothing and dooms
+/// nothing.
 async fn sync_memory(
     read: &impl ReadStore,
     project: ProjectId,
@@ -719,15 +725,20 @@ async fn sync_memory(
         return Ok(report);
     };
     let mut build = Vec::new();
+    // The held points of an entry in step whose text a credential rule now refuses (F1 R2).
+    let mut refused = Vec::new();
     for entry in active {
         let old = held.remove(&entry.id).unwrap_or_default();
         if !memory_in_step(&entry, &old) {
             build.push((entry, old));
+        } else if memory_text(&entry).is_none() {
+            refused.extend(old.into_iter().map(|p| p.id));
         }
     }
     let Some(points) = built_memory(read, project, build, doomed).await? else {
         return Ok(report);
     };
+    doomed.stale.extend(refused);
     for (id, old) in held {
         doomed
             .memory
@@ -1248,6 +1259,13 @@ pub fn owner_document_points(owner: &Project, doc: &OwnerDocument) -> Vec<Concep
         .collect()
 }
 
+/// The text a memory entry is indexed from: its subject and body, `"{subject}\n\n{body}"`, through
+/// [`indexable`]. `None` when that refuses it (MOD-167 M1 S2); the one place the text is built, so
+/// the point's and the re-check of a held point's are the same test.
+fn memory_text(entry: &MemoryEntry) -> Option<String> {
+    indexable(&format!("{}\n\n{}", entry.subject, entry.body))
+}
+
 /// A memory entry's point (MOD-167 M1 S1 to S3): its subject and body as one text,
 /// `"{subject}\n\n{body}"`, cut to [`INDEXED_TEXT_BYTES`] and checked as a note's text is, filed
 /// under `owner`'s slug (`htui`, or `@platform` for a workspace's scope row) with the scope the
@@ -1256,13 +1274,15 @@ pub fn owner_document_points(owner: &Project, doc: &OwnerDocument) -> Vec<Concep
 /// a credential rule), which is never logged.
 #[must_use]
 pub fn memory_point(owner: &Project, entry: &MemoryEntry) -> Option<ConceptPoint> {
-    let text = indexable(&format!("{}\n\n{}", entry.subject, entry.body))?;
+    let text = memory_text(entry)?;
     Some(ConceptPoint {
         subject: Subject::Memory {
             id: entry.id,
             kind: entry.kind,
             scope: MemoryScope::of(owner),
             version: entry.version,
+            source: entry.source,
+            trusted: entry.freshness.trusted,
             subject: entry.subject.clone(),
             body: entry.body.clone(),
         },
@@ -1435,13 +1455,13 @@ mod tests {
     use htui_core::model::document::GOALS_KIND;
     use htui_core::model::{
         ChatRunSpec, CoverageRow, DocumentHead, EventRole, ItemCitation, ItemPatch, ItemSummary,
-        LinkGraph, MemoryBody, MemoryKind, MemoryPatch, MemoryRevision, MemorySubject,
-        MemorySupersede, MemoryUpdate, NewDocument, NewItem, NewMemoryEntry, NewNote,
-        NewOwnerDocument, Note, ProjectChanges, PromptScope, RequirementArea, RequirementPatch,
-        RequirementRevision, RequirementSpec, RequirementState, Resolution, ResolvedInput, Run,
-        RunId, RunPlan, RunStep, RunStepCommit, RunStepTree, RunSummary, SessionEvent, Status,
-        StepId, StepTail, SuspectReason, ToolCallCount, UpstreamEntry, WaitingCandidate,
-        WorkspaceId,
+        LinkGraph, MemoryBody, MemoryFreshness, MemoryKind, MemoryPatch, MemoryRevision,
+        MemorySource, MemorySubject, MemorySupersede, MemoryUpdate, NewDocument, NewItem,
+        NewMemoryEntry, NewNote, NewOwnerDocument, Note, ProjectChanges, PromptScope,
+        RequirementArea, RequirementPatch, RequirementRevision, RequirementSpec, RequirementState,
+        Resolution, ResolvedInput, Run, RunId, RunPlan, RunStep, RunStepCommit, RunStepTree,
+        RunSummary, SessionEvent, Status, StepId, StepTail, SuspectReason, ToolCallCount,
+        UpstreamEntry, WaitingCandidate, WorkspaceId,
     };
     use htui_core::store::{MemStore, Result as StoreResult, StepFence, WriteStore};
     use std::sync::Mutex;
@@ -2290,6 +2310,10 @@ mod tests {
         memory: Option<MemoryEntryId>,
         /// `memory_entries` answers `None`, "not available here" (the offline mirror).
         memory_unavailable: bool,
+        /// An entry whose listed body holds a credential and whose listed `version` is raised by
+        /// the `i32`: what a scrubber rule added since the entry was written would refuse (MOD-167
+        /// M1 F1 R2, R3). `0` is the entry as it stood when its point was built.
+        memory_tainted: Option<(MemoryEntryId, i32)>,
         items_listed: AtomicBool,
         requirements_listed: AtomicBool,
         notes_listed: AtomicBool,
@@ -2308,6 +2332,7 @@ mod tests {
                 step: None,
                 memory: None,
                 memory_unavailable: false,
+                memory_tainted: None,
                 items_listed: AtomicBool::new(false),
                 requirements_listed: AtomicBool::new(false),
                 notes_listed: AtomicBool::new(false),
@@ -2479,6 +2504,12 @@ mod tests {
                 && let Some(rows) = rows.as_mut()
             {
                 rows.retain(|row| Some(row.id) != self.memory);
+            }
+            if let Some((id, bump)) = self.memory_tainted {
+                for row in rows.iter_mut().flatten().filter(|row| row.id == id) {
+                    row.body = format!("pasted by a person: {}", credential());
+                    row.version += bump;
+                }
             }
             Ok(rows)
         }
@@ -4012,12 +4043,95 @@ mod tests {
                     kind: entry.kind,
                     scope,
                     version: entry.version,
+                    source: MemorySource::Person,
+                    trusted: false,
                     subject: entry.subject.clone(),
                     body: entry.body.clone(),
                 }
             );
         }
         assert_eq!(memory_point_of(&store, &decision).key, "@platform");
+    }
+
+    /// MOD-167 M1 F1 R1: the point carries the entry's source and its trust mark, whoever wrote
+    /// it; a run's entry says `run`, and a person marking it trusted moves both.
+    #[tokio::test]
+    async fn a_memory_point_carries_the_entrys_source_and_trust() {
+        let read = MemStore::demo();
+        let owner = read.project(ids::PROJECT_HTUI).await.unwrap().unwrap();
+        let entry = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Trust",
+            "Plain.",
+        )
+        .await;
+        let marks = |entry: &MemoryEntry| match memory_point(&owner, entry).unwrap().subject {
+            Subject::Memory {
+                source, trusted, ..
+            } => (source, trusted),
+            other => panic!("not a memory subject: {other:?}"),
+        };
+        assert_eq!(marks(&entry), (MemorySource::Person, false));
+        let run_written = MemoryEntry {
+            source: MemorySource::Run,
+            ..entry.clone()
+        };
+        assert_eq!(marks(&run_written), (MemorySource::Run, false));
+        let trusted = MemoryEntry {
+            freshness: MemoryFreshness {
+                trusted: true,
+                ..entry.freshness.clone()
+            },
+            ..run_written
+        };
+        assert_eq!(marks(&trusted), (MemorySource::Run, true));
+    }
+
+    /// MOD-167 M1 F1 R1: a trust change is a store write that moves `version`, so the version-only
+    /// in-step test is enough: the next sync rebuilds the point with the new mark, and only it.
+    #[tokio::test]
+    async fn marking_an_entry_trusted_rebuilds_its_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let entry = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Trust",
+            "Plain.",
+        )
+        .await;
+        let steady = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let steady_before = memory_point_of(&store, &steady);
+        assert!(matches!(
+            memory_point_of(&store, &entry).subject,
+            Subject::Memory { trusted: false, .. }
+        ));
+
+        let MemoryUpdate::Updated(head) = read
+            .set_memory_trusted(entry.id, entry.version, true, ids::USER, None)
+            .await
+            .expect("the entry is live")
+        else {
+            panic!("the version is the entry's");
+        };
+        assert!(head.freshness.trusted);
+        assert!(
+            head.version > entry.version,
+            "a trust change moves the version the indexer compares"
+        );
+        let report = Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert_eq!(report.points_upserted, 1, "{report:?}");
+        assert_eq!(report.points_deleted, 0);
+        assert!(matches!(
+            memory_point_of(&store, &entry).subject,
+            Subject::Memory { trusted: true, version, .. } if version == head.version
+        ));
+        assert_eq!(memory_point_of(&store, &steady), steady_before);
     }
 
     /// S5: only an active entry is indexed; a suspect, a retired and a superseded one are not,
@@ -4372,6 +4486,223 @@ mod tests {
         assert_eq!(guard.asked(), 0);
         assert_eq!(report.points_deleted, 0);
         assert_eq!(store.points(), before);
+    }
+
+    /// F1 R4: the incremental pass lists nothing either when the store cannot list memory: an
+    /// entry created, amended or retired since indexes nothing and dooms nothing, and the guard is
+    /// never asked.
+    #[tokio::test]
+    async fn sync_changes_with_an_unavailable_memory_listing_indexes_and_dooms_nothing() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let amended = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        let retired =
+            add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = store.points();
+        let since = clock(&read).await;
+        add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Lesson,
+            "Three",
+            "Third.",
+        )
+        .await;
+        amend_memory_body(&read, &amended, "An amended body.").await;
+        retire_memory(&read, &retired).await;
+        let changes = changes_since(&read, &s.project_ids, since).await;
+        assert_eq!(changes.projects[&ids::PROJECT_HTUI].memory_entries.len(), 3);
+
+        let blind = Unlisted {
+            memory_unavailable: true,
+            ..Unlisted::over(&read)
+        };
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync_changes(&blind, &s, &changes, &store, &guard)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, 0, "{report:?}");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(guard.asked(), 0);
+        assert_eq!(store.points(), before);
+    }
+
+    /// F1 R4: an entry of a workspace's scope row, on the incremental pass, is filed under
+    /// `@<slug>` with the `workspace` scope, as the full reconcile files it.
+    #[tokio::test]
+    async fn sync_changes_indexes_a_scope_rows_entry_under_the_workspace_scope() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let wide =
+            workspace_search_scope(&read, &scope(vec![ids::PROJECT_HTUI, ids::PROJECT_AGY])).await;
+        assert!(wide.project_ids.contains(&ids::PROJECT_SCOPE_PLATFORM));
+        Indexer::sync(&read, &wide, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert!(memory_owners(&store).is_empty());
+        let since = clock(&read).await;
+        let decision = add_memory(
+            &read,
+            ids::PROJECT_SCOPE_PLATFORM,
+            MemoryKind::Decision,
+            "Error crates",
+            "Library crates use thiserror; binaries use anyhow.",
+        )
+        .await;
+        let changes = changes_since(&read, &wide.project_ids, since).await;
+
+        let report = Indexer::sync_changes(&read, &wide, &changes, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, 1, "{report:?}");
+        let point = memory_point_of(&store, &decision);
+        assert_eq!(point.key, "@platform");
+        assert_eq!(point.project_id, ids::PROJECT_SCOPE_PLATFORM);
+        assert!(matches!(
+            point.subject,
+            Subject::Memory {
+                scope: MemoryScope::Workspace,
+                ..
+            }
+        ));
+    }
+
+    /// F1 R2: a held point is in step by `version`, but the full reconcile still checks the text
+    /// again, as it does a note's: an entry whose text a credential rule added since now refuses
+    /// loses its point, and nothing is upserted. Another entry's point stays.
+    #[tokio::test]
+    async fn a_held_in_step_entry_whose_text_a_rule_now_refuses_loses_its_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let leaked = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        let steady = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let steady_before = memory_point_of(&store, &steady);
+        assert_eq!(
+            memory_owners(&store),
+            BTreeSet::from([leaked.id, steady.id])
+        );
+
+        // The entry's version is the point's: only the credential rule moved.
+        let refusing = Unlisted {
+            memory_tainted: Some((leaked.id, 0)),
+            ..Unlisted::over(&read)
+        };
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&refusing, &s, &store, &guard).await.unwrap();
+        assert_eq!(report.points_upserted, 0, "{report:?}");
+        assert_eq!(report.points_deleted, 1);
+        assert_eq!(guard.asked(), 1);
+        assert!(memory_of(&store, leaked.id).is_empty());
+        assert_eq!(memory_point_of(&store, &steady), steady_before);
+
+        let again = Indexer::sync(&refusing, &s, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(again.points_upserted, 0, "{again:?}");
+        assert_eq!(again.points_deleted, 0);
+    }
+
+    /// F1 R2: a refused guard deletes no point the re-scrub doomed; the next granted pass does.
+    #[tokio::test]
+    async fn a_refused_guard_keeps_the_point_a_rule_now_refuses_until_a_granted_pass() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let leaked = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = store.points();
+
+        let refusing = Unlisted {
+            memory_tainted: Some((leaked.id, 0)),
+            ..Unlisted::over(&read)
+        };
+        let refused = CountingGuard::answering(false);
+        let report = Indexer::sync(&refusing, &s, &store, &refused)
+            .await
+            .unwrap();
+        assert!(report.abandoned);
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(store.points(), before);
+
+        let report = Indexer::sync(&refusing, &s, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_deleted, 1, "{report:?}");
+        assert!(memory_of(&store, leaked.id).is_empty());
+    }
+
+    /// F1 R3: an entry amended to a new version whose text a credential rule now refuses has no
+    /// point to build (`built_memory`'s `None` branch): the held point is deleted, nothing is
+    /// upserted, on the full reconcile and on the incremental pass alike.
+    #[tokio::test]
+    async fn an_entry_rebuilt_at_a_new_version_with_a_refused_text_loses_its_held_point() {
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        for incremental in [false, true] {
+            let read = MemStore::demo();
+            let store = MemVectorStore::new();
+            let leaked = add_memory(
+                &read,
+                ids::PROJECT_HTUI,
+                MemoryKind::Gotcha,
+                "One",
+                "First.",
+            )
+            .await;
+            let steady =
+                add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+            Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+            let steady_before = memory_point_of(&store, &steady);
+            let since = clock(&read).await;
+            let head = amend_memory_body(&read, &leaked, "An amended body.").await;
+
+            let refusing = Unlisted {
+                memory_tainted: Some((leaked.id, 0)),
+                ..Unlisted::over(&read)
+            };
+            let guard = CountingGuard::answering(true);
+            let report = if incremental {
+                let changes = changes_since(&read, &s.project_ids, since).await;
+                Indexer::sync_changes(&refusing, &s, &changes, &store, &guard)
+                    .await
+                    .unwrap()
+            } else {
+                Indexer::sync(&refusing, &s, &store, &guard).await.unwrap()
+            };
+            assert!(head.version > leaked.version);
+            assert_eq!(
+                report.points_upserted, 0,
+                "incremental {incremental}: {report:?}"
+            );
+            assert_eq!(report.points_deleted, 1, "incremental {incremental}");
+            assert_eq!(guard.asked(), 1);
+            assert!(memory_of(&store, leaked.id).is_empty());
+            assert_eq!(memory_point_of(&store, &steady), steady_before);
+        }
     }
 
     /// S2: the text passes `indexable`, so an entry whose text still matches a credential rule
