@@ -15,6 +15,15 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-27):** **CLEAN-13 is done** (`docs/decisions/clean/clean-13.md`; three milestones):
+the seven giant, most-changed Rust files are split into modules by `scripts/split-rs.py`, every touched file at
+≤ 3K lines, each move proved by its `verify` (items and impl members identical per module, visibility scopes
+unchanged, tests one to one). `engine.rs`, `agent_worker.rs`, `store/mem.rs`, `store_worker.rs` lost their inline
+tests to `<stem>/tests/` (M1) and their production code to area children (M3, with `pg/write.rs`: `WriteStore for
+PgStore` delegates by area); both conformance suites are split by area with their case lists kept whole (M2). Open
+branches that edit any of these files conflict on every moved hunk: re-apply their edits in the new file. Follow-up
+MOD-191. Owed on the host: the full gate on the merged tree.
+
 **Current status (2026-11-26):** **MOD-145 and MOD-106 are done** (`docs/decisions/mod/mod-145.md`, `docs/decisions/mod/mod-106.md`; built
 together on `hr/MOD-145`): a repo is `git` or a plain `folder` (registration checks either), and a project may have no
 repos and still run. Isolation resolves per repo (a folder under `worktree` is copied with a digest manifest and copied back
@@ -40,18 +49,6 @@ the full gate on the merged tree, the live `ssh_live`/`ssh_docker_live` sets in 
 htui-orch and htui (with M4's install cases; OpenSSH >= 8.7) against a real sshd and docker, a real CLI and ACP agent on
 both kinds from the TUI, a real `claude` reading its config through the `/proc` link, a real in-app `agy` install on both
 kinds, and the Windows build.
-
-**Current status (2026-11-26):** **MOD-154 is done** (`docs/decisions/mod/mod-154.md`; merged on main, `a9180c1f`):
-the `item_status` MCP tool now records typed `status_request` proposals (`open` / `blocked` / `closed`, optional
-resolution, reason up to 2048 bytes, max 20/run, step ID) without writing notes or moving `item.status`; own-run
-`item_read` surfaces `status_requests`; pending requests appear in Waiting-on-you and `htui state waiting --json`;
-`Enter` opens a Backlog modal to accept (`open`/`blocked`, or hand off `closed` to close-out) or reject (`ctrl-r`,
-reusing existing actions with zero new `Act`s); `Engine::close_out_preview` and `Checklist::lines` surface the newest
-pending `closed` proposal (`(proposed)` when closable, `(not closable now)` otherwise) and close-out settles pending
-requests atomically in `item` -> `status_request` lock order. Migration `0059_status_requests.sql` (online-only). Review
-R1 (`rust-reviewer` Warning: 2M + 3L) fixed and verified (`verify:R1` PASS); post-R1 targeted checks, clippy, fmt, doc,
-and `extensibility` green. Owed on the host: merged-tree full gate (`bash scripts/gate.sh`),
-Windows build, and a live agent `item_status` end-to-end check.
 
 ## Parallel runs (2026-11-26)
 
@@ -1013,35 +1010,16 @@ items it follows are done.
   the stop left (e.g. the head at `settle_stop`) and compare against it instead of the reflog; tests with
   reflogs off and with a foreign move. Not blocked.
 
+- [ ] **MOD-191 - Three htui refusal tests expect the bad path named, but a repo-less project now refuses first**
+  (from CLEAN-13). `item_form::a_bad_path_is_refused_by_name_before_anything_is_sent`,
+  `backlog::an_unknown_repo_in_touched_paths_is_refused_by_name` and
+  `item_writes_pg::a_spec_refusal_writes_nothing_on_postgres` (`htui` `it`) fail on `bc0f9900f` and on the CLEAN-13
+  branch alike: the refusal they get says the project has no repos instead of naming the path the test sent. Decide
+  which is right (the fixtures' project lost its repo, or the no-repos check now runs before the path check) and fix
+  the fixtures or the order; cite the requirement the tests pin. Not blocked.
+
 ### Deferred backlog
 
-- [ ] **CLEAN-13 - Split the giant, most-changed Rust files into logical modules.** No behaviour change (a refactor: no
-  requirement to cite).
-  The eight most-changed files are the largest (`htui-orch/src/engine.rs` 35.6K lines, `htui-core/src/store/conformance.rs`
-  58.5K, `store/mem.rs` 26.6K, `htui-orch/src/conformance.rs` 26.1K, `htui/src/agent_worker.rs` 24.3K,
-  `htui-store/src/pg/write.rs` 17.6K, `htui/src/store_worker.rs` 11.6K), and item runs pay for it in read windows
-  (2026-11-26 transcript profile: 69% of what implementers read came through `git show`/`sed` windows). Three moves, one
-  file per commit: (1) inline `mod tests` into child files by topic (about 52K lines out of four files); (2) conformance
-  suites into one file per area, `CASES` kept in place; (3) giant impl blocks by area, a trait impl
-  (`impl WriteStore for PgStore`) keeping thin delegating methods. Land when few hr runs are in flight: open branches
-  touching these files conflict on merge.
-  **Phase 1 landed (`a4ce0117`..`58d6f980`, 2026-11-26):** move (1) done. `scripts/split-rs.py` (outline, extract,
-  split, hoist, verify, selfcheck; tests `tests/hr/test_split_rs.py`) cut the inline tests of `engine.rs` (36.0K to
-  13.6K), `agent_worker.rs` (24.3K to 8.7K), `mem.rs` (27.0K to 17.7K) and `store_worker.rs` (11.6K to 5.9K) into
-  `<stem>/tests/` by topic, byte for byte; `verify` proves each (items identical per module, tests one to one,
-  cargo list equal). Maintainer, 2026-11-26: every file this item touches ends at **≤ 3K lines**, production code
-  included, and **M3 (impl blocks) runs before M2 (conformance)**. Plan:
-  `.claude/plans/clean-13-split-giant-files.plan.md`.
-  **Phase 3 landed (`ece492067`..`278fa6048`, 2026-11-27):** move (3) done, every touched file ≤ 3K lines. The splitter
-  gained `outline --impl`, `split --vis`/`--impl` and `delegate` (a trait member keeps a generated
-  `fn m(..) -> impl Future<..> { self.m_impl(..) }`, no extra awaited layer), and `verify` pairs members, delegates,
-  visibility scopes and globs. `engine.rs` 13.6K to 2.3K (6 children), `mem.rs` 17.7K to 1.3K (13), `pg/write.rs`
-  17.9K to 2.2K (12; 198 of 218 `WriteStore` members delegated), `agent_worker.rs` 8.7K to 2.1K (6),
-  `store_worker.rs` 5.9K to 1.4K (3); `verify` passes on all five; the scrubber pin reads `engine/**` (5 sites).
-  T9 landed as six area commits plus a proof commit, not one. Three `htui` tests fail on the base too
-  (`item_form::a_bad_path_is_refused_by_name_before_anything_is_sent`, `backlog::an_unknown_repo_in_touched_paths_is_refused_by_name`,
-  `item_writes_pg::a_spec_refusal_writes_nothing_on_postgres`: the refusal now says the project has no repos instead of
-  naming the path). Next: plan M2 (conformance suites) to the cap.
 - [ ] **MOD-175 - Qdrant collection admin calls get a longer client deadline than searches** (from TOOL-16).
   `R-STO-8`. `vector.rs::client_config` sets no timeout, so every call carries qdrant-client's default 5 s.
   Creating a collection and its five payload indexes (`ensure_collection`, reached from
@@ -1154,6 +1132,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 68 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
-| CLEAN-N | 1 (CLEAN-13 split the giant Rust files) |
+| MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-191 repo-less refusal tests, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| CLEAN-N | 0 |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |

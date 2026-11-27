@@ -2,6 +2,7 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[CLEAN-13](docs/decisions/clean/clean-13.md)** - Split the giant, most-changed Rust files into logical modules (done, 2026-11-27)
 - **[MOD-145](docs/decisions/mod/mod-145.md)** - Plain-folder repos and repo-less runs (done, 2026-11-26)
 - **[MOD-106](docs/decisions/mod/mod-106.md)** - Enforce one primary repo per project (done, 2026-11-26)
 - **[MOD-131](docs/decisions/mod/mod-131.md)** - Driven targets over ssh: ssh and remote-docker launch, relay tunnel, remote bootstrap (done, 2026-11-26)

@@ -1,9 +1,9 @@
 # Plan: CLEAN-13 — Split the giant, most-changed Rust files into logical modules
 
 **Source**: `HANDOFF.md` CLEAN-13 (no PRD: a refactor, no requirement to cite)
-**Selected Milestone**: M2 (conformance suites by area, every touched file ≤ 3K lines) planned in detail; M1 and M3 done
+**Selected Milestone**: all done (M1, M3, M2); item closed 2026-11-27 (`docs/decisions/clean/clean-13.md`)
 **Complexity**: Large (≈52K lines moved in M1, ≈54K production lines move in M3), but every move is mechanical
-**Status**: M1 landed (`a4ce0117`..`58d6f980`); M3 landed (`ece492067`..`278fa6048`, reviewed, fix round F3/F4 applied); M2 planned against `1c5e1b150` (tasks T12, T13; no splitter change). M1 was planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1);
+**Status**: M1 landed (`a4ce0117`..`58d6f980`); M3 landed (`ece492067`..`278fa6048`, reviewed, fix round F3/F4 applied); M2 landed (`3566c0e2d`..`e94954f4e`: T12 `8dd6bed56`, `b8672e267`; T13 `78155f377`; merge `0a908d6b9`; review approved, four low doc findings applied). M1 was planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1);
 the M1 facts below were read through Gortex and `git show`/`git grep` on that commit, M3's on `bc0f9900f`, M2's on `1c5e1b150`.
 
 ## Maintainer decisions (2026-11-26, during M1)
@@ -1441,11 +1441,11 @@ crates/htui-orch/src/conformance.rs :: L2265-2275, L23380-23525, L24430-24445, L
 
 ## Acceptance (M2)
 
-- [ ] T12: the scanner commit is green on the unsplit file; `verify --base HEAD` passes for the split commit; htui-core's
+- [x] T12: the scanner commit is green on the unsplit file; `verify --base HEAD` passes for the split commit; htui-core's
       tests (scanner included), clippy, doc, the htui-store consumers and the extensibility sweep pass
-- [ ] T13: `verify --base HEAD` passes; htui-orch's tests, clippy, doc, htui-worker's build and the extensibility sweep pass
-- [ ] Every file T12 and T13 touch or create is ≤ 3K lines; no list, dispatcher or test path changed
-- [ ] Three commits (two for T12, one for T13), each refactor body carrying its verify summary; nothing typed by hand
+- [x] T13: `verify --base HEAD` passes; htui-orch's tests, clippy, doc, htui-worker's build and the extensibility sweep pass
+- [x] Every file T12 and T13 touch or create is ≤ 3K lines; no list, dispatcher or test path changed
+- [x] Three commits (two for T12, one for T13), each refactor body carrying its verify summary; nothing typed by hand
       beyond M2-D6 and M3-D10
 
 ## Validation (M2)
