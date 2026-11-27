@@ -11,10 +11,12 @@
 use htui_core::fixtures::ids;
 use htui_core::model::document::GOALS_KIND;
 use htui_core::model::{
-    DocumentId, EventKind, EventRole, IndexedCollection, ItemFilter, ItemId, NewOwnerDocument,
+    DocumentId, EventKind, EventRole, IndexedCollection, ItemFilter, ItemId, MemoryBody,
+    MemoryEntryId, MemoryKind, MemoryScope, MemorySubject, NewMemoryEntry, NewOwnerDocument,
     NoteId, RequirementFilter, RequirementState, Resolution, RunId, Scope, Status, StepId,
     WorkspaceId,
 };
+use htui_core::scrub::MinimalScrubber;
 use htui_core::store::StoreError;
 use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
 use htui_store::embed::{DENSE_DIM, DenseEmbedder, EmbedderIdentity, HashEmbedder};
@@ -1639,5 +1641,85 @@ async fn a_note_and_a_transcript_event_are_found_after_a_sync() {
             "{hits:?}"
         );
     }
+    store.drop_collection().await.expect("drop");
+}
+
+/// MOD-167 M1 T3: `Indexer::sync` writes an active memory entry into Qdrant, a `Memory`-typed
+/// search finds it with the entry as its `about`, a decisions search does not, and after a retire
+/// and a sync it is gone.
+#[tokio::test]
+async fn an_active_memory_entry_is_found_and_leaves_with_its_retire() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    let read = MemStore::demo();
+    let scrubber = MinimalScrubber::new(Vec::<String>::new());
+    let entry = read
+        .create_memory_entry(
+            ids::PROJECT_HTUI,
+            NewMemoryEntry {
+                id: MemoryEntryId::new(),
+                kind: MemoryKind::Gotcha,
+                subject: MemorySubject::new("Quokka cache", &scrubber).expect("a plain subject"),
+                body: MemoryBody::new(
+                    "Clear the quokka cache when the sqlx data goes stale.",
+                    &scrubber,
+                )
+                .expect("a plain body"),
+                created_by: ids::USER,
+                box_id: None,
+            },
+        )
+        .await
+        .expect("create");
+    Indexer::sync(&read, &scope(), &store, &Unguarded)
+        .await
+        .expect("sync");
+
+    let memory = SearchQuery {
+        types: vec![PointType::Memory],
+        ..query("quokka cache")
+    };
+    let hits = store.search(&memory).await.expect("search");
+    let hit = hits
+        .iter()
+        .find(|h| h.owner == Owner::Memory(entry.id))
+        .unwrap_or_else(|| panic!("the entry is found: {hits:?}"));
+    assert_eq!(hit.point_type, PointType::Memory);
+    assert_eq!(
+        hit.about,
+        Some(HitAbout::Memory {
+            kind: MemoryKind::Gotcha,
+            scope: MemoryScope::Project,
+            subject: entry.subject.clone(),
+            body: entry.body.clone(),
+        })
+    );
+    let decisions = SearchQuery {
+        resolutions: vec![
+            Resolution::Done,
+            Resolution::Concluded,
+            Resolution::Rejected,
+        ],
+        ..query("quokka cache")
+    };
+    let hits = store.search(&decisions).await.expect("search");
+    assert!(
+        hits.iter().all(|h| !matches!(h.owner, Owner::Memory(_))),
+        "a decisions search leaves memory out: {hits:?}"
+    );
+
+    read.retire_memory_entry(entry.id, entry.version, ids::USER, None)
+        .await
+        .expect("the entry is live");
+    let report = Indexer::sync(&read, &scope(), &store, &Unguarded)
+        .await
+        .expect("sync");
+    assert_eq!(report.points_deleted, 1, "{report:?}");
+    let hits = store.search(&memory).await.expect("search");
+    assert!(
+        hits.iter().all(|h| h.owner != Owner::Memory(entry.id)),
+        "{hits:?}"
+    );
     store.drop_collection().await.expect("drop");
 }

@@ -48,6 +48,17 @@
 //! index read and no delete: an event past the cursor is new, and a plan overwrites its turn's
 //! point by ID.
 //!
+//! Memory entries follow (MOD-167 M1 S2, S5, S6): one point per active entry of a project (or of
+//! a workspace's scope row), its subject and body as one text ([`memory_point`]), rebuilt when the
+//! entry's `version` differs from the point's and removed when the entry is retired, superseded,
+//! suspect or gone. The reconcile lists the active entries once per project and treats the points
+//! of the entries the listing missed as orphans, deleted only when a re-listing of the active
+//! entries confirms them gone; a store that cannot list memory (`None`, "not available here")
+//! indexes nothing and removes nothing. The incremental pass lists the active entries once for the
+//! entries it is given: a listed entry that is active is rebuilt when its version differs, one
+//! that is not, or is gone, has its held points deleted without an orphan check (the store has
+//! just answered for that row, and an entry never moves project).
+//!
 //! The credential check (D7) runs when a point is built, and the two kinds are re-checked
 //! unequally (M3 R1). A note's points are rebuilt from its text at every reconcile, so a rule
 //! added to the scrubber removes a note it now matches at the next reconcile. A held transcript
@@ -57,11 +68,13 @@
 //! and a plan's one section is checked again after its cut.
 use crate::vector::{
     ConceptPoint, DocumentRef, IndexedPoint, Owner, PointType, Subject, VectorStore,
+    memory_point_id,
 };
 use htui_core::model::{
-    Document, DocumentId, EventKind, IndexChanges, Item, ItemFilter, ItemId, Note, NoteId,
-    OwnerDocument, Project, ProjectId, Requirement, RequirementFilter, RequirementId, Scope,
-    SessionEvent, Status, StepId, StepTranscript, TranscriptKey,
+    Document, DocumentId, EventKind, IndexChanges, Item, ItemFilter, ItemId, MemoryEntry,
+    MemoryEntryId, MemoryScope, MemoryState, Note, NoteId, OwnerDocument, Project, ProjectId,
+    Requirement, RequirementFilter, RequirementId, Scope, SessionEvent, Status, StepId,
+    StepTranscript, TranscriptKey,
 };
 use htui_core::reads::{token_run_end, token_safe_end};
 use htui_core::scrub::{MinimalScrubber, Scrubber};
@@ -83,11 +96,12 @@ pub const INDEXED_TEXT_BYTES: usize = 8 * 1024;
 
 /// The point types the incremental pass reads (MOD-112 M3 D10): every type but transcripts, so
 /// its per-cycle read does not grow with the transcript volume.
-const ROW_TYPES: [PointType; 4] = [
+const ROW_TYPES: [PointType; 5] = [
     PointType::Item,
     PointType::Document,
     PointType::Requirement,
     PointType::Note,
+    PointType::Memory,
 ];
 
 /// What one [`Indexer::sync`] did.
@@ -165,6 +179,9 @@ struct Doomed {
     /// Points of steps the transcript listing missed, kept when a re-listing of the heads finds
     /// the step (MOD-112 M3).
     steps: HashMap<StepId, Vec<Uuid>>,
+    /// Points of memory entries the listing of the active ones missed, kept when a re-listing
+    /// finds the entry active (MOD-167 M1 S6).
+    memory: HashMap<MemoryEntryId, Vec<Uuid>>,
 }
 
 impl Doomed {
@@ -175,6 +192,7 @@ impl Doomed {
             && self.documents.is_empty()
             && self.notes.is_empty()
             && self.steps.is_empty()
+            && self.memory.is_empty()
     }
 
     /// The batch to delete: `stale`, and every orphan a re-listing of its kind does not show to
@@ -248,6 +266,20 @@ impl Doomed {
                 }
             }
         }
+        // MOD-167 M1 S6: present is the active entries; a store that cannot list memory now
+        // confirms nothing gone.
+        if !self.memory.is_empty()
+            && let Some(active) = read
+                .memory_entries(project, Some(vec![MemoryState::Active]))
+                .await?
+        {
+            let present: HashSet<MemoryEntryId> = active.into_iter().map(|row| row.id).collect();
+            for (id, points) in self.memory {
+                if !present.contains(&id) {
+                    batch.extend(points);
+                }
+            }
+        }
         Ok(batch)
     }
 
@@ -299,7 +331,8 @@ pub struct Indexer;
 impl Indexer {
     /// Reconciles the index with every project of `scope`. Per project, the upserts go as they
     /// are built and every delete waits for one batch at the project's end (MOD-159 D6): each
-    /// orphan (a point of an item, requirement, owner document or note the listing missed) is
+    /// orphan (a point of an item, requirement, owner document, note or memory entry the listing
+    /// missed; memory entries are indexed active ones only, MOD-167 M1) is
     /// checked against a re-listing of its kind, and one that turns out to be the project's stays;
     /// then, when the batch is not empty, `guard` is asked, and a refusal ends the pass with
     /// [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted. A second loop
@@ -327,6 +360,7 @@ impl Indexer {
                 documents: owner_points,
                 notes: note_points,
                 steps: step_points,
+                memory: memory_points,
             } = Held::read(store, project).await?;
             transcripts.push((project, step_points));
             let listed: HashMap<ItemId, String> = items
@@ -353,6 +387,7 @@ impl Indexer {
             // MOD-147 M4 D5: owner-document points are never among the item orphans.
             report += sync_owner_documents(read, project, owner_points, store, &mut doomed).await?;
             report += sync_notes(read, project, &listed, note_points, store, &mut doomed).await?;
+            report += sync_memory(read, project, memory_points, store, &mut doomed).await?;
             keys.extend(listed.into_iter().map(|(id, key)| (id, Some(key))));
             doomed.items = indexed
                 .into_iter()
@@ -393,7 +428,9 @@ impl Indexer {
     /// D10). A listed item or requirement that is gone, or that belongs to another project than
     /// the one it is listed under, is skipped: its own project's entry, or the full reconcile,
     /// settles it. A listed owner document runs the project's owner-document half as `sync` does;
-    /// a noted item runs its notes through `sync`'s note rule. The listed transcript events are
+    /// a noted item runs its notes through `sync`'s note rule; a listed memory entry is rebuilt
+    /// when active and its version differs, and has its held points deleted when it is not active
+    /// or is gone (MOD-167 M1 S6). The listed transcript events are
     /// written with no index read and no delete: each is past the cursor, so new, and a plan
     /// overwrites its turn's point by ID. The one delete batch per project holds only stale
     /// points of what was rebuilt (no orphan: deleting a row's points is the full reconcile's,
@@ -419,7 +456,8 @@ impl Indexer {
             if !(listed.items.is_empty()
                 && listed.requirements.is_empty()
                 && listed.owner_documents.is_empty()
-                && listed.noted_items.is_empty())
+                && listed.noted_items.is_empty()
+                && listed.memory_entries.is_empty())
             {
                 report += sync_listed_rows(read, project, listed, store, &mut doomed).await?;
             }
@@ -441,7 +479,8 @@ fn one_project(scope: &Scope, project: ProjectId) -> Scope {
 }
 
 /// The rows half of one project's incremental pass (MOD-159 M2 D7): one read of the project's
-/// points but its transcripts, then each listed item, requirement, owner document and noted item.
+/// points but its transcripts, then each listed item, requirement, owner document, noted item and
+/// memory entry.
 /// Only stale points of what it rebuilds join `doomed`.
 async fn sync_listed_rows(
     read: &impl ReadStore,
@@ -457,6 +496,7 @@ async fn sync_listed_rows(
         documents: owner_points,
         notes: mut note_points,
         steps: _,
+        memory: memory_points,
     } = Held::of(store.indexed_of(project, &ROW_TYPES).await?);
 
     for &id in &listed.items {
@@ -492,7 +532,7 @@ async fn sync_listed_rows(
         }
     }
     report.points_upserted += points.len();
-    upsert_requirements(&points, store).await?;
+    upsert_in_batches(&points, store).await?;
 
     if !listed.owner_documents.is_empty() {
         report += sync_owner_documents(read, project, owner_points, store, doomed).await?;
@@ -514,6 +554,19 @@ async fn sync_listed_rows(
             report += rebuild_note(&item.key, project, &note, &old, store, doomed).await?;
         }
     }
+
+    // MOD-167 M1 S6: a listed memory entry, against the project's active entries.
+    if !listed.memory_entries.is_empty() {
+        report += sync_listed_memory(
+            read,
+            project,
+            &listed.memory_entries,
+            memory_points,
+            store,
+            doomed,
+        )
+        .await?;
+    }
     Ok(report)
 }
 
@@ -525,6 +578,7 @@ struct Held {
     documents: HashMap<DocumentId, Vec<IndexedPoint>>,
     notes: HashMap<NoteId, Vec<IndexedPoint>>,
     steps: HashMap<StepId, Vec<IndexedPoint>>,
+    memory: HashMap<MemoryEntryId, Vec<IndexedPoint>>,
 }
 
 impl Held {
@@ -543,8 +597,7 @@ impl Held {
                 Owner::Document(id) => held.documents.entry(id).or_default().push(point),
                 Owner::Note(id) => held.notes.entry(id).or_default().push(point),
                 Owner::Step(id) => held.steps.entry(id).or_default().push(point),
-                // MOD-167 M1 T3 replaces this with `held.memory`.
-                Owner::Memory(_) => {}
+                Owner::Memory(id) => held.memory.entry(id).or_default().push(point),
             }
         }
         held
@@ -603,6 +656,120 @@ async fn rebuild_note(
     if !points.is_empty() {
         store.upsert(points).await?;
     }
+    Ok(report)
+}
+
+/// Whether `old` holds `entry`'s point under its ID at the entry's `version` (MOD-167 M1 S6).
+fn memory_in_step(entry: &MemoryEntry, old: &[IndexedPoint]) -> bool {
+    let id = memory_point_id(entry.id);
+    old.iter()
+        .any(|p| p.id == id && p.version == Some(entry.version))
+}
+
+/// The points of the entries in `build`, each with the points it held: the owner row is read once,
+/// and only when something is to be built (an entry's slug and scope come from it). The held
+/// points of an entry that no longer has one (its text now matches a credential rule) and the
+/// off-ID points of one that does join `doomed`'s stale ones. `None` when the project row is gone
+/// since the listing: nothing is built or doomed, and the next sync drops the project's points.
+async fn built_memory(
+    read: &impl ReadStore,
+    project: ProjectId,
+    build: Vec<(MemoryEntry, Vec<IndexedPoint>)>,
+    doomed: &mut Doomed,
+) -> Result<Option<Vec<ConceptPoint>>, StoreError> {
+    if build.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(owner) = read.project(project).await? else {
+        return Ok(None);
+    };
+    let mut points = Vec::new();
+    for (entry, old) in build {
+        let point = memory_point(&owner, &entry);
+        let keep = point.as_ref().map(ConceptPoint::id);
+        doomed
+            .stale
+            .extend(old.iter().map(|p| p.id).filter(|id| Some(*id) != keep));
+        points.extend(point);
+    }
+    Ok(Some(points))
+}
+
+/// The memory half of one project's reconcile (MOD-167 M1 S5, S6): one listing of the project's
+/// active entries, each rebuilt (in one upsert per [`UPSERT_BATCH`]) when its held points do not
+/// hold [`memory_point_id`] at its `version`, and the points of the entries the listing missed
+/// made orphans, deleted only when a re-listing of the active entries confirms them gone. A store
+/// that cannot list memory ("not available here") indexes nothing and dooms nothing.
+async fn sync_memory(
+    read: &impl ReadStore,
+    project: ProjectId,
+    mut held: HashMap<MemoryEntryId, Vec<IndexedPoint>>,
+    store: &impl VectorStore,
+    doomed: &mut Doomed,
+) -> Result<SyncReport, StoreError> {
+    let mut report = SyncReport::default();
+    let Some(active) = read
+        .memory_entries(project, Some(vec![MemoryState::Active]))
+        .await?
+    else {
+        return Ok(report);
+    };
+    let mut build = Vec::new();
+    for entry in active {
+        let old = held.remove(&entry.id).unwrap_or_default();
+        if !memory_in_step(&entry, &old) {
+            build.push((entry, old));
+        }
+    }
+    let Some(points) = built_memory(read, project, build, doomed).await? else {
+        return Ok(report);
+    };
+    for (id, old) in held {
+        doomed
+            .memory
+            .insert(id, old.into_iter().map(|p| p.id).collect());
+    }
+    report.points_upserted += points.len();
+    upsert_in_batches(&points, store).await?;
+    Ok(report)
+}
+
+/// The memory half of one project's incremental pass (MOD-167 M1 S6): the project's active
+/// entries are listed once, and each `listed` entry that is active is rebuilt when its version
+/// differs from its held point's. A listed entry that is not active, or is gone, has its held
+/// points put in `doomed.stale`: the store has just answered for that row, and an entry never
+/// moves project, so there is no orphan to confirm.
+async fn sync_listed_memory(
+    read: &impl ReadStore,
+    project: ProjectId,
+    listed: &BTreeSet<MemoryEntryId>,
+    mut held: HashMap<MemoryEntryId, Vec<IndexedPoint>>,
+    store: &impl VectorStore,
+    doomed: &mut Doomed,
+) -> Result<SyncReport, StoreError> {
+    let mut report = SyncReport::default();
+    let Some(active) = read
+        .memory_entries(project, Some(vec![MemoryState::Active]))
+        .await?
+    else {
+        return Ok(report);
+    };
+    let mut active: HashMap<MemoryEntryId, MemoryEntry> =
+        active.into_iter().map(|entry| (entry.id, entry)).collect();
+    let mut build = Vec::new();
+    for &id in listed {
+        let old = held.remove(&id).unwrap_or_default();
+        match active.remove(&id) {
+            Some(entry) if memory_in_step(&entry, &old) => {}
+            Some(entry) => build.push((entry, old)),
+            None => doomed.stale.extend(old.into_iter().map(|p| p.id)),
+        }
+    }
+    let Some(points) = built_memory(read, project, build, doomed).await? else {
+        return Ok(report);
+    };
+    report.points_upserted += points.len();
+    upsert_in_batches(&points, store).await?;
     Ok(report)
 }
 
@@ -810,9 +977,9 @@ fn rebuilt_requirement(
     Some(point)
 }
 
-/// Writes requirement points in bounded batches: a first build of a large spec would otherwise
-/// embed and send every requirement of the project in one request.
-async fn upsert_requirements(
+/// Writes points in bounded batches: a first build of a large spec or of a long memory would
+/// otherwise embed and send every requirement or entry of the project in one request.
+async fn upsert_in_batches(
     points: &[ConceptPoint],
     store: &impl VectorStore,
 ) -> Result<(), StoreError> {
@@ -852,7 +1019,7 @@ async fn sync_requirements(
             .insert(id, old.into_iter().map(|p| p.id).collect());
     }
     report.points_upserted += points.len();
-    upsert_requirements(&points, store).await?;
+    upsert_in_batches(&points, store).await?;
     Ok(report)
 }
 
@@ -1077,6 +1244,32 @@ pub fn owner_document_points(owner: &Project, doc: &OwnerDocument) -> Vec<Concep
         .collect()
 }
 
+/// A memory entry's point (MOD-167 M1 S1 to S3): its subject and body as one text,
+/// `"{subject}\n\n{body}"`, cut to [`INDEXED_TEXT_BYTES`] and checked as a note's text is, filed
+/// under `owner`'s slug (`htui`, or `@platform` for a workspace's scope row) with the scope the
+/// row says ([`MemoryScope::of`]). One point per entry, whatever its length: a subject is at most
+/// 120 and a body 2,000 characters. `None` when [`indexable`] refuses the text (it still matches
+/// a credential rule), which is never logged.
+#[must_use]
+pub fn memory_point(owner: &Project, entry: &MemoryEntry) -> Option<ConceptPoint> {
+    let text = indexable(&format!("{}\n\n{}", entry.subject, entry.body))?;
+    Some(ConceptPoint {
+        subject: Subject::Memory {
+            id: entry.id,
+            kind: entry.kind,
+            scope: MemoryScope::of(owner),
+            version: entry.version,
+            subject: entry.subject.clone(),
+            body: entry.body.clone(),
+        },
+        key: owner.slug.clone(),
+        project_id: entry.project_id,
+        updated_at: entry.updated_at,
+        document: None,
+        text,
+    })
+}
+
 /// One point per section of a note (MOD-112 M3 D4, D7): its body with no prefix, cut to
 /// [`INDEXED_TEXT_BYTES`] and split as a document is, keyed by its item's `key` and filed under
 /// `project`. None when the body is blank or still matches a credential rule (a person's note
@@ -1230,17 +1423,20 @@ pub fn chunk_markdown(text: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::{MemVectorStore, SearchQuery, note_point_id, plan_point_id};
+    use crate::vector::{
+        MemVectorStore, SearchQuery, memory_point_id, note_point_id, plan_point_id,
+    };
     use chrono::Utc;
     use htui_core::fixtures::ids;
     use htui_core::model::document::GOALS_KIND;
     use htui_core::model::{
         ChatRunSpec, CoverageRow, DocumentHead, EventRole, ItemCitation, ItemPatch, ItemSummary,
-        LinkGraph, MemoryEntry, MemoryEntryId, MemoryRevision, MemoryState, NewDocument, NewItem,
-        NewNote, NewOwnerDocument, Note, ProjectChanges, PromptScope, RequirementArea,
-        RequirementPatch, RequirementRevision, RequirementSpec, RequirementState, Resolution,
-        ResolvedInput, Run, RunId, RunPlan, RunStep, RunStepCommit, RunStepTree, RunSummary,
-        SessionEvent, Status, StepId, StepTail, ToolCallCount, UpstreamEntry, WaitingCandidate,
+        LinkGraph, MemoryBody, MemoryKind, MemoryPatch, MemoryRevision, MemorySubject,
+        MemorySupersede, MemoryUpdate, NewDocument, NewItem, NewMemoryEntry, NewNote,
+        NewOwnerDocument, Note, ProjectChanges, PromptScope, RequirementArea, RequirementPatch,
+        RequirementRevision, RequirementSpec, RequirementState, Resolution, ResolvedInput, Run,
+        RunId, RunPlan, RunStep, RunStepCommit, RunStepTree, RunSummary, SessionEvent, Status,
+        StepId, StepTail, SuspectReason, ToolCallCount, UpstreamEntry, WaitingCandidate,
         WorkspaceId,
     };
     use htui_core::store::{MemStore, Result as StoreResult, StepFence, WriteStore};
@@ -2086,10 +2282,15 @@ mod tests {
         note: Option<NoteId>,
         /// A step the first `index_transcripts` misses (M3 R1 L6).
         step: Option<StepId>,
+        /// A memory entry the first `memory_entries` misses (MOD-167 M1 S6).
+        memory: Option<MemoryEntryId>,
+        /// `memory_entries` answers `None`, "not available here" (the offline mirror).
+        memory_unavailable: bool,
         items_listed: AtomicBool,
         requirements_listed: AtomicBool,
         notes_listed: AtomicBool,
         transcripts_listed: AtomicBool,
+        memory_listed: AtomicBool,
     }
 
     impl<'a> Unlisted<'a> {
@@ -2101,10 +2302,13 @@ mod tests {
                 document: Mutex::new(None),
                 note: None,
                 step: None,
+                memory: None,
+                memory_unavailable: false,
                 items_listed: AtomicBool::new(false),
                 requirements_listed: AtomicBool::new(false),
                 notes_listed: AtomicBool::new(false),
                 transcripts_listed: AtomicBool::new(false),
+                memory_listed: AtomicBool::new(false),
             }
         }
     }
@@ -2263,7 +2467,16 @@ mod tests {
             project: ProjectId,
             states: Option<Vec<MemoryState>>,
         ) -> StoreResult<Option<Vec<MemoryEntry>>> {
-            self.inner.memory_entries(project, states).await
+            if self.memory_unavailable {
+                return Ok(None);
+            }
+            let mut rows = self.inner.memory_entries(project, states).await?;
+            if !self.memory_listed.swap(true, Ordering::SeqCst)
+                && let Some(rows) = rows.as_mut()
+            {
+                rows.retain(|row| Some(row.id) != self.memory);
+            }
+            Ok(rows)
         }
         async fn memory_revisions(
             &self,
@@ -3608,7 +3821,13 @@ mod tests {
         assert_eq!(counting.indexed.load(Ordering::SeqCst), 0);
         assert_eq!(
             *counting.indexed_of.lock().unwrap(),
-            vec![BTreeSet::from(["item", "document", "requirement", "note"])]
+            vec![BTreeSet::from([
+                "item",
+                "document",
+                "requirement",
+                "note",
+                "memory"
+            ])]
         );
     }
 
@@ -3653,5 +3872,554 @@ mod tests {
             .unwrap();
         assert_eq!(full.points_upserted, 0, "{full:?}");
         assert_eq!(full.points_deleted, 0);
+    }
+
+    // MOD-167 M1 T3: memory entries, one point each, active ones only.
+
+    fn new_memory(kind: MemoryKind, subject: &str, body: &str) -> NewMemoryEntry {
+        let scrubber = MinimalScrubber::new(Vec::<String>::new());
+        NewMemoryEntry {
+            id: MemoryEntryId::new(),
+            kind,
+            subject: MemorySubject::new(subject, &scrubber).expect("a plain subject"),
+            body: MemoryBody::new(body, &scrubber).expect("a plain body"),
+            created_by: ids::USER,
+            box_id: None,
+        }
+    }
+
+    async fn add_memory(
+        read: &MemStore,
+        project: ProjectId,
+        kind: MemoryKind,
+        subject: &str,
+        body: &str,
+    ) -> MemoryEntry {
+        read.create_memory_entry(project, new_memory(kind, subject, body))
+            .await
+            .expect("the store takes the entry")
+    }
+
+    async fn retire_memory(read: &MemStore, entry: &MemoryEntry) {
+        read.retire_memory_entry(entry.id, entry.version, ids::USER, None)
+            .await
+            .expect("the entry is live");
+    }
+
+    async fn amend_memory_body(read: &MemStore, entry: &MemoryEntry, body: &str) -> MemoryEntry {
+        let scrubber = MinimalScrubber::new(Vec::<String>::new());
+        let patch = MemoryPatch {
+            body: Some(MemoryBody::new(body, &scrubber).expect("a plain body")),
+            author_id: ids::USER,
+            ..MemoryPatch::default()
+        };
+        match read
+            .amend_memory_entry(entry.id, entry.version, patch)
+            .await
+            .expect("the entry is live")
+        {
+            MemoryUpdate::Updated(head) => head,
+            MemoryUpdate::Diverged { .. } => panic!("the version is the entry's"),
+        }
+    }
+
+    fn memory_of(store: &MemVectorStore, id: MemoryEntryId) -> Vec<ConceptPoint> {
+        store
+            .points()
+            .into_iter()
+            .filter(|p| p.subject.owner() == Owner::Memory(id))
+            .collect()
+    }
+
+    fn memory_owners(store: &MemVectorStore) -> BTreeSet<MemoryEntryId> {
+        of_type(store, PointType::Memory)
+            .iter()
+            .filter_map(|p| p.subject.owner().memory())
+            .collect()
+    }
+
+    /// The one point of `entry`, whose `scope` and `key` the test names.
+    fn memory_point_of(store: &MemVectorStore, entry: &MemoryEntry) -> ConceptPoint {
+        let [point]: [ConceptPoint; 1] = memory_of(store, entry.id)
+            .try_into()
+            .expect("one point per entry");
+        point
+    }
+
+    /// S2, S3: an active entry of each project is one point under its own ID, its project and the
+    /// project's slug; an entry of a workspace's scope row says so and is filed under `@platform`.
+    #[tokio::test]
+    async fn the_first_sync_indexes_each_active_entry_once_under_its_project() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let gotcha = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "Build cache",
+            "Clear target/ when the sqlx offline data goes stale.",
+        )
+        .await;
+        let fact = add_memory(
+            &read,
+            ids::PROJECT_AGY,
+            MemoryKind::Fact,
+            "Agy hosts",
+            "agy runs on the build box.",
+        )
+        .await;
+        let decision = add_memory(
+            &read,
+            ids::PROJECT_SCOPE_PLATFORM,
+            MemoryKind::Decision,
+            "Error crates",
+            "Library crates use thiserror; binaries use anyhow.",
+        )
+        .await;
+        let wide =
+            workspace_search_scope(&read, &scope(vec![ids::PROJECT_HTUI, ids::PROJECT_AGY])).await;
+        assert!(wide.project_ids.contains(&ids::PROJECT_SCOPE_PLATFORM));
+
+        let report = Indexer::sync(&read, &wide, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_upserted, store.points().len());
+        assert_eq!(of_type(&store, PointType::Memory).len(), 3);
+        for (entry, scope) in [
+            (&gotcha, MemoryScope::Project),
+            (&fact, MemoryScope::Project),
+            (&decision, MemoryScope::Workspace),
+        ] {
+            let slug = read.project(entry.project_id).await.unwrap().unwrap().slug;
+            let point = memory_point_of(&store, entry);
+            assert_eq!(point.id(), memory_point_id(entry.id));
+            assert_eq!(point.key, slug);
+            assert_eq!(point.project_id, entry.project_id);
+            assert_eq!(point.updated_at, entry.updated_at);
+            assert_eq!(
+                point.text,
+                format!("{}\n\n{}", entry.subject, entry.body),
+                "S2: the subject, a blank line, the body"
+            );
+            assert_eq!(
+                point.subject,
+                Subject::Memory {
+                    id: entry.id,
+                    kind: entry.kind,
+                    scope,
+                    version: entry.version,
+                    subject: entry.subject.clone(),
+                    body: entry.body.clone(),
+                }
+            );
+        }
+        assert_eq!(memory_point_of(&store, &decision).key, "@platform");
+    }
+
+    /// S5: only an active entry is indexed; a suspect, a retired and a superseded one are not,
+    /// and the entry that replaced the superseded one is.
+    #[tokio::test]
+    async fn suspect_retired_and_superseded_entries_get_no_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let live = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Live",
+            "In force.",
+        )
+        .await;
+        let suspect = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Doubted",
+            "A pin moved.",
+        )
+        .await;
+        let retired = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Retired",
+            "A person retired it.",
+        )
+        .await;
+        let old = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Replaced",
+            "The old text.",
+        )
+        .await;
+        read.flag_memory_suspect(
+            suspect.id,
+            suspect.version,
+            SuspectReason::Pin,
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("an active entry can be flagged");
+        retire_memory(&read, &retired).await;
+        let MemorySupersede::Superseded { new, .. } = read
+            .supersede_memory_entry(
+                old.id,
+                old.version,
+                new_memory(MemoryKind::Fact, "Replaced", "The new text."),
+            )
+            .await
+            .expect("the old entry is live")
+        else {
+            panic!("the version is the entry's");
+        };
+
+        Indexer::sync(&read, &scope(vec![ids::PROJECT_HTUI]), &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(memory_owners(&store), BTreeSet::from([live.id, new.id]));
+    }
+
+    #[tokio::test]
+    async fn a_second_sync_writes_no_memory_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = store.points();
+        assert_eq!(memory_owners(&store).len(), 2);
+
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert_eq!(report.points_upserted, 0, "{report:?}");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(guard.asked(), 0);
+        assert_eq!(store.points(), before);
+    }
+
+    /// S6: an amended entry is rebuilt alone, under the same ID with the new version.
+    #[tokio::test]
+    async fn an_amended_entry_is_rebuilt_alone_under_the_same_id() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let amended = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        let steady = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let steady_before = memory_point_of(&store, &steady);
+
+        let head = amend_memory_body(&read, &amended, "A body about quokkas.").await;
+        assert_eq!(head.version, amended.version + 1);
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert_eq!(report.points_upserted, 1, "{report:?}");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(
+            guard.asked(),
+            0,
+            "a rebuild under the same ID deletes nothing"
+        );
+
+        let point = memory_point_of(&store, &amended);
+        assert_eq!(point.id(), memory_point_id(amended.id));
+        assert_eq!(point.text, "One\n\nA body about quokkas.");
+        assert!(matches!(
+            point.subject,
+            Subject::Memory { version, ref body, .. }
+                if version == head.version && body == "A body about quokkas."
+        ));
+        assert_eq!(memory_point_of(&store, &steady), steady_before);
+    }
+
+    /// S6: a retire moves the entry out of the active listing, so its point is an orphan the
+    /// re-listing confirms gone.
+    #[tokio::test]
+    async fn retiring_an_entry_removes_its_point_at_the_next_sync() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let gone = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        let kept = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert_eq!(memory_owners(&store), BTreeSet::from([gone.id, kept.id]));
+
+        retire_memory(&read, &gone).await;
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&read, &s, &store, &guard).await.unwrap();
+        assert_eq!(report.points_deleted, 1, "{report:?}");
+        assert_eq!(report.points_upserted, 0);
+        assert_eq!(guard.asked(), 1);
+        assert_eq!(memory_owners(&store), BTreeSet::from([kept.id]));
+    }
+
+    /// S6: a project deleted from the store takes its entries with it, and the reconcile removes
+    /// their points; another project's stay.
+    #[tokio::test]
+    async fn a_deleted_projects_entries_lose_their_points_at_the_reconcile() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI, ids::PROJECT_AGY]);
+        let doomed = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        let kept = add_memory(&read, ids::PROJECT_AGY, MemoryKind::Fact, "Two", "Second.").await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert_eq!(memory_owners(&store), BTreeSet::from([doomed.id, kept.id]));
+
+        read.delete_project(ids::PROJECT_HTUI).await.unwrap();
+        let report = Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert!(!report.abandoned);
+        assert_eq!(memory_owners(&store), BTreeSet::from([kept.id]));
+    }
+
+    /// S6: the incremental pass indexes a new entry, rebuilds an amended one and removes a retired
+    /// one's point, and reads no transcript: its one index read names no `transcript` type.
+    #[tokio::test]
+    async fn sync_changes_indexes_amends_and_retires_memory_entries() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let amended = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        let retired =
+            add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        let steady = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Three",
+            "Third.",
+        )
+        .await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let steady_before = memory_point_of(&store, &steady);
+        let since = clock(&read).await;
+
+        let fresh = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Lesson,
+            "Four",
+            "Fourth.",
+        )
+        .await;
+        let head = amend_memory_body(&read, &amended, "An amended body.").await;
+        retire_memory(&read, &retired).await;
+        let changes = changes_since(&read, &s.project_ids, since).await;
+        assert_eq!(
+            changes.projects[&ids::PROJECT_HTUI].memory_entries,
+            BTreeSet::from([fresh.id, amended.id, retired.id])
+        );
+
+        let counting = Counting::over(&store);
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync_changes(&read, &s, &changes, &counting, &guard)
+            .await
+            .unwrap();
+        assert_eq!(counting.indexed.load(Ordering::SeqCst), 0);
+        let reads = counting.indexed_of.lock().unwrap().clone();
+        assert_eq!(reads.len(), 1, "one read of the project's points");
+        assert!(reads[0].contains("memory") && !reads[0].contains("transcript"));
+        assert_eq!(report.points_upserted, 2, "{report:?}");
+        assert_eq!(report.points_deleted, 1);
+        assert_eq!(guard.asked(), 1);
+        assert_eq!(
+            memory_owners(&store),
+            BTreeSet::from([fresh.id, amended.id, steady.id])
+        );
+        assert!(matches!(
+            memory_point_of(&store, &amended).subject,
+            Subject::Memory { version, .. } if version == head.version
+        ));
+        assert_eq!(memory_point_of(&store, &steady), steady_before);
+
+        let again = Indexer::sync_changes(&read, &s, &changes, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(again.points_upserted, 0, "{again:?}");
+        assert_eq!(again.points_deleted, 0);
+    }
+
+    /// S6: a listed entry that is not active (suspect here) has its held point doomed, though the
+    /// store has just answered for the row: no orphan check.
+    #[tokio::test]
+    async fn sync_changes_removes_the_point_of_an_entry_that_went_suspect() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let doubted = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let since = clock(&read).await;
+        read.flag_memory_suspect(
+            doubted.id,
+            doubted.version,
+            SuspectReason::Pin,
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let changes = changes_since(&read, &s.project_ids, since).await;
+
+        let report = Indexer::sync_changes(&read, &s, &changes, &store, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(report.points_deleted, 1, "{report:?}");
+        assert!(memory_of(&store, doubted.id).is_empty());
+    }
+
+    /// MOD-159 D6: as an item, an entry created after the listing keeps its point, because the
+    /// re-listing finds it.
+    #[tokio::test]
+    async fn a_memory_entry_created_after_the_listing_keeps_its_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let late = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = store.points();
+        assert_eq!(memory_owners(&store), BTreeSet::from([late.id]));
+
+        let unlisted = Unlisted {
+            memory: Some(late.id),
+            ..Unlisted::over(&read)
+        };
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&unlisted, &s, &store, &guard).await.unwrap();
+        assert_eq!(guard.asked(), 0, "nothing is to go");
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(store.points(), before);
+    }
+
+    /// S5: a store that cannot list memory ("not available here") indexes nothing and dooms
+    /// nothing: the points already held stay.
+    #[tokio::test]
+    async fn an_unavailable_memory_listing_deletes_no_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        let before = store.points();
+
+        let blind = Unlisted {
+            memory_unavailable: true,
+            ..Unlisted::over(&read)
+        };
+        let guard = CountingGuard::answering(true);
+        let report = Indexer::sync(&blind, &s, &store, &guard).await.unwrap();
+        assert_eq!(guard.asked(), 0);
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(store.points(), before);
+    }
+
+    /// S2: the text passes `indexable`, so an entry whose text still matches a credential rule
+    /// (a rule added to the scrubber since it was written) has no point.
+    #[tokio::test]
+    async fn an_entry_whose_text_holds_a_credential_has_no_point() {
+        let read = MemStore::demo();
+        let owner = read.project(ids::PROJECT_HTUI).await.unwrap().unwrap();
+        let entry = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Token",
+            "Plain.",
+        )
+        .await;
+        assert!(memory_point(&owner, &entry).is_some());
+
+        let leaky = MemoryEntry {
+            body: format!("pasted by a person: {}", credential()),
+            ..entry
+        };
+        assert_eq!(memory_point(&owner, &leaky), None);
+    }
+
+    /// MOD-159 D6: a refused guard deletes no memory point, and the next granted pass does.
+    #[tokio::test]
+    async fn a_refused_guard_deletes_no_memory_point() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let gone = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "One",
+            "First.",
+        )
+        .await;
+        Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        retire_memory(&read, &gone).await;
+        let before = store.points();
+
+        let refused = CountingGuard::answering(false);
+        let report = Indexer::sync(&read, &s, &store, &refused).await.unwrap();
+        assert!(report.abandoned);
+        assert_eq!(report.points_deleted, 0);
+        assert_eq!(refused.asked(), 1);
+        assert_eq!(store.points(), before);
+
+        let report = Indexer::sync(&read, &s, &store, &Unguarded).await.unwrap();
+        assert_eq!(report.points_deleted, 1);
+        assert!(memory_of(&store, gone.id).is_empty());
     }
 }
