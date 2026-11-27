@@ -15,6 +15,11 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-27):** **MOD-191 is done** (`docs/decisions/mod/mod-191.md`, `aef7f7d33`): the three `htui`
+refusal tests that failed since MOD-145 P19 now seed a primary repo before sending an unknown one, and pin the exact
+sentence; the rule order (a repo-less project refuses every touched path first) is kept. Test-only. Owed on the host:
+the full gate on the merged tree.
+
 **Current status (2026-11-27):** **CLEAN-13 is done** (`docs/decisions/clean/clean-13.md`; three milestones):
 the seven giant, most-changed Rust files are split into modules by `scripts/split-rs.py`, every touched file at
 ≤ 3K lines, each move proved by its `verify` (items and impl members identical per module, visibility scopes
@@ -33,22 +38,6 @@ exactly one primary (deferred trigger, both stores); repos are archived with a s
 `0060` (cache `0018`). MOD-148 is unblocked; follow-up MOD-190. Owed on the host: `scripts/hr collect MOD-145`, the
 merged-tree full gate, a migration renumber if another branch lands first, the Windows build, a real folder and
 repo-less run from the TUI.
-
-**Current status (2026-11-26):** **MOD-131 is done** (`docs/decisions/mod/mod-131.md`; four milestones, all
-merged on main, M4 `cd6c9479..3ebe96cc`): a Linux box drives `ssh` and `ssh_docker`
-targets on another Linux machine of the same arch. Settings › Targets adds and probes them from any box (system `ssh`,
-`BatchMode`, per-target ControlMaster; this box's `htui` uploaded as helper; OS/arch and stream-local forwarding
-refused at probe with the cause named; the remote box filled and `probed from <box>` recorded); a run prepares a clone on
-the remote (or in a per-run container on its docker for `ssh_docker`), runs each agent step there through `ssh -T` with
-a per-session forwarded relay socket and token, secrets and MCP config by stdin preamble, leaves no process behind, and
-collects the branch home; any box that reaches the target may drive it. A missing agent is installed in-app (`a` agents,
-`i` install behind the consent pane, `x` cancel): downloaded and digest-checked here, uploaded, unpacked by
-`htui target-install` there, then the whole target is re-probed; only `agy` declares a source today. Logins stay printed.
-Follow-ups MOD-188 (off Linux, cross-arch) and MOD-189 (exec-stream relay, shared with MOD-184). Owed on the host:
-the full gate on the merged tree, the live `ssh_live`/`ssh_docker_live` sets in htui-agent,
-htui-orch and htui (with M4's install cases; OpenSSH >= 8.7) against a real sshd and docker, a real CLI and ACP agent on
-both kinds from the TUI, a real `claude` reading its config through the `/proc` link, a real in-app `agy` install on both
-kinds, and the Windows build.
 
 ## Parallel runs (2026-11-26)
 
@@ -1010,14 +999,6 @@ items it follows are done.
   the stop left (e.g. the head at `settle_stop`) and compare against it instead of the reflog; tests with
   reflogs off and with a foreign move. Not blocked.
 
-- [ ] **MOD-191 - Three htui refusal tests expect the bad path named, but a repo-less project now refuses first**
-  (from CLEAN-13). `item_form::a_bad_path_is_refused_by_name_before_anything_is_sent`,
-  `backlog::an_unknown_repo_in_touched_paths_is_refused_by_name` and
-  `item_writes_pg::a_spec_refusal_writes_nothing_on_postgres` (`htui` `it`) fail on `bc0f9900f` and on the CLEAN-13
-  branch alike: the refusal they get says the project has no repos instead of naming the path the test sent. Decide
-  which is right (the fixtures' project lost its repo, or the no-repos check now runs before the path check) and fix
-  the fixtures or the order; cite the requirement the tests pin. Not blocked.
-
 ### Deferred backlog
 
 - [ ] **MOD-175 - Qdrant collection admin calls get a longer client deadline than searches** (from TOOL-16).
@@ -1132,6 +1113,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 69 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-191 repo-less refusal tests, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 68 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 0 |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |
