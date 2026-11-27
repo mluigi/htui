@@ -14,8 +14,15 @@
 //! Who reads a draft is closed (plan D8, `R-ID-6`): the proposing run ([`DraftStore::run_drafts`]),
 //! an accepted item's provenance ([`DraftStore::draft_of_item`]), persons
 //! ([`DraftStore::draft`], [`DraftStore::pending_drafts`]) and the close-out checklist (a person,
-//! MOD-135 M3, through [`DraftStore::run_drafts`]). No `ReadStore` read names the table,
+//! MOD-135 M3, through [`DraftStore::run_drafts`] and, for a coordinator's follow-up,
+//! [`DraftStore::follow_ups_for`]). No `ReadStore` read names the table,
 //! so the offline mirror, the index and the prompt never see one.
+//!
+//! A coordinator's turn (MOD-136 M2, S3 and S4) proposes too: an untargeted draft through
+//! [`DraftStore::propose_draft`], a follow-up for an item below it through
+//! [`DraftStore::propose_follow_up`] and a resolution for one through
+//! [`DraftStore::propose_resolution`]. Who reads a coordinator's proposal is the same closed
+//! list (`R-ID-6`): the close-out checklist of the item it is for, and the waiting list.
 //!
 //! Requirement drafts (MOD-118 M4, plan D2-D9) ride the same trait: an agent proposes a change to
 //! the requirements ([`DraftStore::propose_requirement_draft`]: new, amend, withdraw or split),
@@ -53,6 +60,8 @@ use crate::store::has_nul;
 #[cfg(feature = "test-support")]
 pub mod conformance;
 #[cfg(feature = "test-support")]
+pub mod coordinator_conformance;
+#[cfg(feature = "test-support")]
 pub mod requirement_conformance;
 #[cfg(feature = "test-support")]
 pub mod status_request_conformance;
@@ -61,7 +70,9 @@ pub mod status_request_conformance;
 pub trait DraftStore: Send + Sync {
     /// Writes a pending draft proposed by `new.step` (plan D5), numbered after every draft
     /// before it and stamped by the store's clock. Checked in order: the step and `fence`, the
-    /// run's item, the kind's project, the title and body, then the run's cap.
+    /// run's item, the kind's project, the title and body, then the run's cap. A coordinator's
+    /// turn (MOD-136 M2 S4) has no item and may propose: its draft names no target item and is
+    /// listed by [`DraftStore::pending_drafts`] under the coordinator; a chat run still may not.
     ///
     /// # Errors
     ///
@@ -99,8 +110,10 @@ pub trait DraftStore: Send + Sync {
     /// Whatever the backend reports.
     fn draft_of_item(&self, item: ItemId) -> impl Future<Output = Result<Option<Draft>>> + Send;
 
-    /// Every pending draft with a step whose proposing item's project is in `scope`, with its
-    /// slot and target (plan D11), in [`WaitingDraft::sort_canonical`]'s order.
+    /// Every pending draft with a step whose proposing item's project is in `scope`, and every
+    /// one a coordinator turn of a project in `scope` proposed (MOD-136 M2 S6, its proposer
+    /// [`WaitingSubject::Coordinator`](crate::model::WaitingSubject::Coordinator)), with its slot
+    /// and target (plan D11), in [`WaitingDraft::sort_canonical`]'s order.
     ///
     /// # Errors
     ///
@@ -112,7 +125,9 @@ pub trait DraftStore: Send + Sync {
 
     /// Accepts a pending draft in one write (plan D6): mints `accept.item` as `mint_item` does,
     /// marks the draft `accepted` by `accept.item.created_by` with the item's id, and links
-    /// `item --origin--> the proposing item` as a person's link.
+    /// `item --origin--> the proposing item` as a person's link. For a coordinator's follow-up
+    /// the proposing item is the one it is for ([`DraftStore::propose_follow_up`]); a
+    /// coordinator's untargeted draft links none.
     ///
     /// # Errors
     ///
@@ -154,7 +169,7 @@ pub trait DraftStore: Send + Sync {
     ///
     /// Decided in this order (D4), every refusal before any write:
     /// 1. each accepted draft, in draft-id order: unknown, not pending, proposed by a run of
-    ///    another item, then with no kind;
+    ///    another item (for a coordinator's, proposed for another item), then with no kind;
     /// 2. the close-out's own guards, in `close_out_accepted`'s order;
     /// 3. each mint, the mark, then the `origin` link.
     ///
@@ -174,9 +189,68 @@ pub trait DraftStore: Send + Sync {
         commits: &[RunStepCommit],
     ) -> impl Future<Output = Result<CloseOutWritten>> + Send;
 
+    /// MOD-136 M2 S3, S4: a coordinator's turn writes a pending follow-up draft for `for_item`,
+    /// an item below the coordinator, as [`DraftStore::propose_draft`] writes one. A person
+    /// accepts it on `for_item`'s close-out checklist or from the waiting list; accepting it
+    /// links the minted item `--origin-->` `for_item`.
+    ///
+    /// Checked in order: the step and `fence`; that the run is a coordinator's turn; that
+    /// `for_item` exists, is below the coordinator (in M2 its project is the turn's project) and
+    /// is not closed; then `propose_draft`'s own checks (the kind's project, the title and body,
+    /// the run's cap).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`run_step`) for an unknown
+    /// step, (`item`) for an unknown `for_item`;
+    /// [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the run does not carry
+    /// `fence`'s lease; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`proposal_for_needs_a_coordinator`], [`coordinator_target_not_below`],
+    /// [`status_request_item_closed`] or one of `propose_draft`'s; whatever the backend
+    /// reports. A refusal writes nothing.
+    fn propose_follow_up(
+        &self,
+        fence: StepFence,
+        new: NewDraft,
+        for_item: ItemId,
+    ) -> impl Future<Output = Result<Draft>> + Send;
+
+    /// MOD-136 M2 S3, S4: a coordinator's turn writes a pending status request for `for_item`,
+    /// an item below the coordinator, as [`DraftStore::propose_status_request`] writes one; the
+    /// request's `item_id` is `for_item`, so the item's close-out checklist shows it as the
+    /// proposed resolution and close-out settles it as it settles any.
+    ///
+    /// Checked in order: the step and `fence`; that the run is a coordinator's turn; that
+    /// `for_item` exists, is below the coordinator and is not closed; then
+    /// `propose_status_request`'s own checks (a resolution only with `closed`, the reason, the
+    /// run's cap).
+    ///
+    /// # Errors
+    ///
+    /// As [`DraftStore::propose_follow_up`] for the first three checks, then
+    /// [`status_request_resolution_needs_closed`], [`status_request_reason_refusal`] or
+    /// [`status_request_cap_reached`]; whatever the backend reports. A refusal writes nothing.
+    fn propose_resolution(
+        &self,
+        fence: StepFence,
+        new: NewStatusRequest,
+        for_item: ItemId,
+    ) -> impl Future<Output = Result<StatusRequest>> + Send;
+
+    /// MOD-136 M2 S3: the pending item drafts a coordinator proposed for `item`
+    /// ([`DraftStore::propose_follow_up`]), by number. The close-out preview reads it and no
+    /// one else does (`R-ID-6`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn follow_ups_for(&self, item: ItemId) -> impl Future<Output = Result<Vec<Draft>>> + Send;
+
     /// MOD-118 M4 D5: writes a pending requirement draft proposed by `new.step`, numbered in the
     /// item drafts' space after every draft before it and stamped by the store's clock. Checked
-    /// in order: the step and `fence`, the run's item, the shape
+    /// in order: the step and `fence`, the run's item (a coordinator's turn has none and may
+    /// propose a `new` or a `split`; its `amend` or `withdraw` is refused with
+    /// [`coordinator_amend_needs_an_item`], MOD-136 M2 S4), the shape
     /// ([`new_requirement_draft_shape_refusal`]), the texts
     /// ([`new_requirement_draft_text_refusal`]), every part's area (it exists; for a `new` it is
     /// in `new.project_id`; for a `split` it is in a project that is not a scope row), then the
@@ -219,8 +293,9 @@ pub trait DraftStore: Send + Sync {
         id: DraftId,
     ) -> impl Future<Output = Result<Option<StoredRequirementDraft>>> + Send;
 
-    /// Every pending requirement draft with a step whose proposing item's project is in `scope`,
-    /// as [`DraftStore::pending_drafts`] lists item drafts, in [`WaitingDraft::sort_canonical`]'s
+    /// Every pending requirement draft with a step whose proposing item's project is in `scope`
+    /// or that a coordinator turn of a project in `scope` proposed, as
+    /// [`DraftStore::pending_drafts`] lists item drafts, in [`WaitingDraft::sort_canonical`]'s
     /// order, each with the subject [`DraftSubject::Requirement`].
     ///
     /// # Errors
@@ -384,6 +459,29 @@ pub trait DraftStore: Send + Sync {
 #[must_use]
 pub fn draft_needs_an_item_run() -> String {
     "a draft is proposed by a step of an item's run".to_owned()
+}
+
+/// MOD-136 M2 S4: a proposal that names another item (a follow-up, a resolution, a citation) is
+/// made by a coordinator's turn; the proposing run is an item's or a chat.
+#[must_use]
+pub fn proposal_for_needs_a_coordinator() -> String {
+    "a proposal for another item is made by a coordinator's turn".to_owned()
+}
+
+/// MOD-136 M2 S4: the item a coordinator's proposal is for is not below the coordinator:
+/// `owner_slug` is the slug of the project the turn runs in (a workspace's scope row for a
+/// workspace's coordinator).
+#[must_use]
+pub fn coordinator_target_not_below(key: &str, owner_slug: &str) -> String {
+    format!("`{key}` is not below the `{owner_slug}` coordinator")
+}
+
+/// MOD-136 M2 S4: a coordinator's turn proposes an `amend` or a `withdraw` of a requirement only
+/// through a citation of the item it decides, never as a requirement draft of its own.
+#[must_use]
+pub fn coordinator_amend_needs_an_item() -> String {
+    "a coordinator proposes an amend or a withdraw through a citation of the item it decides"
+        .to_owned()
 }
 
 /// Plan D5: the run already proposed [`DRAFTS_PER_RUN`] drafts, of any status.
@@ -1217,6 +1315,22 @@ mod tests {
         );
         assert!(
             status_request_decision_reason_refusal(&"x".repeat(DRAFT_REASON_MAX + 1)).is_some()
+        );
+    }
+
+    #[test]
+    fn coordinator_proposal_refusals_read_as_the_plan_words_them() {
+        assert_eq!(
+            proposal_for_needs_a_coordinator(),
+            "a proposal for another item is made by a coordinator's turn"
+        );
+        assert_eq!(
+            coordinator_target_not_below("FEAT-7", "htui"),
+            "`FEAT-7` is not below the `htui` coordinator"
+        );
+        assert_eq!(
+            coordinator_amend_needs_an_item(),
+            "a coordinator proposes an amend or a withdraw through a citation of the item it decides"
         );
     }
 }

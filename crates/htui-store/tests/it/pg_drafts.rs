@@ -15,6 +15,9 @@ use htui_core::model::{
     StatusRequestId, StepId, StepRole, StoredRequirementDraft,
 };
 use htui_core::store::draft::conformance::{DRAFT_CASES, run_draft_case};
+use htui_core::store::draft::coordinator_conformance::{
+    COORDINATOR_DRAFT_CASES, run_coordinator_draft_case,
+};
 use htui_core::store::draft::requirement_conformance::{
     REQUIREMENT_DRAFT_CASES, run_requirement_draft_case,
 };
@@ -2179,4 +2182,193 @@ async fn accept_status_request_racing_close_out_never_deadlocks() {
         orders.iter().all(|c| *c > 0),
         "both arrival orders observed: {orders:?}"
     );
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-136 M2 T2: a coordinator turn's drafts, follow-ups and resolutions
+// ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pg_store_coordinator_draft_conformance() {
+    for name in COORDINATOR_DRAFT_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return;
+        };
+        println!("coordinator draft case {name}");
+        run_coordinator_draft_case(name, &db.store).await;
+        db.drop_db().await;
+    }
+}
+
+#[test]
+fn coordinator_draft_case_list_matches_mem_store() {
+    assert_eq!(
+        COORDINATOR_DRAFT_CASES.len(),
+        8,
+        "MOD-136 M2 T2's eight coordinator draft cases, the count htui-core's draft_store pins \
+         for MemStore"
+    );
+}
+
+/// A turn of `htui`'s own coordinator, started as the host starts one.
+async fn htui_coordinator_turn(store: &impl WriteStore) -> htui_core::model::CoordinatorRunSpec {
+    let spec = htui_core::model::CoordinatorRunSpec::mint(
+        htui_core::model::CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    WriteStore::start_coordinator_run(store, &spec)
+        .await
+        .expect("start the coordinator's turn");
+    spec
+}
+
+/// S3: `item_draft.for_item_id` is `ON DELETE CASCADE`: deleting the item a follow-up is for
+/// takes that follow-up and leaves the turn and its other follow-ups. (The conformance case can
+/// only delete the whole project, which takes the turn too.)
+#[tokio::test]
+async fn a_follow_up_goes_with_the_item_it_is_for_by_its_foreign_key() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let turn = htui_coordinator_turn(store).await;
+    let probe = WriteStore::mint_item(
+        store,
+        new_item(
+            ids::PROJECT_HTUI,
+            ids::KIND_HTUI_FEAT,
+            "the item a follow-up is for",
+        ),
+    )
+    .await
+    .expect("mint the item");
+    let doomed = store
+        .propose_follow_up(
+            StepFence::Unleased,
+            new_draft(turn.step_id, "for the probe"),
+            probe.id,
+        )
+        .await
+        .expect("propose a follow-up for the probe");
+    let kept = store
+        .propose_follow_up(
+            StepFence::Unleased,
+            new_draft(turn.step_id, "for ANA-2"),
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect("propose a follow-up for ANA-2");
+    assert_eq!(
+        store.follow_ups_for(probe.id).await.expect("follow-ups"),
+        vec![doomed.clone()],
+        "the follow-up is pending before the delete"
+    );
+
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(probe.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("delete the probe item");
+
+    assert!(
+        store
+            .follow_ups_for(probe.id)
+            .await
+            .expect("follow-ups")
+            .is_empty(),
+        "the deleted item has no follow-up"
+    );
+    assert_eq!(
+        store.draft(doomed.id).await.expect("read the draft"),
+        None,
+        "the draft went with its item"
+    );
+    assert_eq!(
+        store.run_drafts(turn.run_id).await.expect("run drafts"),
+        vec![kept],
+        "the turn keeps its other follow-up"
+    );
+    assert!(
+        ReadStore::run(store, turn.run_id)
+            .await
+            .expect("read the run")
+            .is_some(),
+        "and the turn itself stays"
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_writer_forwards_coordinator_proposals() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    for writer in [
+        Writer::Online(db.store.clone()),
+        Writer::Memory(MemStore::demo()),
+    ] {
+        let turn = htui_coordinator_turn(&writer).await;
+        let draft = writer
+            .propose_follow_up(
+                StepFence::Unleased,
+                new_draft(turn.step_id, "forwarded"),
+                ids::HTUI_ANA_2,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: propose_follow_up: {err}", writer.label()));
+        let request = writer
+            .propose_resolution(
+                StepFence::Unleased,
+                htui_core::model::NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status: Status::Closed,
+                    resolution: Some(htui_core::model::Resolution::Done),
+                    reason: "forwarded".to_owned(),
+                    step: turn.step_id,
+                },
+                ids::HTUI_ANA_2,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: propose_resolution: {err}", writer.label()));
+        assert_eq!(
+            writer
+                .follow_ups_for(ids::HTUI_ANA_2)
+                .await
+                .expect("follow_ups_for"),
+            vec![draft.clone()],
+            "{}: follow_ups_for",
+            writer.label()
+        );
+        assert_eq!(
+            writer
+                .item_pending_status_requests(ids::HTUI_ANA_2)
+                .await
+                .expect("item_pending_status_requests"),
+            vec![request],
+            "{}: the resolution is the item's request",
+            writer.label()
+        );
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![ids::PROJECT_HTUI],
+        };
+        let waiting = writer.pending_drafts(&scope).await.expect("pending_drafts");
+        assert_eq!(
+            waiting
+                .iter()
+                .filter(|row| row.run_id == turn.run_id)
+                .map(|row| (&row.proposer, row.draft))
+                .collect::<Vec<_>>(),
+            vec![(
+                &htui_core::model::WaitingSubject::Coordinator(turn.owner),
+                draft.reference()
+            )],
+            "{}: pending_drafts lists it under the coordinator",
+            writer.label()
+        );
+    }
+    db.drop_db().await;
 }

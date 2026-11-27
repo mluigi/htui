@@ -23,19 +23,30 @@ use htui_core::store::{Result, StepFence, StoreError};
 use uuid::Uuid;
 
 use super::PgStore;
+use super::draft::require_coordinator_target;
 use super::write::{advisory_xact_lock, step_scope};
 use crate::error::map_sqlx;
 
-/// [`DraftStore::propose_status_request`](htui_core::store::DraftStore::propose_status_request).
+/// [`DraftStore::propose_status_request`](htui_core::store::DraftStore::propose_status_request),
+/// and, with a `target`, [`DraftStore::propose_resolution`](htui_core::store::DraftStore::propose_resolution):
+/// a coordinator's turn writes the request on the item it names (MOD-136 M2 S4), after the
+/// coordinator and target checks; without one the request is the run's own item's.
 pub(super) async fn propose(
     store: &PgStore,
     fence: StepFence,
     new: NewStatusRequest,
+    target: Option<ItemId>,
 ) -> Result<StatusRequest> {
     let mut tx = store.pool.begin().await.map_err(map_sqlx)?;
     let scope = step_scope(&mut tx, new.step, fence).await?;
-    let Some(item_id) = scope.item else {
-        return Err(StoreError::Constraint(status_request_needs_an_item_run()));
+    let item_id = match target {
+        Some(for_item) => {
+            require_coordinator_target(&mut tx, scope.run, for_item).await?;
+            for_item
+        }
+        None => scope
+            .item
+            .ok_or_else(|| StoreError::Constraint(status_request_needs_an_item_run()))?,
     };
     if new.resolution.is_some() && new.requested_status != Status::Closed {
         return Err(StoreError::Constraint(

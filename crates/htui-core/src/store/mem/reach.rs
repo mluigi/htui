@@ -658,6 +658,21 @@ impl State {
                 }
             }
         }
+        // MOD-136 M2 S3: a draft proposed for an item goes with that item (`for_item_id ... ON
+        // DELETE CASCADE`), of either kind; the `for` map then forgets every draft that is gone.
+        let for_gone: Vec<crate::model::DraftId> = self
+            .draft_for
+            .iter()
+            .filter(|(_, item)| gone.items.contains(item))
+            .map(|(draft, _)| *draft)
+            .collect();
+        self.drafts.retain(|row| !for_gone.contains(&row.id));
+        self.requirement_drafts
+            .retain(|id, _| !for_gone.contains(id));
+        let (drafts, requirement_drafts) = (&self.drafts, &self.requirement_drafts);
+        self.draft_for.retain(|id, _| {
+            requirement_drafts.contains_key(id) || drafts.iter().any(|row| row.id == *id)
+        });
         // MOD-154 D1: a status request goes with its item, its run, and its step (`ON DELETE CASCADE`).
         self.status_requests.retain(|_, row| {
             !gone.items.contains(&row.item_id)

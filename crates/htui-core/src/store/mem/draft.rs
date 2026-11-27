@@ -10,16 +10,17 @@ use super::{MemStore, State, require_author};
 use crate::model::item_spec::parse_title;
 use crate::model::{
     AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, BoxId,
-    CitationKind, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN, Draft,
-    DraftId, DraftStatus, DraftSubject, Item, ItemId, LinkKind, NewDocument, NewDraft, NewItem,
-    NewRequirement, NewRequirementDraft, NewStatusRequest, ProjectId, REQUIREMENT_DRAFTS_PER_RUN,
-    Requirement, RequirementDraftOp, RequirementDraftPart, RequirementDraftText, RequirementId,
-    RequirementPatch, RequirementUpdate, RunId, RunStep, RunStepCommit, STATUS_REQUESTS_PER_RUN,
-    Scope, Status, StatusRequest, StatusRequestId, StoredRequirementDraft, UserId, WaitingDraft,
-    WaitingStatusRequest, WaitingSubject,
+    CitationKind, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, CoordinatorOwner,
+    DRAFTS_PER_RUN, Draft, DraftId, DraftStatus, DraftSubject, Item, ItemId, LinkKind, NewDocument,
+    NewDraft, NewItem, NewRequirement, NewRequirementDraft, NewStatusRequest, ProjectId,
+    REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementDraftOp, RequirementDraftPart,
+    RequirementDraftText, RequirementId, RequirementPatch, RequirementUpdate, Run, RunId, RunKind,
+    RunStep, RunStepCommit, STATUS_REQUESTS_PER_RUN, Scope, Status, StatusRequest, StatusRequestId,
+    StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest, WaitingSubject,
 };
 use crate::store::draft::{
-    RequirementDraftRevision, draft_reason_refusal, requirement_draft_revision,
+    RequirementDraftRevision, coordinator_amend_needs_an_item, coordinator_target_not_below,
+    draft_reason_refusal, proposal_for_needs_a_coordinator, requirement_draft_revision,
     status_request_accept_closed, status_request_cap_reached, status_request_decided,
     status_request_decision_reason_refusal, status_request_item_closed,
     status_request_needs_an_item_run, status_request_reason_refusal,
@@ -95,6 +96,30 @@ impl DraftStore for MemStore {
         self.write(|state| {
             state.close_out_with_follow_ups(item, accept, follow_ups, summary, commits, now)
         })
+    }
+
+    async fn propose_follow_up(
+        &self,
+        fence: StepFence,
+        new: NewDraft,
+        for_item: ItemId,
+    ) -> Result<Draft> {
+        let now = self.now();
+        self.write(|state| state.propose_follow_up(fence, new, for_item, now))
+    }
+
+    async fn propose_resolution(
+        &self,
+        fence: StepFence,
+        new: NewStatusRequest,
+        for_item: ItemId,
+    ) -> Result<StatusRequest> {
+        let now = self.now();
+        self.write(|state| state.propose_resolution(fence, new, for_item, now))
+    }
+
+    async fn follow_ups_for(&self, item: ItemId) -> Result<Vec<Draft>> {
+        Ok(self.read(|state| state.follow_ups_for(item)))
     }
 
     async fn propose_requirement_draft(
@@ -232,8 +257,118 @@ impl DraftStore for MemStore {
 }
 
 impl State {
-    /// Plan D5, in its order: the step and fence, the run's item, the kind's project, the text,
-    /// the cap. Every refusal is decided before the push.
+    /// Whether `run` is a coordinator's turn (MOD-136 M1): an item-less run of kind
+    /// `coordinator`. A chat run has no item either, and is not one.
+    fn is_coordinator_turn(&self, run: RunId) -> bool {
+        self.runs
+            .get(&run)
+            .is_some_and(|row| row.kind == RunKind::Coordinator && row.item_id.is_none())
+    }
+
+    /// The coordinator that owns the turn `run`: the workspace's when the run's project is its
+    /// scope row, else the project's own.
+    fn coordinator_owner(&self, run: &Run) -> Option<CoordinatorOwner> {
+        Some(
+            match self.projects.get(&run.project_id)?.owner_workspace_id {
+                Some(workspace) => CoordinatorOwner::Workspace {
+                    workspace,
+                    scope_row: run.project_id,
+                },
+                None => CoordinatorOwner::Project(run.project_id),
+            },
+        )
+    }
+
+    /// The item draft or requirement draft `draft`, written by `run`, was proposed for: its
+    /// run's item, else (a coordinator's turn has none) the item it is for.
+    fn proposing_item(&self, draft: DraftId, run: RunId) -> Option<ItemId> {
+        self.runs
+            .get(&run)
+            .and_then(|row| row.item_id)
+            .or_else(|| self.draft_for.get(&draft).copied())
+    }
+
+    /// MOD-136 M2 S4, in `PgStore`'s order after the step and fence: the run is a coordinator's
+    /// turn; `for_item` exists (`NotFound item`), is below the coordinator (in M2: in the project
+    /// the turn runs in) and is not closed.
+    fn require_coordinator_target(&self, run: RunId, for_item: ItemId) -> Result<()> {
+        let Some(turn) = self
+            .runs
+            .get(&run)
+            .filter(|row| row.kind == RunKind::Coordinator && row.item_id.is_none())
+        else {
+            return Err(StoreError::Constraint(proposal_for_needs_a_coordinator()));
+        };
+        let item = self
+            .items
+            .get(&for_item)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "item",
+                id: for_item.to_string(),
+            })?;
+        if item.project_id != turn.project_id {
+            let slug = self
+                .projects
+                .get(&turn.project_id)
+                .map(|project| project.slug.as_str())
+                .unwrap_or_default();
+            return Err(StoreError::Constraint(coordinator_target_not_below(
+                &item.key, slug,
+            )));
+        }
+        if item.status == Status::Closed {
+            return Err(StoreError::Constraint(status_request_item_closed(
+                &item.key,
+            )));
+        }
+        Ok(())
+    }
+
+    /// MOD-136 M2 S4: `propose_draft`'s checks after the fence, with the proposing run's item
+    /// replaced by a coordinator's turn, which has none and may propose.
+    fn propose_follow_up(
+        &mut self,
+        fence: StepFence,
+        new: NewDraft,
+        for_item: ItemId,
+        now: DateTime<Utc>,
+    ) -> Result<Draft> {
+        let (run, _, _) = self.step_scope(new.step, fence)?;
+        self.require_coordinator_target(run, for_item)?;
+        self.write_draft(run, new, Some(for_item), now)
+    }
+
+    /// MOD-136 M2 S4: `propose_status_request`'s checks after the fence, for the item a
+    /// coordinator's turn names.
+    fn propose_resolution(
+        &mut self,
+        fence: StepFence,
+        new: NewStatusRequest,
+        for_item: ItemId,
+        now: DateTime<Utc>,
+    ) -> Result<StatusRequest> {
+        let (run, _, _) = self.step_scope(new.step, fence)?;
+        self.require_coordinator_target(run, for_item)?;
+        self.write_status_request(run, for_item, new, now)
+    }
+
+    /// MOD-136 M2 S3: the pending item drafts proposed for `item`, by number.
+    fn follow_ups_for(&self, item: ItemId) -> Vec<Draft> {
+        let mut rows: Vec<Draft> = self
+            .drafts
+            .iter()
+            .filter(|row| {
+                row.status == DraftStatus::Pending && self.draft_for.get(&row.id) == Some(&item)
+            })
+            .cloned()
+            .collect();
+        rows.sort_by_key(|row| row.number);
+        rows
+    }
+
+    /// Plan D5, in its order: the step and fence, the run's item (a coordinator's turn has none
+    /// and may propose), the kind's project, the text, the cap. Every refusal is decided before
+    /// the push.
     fn propose_draft(
         &mut self,
         fence: StepFence,
@@ -241,9 +376,21 @@ impl State {
         now: DateTime<Utc>,
     ) -> Result<Draft> {
         let (run, item, _) = self.step_scope(new.step, fence)?;
-        if item.is_none() {
+        if item.is_none() && !self.is_coordinator_turn(run) {
             return Err(StoreError::Constraint(draft_needs_an_item_run()));
         }
+        self.write_draft(run, new, None, now)
+    }
+
+    /// [`State::propose_draft`]'s checks from the kind's project on, then the push; `for_item` is
+    /// the item a coordinator's follow-up is for.
+    fn write_draft(
+        &mut self,
+        run: RunId,
+        new: NewDraft,
+        for_item: Option<ItemId>,
+        now: DateTime<Utc>,
+    ) -> Result<Draft> {
         if self
             .kinds
             .get(&new.kind_id)
@@ -285,6 +432,9 @@ impl State {
             created_at: now,
         };
         self.drafts.push(draft.clone());
+        if let Some(item) = for_item {
+            self.draft_for.insert(draft.id, item);
+        }
         Ok(draft)
     }
 
@@ -336,10 +486,7 @@ impl State {
         by: UserId,
         now: DateTime<Utc>,
     ) -> AcceptedDraft {
-        let proposing = self
-            .runs
-            .get(&self.drafts[at].run_id)
-            .and_then(|run| run.item_id);
+        let proposing = self.proposing_item(self.drafts[at].id, self.drafts[at].run_id);
         let draft = &mut self.drafts[at];
         draft.status = DraftStatus::Accepted;
         draft.item_id = Some(item.id);
@@ -373,7 +520,7 @@ impl State {
         for (&draft, &id) in &follow_ups.accepted {
             let at = self.pending_draft(draft)?;
             let row = &self.drafts[at];
-            if self.runs.get(&row.run_id).and_then(|run| run.item_id) != Some(item) {
+            if self.proposing_item(row.id, row.run_id) != Some(item) {
                 return Err(StoreError::Constraint(follow_up_of_another_item(
                     row.reference(),
                     item,
@@ -470,7 +617,15 @@ impl State {
     ) -> Result<StoredRequirementDraft> {
         let (run, item, _) = self.step_scope(new.step, fence)?;
         if item.is_none() {
-            return Err(StoreError::Constraint(draft_needs_an_item_run()));
+            if !self.is_coordinator_turn(run) {
+                return Err(StoreError::Constraint(draft_needs_an_item_run()));
+            }
+            if matches!(
+                new.op,
+                RequirementDraftOp::Amend | RequirementDraftOp::Withdraw
+            ) {
+                return Err(StoreError::Constraint(coordinator_amend_needs_an_item()));
+            }
         }
         if let Some(refusal) = new_requirement_draft_shape_refusal(&new) {
             return Err(StoreError::Constraint(refusal));
@@ -687,9 +842,7 @@ impl State {
             )));
         };
         let proposing = self
-            .runs
-            .get(&draft.run_id)
-            .and_then(|run| run.item_id)
+            .proposing_item(draft.id, draft.run_id)
             .ok_or_else(|| StoreError::Constraint(draft_needs_an_item_run()))?;
         let head = self
             .requirements
@@ -778,8 +931,8 @@ impl State {
             .filter(|draft| draft.status == DraftStatus::Pending)
             .filter_map(|draft| {
                 let run = self.runs.get(&draft.run_id)?;
-                let item = self.items.get(&run.item_id?)?;
-                if !scope.contains(item.project_id) {
+                let (proposer, project) = self.waiting_proposer(run)?;
+                if !scope.contains(project) {
                     return None;
                 }
                 let step = self.steps.get(&draft.step_id?)?;
@@ -789,13 +942,8 @@ impl State {
                     None => draft.parts.first()?.area_code.clone(),
                 };
                 Some(WaitingDraft {
-                    proposer: WaitingSubject::Item {
-                        item: item.id,
-                        item_key: item.key.clone(),
-                        key_prefix: item.key_prefix.clone(),
-                        key_number: item.key_number,
-                    },
-                    project: item.project_id,
+                    proposer,
+                    project,
                     run_id: run.id,
                     run_queued_at: run.queued_at,
                     step_id: step.id,
@@ -820,6 +968,31 @@ impl State {
         rows
     }
 
+    /// Who a pending draft's run is on the waiting list, and the project it is listed under: the
+    /// item run's item and the item's project, or a coordinator turn's owner and the project the
+    /// turn runs in (MOD-136 M2 S6). A chat run proposes no draft, so it is none.
+    fn waiting_proposer(&self, run: &Run) -> Option<(WaitingSubject, ProjectId)> {
+        match run.item_id {
+            Some(item) => {
+                let item = self.items.get(&item)?;
+                Some((
+                    WaitingSubject::Item {
+                        item: item.id,
+                        item_key: item.key.clone(),
+                        key_prefix: item.key_prefix.clone(),
+                        key_number: item.key_number,
+                    },
+                    item.project_id,
+                ))
+            }
+            None if run.kind == RunKind::Coordinator => Some((
+                WaitingSubject::Coordinator(self.coordinator_owner(run)?),
+                run.project_id,
+            )),
+            None => None,
+        }
+    }
+
     /// The Runs pane's rule, as `open_permissions` applies it: a step of the same run at the same
     /// `(position, attempt)` has a non-zero `fanout_index`.
     fn step_is_fanned(&self, step: &RunStep) -> bool {
@@ -840,21 +1013,16 @@ impl State {
             .filter(|draft| draft.status == DraftStatus::Pending)
             .filter_map(|draft| {
                 let run = self.runs.get(&draft.run_id)?;
-                let item = self.items.get(&run.item_id?)?;
-                if !scope.contains(item.project_id) {
+                let (proposer, project) = self.waiting_proposer(run)?;
+                if !scope.contains(project) {
                     return None;
                 }
                 let step = self.steps.get(&draft.step_id?)?;
                 let target = self.projects.get(&draft.project_id)?;
                 let step_fanned = self.step_is_fanned(step);
                 Some(WaitingDraft {
-                    proposer: WaitingSubject::Item {
-                        item: item.id,
-                        item_key: item.key.clone(),
-                        key_prefix: item.key_prefix.clone(),
-                        key_number: item.key_number,
-                    },
-                    project: item.project_id,
+                    proposer,
+                    project,
                     run_id: run.id,
                     run_queued_at: run.queued_at,
                     step_id: step.id,
@@ -891,6 +1059,18 @@ impl State {
         let Some(item_id) = item else {
             return Err(StoreError::Constraint(status_request_needs_an_item_run()));
         };
+        self.write_status_request(run, item_id, new, now)
+    }
+
+    /// [`State::propose_status_request`]'s checks from the resolution on, then the insert, for
+    /// the request on `item_id`: the run's own item, or the one a coordinator's turn names.
+    fn write_status_request(
+        &mut self,
+        run: RunId,
+        item_id: ItemId,
+        new: NewStatusRequest,
+        now: DateTime<Utc>,
+    ) -> Result<StatusRequest> {
         if new.resolution.is_some() && new.requested_status != Status::Closed {
             return Err(StoreError::Constraint(
                 status_request_resolution_needs_closed(),

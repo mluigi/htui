@@ -145,6 +145,7 @@ impl MemStore {
             draft_numbers: 0,
             requirement_drafts: BTreeMap::new(),
             status_requests: BTreeMap::new(),
+            draft_for: BTreeMap::new(),
             component_kinds: BTreeMap::new(),
             component_catalogue: None,
             components: BTreeMap::new(),

@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT i.id           AS \"item: ItemId\",\n                  i.project_id   AS \"project: ProjectId\",\n                  i.key          AS \"item_key!\",\n                  i.key_prefix,\n                  i.key_number,\n                  r.id           AS \"run_id: RunId\",\n                  r.queued_at    AS run_queued_at,\n                  s.id           AS \"step_id: StepId\",\n                  s.position     AS step_position,\n                  s.attempt      AS step_attempt,\n                  s.fanout_index AS step_fanout_index,\n                  EXISTS (SELECT 1 FROM run_step f\n                           WHERE f.run_id = s.run_id AND f.position = s.position\n                             AND f.attempt = s.attempt AND f.fanout_index <> 0)\n                                 AS \"step_fanned!\",\n                  s.phase_name,\n                  d.id           AS \"draft_id: DraftId\",\n                  d.number       AS draft_number,\n                  d.op           AS \"op: RequirementDraftOp\",\n                  p.slug         AS target_slug,\n                  t.key          AS \"target_key?\",\n                  (SELECT a.code\n                     FROM requirement_draft_part fp\n                     JOIN requirement_area a ON a.id = fp.area_id\n                    WHERE fp.draft_id = d.id\n                    ORDER BY fp.position\n                    LIMIT 1)     AS \"first_area_code?\",\n                  d.why,\n                  d.created_at\n             FROM requirement_draft d\n             JOIN run r       ON r.id = d.run_id\n             JOIN item i      ON i.id = r.item_id\n             JOIN run_step s  ON s.id = d.step_id\n             JOIN project p   ON p.id = d.project_id\n             LEFT JOIN requirement t ON t.id = d.target_id\n            WHERE d.status = 'pending' AND i.project_id = ANY($1)",
+  "query": "SELECT i.id           AS \"item?: ItemId\",\n                  COALESCE(i.project_id, r.project_id)\n                                 AS \"project!: ProjectId\",\n                  i.key          AS \"item_key?\",\n                  i.key_prefix   AS \"key_prefix?\",\n                  i.key_number   AS \"key_number?\",\n                  r.kind         AS \"run_kind: RunKind\",\n                  pj.owner_workspace_id AS \"owner_workspace_id?: WorkspaceId\",\n                  r.id           AS \"run_id: RunId\",\n                  r.queued_at    AS run_queued_at,\n                  s.id           AS \"step_id: StepId\",\n                  s.position     AS step_position,\n                  s.attempt      AS step_attempt,\n                  s.fanout_index AS step_fanout_index,\n                  EXISTS (SELECT 1 FROM run_step f\n                           WHERE f.run_id = s.run_id AND f.position = s.position\n                             AND f.attempt = s.attempt AND f.fanout_index <> 0)\n                                 AS \"step_fanned!\",\n                  s.phase_name,\n                  d.id           AS \"draft_id: DraftId\",\n                  d.number       AS draft_number,\n                  d.op           AS \"op: RequirementDraftOp\",\n                  p.slug         AS target_slug,\n                  t.key          AS \"target_key?\",\n                  (SELECT a.code\n                     FROM requirement_draft_part fp\n                     JOIN requirement_area a ON a.id = fp.area_id\n                    WHERE fp.draft_id = d.id\n                    ORDER BY fp.position\n                    LIMIT 1)     AS \"first_area_code?\",\n                  d.why,\n                  d.created_at\n             FROM requirement_draft d\n             JOIN run r       ON r.id = d.run_id\n             JOIN project pj  ON pj.id = r.project_id\n             LEFT JOIN item i ON i.id = r.item_id\n             JOIN run_step s  ON s.id = d.step_id\n             JOIN project p   ON p.id = d.project_id\n             LEFT JOIN requirement t ON t.id = d.target_id\n            WHERE d.status = 'pending'\n              AND ((i.id IS NOT NULL AND i.project_id = ANY($1))\n                OR (r.kind = 'coordinator' AND r.project_id = ANY($1)))",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "item: ItemId",
+        "name": "item?: ItemId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -16,18 +16,13 @@
       },
       {
         "ordinal": 1,
-        "name": "project: ProjectId",
+        "name": "project!: ProjectId",
         "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "item",
-            "name": "project_id"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 2,
-        "name": "item_key!",
+        "name": "item_key?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +33,7 @@
       },
       {
         "ordinal": 3,
-        "name": "key_prefix",
+        "name": "key_prefix?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -49,7 +44,7 @@
       },
       {
         "ordinal": 4,
-        "name": "key_number",
+        "name": "key_number?",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -60,6 +55,28 @@
       },
       {
         "ordinal": 5,
+        "name": "run_kind: RunKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "owner_workspace_id?: WorkspaceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "project",
+            "name": "owner_workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "run_id: RunId",
         "type_info": "Uuid",
         "origin": {
@@ -70,7 +87,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 8,
         "name": "run_queued_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +98,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "step_id: StepId",
         "type_info": "Uuid",
         "origin": {
@@ -92,7 +109,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 10,
         "name": "step_position",
         "type_info": "Int4",
         "origin": {
@@ -103,7 +120,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 11,
         "name": "step_attempt",
         "type_info": "Int4",
         "origin": {
@@ -114,7 +131,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 12,
         "name": "step_fanout_index",
         "type_info": "Int4",
         "origin": {
@@ -125,13 +142,13 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 13,
         "name": "step_fanned!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
-        "ordinal": 12,
+        "ordinal": 14,
         "name": "phase_name",
         "type_info": "Text",
         "origin": {
@@ -142,7 +159,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 15,
         "name": "draft_id: DraftId",
         "type_info": "Uuid",
         "origin": {
@@ -153,7 +170,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 16,
         "name": "draft_number",
         "type_info": "Int8",
         "origin": {
@@ -164,7 +181,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 17,
         "name": "op: RequirementDraftOp",
         "type_info": "Text",
         "origin": {
@@ -175,7 +192,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 18,
         "name": "target_slug",
         "type_info": "Text",
         "origin": {
@@ -186,7 +203,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 19,
         "name": "target_key?",
         "type_info": "Text",
         "origin": {
@@ -197,13 +214,13 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 20,
         "name": "first_area_code?",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 19,
+        "ordinal": 21,
         "name": "why",
         "type_info": "Text",
         "origin": {
@@ -214,7 +231,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 22,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -232,10 +249,12 @@
     },
     "nullable": [
       false,
-      false,
+      null,
       true,
       false,
       false,
+      false,
+      true,
       false,
       false,
       false,
@@ -254,5 +273,5 @@
       false
     ]
   },
-  "hash": "6eb7bfe0f6f014e61c80f5b62e316912dca47187c092910a9c1978a57fcee611"
+  "hash": "96799c4107f7b89259ea092fed766bc17b165aa79b04a53376cbd6a58d67e598"
 }
