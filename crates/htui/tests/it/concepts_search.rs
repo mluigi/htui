@@ -19,13 +19,18 @@ use htui::store_worker::{self, StoreReply, StoreRequest};
 use htui::testkit::Harness;
 use htui::ui::overlay::ConceptsSearch;
 use htui::ui::overlay::concepts_search::{
-    INDEXING, LOADING, OWNER_DOCUMENT, changed, hit_row, idle, index_report, unavailable_status,
+    INDEXING, LOADING, MEMORY_ENTRY, OWNER_DOCUMENT, changed, hit_row, idle, index_report,
+    unavailable_status,
 };
 use htui::ui::tabs::{BacklogTab, ChatTab, WorkspacesTab};
 use htui_agent::registry::DriverFactory;
 use htui_core::fixtures::ids;
 use htui_core::model::document::GOALS_KIND;
-use htui_core::model::{DocumentId, IndexedCollection, NewOwnerDocument, Scope};
+use htui_core::model::{
+    DocumentId, IndexedCollection, MemoryBody, MemoryEntryId, MemoryKind, MemorySubject,
+    NewMemoryEntry, NewOwnerDocument, Scope,
+};
+use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{MemStore, WriteStore as _};
 use htui_store::Backend;
 use htui_store::vector::{Hit, Owner, PointType};
@@ -864,4 +869,74 @@ async fn decisions_leave_out_notes_and_transcripts() {
             "`{word}` with decisions on:\n{frame}"
         );
     }
+}
+
+// ---- MOD-167 M1 S11: memory entries ------------------------------------------------------
+
+/// A gotcha of `htui`, written into a store of its own (the demo holds no memory entry) and
+/// indexed by the test's `MemIndex`, lists as `memory (gotcha)` under its project's slug; `Enter`
+/// opens nothing: the box stays open with the memory notice, and the Backlog stays where it was.
+#[tokio::test]
+async fn a_memory_entry_is_found_and_enter_opens_nothing() {
+    const QUERY: &str = "quokka cache";
+    let store = MemStore::demo();
+    let scrubber = MinimalScrubber::new(Vec::<String>::new());
+    let entry = store
+        .create_memory_entry(
+            ids::PROJECT_HTUI,
+            NewMemoryEntry {
+                id: MemoryEntryId::new(),
+                kind: MemoryKind::Gotcha,
+                subject: MemorySubject::new("Quokka cache", &scrubber).expect("a plain subject"),
+                body: MemoryBody::new(
+                    "Clear the quokka cache when the sqlx data goes stale.",
+                    &scrubber,
+                )
+                .expect("a plain body"),
+                created_by: ids::USER,
+                box_id: None,
+            },
+        )
+        .await
+        .expect("the store takes the entry");
+    let backend = Backend::memory(store);
+    let StoreReply::Workspaces(workspaces) =
+        store_worker::serve(&backend, &StoreRequest::Workspaces).await
+    else {
+        panic!("workspaces answered with the wrong variant")
+    };
+    let platform = workspaces
+        .iter()
+        .find(|w| w.slug == "platform")
+        .expect("the demo fixture holds `platform`");
+    let scope = Scope::from_workspace(platform);
+    let index = MemIndex::new();
+    index.seed(&PLATFORM, &backend, &scope).await;
+    let index = Arc::new(index);
+
+    let mut harness = open(Some(Arc::clone(&index))).await;
+    search(&mut harness, QUERY).await;
+    let hits = expected(&index, QUERY, scope.project_ids, false).await;
+    let is_entry = |hit: &Hit| hit.owner == Owner::Memory(entry.id);
+    let row = hits
+        .iter()
+        .find(|hit| is_entry(hit))
+        .map(|hit| clip(&hit_row(hit, best(&hits)), HIT_CELLS))
+        .unwrap_or_else(|| panic!("no memory entry among {hits:?}"));
+    assert!(row.starts_with("htui       memory (gotcha) "), "{row}");
+    let frame = harness.render();
+    assert!(
+        frame.contains(&row),
+        "`{row}` is not in the frame:\n{frame}"
+    );
+    let hit = cursor_to(&mut harness, &hits, is_entry);
+    assert_eq!(hit.point_type, PointType::Memory);
+
+    harness.key("enter");
+    harness.drive_to_end().await;
+    assert!(search_is_open(&mut harness), "nothing is revealed");
+    assert_eq!(harness.app().tabs.active_id(), Some(BacklogTab::ID));
+    let frame = harness.render();
+    assert!(frame.contains(MEMORY_ENTRY), "{frame}");
+    assert_eq!(harness.app().status, None);
 }

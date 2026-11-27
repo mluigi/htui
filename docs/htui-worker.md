@@ -740,7 +740,10 @@ for now).
   first build of a large workspace takes minutes), every lease the process holds, that collection's
   included, is still renewed every beat interval, so none lapses behind it. If another process has
   taken a lease meanwhile (this one stalled past the lease's time-to-live), it stops there, deletes
-  nothing, and leaves the collection to the new holder.
+  nothing, and leaves the collection to the new holder. Memory entries are indexed too, one point
+  each, active ones only: an entry that is retired, superseded or suspect has no point, and its
+  point is removed. A store that cannot list memory (the offline mirror) indexes none and removes
+  none. The first reconcile after the upgrade that added them indexes every active entry.
 - **Between reconciles, every 60 seconds, it indexes what was written since its last pass** of that
   collection: new and edited items, items with a new document version, amended requirements, new
   project documents and new notes. It reads them a little further back than its last pass, by the
@@ -758,7 +761,9 @@ for now).
   reconcile (one `info` line), which indexes the new project's items and starts its transcripts
   where they are, instead of a pass that would read all of its transcripts and none of its items;
   that reconcile is retried every 60 seconds until one completes. A workspace that only lost a
-  project keeps its passes; the next reconcile removes that project's points.
+  project keeps its passes; the next reconcile removes that project's points. A pass also indexes
+  a new or amended memory entry, and removes the point of one retired, superseded or gone suspect
+  since (the store has just listed that row, so no re-listing is needed).
 - **Known cost: each pass reads every item run step's last event.** To find the steps with new
   transcript events, a pass reads the last `seq` of every item run step of the workspace's projects
   and sends the whole per-step list it remembers along, so its Postgres work grows with the number

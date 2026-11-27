@@ -57,7 +57,10 @@
 //! indexes nothing and removes nothing. The incremental pass lists the active entries once for the
 //! entries it is given: a listed entry that is active is rebuilt when its version differs, one
 //! that is not, or is gone, has its held points deleted without an orphan check (the store has
-//! just answered for that row, and an entry never moves project).
+//! just answered for that row, and an entry never moves project). A memory entry's text was
+//! scrubbed when it was written, and the credential check runs again when its point is built; a
+//! held point is in step by its `version` alone, so a rule added to the scrubber since reaches it
+//! at the entry's next amend or at a manual reindex, as it does a transcript's.
 //!
 //! The credential check (D7) runs when a point is built, and the two kinds are re-checked
 //! unequally (M3 R1). A note's points are rebuilt from its text at every reconcile, so a rule
@@ -332,12 +335,13 @@ impl Indexer {
     /// Reconciles the index with every project of `scope`. Per project, the upserts go as they
     /// are built and every delete waits for one batch at the project's end (MOD-159 D6): each
     /// orphan (a point of an item, requirement, owner document, note or memory entry the listing
-    /// missed; memory entries are indexed active ones only, MOD-167 M1) is
-    /// checked against a re-listing of its kind, and one that turns out to be the project's stays;
-    /// then, when the batch is not empty, `guard` is asked, and a refusal ends the pass with
-    /// [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted. A second loop
-    /// over the projects then does the same for their transcripts (MOD-112 M3 D10), with one
-    /// batch per project of its own.
+    /// missed) is checked against a re-listing of its kind, and one that turns out to be the
+    /// project's stays; then, when the batch is not empty, `guard` is asked, and a refusal ends
+    /// the pass with [`abandoned`](SyncReport::abandoned) set and nothing of the batch deleted.
+    /// A project's memory entries are indexed active ones only (MOD-167 M1): the point of one
+    /// retired, superseded or suspect since is an orphan the re-listing of the active entries
+    /// confirms. A second loop over the projects then does the same for their transcripts
+    /// (MOD-112 M3 D10), with one batch per project of its own.
     ///
     /// # Errors
     /// The first failed store read, vector-store call or guard check.
@@ -1248,7 +1252,7 @@ pub fn owner_document_points(owner: &Project, doc: &OwnerDocument) -> Vec<Concep
 /// `"{subject}\n\n{body}"`, cut to [`INDEXED_TEXT_BYTES`] and checked as a note's text is, filed
 /// under `owner`'s slug (`htui`, or `@platform` for a workspace's scope row) with the scope the
 /// row says ([`MemoryScope::of`]). One point per entry, whatever its length: a subject is at most
-/// 120 and a body 2,000 characters. `None` when [`indexable`] refuses the text (it still matches
+/// 120 and a body 2,000 characters. `None` when `indexable` refuses the text (it still matches
 /// a credential rule), which is never logged.
 #[must_use]
 pub fn memory_point(owner: &Project, entry: &MemoryEntry) -> Option<ConceptPoint> {
