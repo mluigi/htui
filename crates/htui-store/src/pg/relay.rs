@@ -31,12 +31,12 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    AnswerOutcome, AnswerRefusal, BoxId, CancelRequest, FOLLOW_UP_RUN_CANCELLED,
+    AnswerOutcome, AnswerRefusal, BoxId, CancelRequest, CoordinatorOwner, FOLLOW_UP_RUN_CANCELLED,
     FOLLOW_UP_SESSION_ENDED, FollowUpRefusal, FollowUpRequest, FollowUpSettle, FollowUpView,
     ItemId, NewFollowUp, OpenPermission, PermissionChoice, PermissionId, PermissionStatus,
     ProjectId, QueuedFollowUp, RelayOption, RelaySessionId, RelayView, RunCommand, RunCommandId,
     RunCommandKind, RunCommandStatus, RunId, RunKind, RunStatus, Scope, SettleOutcome, StepId,
-    StepPermission, StepStatus, UserId, WaitingPermission, WaitingSubject,
+    StepPermission, StepStatus, UserId, WaitingPermission, WaitingSubject, WorkspaceId,
 };
 use htui_core::store::{Result, StoreError, references_no_row};
 use sqlx::types::Json;
@@ -721,7 +721,10 @@ pub(super) async fn relay_view(store: &PgStore, item: ItemId) -> Result<RelayVie
 
 /// [`WriteStore::open_permissions`](htui_core::store::WriteStore::open_permissions) (MOD-69 plan
 /// D4): `relay_view`'s open predicate over the scope's item runs, joined to the item and the step.
-/// `r.item_id IS NOT NULL` is implied by the item join and kept explicit: plan D4's chat-run rule.
+/// `r.kind = 'graph' AND r.item_id IS NOT NULL` is plan D4's chat-run rule. MOD-136 S8 adds the
+/// coordinator arm: a `running` turn with no lease (the TUI host) or a lease live under the
+/// request's owner, which has no item (`LEFT JOIN item`) and takes its owner from the run's
+/// project: `p.owner_workspace_id` set makes it the workspace's, the project's otherwise.
 /// `step_fanned` is the Runs pane's slot rule, a sibling at the step's slot with a non-zero index
 /// (MOD-69 review L1).
 pub(super) async fn open_permissions(
@@ -748,11 +751,13 @@ pub(super) async fn open_permissions(
                   p.created_at,
                   p.answered_at,
                   p.resolved_at,
-                  i.id           AS "item_id: ItemId",
-                  i.project_id   AS "project_id: ProjectId",
-                  i.key          AS "item_key!",
-                  i.key_prefix,
-                  i.key_number,
+                  r.kind         AS "kind: RunKind",
+                  i.id           AS "item_id?: ItemId",
+                  r.project_id   AS "project_id: ProjectId",
+                  pj.owner_workspace_id AS "owner_workspace_id?: WorkspaceId",
+                  i.key          AS "item_key?",
+                  i.key_prefix   AS "key_prefix?",
+                  i.key_number   AS "key_number?",
                   r.queued_at    AS run_queued_at,
                   s.position     AS step_position,
                   s.attempt      AS step_attempt,
@@ -763,11 +768,16 @@ pub(super) async fn open_permissions(
                   s.phase_name
              FROM step_permission p
              JOIN run r      ON r.id = p.run_id
-             JOIN item i     ON i.id = r.item_id
+             JOIN project pj ON pj.id = r.project_id
+             LEFT JOIN item i ON i.id = r.item_id
              JOIN run_step s ON s.id = p.run_step_id
-            WHERE i.project_id = ANY($1) AND r.item_id IS NOT NULL
+            WHERE r.project_id = ANY($1)
               AND p.status = 'pending'
-              AND r.lease_owner = p.owner AND r.lease_expires_at > clock_timestamp()
+              AND ((r.kind = 'graph' AND r.item_id IS NOT NULL
+                    AND r.lease_owner = p.owner AND r.lease_expires_at > clock_timestamp())
+                OR (r.kind = 'coordinator' AND r.status = 'running'
+                    AND (r.lease_owner IS NULL
+                         OR (r.lease_owner = p.owner AND r.lease_expires_at > clock_timestamp()))))
             ORDER BY p.created_at, p.id"#,
         &projects[..],
     )
@@ -777,37 +787,64 @@ pub(super) async fn open_permissions(
 
     let mut out: Vec<WaitingPermission> = rows
         .into_iter()
-        .map(|row| WaitingPermission {
-            subject: WaitingSubject::Item {
-                item: row.item_id,
-                item_key: row.item_key,
-                key_prefix: row.key_prefix,
-                key_number: row.key_number,
-            },
-            project: row.project_id,
-            run_queued_at: row.run_queued_at,
-            step_position: row.step_position,
-            step_attempt: row.step_attempt,
-            step_fanout_index: row.step_fanout_index,
-            step_fanned: row.step_fanned,
-            phase_name: row.phase_name,
-            permission: StepPermission {
-                id: row.id,
-                run_id: row.run_id,
-                run_step_id: row.run_step_id,
-                session: row.session,
-                request_id: row.request_id,
-                tool_call_id: row.tool_call_id,
-                summary: row.summary,
-                options: row.options.0,
-                status: row.status,
-                option_id: row.option_id,
-                answered_by: row.answered_by,
-                answered_box: row.answered_box,
-                created_at: row.created_at,
-                answered_at: row.answered_at,
-                resolved_at: row.resolved_at,
-            },
+        .filter_map(|row| {
+            let subject = match (
+                row.kind,
+                row.item_id,
+                row.item_key,
+                row.key_prefix,
+                row.key_number,
+            ) {
+                (
+                    RunKind::Graph,
+                    Some(item),
+                    Some(item_key),
+                    Some(key_prefix),
+                    Some(key_number),
+                ) => WaitingSubject::Item {
+                    item,
+                    item_key,
+                    key_prefix,
+                    key_number,
+                },
+                (RunKind::Coordinator, None, ..) => {
+                    WaitingSubject::Coordinator(match row.owner_workspace_id {
+                        Some(workspace) => CoordinatorOwner::Workspace {
+                            workspace,
+                            scope_row: row.project_id,
+                        },
+                        None => CoordinatorOwner::Project(row.project_id),
+                    })
+                }
+                _ => return None,
+            };
+            Some(WaitingPermission {
+                subject,
+                project: row.project_id,
+                run_queued_at: row.run_queued_at,
+                step_position: row.step_position,
+                step_attempt: row.step_attempt,
+                step_fanout_index: row.step_fanout_index,
+                step_fanned: row.step_fanned,
+                phase_name: row.phase_name,
+                permission: StepPermission {
+                    id: row.id,
+                    run_id: row.run_id,
+                    run_step_id: row.run_step_id,
+                    session: row.session,
+                    request_id: row.request_id,
+                    tool_call_id: row.tool_call_id,
+                    summary: row.summary,
+                    options: row.options.0,
+                    status: row.status,
+                    option_id: row.option_id,
+                    answered_by: row.answered_by,
+                    answered_box: row.answered_box,
+                    created_at: row.created_at,
+                    answered_at: row.answered_at,
+                    resolved_at: row.resolved_at,
+                },
+            })
         })
         .collect();
     WaitingPermission::sort_canonical(&mut out);

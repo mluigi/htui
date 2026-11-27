@@ -240,7 +240,9 @@ impl State {
     }
 
     /// MOD-69 plan D4: `relay_view`'s predicate over the scope's item runs, joined to the item and
-    /// the step.
+    /// the step; MOD-136 S8: and over its coordinator turns, which have no item. A graph run's
+    /// request needs the run's lease live under the request's owner. A coordinator turn's needs
+    /// the run `running` and either no lease (the TUI host) or a live one under that owner.
     pub(super) fn open_permissions(
         &self,
         scope: &Scope,
@@ -249,14 +251,39 @@ impl State {
         let mut rows: Vec<WaitingPermission> = self
             .permissions
             .values()
-            .filter(|p| {
-                p.row.status == PermissionStatus::Pending
-                    && self.live_owner(p.row.run_id, now) == Some(p.owner)
-            })
+            .filter(|p| p.row.status == PermissionStatus::Pending)
             .filter_map(|p| {
                 let run = self.runs.get(&p.row.run_id)?;
-                let item = self.items.get(&run.item_id?)?;
-                if !scope.contains(item.project_id) {
+                let live = self.live_owner(run.id, now) == Some(p.owner);
+                let (subject, project) = match (run.kind, run.item_id) {
+                    (RunKind::Graph, Some(item)) if live => {
+                        let item = self.items.get(&item)?;
+                        (
+                            WaitingSubject::Item {
+                                item: item.id,
+                                item_key: item.key.clone(),
+                                key_prefix: item.key_prefix.clone(),
+                                key_number: item.key_number,
+                            },
+                            item.project_id,
+                        )
+                    }
+                    (RunKind::Coordinator, None)
+                        if run.status == RunStatus::Running
+                            && (live || !self.lease_owners.contains_key(&run.id)) =>
+                    {
+                        let owner = match self.projects.get(&run.project_id)?.owner_workspace_id {
+                            Some(workspace) => CoordinatorOwner::Workspace {
+                                workspace,
+                                scope_row: run.project_id,
+                            },
+                            None => CoordinatorOwner::Project(run.project_id),
+                        };
+                        (WaitingSubject::Coordinator(owner), run.project_id)
+                    }
+                    _ => return None,
+                };
+                if !scope.contains(project) {
                     return None;
                 }
                 let step = self.steps.get(&p.row.run_step_id)?;
@@ -268,13 +295,8 @@ impl State {
                         && sibling.fanout_index != 0
                 });
                 Some(WaitingPermission {
-                    subject: WaitingSubject::Item {
-                        item: item.id,
-                        item_key: item.key.clone(),
-                        key_prefix: item.key_prefix.clone(),
-                        key_number: item.key_number,
-                    },
-                    project: item.project_id,
+                    subject,
+                    project,
                     run_queued_at: run.queued_at,
                     step_position: step.position,
                     step_attempt: step.attempt,

@@ -111,15 +111,16 @@ use htui_store::testkit as common;
 /// and MOD-131 M3 T3's three remote-container cases (P37) make it 468,
 /// and MOD-145 T3's twenty repo-law, archive and folder-write cases (P4) make it 488,
 /// and MOD-145 F1's three `files_changed` and folder-write precondition cases make it 491,
-/// and MOD-136 M1 T2's five coordinator-turn cases (S3-S5) make it 496.
-const EXPECTED_CASES: usize = 496;
+/// and MOD-136 M1 T2's five coordinator-turn cases (S3-S5) make it 496,
+/// and MOD-136 M1 T3's coordinator-turn permission-listing case (S7, S8) makes it 497.
+const EXPECTED_CASES: usize = 497;
 
 #[test]
 fn case_list_matches_mem_store() {
     assert_eq!(
         htui_core::store::conformance::CASES.len(),
         EXPECTED_CASES,
-        "every conformance case must run against PgStore too (496 since MOD-136 M1 T2's five coordinator-turn cases, 491 since MOD-145 F1's three `files_changed` and folder-write precondition cases, 488 since MOD-145 T3's twenty repo-law cases, 468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
+        "every conformance case must run against PgStore too (497 since MOD-136 M1 T3's coordinator-turn permission-listing case, 496 since MOD-136 M1 T2's five coordinator-turn cases, 491 since MOD-145 F1's three `files_changed` and folder-write precondition cases, 488 since MOD-145 T3's twenty repo-law cases, 468 since MOD-131 M3 T3's three remote-container cases, 465 since MOD-131 M1 F1's bound-ssh-target delete case, 464 since MOD-131 M1 T1's four remote-box, prober and optional-digest cases, 460 since MOD-118 M3 T1's three batch-mint cases, 457 since MOD-44 R1 C-M1's locator-edit probe-clear case, 456 since MOD-44 M1 T1's three target-probe cases, 453 since MOD-143 R1's `create_phase` subgraph-reference case, 452 since MOD-143 T3's nine store operations of the wait, 443 since MOD-143 T2's three stored-subgraph-node cases, 440 since MOD-143 T1's three waiting-run and parent-link cases, 437 since MOD-166 M3 R1a's kept-pin case, 436 since MOD-166 M3 T1's four facts and showings cases, 432 since MOD-135 M1's five close-out cases, 427 since MOD-166 M2 R1a's two amend compare-and-set cases, 425 since MOD-166 M2 T2's eight re-validation cases, 417 since MOD-78's `lease_holds` \
          case, MOD-10 M4's secret-column case, MOD-12 M2's five queue-setting cases and \
          MOD-125 M1's run-workspace and four stop-verb and four claim-gate cases and its \
          settlement and deleted-workspace cases, MOD-137's eighteen graph v2 cases and its \

@@ -140,7 +140,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::CASES.len(),
-        496,
+        497,
         "B.9's fifteen cases, MOD-2's five store-seam cases (plan D3), milestone 7's two quota \
          cases (plans D67 and D74), milestone 9's `set_step_prompt`, MOD-15 milestone 1's \
          twelve, one per entity group (plan D12), milestone 2's seed case (plan D7), MOD-4 \
@@ -241,7 +241,8 @@ async fn demo_store_loads_the_fixture() {
          and MOD-145 F1's three for `upsert_step_tree`'s `files_changed` and the folder writes' \
          preconditions (S-L3, S-L4), \
          and MOD-136 M1 T2's five for a coordinator turn's writer, its owner, its one live turn, \
-         the readers that skip it and the workspace delete (S3-S5)"
+         the readers that skip it and the workspace delete (S3-S5), \
+         and MOD-136 M1 T3's one for a coordinator turn's listed permission request (S7, S8)"
     );
     assert_eq!(
         conformance::READ_CASES.len(),

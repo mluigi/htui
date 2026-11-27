@@ -648,3 +648,325 @@ pub(super) async fn a_coordinator_turns_events_read_as_a_conversation<
         "{CASE}: a graph run's failed step is not a conversation's"
     );
 }
+
+/// The coordinator turn `spec`'s waiting row for the request `permission`: its subject is the
+/// turn's owner, its project the run's, and its step the turn's one step (S4, S7).
+async fn coordinator_row<S: WriteStore>(
+    case: &str,
+    store: &S,
+    spec: &CoordinatorRunSpec,
+    permission: PermissionId,
+) -> WaitingPermission {
+    WaitingPermission {
+        subject: WaitingSubject::Coordinator(spec.owner),
+        project: spec.owner.project(),
+        run_queued_at: run_row(case, store, spec.run_id).await.queued_at,
+        step_position: 0,
+        step_attempt: 1,
+        step_fanout_index: 0,
+        step_fanned: false,
+        phase_name: COORDINATOR_PHASE.to_owned(),
+        permission: permission_row(case, store, permission).await,
+    }
+}
+
+/// `rows` in `permission.id` order, so a comparison does not lean on the `created_at` order of
+/// requests parked a moment apart.
+fn by_id(mut rows: Vec<WaitingPermission>) -> Vec<WaitingPermission> {
+    rows.sort_by_key(|row| row.permission.id);
+    rows
+}
+
+/// What `open_permissions(scope)` lists, in `permission.id` order.
+async fn listed_by_id<S: WriteStore>(
+    case: &str,
+    store: &S,
+    scope: &Scope,
+) -> Vec<WaitingPermission> {
+    by_id(store.open_permissions(scope).await.expect(case))
+}
+
+/// MOD-136 S7, S8: `open_permissions` lists a coordinator turn's pending request with no item,
+/// as `WaitingSubject::Coordinator`, while its run is `running` and holds no lease (the TUI
+/// host) or a live lease under the request's owner (the executor host). Another owner's live
+/// lease and a lapsed one hide it; a finished turn's request is not listed; a chat run's never
+/// is, leased or not; an item run's request still lists as an `Item`.
+pub(super) async fn open_permissions_list_a_coordinator_turns_request<S: WriteStore>(store: &S) {
+    const CASE: &str = "open_permissions_list_a_coordinator_turns_request";
+    let at = seam_clock();
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    let platform = platform_scope();
+
+    // An item run's request lists as an `Item`, as before.
+    let item_run = claimed(CASE, store, ids::HTUI_ANA_2, a, at).await;
+    let item_step = running_step(CASE, store, item_run, (0, 1, 0), at).await;
+    let item_request = parked(
+        CASE,
+        store,
+        open_request(item_run, item_step, RelaySessionId::new(), "req-item", a),
+    )
+    .await;
+    let item_row = WaitingPermission {
+        subject: WaitingSubject::Item {
+            item: ids::HTUI_ANA_2,
+            item_key: "ANA-2".to_owned(),
+            key_prefix: "ANA".to_owned(),
+            key_number: 2,
+        },
+        project: ids::PROJECT_HTUI,
+        run_queued_at: run_row(CASE, store, item_run).await.queued_at,
+        step_position: 0,
+        step_attempt: 1,
+        step_fanout_index: 0,
+        step_fanned: false,
+        phase_name: "implement".to_owned(),
+        permission: permission_row(CASE, store, item_request).await,
+    };
+    assert_eq!(
+        listed_by_id(CASE, store, &platform).await,
+        vec![item_row.clone()],
+        "{CASE}: precondition: the item run's request lists as an item's"
+    );
+
+    // A project's turn, under a live lease: listed beside the item's.
+    let project_turn = coordinator_spec(CoordinatorOwner::Project(ids::PROJECT_HTUI));
+    assert_eq!(
+        store
+            .start_coordinator_run(&project_turn)
+            .await
+            .expect(CASE),
+        CoordinatorStart::Started,
+        "{CASE}: the project's turn starts"
+    );
+    assert!(
+        store
+            .take_lease(project_turn.run_id, ids::BOX, a, LEASE)
+            .await
+            .expect(CASE),
+        "{CASE}: A takes the turn's free lease"
+    );
+    let project_request = parked(
+        CASE,
+        store,
+        open_request(
+            project_turn.run_id,
+            project_turn.step_id,
+            RelaySessionId::new(),
+            "req-coordinator",
+            a,
+        ),
+    )
+    .await;
+    let project_row = coordinator_row(CASE, store, &project_turn, project_request).await;
+    let both = by_id(vec![item_row.clone(), project_row.clone()]);
+    assert_eq!(
+        listed_by_id(CASE, store, &platform).await,
+        both,
+        "{CASE}: a turn's request lists under its owner's live lease, with no item"
+    );
+    let graphics = Scope {
+        workspace_id: ids::WORKSPACE_GRAPHICS,
+        project_ids: vec![ids::PROJECT_VULKAN],
+    };
+    assert_eq!(
+        store.open_permissions(&graphics).await.expect(CASE),
+        vec![],
+        "{CASE}: another workspace lists nothing"
+    );
+
+    // No lease (the TUI host): still listed. Another owner's live lease or a lapsed one: not.
+    assert!(
+        store
+            .release_lease(project_turn.run_id, a)
+            .await
+            .expect(CASE),
+        "{CASE}: A releases the turn's lease"
+    );
+    assert_eq!(
+        listed_by_id(CASE, store, &platform).await,
+        both,
+        "{CASE}: a turn with no lease lists its request (the TUI host)"
+    );
+    assert!(
+        store
+            .take_lease(project_turn.run_id, ids::BOX, b, LEASE)
+            .await
+            .expect(CASE),
+        "{CASE}: B takes the released lease"
+    );
+    assert_eq!(
+        store.open_permissions(&platform).await.expect(CASE),
+        vec![item_row.clone()],
+        "{CASE}: A's request is not listed under B's live lease (owner match)"
+    );
+    assert!(
+        store
+            .release_lease(project_turn.run_id, b)
+            .await
+            .expect(CASE),
+        "{CASE}: B releases it"
+    );
+    assert!(
+        store
+            .take_lease(project_turn.run_id, ids::BOX, a, LEASE)
+            .await
+            .expect(CASE),
+        "{CASE}: A takes the lease again"
+    );
+    assert!(
+        store
+            .refresh_lease(project_turn.run_id, a, TimeDelta::zero())
+            .await
+            .expect(CASE),
+        "{CASE}: A's lease lapses"
+    );
+    assert_eq!(
+        store.open_permissions(&platform).await.expect(CASE),
+        vec![item_row.clone()],
+        "{CASE}: a lapsed lease is not the no-lease arm"
+    );
+    assert!(
+        store
+            .release_lease(project_turn.run_id, a)
+            .await
+            .expect(CASE),
+        "{CASE}: A releases the lapsed lease"
+    );
+    assert_eq!(
+        listed_by_id(CASE, store, &platform).await,
+        both,
+        "{CASE}: released again, the request lists again"
+    );
+
+    // A workspace's turn, on its scope row: listed under the workspace's scope only.
+    let (workspace, scope_row) = scope_owner(CASE, store, "coordperm").await;
+    let owner = CoordinatorOwner::Workspace {
+        workspace,
+        scope_row,
+    };
+    let workspace_turn = coordinator_spec(owner);
+    assert_eq!(
+        store
+            .start_coordinator_run(&workspace_turn)
+            .await
+            .expect(CASE),
+        CoordinatorStart::Started,
+        "{CASE}: the workspace's turn starts"
+    );
+    assert!(
+        store
+            .take_lease(workspace_turn.run_id, ids::BOX, a, LEASE)
+            .await
+            .expect(CASE),
+        "{CASE}: A takes the workspace turn's free lease"
+    );
+    let workspace_request = parked(
+        CASE,
+        store,
+        open_request(
+            workspace_turn.run_id,
+            workspace_turn.step_id,
+            RelaySessionId::new(),
+            "req-workspace",
+            a,
+        ),
+    )
+    .await;
+    let workspace_row = coordinator_row(CASE, store, &workspace_turn, workspace_request).await;
+    assert_eq!(
+        workspace_row.subject,
+        WaitingSubject::Coordinator(owner),
+        "{CASE}: a scope-row turn's subject names the workspace and its scope row"
+    );
+    assert_eq!(
+        workspace_row.project, scope_row,
+        "{CASE}: and its project is the scope row"
+    );
+    let scope = Scope {
+        workspace_id: workspace,
+        project_ids: vec![scope_row],
+    };
+    assert_eq!(
+        store.open_permissions(&scope).await.expect(CASE),
+        vec![workspace_row.clone()],
+        "{CASE}: the workspace's scope lists its turn's request"
+    );
+    assert_eq!(
+        listed_by_id(CASE, store, &platform).await,
+        both,
+        "{CASE}: a scope that holds no scope row does not list it"
+    );
+    assert!(
+        store
+            .release_lease(workspace_turn.run_id, a)
+            .await
+            .expect(CASE),
+        "{CASE}: A releases the workspace turn's lease"
+    );
+    assert_eq!(
+        store.open_permissions(&scope).await.expect(CASE),
+        vec![workspace_row],
+        "{CASE}: a scope-row turn with no lease lists its request too"
+    );
+
+    // A chat run's request is never listed, under a live lease or none.
+    let chat = ChatRunSpec::mint(
+        ids::PROJECT_HTUI,
+        ids::BOX,
+        ids::USER,
+        Some(ids::AGENT_CLAUDE),
+        Some("sonnet".to_owned()),
+    );
+    store.start_chat_run(&chat).await.expect(CASE);
+    assert!(
+        store
+            .take_lease(chat.run_id, ids::BOX, a, LEASE)
+            .await
+            .expect(CASE),
+        "{CASE}: A takes the chat run's free lease"
+    );
+    parked(
+        CASE,
+        store,
+        open_request(
+            chat.run_id,
+            chat.step_id,
+            RelaySessionId::new(),
+            "req-chat",
+            a,
+        ),
+    )
+    .await;
+    assert_eq!(
+        listed_by_id(CASE, store, &platform).await,
+        both,
+        "{CASE}: a leased chat run's request is not listed"
+    );
+    assert!(
+        store.release_lease(chat.run_id, a).await.expect(CASE),
+        "{CASE}: A releases the chat run's lease"
+    );
+    assert_eq!(
+        listed_by_id(CASE, store, &platform).await,
+        both,
+        "{CASE}: nor is an unleased chat run's: the no-lease arm is the coordinator's alone"
+    );
+
+    // A finished turn's request is not listed; the item's stays.
+    for turn in [&project_turn, &workspace_turn] {
+        store
+            .finish_chat_run(turn.run_id, turn.step_id, RunStatus::Done, at)
+            .await
+            .expect(CASE);
+    }
+    assert_eq!(
+        store.open_permissions(&platform).await.expect(CASE),
+        vec![item_row],
+        "{CASE}: a finished turn's request is not listed"
+    );
+    assert_eq!(
+        store.open_permissions(&scope).await.expect(CASE),
+        vec![],
+        "{CASE}: nor is the finished workspace turn's"
+    );
+}

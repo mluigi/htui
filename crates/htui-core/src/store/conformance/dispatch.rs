@@ -1662,6 +1662,9 @@ pub(super) async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
             )
             .await;
         }
+        "open_permissions_list_a_coordinator_turns_request" => {
+            boxed(open_permissions_list_a_coordinator_turns_request, store).await;
+        }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
 }

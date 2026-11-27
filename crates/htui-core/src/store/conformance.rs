@@ -748,6 +748,8 @@ pub const CASES: &[&str] = &[
     "a_coordinator_turn_must_name_its_owner_rightly",
     "coordinator_turns_skip_every_graph_run_reader",
     "workspace_delete_refuses_while_a_coordinator_turn_is_live",
+    // MOD-136 M1 T3: a coordinator turn's permission request is listed with no item (S7, S8)
+    "open_permissions_list_a_coordinator_turns_request",
 ];
 
 /// Runs one case by name against an already-loaded store.

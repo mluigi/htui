@@ -3395,6 +3395,14 @@ pub trait WriteStore: ReadStore {
     /// [`WaitingPermission::sort_canonical`](crate::model::WaitingPermission::sort_canonical)
     /// order. Empty for an empty scope.
     ///
+    /// MOD-136 S7, S8: a **coordinator turn's** request is listed too, with no item: its subject is
+    /// [`WaitingSubject::Coordinator`](crate::model::WaitingSubject::Coordinator) and its project
+    /// the run's `project_id` (the scope row for a workspace's turn). It is listed while the turn's
+    /// run is `running` and holds no lease (the TUI host) or a lease live under the request's
+    /// owner (the executor host). The scope names the projects asked: a workspace coordinator's
+    /// rows sit on its scope row, so the CLI widens its scope to the scope row only for a
+    /// whole-workspace target (`state_cmd::answer_online`) and the TUI always (`serve_waiting`).
+    ///
     /// A read on `WriteStore` by `relay_view`'s precedent: `step_permission` is not mirrored
     /// (MOD-42 OQ-4), so offline there is nothing to answer from.
     ///

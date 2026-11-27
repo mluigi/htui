@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.id           AS \"id: PermissionId\",\n                  p.run_id       AS \"run_id: RunId\",\n                  p.run_step_id  AS \"run_step_id: StepId\",\n                  p.session      AS \"session: RelaySessionId\",\n                  p.request_id,\n                  p.tool_call_id,\n                  p.summary,\n                  p.options      AS \"options: Json<Vec<RelayOption>>\",\n                  p.status       AS \"status: PermissionStatus\",\n                  p.option_id,\n                  p.answered_by  AS \"answered_by: UserId\",\n                  p.answered_box AS \"answered_box: BoxId\",\n                  p.created_at,\n                  p.answered_at,\n                  p.resolved_at,\n                  i.id           AS \"item_id: ItemId\",\n                  i.project_id   AS \"project_id: ProjectId\",\n                  i.key          AS \"item_key!\",\n                  i.key_prefix,\n                  i.key_number,\n                  r.queued_at    AS run_queued_at,\n                  s.position     AS step_position,\n                  s.attempt      AS step_attempt,\n                  s.fanout_index AS step_fanout_index,\n                  EXISTS (SELECT 1 FROM run_step f\n                           WHERE f.run_id = s.run_id AND f.position = s.position\n                             AND f.attempt = s.attempt AND f.fanout_index <> 0) AS \"step_fanned!\",\n                  s.phase_name\n             FROM step_permission p\n             JOIN run r      ON r.id = p.run_id\n             JOIN item i     ON i.id = r.item_id\n             JOIN run_step s ON s.id = p.run_step_id\n            WHERE i.project_id = ANY($1) AND r.item_id IS NOT NULL\n              AND p.status = 'pending'\n              AND r.lease_owner = p.owner AND r.lease_expires_at > clock_timestamp()\n            ORDER BY p.created_at, p.id",
+  "query": "SELECT p.id           AS \"id: PermissionId\",\n                  p.run_id       AS \"run_id: RunId\",\n                  p.run_step_id  AS \"run_step_id: StepId\",\n                  p.session      AS \"session: RelaySessionId\",\n                  p.request_id,\n                  p.tool_call_id,\n                  p.summary,\n                  p.options      AS \"options: Json<Vec<RelayOption>>\",\n                  p.status       AS \"status: PermissionStatus\",\n                  p.option_id,\n                  p.answered_by  AS \"answered_by: UserId\",\n                  p.answered_box AS \"answered_box: BoxId\",\n                  p.created_at,\n                  p.answered_at,\n                  p.resolved_at,\n                  r.kind         AS \"kind: RunKind\",\n                  i.id           AS \"item_id?: ItemId\",\n                  r.project_id   AS \"project_id: ProjectId\",\n                  pj.owner_workspace_id AS \"owner_workspace_id?: WorkspaceId\",\n                  i.key          AS \"item_key?\",\n                  i.key_prefix   AS \"key_prefix?\",\n                  i.key_number   AS \"key_number?\",\n                  r.queued_at    AS run_queued_at,\n                  s.position     AS step_position,\n                  s.attempt      AS step_attempt,\n                  s.fanout_index AS step_fanout_index,\n                  EXISTS (SELECT 1 FROM run_step f\n                           WHERE f.run_id = s.run_id AND f.position = s.position\n                             AND f.attempt = s.attempt AND f.fanout_index <> 0) AS \"step_fanned!\",\n                  s.phase_name\n             FROM step_permission p\n             JOIN run r      ON r.id = p.run_id\n             JOIN project pj ON pj.id = r.project_id\n             LEFT JOIN item i ON i.id = r.item_id\n             JOIN run_step s ON s.id = p.run_step_id\n            WHERE r.project_id = ANY($1)\n              AND p.status = 'pending'\n              AND ((r.kind = 'graph' AND r.item_id IS NOT NULL\n                    AND r.lease_owner = p.owner AND r.lease_expires_at > clock_timestamp())\n                OR (r.kind = 'coordinator' AND r.status = 'running'\n                    AND (r.lease_owner IS NULL\n                         OR (r.lease_owner = p.owner AND r.lease_expires_at > clock_timestamp()))))\n            ORDER BY p.created_at, p.id",
   "describe": {
     "columns": [
       {
@@ -170,7 +170,18 @@
       },
       {
         "ordinal": 15,
-        "name": "item_id: ItemId",
+        "name": "kind: RunKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "item_id?: ItemId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
@@ -180,19 +191,30 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "project_id: ProjectId",
         "type_info": "Uuid",
         "origin": {
           "Table": {
-            "table": "item",
+            "table": "run",
             "name": "project_id"
           }
         }
       },
       {
-        "ordinal": 17,
-        "name": "item_key!",
+        "ordinal": 18,
+        "name": "owner_workspace_id?: WorkspaceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "project",
+            "name": "owner_workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "item_key?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -202,8 +224,8 @@
         }
       },
       {
-        "ordinal": 18,
-        "name": "key_prefix",
+        "ordinal": 20,
+        "name": "key_prefix?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -213,8 +235,8 @@
         }
       },
       {
-        "ordinal": 19,
-        "name": "key_number",
+        "ordinal": 21,
+        "name": "key_number?",
         "type_info": "Int4",
         "origin": {
           "Table": {
@@ -224,7 +246,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 22,
         "name": "run_queued_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -235,7 +257,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 23,
         "name": "step_position",
         "type_info": "Int4",
         "origin": {
@@ -246,7 +268,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 24,
         "name": "step_attempt",
         "type_info": "Int4",
         "origin": {
@@ -257,7 +279,7 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 25,
         "name": "step_fanout_index",
         "type_info": "Int4",
         "origin": {
@@ -268,13 +290,13 @@
         }
       },
       {
-        "ordinal": 24,
+        "ordinal": 26,
         "name": "step_fanned!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
-        "ordinal": 25,
+        "ordinal": 27,
         "name": "phase_name",
         "type_info": "Text",
         "origin": {
@@ -308,6 +330,8 @@
       true,
       false,
       false,
+      false,
+      true,
       true,
       false,
       false,
@@ -319,5 +343,5 @@
       false
     ]
   },
-  "hash": "47a4ea4a6ae8697c17e72c29edac1a5a80d675a71808d0edbaba05ce9b6b863b"
+  "hash": "6ef18025a9b2b500c0a94501b98f36954aa727f4fb29d14d24cd6c831e018e3f"
 }
