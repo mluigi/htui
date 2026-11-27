@@ -6,7 +6,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.98"          # MSRV = the exact toolchain pin (T7/X9); see README "Toolchain"
+rust-version = "1.100"          # MSRV = the exact toolchain pin (T7/X9); see README "Toolchain"
 license = "MIT"
 repository = "https://git.mluigi.it/htui.git"
 # Install from git or a checkout, not crates.io: `cargo install --git <repository> htui --locked`

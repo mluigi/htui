@@ -49,10 +49,12 @@ to quit.
 
 You need:
 
-- **Rust 1.98.1.** The exact version is pinned in `rust-toolchain.toml`, so `rustup` downloads it
+- **Rust 1.100.0.** The exact version is pinned in `rust-toolchain.toml`, so `rustup` downloads it
   on your first build.
-- **On Linux:** the D-Bus development files and `pkg-config`, which the keyring integration builds
-  against (`sudo apt install libdbus-1-dev pkg-config` on Debian and Ubuntu).
+- **On Linux:** nothing extra to build. The keyring integration uses the pure-Rust Secret Service
+  client (`zbus`), so no `libdbus-1` development files are needed (`Cargo.lock` has no `dbus` or
+  `libdbus-sys` crate). At run time it
+  needs a Secret Service provider on the session bus (GNOME Keyring, KWallet, ...).
 - **Network access on first use of the concepts index.** Nothing is downloaded while building.
   The embedding model (about 134 MB) is downloaded into your user cache directory the first time
   you index or search, and checked against a pinned hash. An existing download from an earlier
@@ -82,7 +84,7 @@ cargo install --path crates/htui --locked
 
 ### Toolchain
 
-`workspace.package.rust-version` in `Cargo.toml` and `clippy.toml` both say `1.98`, matching the
+`workspace.package.rust-version` in `Cargo.toml` and `clippy.toml` both say `1.100`, matching the
 pinned toolchain on purpose: with an exact pin, the only minimum version that is both true and
 checkable is the one everybody actually builds with. Keep all three in step when you move the pin.
 

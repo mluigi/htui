@@ -1,6 +1,6 @@
 # A crate-level clippy.toml REPLACES the workspace root one rather than merging with it (MOD-65
 # D5), so every root setting is repeated here. Keep this in step with /clippy.toml.
-msrv = "1.98"
+msrv = "1.100"
 
 # MOD-65 D5: every thread and task this crate starts opens the contain window, through
 # `crate::contained`. A raw spawn panics outside the window, and htui's panic hook then gives the

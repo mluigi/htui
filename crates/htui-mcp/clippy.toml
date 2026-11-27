@@ -3,7 +3,7 @@
 # crates/htui-agent/clippy.toml, of which this is a copy (MOD-11 blueprint B-20): this crate's
 # accept loop, connection tasks and request tasks run inside the TUI process, so its spawns go
 # through `htui_agent::contained` too.
-msrv = "1.98"
+msrv = "1.100"
 
 # MOD-65 D5: every thread and task this crate starts opens the contain window, through
 # `htui_agent::contained`. A raw spawn panics outside the window, and htui's panic hook then gives the
