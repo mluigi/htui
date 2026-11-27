@@ -61,6 +61,7 @@ htui-core = { workspace = true, features = ["test-support"] }
 htui-store = { workspace = true, features = ["test-support"] }
 tokio     = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 tempfile  = "3"
+keyring-core = { workspace = true }
 futures   = { workspace = true }
 rustls    = { workspace = true }
 # MOD-158 R1 (A-L3): a case reads what the headless key read logs.

@@ -29,7 +29,6 @@ use std::time::Duration;
 use htui_core::model::BoxId;
 use htui_store::dsn::DsnHost;
 use htui_store::{Dsn, DsnError, identity, secret};
-use sha2::Digest as _;
 use zeroize::Zeroizing;
 
 use crate::cli::ProvisionArgs;
@@ -93,8 +92,7 @@ impl Payload {
     /// `bytes` with their sha256 computed here (tests build a stub binary this way).
     #[must_use]
     pub fn new(bytes: Vec<u8>, arch: &str) -> Self {
-        let digest = sha2::Sha256::digest(&bytes);
-        let sha = format!("{digest:x}");
+        let sha = htui_core::prompt::digest::sha256_hex_bytes(&bytes);
         Self {
             bytes,
             arch: arch.to_owned(),

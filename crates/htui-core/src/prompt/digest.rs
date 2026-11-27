@@ -84,7 +84,18 @@ pub fn sha256_hex(text: &str) -> String {
 /// the workspace, so a folder copy's manifest is digested by the same call as a prompt.
 #[must_use]
 pub fn sha256_hex_bytes(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(&Sha256::digest(bytes))
+}
+
+/// Lowercase hex of a digest: `sha2` 0.11 dropped `LowerHex` from its output type.
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut acc, b| {
+            let _ = write!(acc, "{b:02x}");
+            acc
+        })
 }
 
 /// MOD-145 P8: [`sha256_hex_bytes`] of a file's contents, read in bounded chunks so a large
@@ -104,7 +115,7 @@ pub fn sha256_hex_file(path: &Path) -> std::io::Result<String> {
             Err(err) => return Err(err),
         }
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -175,7 +186,7 @@ mod tests {
         // `format!("{:x}", Sha256::digest(..))` is exactly `record.rs`'s call over the same bytes.
         assert_eq!(
             digest,
-            format!("{:x}", Sha256::digest("htui".as_bytes())),
+            lower_hex(&Sha256::digest("htui".as_bytes())),
             "the recorder's recomputation must be an identity"
         );
     }
@@ -192,7 +203,7 @@ mod tests {
         }
         assert_eq!(
             sha256_hex_bytes(&[0xff, 0x00, 0xfe]),
-            format!("{:x}", Sha256::digest([0xff, 0x00, 0xfe])),
+            lower_hex(&Sha256::digest([0xff, 0x00, 0xfe])),
             "bytes that are not UTF-8 hash too"
         );
     }

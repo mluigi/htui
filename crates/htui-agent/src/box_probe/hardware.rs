@@ -188,16 +188,17 @@ fn system_facts() -> Hardware {
         RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::nothing())
             .with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
+    )
+    .ok();
     let cpu = sys
-        .cpus()
-        .first()
+        .as_ref()
+        .and_then(|sys| sys.cpus().first())
         .map(|cpu| cpu.brand().trim().to_owned())
         .unwrap_or_default();
     Hardware {
         os_version: os_version(),
         cpu,
-        ram_mb: ram_mb(sys.total_memory()),
+        ram_mb: ram_mb(sys.as_ref().map_or(0, System::total_memory)),
         display_vendors: Vec::new(),
     }
 }
@@ -206,9 +207,9 @@ fn system_facts() -> Hardware {
 /// space (`Ubuntu 24.04`, `Windows 11`). Empty falls back to the long version, then the kernel's.
 fn os_version() -> String {
     let primary = if cfg!(target_os = "macos") {
-        System::long_os_version().unwrap_or_default()
+        System::long_os_version().ok().unwrap_or_default()
     } else {
-        [System::name(), System::os_version()]
+        [System::name().ok(), System::os_version().ok()]
             .into_iter()
             .flatten()
             .map(|part| part.trim().to_owned())
@@ -218,8 +219,8 @@ fn os_version() -> String {
     };
     [
         Some(primary),
-        System::long_os_version(),
-        System::kernel_version(),
+        System::long_os_version().ok(),
+        System::kernel_version().ok(),
     ]
     .into_iter()
     .flatten()

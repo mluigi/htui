@@ -111,7 +111,6 @@ use htui_core::store::{StepFence, StoreError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::driver::{AgentSession, PermissionRequestId};
@@ -746,7 +745,7 @@ impl<'a, S: htui_core::store::RecorderStore> Recorder<'a, S> {
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            format!("{:x}", Sha256::digest(scrubbed.as_bytes()))
+            htui_core::prompt::digest::sha256_hex(scrubbed)
         } else {
             let mut value = Value::String(digest_text.to_owned());
             if let Err(mut unmasked) = self.scrubber.scrub(&mut value) {
@@ -756,7 +755,7 @@ impl<'a, S: htui_core::store::RecorderStore> Recorder<'a, S> {
                 return self.refuse(unmasked, at).await;
             }
             let scrubbed = value.as_str().unwrap_or_default();
-            format!("{:x}", Sha256::digest(scrubbed.as_bytes()))
+            htui_core::prompt::digest::sha256_hex(scrubbed)
         };
         payload["digest"] = Value::String(digest.clone());
         self.prompt_digest = Some(digest.clone());

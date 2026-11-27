@@ -119,7 +119,10 @@ fn unpack_zip(
         let mut entry = archive
             .by_index(index)
             .map_err(|error| refuse(&error.to_string()))?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|error| refuse(&error.to_string()))?
+            .into_owned();
         let target = safe_target(into, &name)?;
 
         if entry.is_dir() {

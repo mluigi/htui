@@ -105,7 +105,7 @@ pub(crate) enum Fake {
 
 /// A process-wide stand-in for the keyring, for tests that must round-trip a DSN (D18, flag L).
 ///
-/// `keyring::mock` keeps the secret **in the entry** and this module opens a fresh [`Slot`] per
+/// `keyring_core::mock` keeps the secret **in the entry** and this module opens a fresh [`Slot`] per
 /// call (see [`Slot`]'s own note), so the crate's mock cannot see a [`set_dsn`] from a later
 /// [`get_dsn`]. Outer `None`: not installed, the real keyring answers — which is the only state a
 /// binary can ever be in, because the binary does not enable `test-support` and nothing but
@@ -938,27 +938,27 @@ fn backend(verb: &str, name: &str, err: &dyn core::fmt::Display) -> StoreError {
 mod tests {
     use super::{SERVICE, Slot, USER};
     use keyring::Entry;
+    use keyring_core::api::CredentialStoreApi as _;
 
-    /// Installs `keyring::mock` as the default credential builder, once per test binary.
+    /// A slot backed by its own `keyring_core::mock` store. Never [`SERVICE`]: a test must not
+    /// read, overwrite or delete the DSN the user stored with `htui --set-dsn`.
     ///
-    /// Without it every case here would write a real credential into the Windows Credential
+    /// Without the mock every case here would write a real credential into the Windows Credential
     /// Manager, the login keychain or the secret service - and leave it behind whenever one
     /// panicked before its `clear`. The mock is platform-independent, keeps the secret in the
     /// entry and touches no OS store at all, so `cargo test` provably creates no `htui*`
-    /// credential. It has to be installed before the first `Entry::new`, which is why every
-    /// helper below goes through [`mock_slot`].
-    fn install_mock() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
-        });
-    }
-
-    /// A slot backed by the mock store. Never [`SERVICE`]: a test must not read, overwrite or
-    /// delete the DSN the user stored with `htui --set-dsn`.
+    /// credential. The entry is built from the mock store directly and never goes through
+    /// `keyring::Entry::new`, which (keyring 4) installs the platform store as the process-wide
+    /// default on first use.
     fn mock_slot(user: &str) -> Slot {
-        install_mock();
-        Slot::open("htui-test", user).expect("open a mock entry")
+        let inner = keyring_core::mock::Store::new()
+            .expect("create a mock store")
+            .build("htui-test", user, None)
+            .expect("build a mock entry");
+        Slot {
+            entry: Entry { inner },
+            name: format!("htui-test/{user}"),
+        }
     }
 
     #[test]
@@ -1007,9 +1007,9 @@ mod tests {
 
     /// The same round trip against the real platform store, for a manual run.
     ///
-    /// Builds its credential from `keyring::default` rather than `Entry::new`, so it stays honest
-    /// even under `--include-ignored`, where another case in this module has already replaced the
-    /// default builder with the mock. The service name carries the pid, and the entry is removed
+    /// Goes through `keyring::Entry::new`, the production path onto the platform store; the mock
+    /// cases above never touch the process-wide default, so it stays honest even under
+    /// `--include-ignored`. The service name carries the pid, and the entry is removed
     /// on the way out - but it is `#[ignore]`d because a panic in between would leave a real
     /// credential behind.
     #[test]
@@ -1019,11 +1019,8 @@ mod tests {
         let user = "round-trip";
         assert_ne!(service, SERVICE, "the tests own their own service name");
 
-        let credential = keyring::default::default_credential_builder()
-            .build(None, &service, user)
-            .expect("build a platform credential");
         let slot = Slot {
-            entry: Entry::new_with_credential(credential),
+            entry: Entry::new(&service, user).expect("build a platform credential"),
             name: format!("{service}/{user}"),
         };
 

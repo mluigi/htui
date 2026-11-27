@@ -261,7 +261,7 @@ impl Fingerprint {
             return None;
         }
         // HMAC accepts a key of any length, so this never fails; `ok()?` keeps it panic-free.
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_bytes()).ok()?;
+        let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key.as_bytes()).ok()?;
         mac.update(FINGERPRINT_APP_ID);
         Some(Self(mac.finalize().into_bytes().into()))
     }

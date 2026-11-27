@@ -20,7 +20,6 @@ use htui_agent::ssh::{
 use htui_agent::target_channel::{ExecSpec, StdinFrom, StdoutTo, TargetChannel as _};
 use htui_core::model::{BoxId, RunId, Target, TargetBinding, TargetId, TargetKind};
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::write_executable::write_executable;
@@ -86,10 +85,7 @@ fn dest() -> SshDest {
 }
 
 fn sha256_of(path: &Path) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(path).expect("the file reads"))
-    )
+    htui_core::prompt::digest::sha256_hex_bytes(&std::fs::read(path).expect("the file reads"))
 }
 
 /// A fake ssh, a control directory of the test's own and a fake helper on this box.

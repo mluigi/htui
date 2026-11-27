@@ -62,7 +62,6 @@ use htui_core::store::{
     WriteStore,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------------------------
@@ -2221,7 +2220,7 @@ async fn seq_is_gapless_turns_count_and_digest_reaches_the_step() {
         "a follow-up is the user's row"
     );
 
-    let expected = format!("{:x}", Sha256::digest(b"summarise the backlog"));
+    let expected = htui_core::prompt::digest::sha256_hex_bytes(b"summarise the backlog");
     let digest = log[0]
         .payload
         .get("digest")
@@ -2253,7 +2252,7 @@ async fn seq_is_gapless_turns_count_and_digest_reaches_the_step() {
 
 /// `sha256` of a string, as the lowercase hex the recorder writes.
 fn sha256_hex(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    htui_core::prompt::digest::sha256_hex(text)
 }
 
 /// `payload.digest` of a row.

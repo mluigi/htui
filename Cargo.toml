@@ -1,17 +1,17 @@
 [workspace]
-members  = ["crates/htui-core", "crates/htui", "crates/htui-store", "crates/htui-agent",
-            "crates/htui-orch", "crates/htui-worker", "crates/htui-mcp", "crates/htui-secrets",
-            "crates/htui-bench"]
+members = ["crates/htui-core", "crates/htui", "crates/htui-store", "crates/htui-agent",
+    "crates/htui-orch", "crates/htui-worker", "crates/htui-mcp", "crates/htui-secrets",
+    "crates/htui-bench"]
 resolver = "3"
 
 [workspace.package]
-edition      = "2024"
+edition = "2024"
 rust-version = "1.98"          # MSRV = the exact toolchain pin (T7/X9); see README "Toolchain"
-license      = "MIT"
-repository   = "https://git.mluigi.it/htui.git"
+license = "MIT"
+repository = "https://git.mluigi.it/htui.git"
 # Install from git or a checkout, not crates.io: `cargo install --git <repository> htui --locked`
 # or `cargo install --path crates/htui --locked`. Neither consults `publish`.
-publish      = false
+publish = false
 
 # Debug info is what made `target/` reach 161 GB and each of a dozen concurrent `rust-lld`
 # processes ~1.4 GB (measured 2026-09-11/12, MOD-2 milestone 9). `line-tables-only` keeps
@@ -50,163 +50,164 @@ opt-level = 3
 opt-level = 3
 
 [workspace.dependencies]
-htui-core          = { path = "crates/htui-core" }
-htui-store         = { path = "crates/htui-store" }
-htui-agent         = { path = "crates/htui-agent" }
-htui-orch          = { path = "crates/htui-orch" }
-htui-worker        = { path = "crates/htui-worker" }
-htui-mcp           = { path = "crates/htui-mcp" }
-htui-secrets       = { path = "crates/htui-secrets" }
-uuid               = { version = "1.26", features = ["v7", "serde"] }
-chrono             = { version = "0.4", features = ["serde"] }
-serde              = { version = "1", features = ["derive"] }
-serde_json         = "1"
-thiserror          = "2"
-tokio              = { version = "1.53", features = ["rt-multi-thread", "sync", "macros", "time",
-                       "process", "io-util", "fs"] }
-ratatui            = "0.30.2"
-crossterm          = { version = "0.29", features = ["event-stream"] }
-futures            = "0.3"     # StreamExt for crossterm::event::EventStream (V4)
+htui-core = { path = "crates/htui-core" }
+htui-store = { path = "crates/htui-store" }
+htui-agent = { path = "crates/htui-agent" }
+htui-orch = { path = "crates/htui-orch" }
+htui-worker = { path = "crates/htui-worker" }
+htui-mcp = { path = "crates/htui-mcp" }
+htui-secrets = { path = "crates/htui-secrets" }
+uuid = { version = "1.26", features = ["v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.53", features = ["rt-multi-thread", "sync", "macros", "time",
+    "process", "io-util", "fs"] }
+ratatui = "0.30.2"
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures = "0.3"     # StreamExt for crossterm::event::EventStream (V4)
 # MOD-57 M1 (plan P10): the in-pane editor. `portable-pty` runs `$EDITOR` on a pseudo-terminal
 # (`editor::pane`), `vt100` parses what it draws (`ui::editor_pane` copies the screen into the
 # frame). No features; one ratatui in the tree (`cargo tree -d`). Not `tui-term` (plan P10).
-portable-pty       = "0.9.0"
-vt100              = "0.16.2"
+portable-pty = "0.9.0"
+vt100 = "0.16.2"
 # MOD-57 M1 PD-10: unix process-group kill and a non-reaping `waitid` for the in-pane editor
 # (`editor::pane`), without `unsafe`. 1.1.4 with `process` is already in the graph (cap-std, fs4).
-rustix             = { version = "1.1", features = ["process"] }
-clap               = { version = "4", features = ["derive", "env"] }
-tracing            = "0.1"
+rustix = { version = "1.1", features = ["process"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-anyhow             = "1"
-insta              = "1.48"
-sqlx               = { version = "0.9.0", default-features = false, features = [
-                       "runtime-tokio", "postgres", "sqlite", "migrate", "macros",
-                       "chrono", "uuid", "json", "tls-rustls-ring-native-roots"] }
+anyhow = "1"
+insta = "1.48"
+sqlx = { version = "0.9.0", default-features = false, features = [
+    "runtime-tokio", "postgres", "sqlite", "migrate", "macros",
+    "chrono", "uuid", "json", "tls-rustls-ring-native-roots"] }
 # Pure-Rust secret-service (`zbus` + `async-io`) avoids dynamically linking `libdbus-1.so.3` so the
 # `htui` helper binary runs inside containers without `libdbus-1-3` (MOD-44 R1).
-keyring            = { version = "3.6.3", default-features = false, features = [
-                       "windows-native", "apple-native", "async-secret-service", "async-io",
-                       "crypto-rust"] }
+keyring = "4.2.0"
+# Dev only (`htui-store`'s keyring tests): `keyring::mock` is gone in 4.x; the mock store lives here.
+# Already in the lock as `keyring`'s own dependency.
+keyring-core = "1.1"
 # MOD-15 M6 D3 (ANA-10 §4.9 (6)): already compiled in as a dependency of `keyring` and `rustls`,
 # so this promotes a transitive crate to a declared one and compiles nothing
 # new. It is what wipes the DSN's buffer in `htui_store::Dsn` and in the masked `TextField`.
-zeroize            = "1.9"
-dirs               = "6"
-gethostname        = "1.1"
-sha2               = "0.10"
+zeroize = "1.9"
+dirs = "7.0.0"
+gethostname = "1.1"
+sha2 = "0.11.2"
 # MOD-9 D72 (OQ-15): skill attachment globs. `log` off; its other deps are already locked.
-globset            = { version = "0.4.20", default-features = false }
+globset = { version = "0.4.20", default-features = false }
 # MOD-7 D1: the box fingerprint, HMAC-SHA256 keyed by the OS machine identity. 0.12 because it
 # shares `digest 0.10` with `sha2` above and is already compiled on Linux (`secret-service` / `hkdf`).
-hmac               = "0.12"
+hmac = "0.13.0"
 # MOD-7 D1: `MachineGuid` on Windows (htui-store only). 0.6.1 is already in the lock via hyper-util.
-windows-registry   = "0.6"
+windows-registry = "0.100.0"
 # MOD-7 D6 (OQ-2 answered "use sysinfo"): OS version, CPU brand and total RAM on all three
 # platforms. `system` only: the defaults would also pull `component`, `disk`, `network` and `user`.
-sysinfo            = { version = "0.39.6", default-features = false, features = ["system"] }
-toml               = "1.1"
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
+toml = "1.1"
 # MOD-2 milestone 2 (ANA-4 §4.2, §8). The SDK version is exact-pinned: the protocol is the
 # contract, and a patch bump to it is a wire change until proven otherwise.
 agent-client-protocol = "=2.1.0"
-tokio-util            = { version = "0.7.19", features = ["compat"] }
-process-wrap          = { version = "10.0.0", features = ["tokio1", "creation-flags",
-                          "job-object", "process-group"] }
+tokio-util = { version = "0.7.19", features = ["compat"] }
+process-wrap = { version = "11.0.0", features = ["tokio1", "creation-flags",
+    "job-object", "process-group"] }
 # Windows only, and only to name `CREATE_NO_WINDOW`: `process-wrap`'s `CreationFlags` wraps the
 # `windows` crate's `PROCESS_CREATION_FLAGS` and exposes no constructor of its own. Same version as
 # `process-wrap`'s own dependency, so the tree holds one copy.
-windows               = { version = "0.62.2", features = ["Win32_System_Threading"] }
+windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
 # ACP edit_proposal.diff (htui-agent); milestone 4's previous_diff renderer (MOD-4 M3 plan OQ-4)
-similar               = "3.2.0"
+similar = "3.2.0"
 # ACP file access must remain beneath pinned session directories, including through symlinks.
-cap-std               = "3.4.5"
-which                 = "8.0.6"
+cap-std = "4.0.3"
+which = "8.0.6"
 # MOD-2 milestone 5 (plan D47): the probe compiles `VersionProbe.pattern` and compares a captured
 # version with `VersionProbe.min`. Both were already in the graph as transitive dependencies
 # (`regex 1.13.1`, `semver 1.0.28`), so declaring them adds no compiled crate.
-regex                 = "1.13"
-semver                = "1.0"
+regex = "1.13"
+semver = "1.0"
 # MOD-20 (plan D9): the installer's HTTP client, and since MOD-68 (D6) `htui-store`'s first-use
 # model fetch (`model::ensure_model`) too. `default-features = false` is load-bearing
 # (`default` = default-tls + charset + http2 + system-proxy). `rustls-no-provider` keeps ring —
 # sqlx's provider — the only one in the process; `install/http.rs` installs it explicitly, because
 # reqwest does **not** infer the single enabled provider and `Client::build` panics without one.
-reqwest               = { version = "0.13", default-features = false, features = [
-                          "rustls-no-provider", "stream", "system-proxy"] }
-rustls                = { version = "0.23", default-features = false, features = [
-                          "ring", "std", "tls12", "logging"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls-no-provider", "stream", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring", "std", "tls12", "logging"] }
 # MOD-20 T5 (blueprint B.4): naming the chunk type a body arrives in needs the crate that owns it
 # — `reqwest 0.13.5` re-exports `Bytes` nowhere. Already in the lock as reqwest's own dependency,
 # so this declaration adds a name and not a crate. The alternative, a `Vec<u8>` per chunk, copies
 # every chunk of a 682 MB body.
-bytes                 = "1"
+bytes = "1"
 # MOD-20 (plan D10): deflate-only zip, plain tar, pure-Rust gzip. The default feature sets buy
 # four decompressors and an AES stack nobody has an archive for; `tar`'s default `xattr` is a
 # unix-only extra with no use here.
-zip                   = { version = "8.6", default-features = false, features = ["deflate-flate2"] }
-tar                   = { version = "0.4", default-features = false }
-flate2                = "1.1"
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4", default-features = false }
+flate2 = "1.1"
 # MOD-20 (plan D11): free space without `unsafe` — `rustix` on unix, `windows-sys` on Windows,
 # both already in the lock.
-fs4                   = { version = "1.1", default-features = false, features = ["sync"] }
-sentry                = "0.49.2"
-sentry-anyhow         = "0.49.2"
-sentry-tracing        = "0.49.2"
-qdrant-client         = "1.19.0"
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
+sentry = "0.49.2"
+sentry-anyhow = "0.49.2"
+sentry-tracing = "0.49.2"
+qdrant-client = "1.19.0"
 # MOD-68 (ANA-23 §7.1): the embedder. `onnx_format` only: the `.rten` loader and the contrib ops
 # are not needed. Pure Rust, no build script needing a C compiler.
-rten                  = { version = "0.26.0", default-features = false, features = ["onnx_format"] }
-rten-tensor           = "0.26.0"
+rten = { version = "0.28.0", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28.0"
 # `fancy-regex`, not the default `onig`: no C build (ANA-23 §5.2).
-tokenizers            = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
-walkdir               = "2"
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+walkdir = "2"
 # MOD-4 milestone 3 (plan D22, D47): every read and every ref write of the isolator. No default
 # features: `sha1` is the only one of them we need and is named explicitly. The five that remain
 # are each tied to a call — `sha1` to every `ObjectId`, `parallel` to `Repository: Send`, `status`
 # to `is_dirty()`, `index` to `open_index()`, `max-performance-safe` to the pack cache OQ-5's
 # `copy_range` reads a commit range under. `worktree-mutation` is gone with D47: the five worktree
 # and merge verbs `gix` 0.87.1 lacks are spawned as `git` by `isolate/git.rs` (OQ-1).
-gix                   = { version = "0.87.1", default-features = false, features = [
-                          "sha1", "max-performance-safe", "parallel", "index", "status"] }
+gix = { version = "0.87.1", default-features = false, features = [
+    "sha1", "max-performance-safe", "parallel", "index", "status"] }
 
 # MOD-54 D1: the width of a display column and the boundary of a grapheme cluster, so the text
 # widgets count cells instead of code points. Both are already in the graph as transitive
 # dependencies of `ratatui-core` and `ratatui-widgets`, so declaring them adds a name and not a
 # crate. `0.2` is the same floor `ratatui` asks for (`>=0.2.0`), so the workspace keeps one
 # instance -- relaxing it to `0.1` would compile a second copy.
-unicode-width         = "0.2"
-unicode-segmentation   = "1.13"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
 # MOD-23 D236 (OQ-2): the agent form's `args` field as POSIX shell words. 1.1.1 is already compiled
 # as a dependency of agent-client-protocol, so this promotes a transitive crate and adds nothing.
-shell-words            = "1.1"
+shell-words = "1.1"
 # MOD-11 D1: already compiled (agent-client-protocol-schema); promoted, adds no crate. The MCP
 # server's tool input schemas are derived from each tool's argument struct.
-schemars               = "1.2"
+schemars = "1.2"
 # MOD-22 D264/D267 (OQ-5): the login pane's paste-back reads a `redirect_uri` nested in another
 # URL's query and compares loopback hosts. 2.5.8 is already compiled as a dependency of `reqwest`
 # and `tower-http`, so this promotes a transitive crate and adds nothing.
-url                    = "2.5"
+url = "2.5.9"
 # MOD-28 D4: the Runs pane's flow view (ANA-12). No default features: `sugiyama` would pull in
 # rust-sugiyama, petgraph and second copies of hashbrown/foldhash, and our layered layout sets
 # every position itself. MOD-71 D10: `crossterm` is `From<crossterm::event::MouseEvent>` for the
 # flow's mouse (`input.rs:218-300`); it turns on `ratatui/crossterm`, which the default-featured
 # `ratatui` already has, so `Cargo.lock` does not move. Adds one crate; its two dependencies
 # (`ratatui`, `thiserror`) are already locked.
-rataflow               = { version = "0.1", default-features = false, features = ["crossterm"] }
+rataflow = { version = "0.1", default-features = false, features = ["crossterm"] }
 # MOD-117 M2 R1 (W-L3): probe local port availability with `bind` alone, without calling
 # `listen`. 0.6.5 is already in the lock through `tokio` and `reqwest`, so nothing new is compiled.
-socket2                = "0.6"
+socket2 = "0.6"
 
 [workspace.lints.rust]
-unsafe_code                   = "forbid"
+unsafe_code = "forbid"
 missing_debug_implementations = "warn"
-unused_qualifications         = "warn"
+unused_qualifications = "warn"
 
 [workspace.lints.rustdoc]
 # Named lints, not the `rustdoc::all` group: a future rustc adding one cannot break the build
 # (blueprint A.4 reason 2). Inert outside `cargo doc`, so the TDD loop is untouched.
-broken_intra_doc_links   = "deny"
-private_intra_doc_links  = "deny"
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
 redundant_explicit_links = "deny"
 
 [workspace.lints.clippy]

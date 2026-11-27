@@ -60,7 +60,6 @@ use htui_core::store::{
     Result as StoreResult, SettingRung, StepFence, StoredSetting, UpdateOutcome, WriteStore,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::driver::{
@@ -2425,7 +2424,7 @@ async fn seq_gapless_and_turns<H: CaseHarness, S: WriteStore + htui_core::store:
         "seq_gapless_and_turns: every row of a turn carries that turn, the closing `done` included"
     );
 
-    let expected = format!("{:x}", Sha256::digest(PROMPT.as_bytes()));
+    let expected = htui_core::prompt::digest::sha256_hex(PROMPT);
     assert_eq!(
         str_at(&log[0], "digest"),
         Some(expected.as_str()),
@@ -3154,7 +3153,7 @@ async fn usage_deltas_sum_to_step_usage<
         "usage_deltas_sum_to_step_usage: run_step.usage is the sum of the step's usage rows"
     );
 
-    let digest = format!("{:x}", Sha256::digest(PROMPT.as_bytes()));
+    let digest = htui_core::prompt::digest::sha256_hex(PROMPT);
     let carried: Vec<String> = calls
         .into_iter()
         .filter_map(|call| call.prompt_digest)
