@@ -19,6 +19,11 @@ freshness
   suspect: pin since 2026-11-04
   note: the shaders moved but the rule holds
 
+nearest entries
+  candidates for a person to judge, by raw cosine; nothing acts on them
+  0.912 · Asset dir · retired
+  0.700 · Error crates · active
+
 usage
   shown 12 · done 9 · failed 2; since the last confirm: shown 3 · failed 1
 
@@ -27,10 +32,5 @@ shown in
   2026-11-05 a3000000 - failed · 1 steps, 1 failed
 
 revisions
-  v3 2026-11-04 suspected suspect by htui
-  v2 2026-11-03 reconfirmed active by person
-  v1 2026-11-02 created active by htui
-
-
 
 j/k scroll · c re-confirm · t trust · p pin · Esc back

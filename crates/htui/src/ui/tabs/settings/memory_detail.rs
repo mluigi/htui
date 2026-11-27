@@ -1,9 +1,11 @@
 //! One memory entry's detail (MOD-166 M3 D9): why it is in the project's prompts, the evidence it
-//! rests on, what keeps it fresh, how its prompts went, the runs that showed it and its history.
+//! rests on, what keeps it fresh, the nearest entries (MOD-167 M2), how its prompts went, the runs
+//! that showed it and its history.
 //!
 //! Pure: [`detail_lines`] draws from the row the memory pane lists plus the store's
 //! [`MemoryDetail`] answer, and the pane scrolls what it returns. The sections are a heading line
-//! then indented lines; a fact with nothing to say reads `none`.
+//! then indented lines; a fact with nothing to say reads `none`. The nearest entries are
+//! candidates for a person to judge: the section is read-only and nothing acts on them.
 //!
 //! [`detail_lines`]: crate::ui::tabs::settings::memory_detail::detail_lines
 //! [`MemoryDetail`]: crate::memory::MemoryDetail
@@ -21,6 +23,14 @@ pub const READING: &str = "reading...";
 
 /// The opening of a reply-fed section whose read was refused: `read failed: <message>`.
 pub const READ_FAILED: &str = "read failed";
+
+/// What the `nearest entries` section says about its rows (MOD-167 M2 S10): the indexer's cosine
+/// is a hint, not a verdict.
+pub const NEAREST_LABEL: &str =
+    "candidates for a person to judge, by raw cosine; nothing acts on them";
+
+/// The `nearest entries` section of an entry no indexer pass has checked at its current version.
+pub const NOT_CHECKED: &str = "not checked yet";
 
 /// The separator of a line's segments.
 const DOT: &str = " \u{b7} ";
@@ -64,7 +74,8 @@ impl<'a> DetailRead<'a> {
     }
 }
 
-/// The lines of `entry`'s detail at `width` cells: six sections, in D9's order.
+/// The lines of `entry`'s detail at `width` cells: seven sections, in D9's order (MOD-167 M2
+/// put the nearest entries after the freshness).
 #[must_use]
 pub fn detail_lines(
     entry: &MemoryEntry,
@@ -147,6 +158,29 @@ pub fn detail_lines(
         ),
         theme.base,
     );
+
+    out.heading("nearest entries");
+    out.line(NEAREST_LABEL, theme.dim);
+    match read {
+        DetailRead::Read(detail) => match &detail.neighbours {
+            None => out.line(NOT_CHECKED, theme.dim),
+            Some(rows) if rows.is_empty() => out.none(),
+            Some(rows) => {
+                for row in rows {
+                    out.line(
+                        &format!(
+                            "{:.3}{DOT}{}{DOT}{}",
+                            row.cosine,
+                            row.subject,
+                            row.state.as_str()
+                        ),
+                        theme.base,
+                    );
+                }
+            }
+        },
+        _ => out.pending(read),
+    }
 
     out.heading("usage");
     let usage = entry.usage;
@@ -321,4 +355,184 @@ fn short(id: &str) -> String {
 /// A commit's first [`COMMIT_SHOWN`] characters.
 fn commit_shown(commit: &str) -> String {
     commit.chars().take(COMMIT_SHOWN).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DetailRead, NEAREST_LABEL, NOT_CHECKED, READ_FAILED, READING, detail_lines};
+    use crate::memory::MemoryDetail;
+    use crate::ui::Theme;
+    use chrono::{TimeZone as _, Utc};
+    use htui_core::fixtures::ids;
+    use htui_core::model::{
+        MemoryEntry, MemoryEntryId, MemoryFreshness, MemoryKind, MemoryNeighbour, MemorySource,
+        MemoryState, MemoryUsage,
+    };
+
+    fn entry() -> MemoryEntry {
+        let at = Utc
+            .with_ymd_and_hms(2026, 11, 1, 9, 30, 0)
+            .single()
+            .expect("a valid instant");
+        MemoryEntry {
+            id: MemoryEntryId::new(),
+            project_id: ids::PROJECT_VULKAN,
+            kind: MemoryKind::Fact,
+            subject: "Shader dir".to_owned(),
+            body: "Shaders live under assets/shaders.".to_owned(),
+            state: MemoryState::Active,
+            version: 1,
+            confirmed_at: at,
+            superseded_by: None,
+            created_by: ids::USER,
+            created_at: at,
+            updated_at: at,
+            source: MemorySource::Person,
+            provenance: None,
+            evidence: None,
+            usage: MemoryUsage::default(),
+            freshness: MemoryFreshness::default(),
+        }
+    }
+
+    fn neighbour(subject: &str, state: MemoryState, cosine: f32) -> MemoryNeighbour {
+        MemoryNeighbour {
+            entry: MemoryEntryId::new(),
+            subject: subject.to_owned(),
+            state,
+            cosine,
+        }
+    }
+
+    fn detail(neighbours: Option<Vec<MemoryNeighbour>>) -> MemoryDetail {
+        MemoryDetail {
+            neighbours,
+            ..MemoryDetail::default()
+        }
+    }
+
+    /// Every drawn line as text, at 100 cells.
+    fn drawn(read: DetailRead<'_>) -> Vec<String> {
+        detail_lines(&entry(), read, 100, &Theme::default())
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The `nearest entries` section, without its heading: up to the next blank line.
+    fn nearest(read: DetailRead<'_>) -> Vec<String> {
+        let lines = drawn(read);
+        let start = lines
+            .iter()
+            .position(|line| line == "nearest entries")
+            .expect("the section is drawn");
+        lines[start + 1..]
+            .iter()
+            .take_while(|line| !line.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    fn label() -> String {
+        format!("  {NEAREST_LABEL}")
+    }
+
+    /// S10: the section sits after `freshness` and before `usage`, and says what its rows are.
+    #[test]
+    fn the_nearest_section_follows_freshness_and_opens_with_its_label() {
+        let read = detail(None);
+        let lines = drawn(DetailRead::Read(&read));
+        let position = |heading: &str| {
+            lines
+                .iter()
+                .position(|line| line == heading)
+                .unwrap_or_else(|| panic!("{heading} is drawn"))
+        };
+
+        assert!(position("freshness") < position("nearest entries"));
+        assert!(position("nearest entries") < position("usage"));
+        assert_eq!(
+            NEAREST_LABEL,
+            "candidates for a person to judge, by raw cosine; nothing acts on them"
+        );
+        assert_eq!(nearest(DetailRead::Read(&read))[0], label());
+    }
+
+    /// S10: no check of the entry's version reads `not checked yet`, dim.
+    #[test]
+    fn no_check_reads_not_checked_yet() {
+        let read = detail(None);
+
+        assert_eq!(
+            nearest(DetailRead::Read(&read)),
+            [label(), format!("  {NOT_CHECKED}")]
+        );
+        assert_eq!(NOT_CHECKED, "not checked yet");
+
+        let theme = Theme::default();
+        let lines = detail_lines(&entry(), DetailRead::Read(&read), 100, &theme);
+        let styled = |text: &str| {
+            lines
+                .iter()
+                .find(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                        == text
+                })
+                .unwrap_or_else(|| panic!("{text} is drawn"))
+                .style
+        };
+        assert_eq!(styled(&label()), theme.dim);
+        assert_eq!(styled(&format!("  {NOT_CHECKED}")), theme.dim);
+    }
+
+    /// S10: a check that found nothing reads `none`.
+    #[test]
+    fn a_check_that_found_nothing_reads_none() {
+        let read = detail(Some(Vec::new()));
+
+        assert_eq!(
+            nearest(DetailRead::Read(&read)),
+            [label(), "  none".to_owned()]
+        );
+    }
+
+    /// S10: a row reads cosine to three decimals, the neighbour's subject and its state, in the
+    /// order the store answered (cosine descending); a retired neighbour is listed too.
+    #[test]
+    fn rows_read_cosine_subject_and_state_in_cosine_order() {
+        let read = detail(Some(vec![
+            neighbour("Shader dir", MemoryState::Retired, 0.912),
+            neighbour("Error crates", MemoryState::Active, 0.7),
+        ]));
+
+        assert_eq!(
+            nearest(DetailRead::Read(&read)),
+            [
+                label(),
+                "  0.912 \u{b7} Shader dir \u{b7} retired".to_owned(),
+                "  0.700 \u{b7} Error crates \u{b7} active".to_owned(),
+            ]
+        );
+    }
+
+    /// Before the answer the section says `reading...` under its label; a refused read says why.
+    #[test]
+    fn the_section_says_reading_before_an_answer() {
+        assert_eq!(
+            nearest(DetailRead::Reading),
+            [label(), format!("  {READING}")]
+        );
+        assert_eq!(
+            nearest(DetailRead::Failed("down")),
+            [label(), format!("  {READ_FAILED}: down")]
+        );
+    }
 }
