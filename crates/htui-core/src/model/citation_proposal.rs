@@ -46,7 +46,7 @@ pub struct CitationAmend {
     pub priority: Option<Priority>,
 }
 
-/// Arguments of [`DraftStore::propose_citation`](crate::store::DraftStore::propose_citation). No
+/// Arguments of `DraftStore::propose_citation` (T3 adds the method). No
 /// timestamp: the store's clock stamps `created_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewCitationProposal {
