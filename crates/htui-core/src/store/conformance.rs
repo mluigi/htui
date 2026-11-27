@@ -1164,6 +1164,7 @@ pub const INDEX_CHANGES_CASES: &[&str] = &[
     "index_transcripts_leave_out_a_chat_without_an_item",
     "index_transcript_heads_are_each_item_run_steps_last_seq",
     "index_events_read_the_named_events_in_order",
+    "index_changes_list_a_memory_entry_written_after_since",
 ];
 
 /// Runs one [`INDEX_CHANGES_CASES`] case by name against an already-loaded store. Every arm is
@@ -1225,6 +1226,9 @@ async fn run_index_changes_case_inline<S: WriteStore + IndexChangesStore>(name: 
         }
         "index_events_read_the_named_events_in_order" => {
             Box::pin(index_events_read_the_named_events_in_order(store)).await;
+        }
+        "index_changes_list_a_memory_entry_written_after_since" => {
+            Box::pin(index_changes_list_a_memory_entry_written_after_since(store)).await;
         }
         other => panic!(
             "unknown index changes case `{other}`; INDEX_CHANGES_CASES and run_index_changes_case \

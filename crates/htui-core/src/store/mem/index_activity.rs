@@ -3,7 +3,7 @@
 use super::*;
 
 impl State {
-    /// [`MemStore::index_changes`]'s body: the four arms of `PgStore`'s `UNION`.
+    /// [`MemStore::index_changes`]'s body: the six arms of `PgStore`'s `UNION`.
     pub(super) fn index_changes(
         &self,
         asked: &HashSet<ProjectId>,
@@ -65,6 +65,16 @@ impl State {
                     .or_default()
                     .noted_items
                     .insert(item.id);
+            }
+        }
+        // MOD-167 M1's sixth arm: a memory entry written after `since`, in any state.
+        for entry in self.memory_entries.values() {
+            if asked.contains(&entry.project_id) && entry.updated_at > since {
+                projects
+                    .entry(entry.project_id)
+                    .or_default()
+                    .memory_entries
+                    .insert(entry.id);
             }
         }
         changes

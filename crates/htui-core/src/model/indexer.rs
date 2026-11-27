@@ -1,6 +1,7 @@
 //! The knowledge index's collections and the lease that names their one indexer (MOD-159 M1,
 //! plan D1, D3; `0038_indexer_lease.sql`), what changed since a pass (MOD-159 M2, plan D2, D3),
-//! a pass request (MOD-159 M3, plan D2, D4), and notes and transcripts (MOD-112 M3, plan D6, D8).
+//! a pass request (MOD-159 M3, plan D2, D4), notes and transcripts (MOD-112 M3, plan D6, D8), and
+//! memory entries (MOD-167 M1).
 //!
 //! Each workspace has its own Qdrant collection and there is one global one
 //! ([`IndexedCollection`]). Exactly one htui process indexes a collection: the holder of its
@@ -24,7 +25,7 @@ use uuid::Uuid;
 
 use crate::model::event::EventKind;
 use crate::model::ids::{
-    BoxId, DocumentId, ItemId, ProjectId, RequirementId, RunId, StepId, WorkspaceId,
+    BoxId, DocumentId, ItemId, MemoryEntryId, ProjectId, RequirementId, RunId, StepId, WorkspaceId,
 };
 
 /// The prefix of a workspace's collection name; the workspace's UUID follows it in simple form.
@@ -222,6 +223,7 @@ impl IndexChanges {
                 || !changes.requirements.is_empty()
                 || !changes.owner_documents.is_empty()
                 || !changes.noted_items.is_empty()
+                || !changes.memory_entries.is_empty()
                 || changes
                     .transcripts
                     .iter()
@@ -243,6 +245,10 @@ pub struct ProjectChanges {
     /// Items of the project that gained a note created after the instant (MOD-112 M3 plan D8).
     /// A note never moves its item's own points, so a noted item is not in `items` for it.
     pub noted_items: BTreeSet<ItemId>,
+    /// The project's memory entries whose `updated_at` is after the instant, in any state
+    /// (MOD-167 M1 S6): a retire or a supersede moves `updated_at`, so a closed entry is listed
+    /// too, and the pass dooms its points.
+    pub memory_entries: BTreeSet<MemoryEntryId>,
     /// The project's steps whose transcript moved past the cursor (MOD-112 M3 plan D8): filled by
     /// the job from [`index_transcripts`](crate::store::IndexChangesStore::index_transcripts)
     /// through [`IndexChanges::add_transcripts`], never by `index_changes`.
@@ -335,7 +341,7 @@ mod tests {
         keyed.add_transcripts(vec![step_of(project, 1)]);
         assert!(keyed.has_work(), "one key is work");
 
-        let rows: [fn(&mut ProjectChanges); 4] = [
+        let rows: [fn(&mut ProjectChanges); 5] = [
             |changes| {
                 changes.items.insert(ItemId::new());
             },
@@ -347,6 +353,9 @@ mod tests {
             },
             |changes| {
                 changes.noted_items.insert(ItemId::new());
+            },
+            |changes| {
+                changes.memory_entries.insert(MemoryEntryId::new());
             },
         ];
         for (index, add) in rows.into_iter().enumerate() {

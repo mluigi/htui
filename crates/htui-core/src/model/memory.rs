@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::model::hierarchy::Project;
 use crate::model::ids::{
     AgentId, BoxId, ItemId, MemoryEntryId, ProjectId, RepoId, RequirementId, RunId, StepId, UserId,
 };
@@ -56,6 +57,30 @@ str_enum!(
         Lesson => "lesson",
     }
 );
+
+str_enum!(
+    /// Whose memory an entry is, as the knowledge index records it (MOD-167 M1 S4): the payload's
+    /// `scope`. There is no global variant yet; MOD-168 adds it.
+    MemoryScope {
+        /// An entry of an ordinary project.
+        Project => "project",
+        /// An entry of a workspace's scope row (MOD-147).
+        Workspace => "workspace",
+    }
+);
+
+impl MemoryScope {
+    /// The scope of an entry of `project`: [`Self::Workspace`] exactly when the row is a
+    /// workspace's scope row ([`Project::owner_workspace_id`] is set), else [`Self::Project`].
+    #[must_use]
+    pub const fn of(project: &Project) -> Self {
+        if project.owner_workspace_id.is_some() {
+            Self::Workspace
+        } else {
+            Self::Project
+        }
+    }
+}
 
 str_enum!(
     /// `memory_entry.state` (MOD-163 plan D1, D4). `active` and `suspect` are **live**: at most one
@@ -885,10 +910,42 @@ pub enum MemoryTextError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ids::WorkspaceId;
     use crate::scrub::MinimalScrubber;
 
     fn plain() -> MinimalScrubber {
         MinimalScrubber::new(Vec::<String>::new())
+    }
+
+    fn project_row(slug: &str, owner_workspace_id: Option<WorkspaceId>) -> Project {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).expect("a valid instant");
+        Project {
+            id: ProjectId::new(),
+            slug: slug.to_owned(),
+            name: slug.to_owned(),
+            description: String::new(),
+            project_type: "software".to_owned(),
+            owner_workspace_id,
+            secret_provider: None,
+            secret_scope: None,
+            settings: Value::Null,
+            target_id: None,
+            created_by: UserId::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// MOD-167 M1 S4: an entry is `workspace`-scoped exactly when its project row is a workspace's
+    /// scope row.
+    #[test]
+    fn memory_scope_is_workspace_exactly_on_a_scope_row() {
+        let plain_project = project_row("htui", None);
+        let scope_row = project_row("@platform", Some(WorkspaceId::new()));
+        assert_eq!(MemoryScope::of(&plain_project), MemoryScope::Project);
+        assert_eq!(MemoryScope::of(&scope_row), MemoryScope::Workspace);
+        assert_eq!(MemoryScope::Project.as_str(), "project");
+        assert_eq!(MemoryScope::Workspace.as_str(), "workspace");
     }
 
     #[test]

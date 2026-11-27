@@ -1508,6 +1508,97 @@ pub(super) async fn index_changes_list_an_item_that_gained_a_note<
     );
 }
 
+/// MOD-167 M1 T1: a memory entry written after `since`, in any state, is listed under
+/// `memory_entries`: one written before it is not, retiring one moves its `updated_at` so it is
+/// listed, a project not asked is left out, and a workspace's scope row lists its own.
+pub(super) async fn index_changes_list_a_memory_entry_written_after_since<
+    S: WriteStore + IndexChangesStore,
+>(
+    store: &S,
+) {
+    const CASE: &str = "index_changes_list_a_memory_entry_written_after_since";
+    let before = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_HTUI,
+        "Written before",
+        "Written before `since`.",
+    )
+    .await;
+    let since = index_since(CASE, store).await;
+    assert_eq!(
+        index_changes_of(CASE, store, &[ids::PROJECT_HTUI], since).await,
+        IndexChanges::default(),
+        "{CASE}: an entry written before `since` is not listed"
+    );
+
+    let after = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_HTUI,
+        "Written after",
+        "Written after `since`.",
+    )
+    .await;
+    let other = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_AGY,
+        "Agy's entry",
+        "Another project's.",
+    )
+    .await;
+    let scope = memory_create(
+        CASE,
+        store,
+        ids::PROJECT_SCOPE_PLATFORM,
+        "The workspace's entry",
+        "A scope row's.",
+    )
+    .await;
+    let memory = |entries: &[MemoryEntryId]| ProjectChanges {
+        memory_entries: entries.iter().copied().collect(),
+        ..ProjectChanges::default()
+    };
+    assert_eq!(
+        index_changes_of(CASE, store, &[ids::PROJECT_HTUI], since).await,
+        index_changes_with([(ids::PROJECT_HTUI, memory(&[after.id]))]),
+        "{CASE}: the entry after `since` is listed; the one before is not, nor is agy's"
+    );
+
+    memory_updated(
+        CASE,
+        store
+            .retire_memory_entry(before.id, 1, ids::USER, Some(ids::BOX))
+            .await
+            .expect(CASE),
+    );
+    assert_eq!(
+        index_changes_of(CASE, store, &[ids::PROJECT_HTUI], since).await,
+        index_changes_with([(ids::PROJECT_HTUI, memory(&[before.id, after.id]))]),
+        "{CASE}: retiring an entry moves its `updated_at`, so it is listed in any state"
+    );
+    assert_eq!(
+        index_changes_of(
+            CASE,
+            store,
+            &[
+                ids::PROJECT_HTUI,
+                ids::PROJECT_AGY,
+                ids::PROJECT_SCOPE_PLATFORM
+            ],
+            since
+        )
+        .await,
+        index_changes_with([
+            (ids::PROJECT_HTUI, memory(&[before.id, after.id])),
+            (ids::PROJECT_AGY, memory(&[other.id])),
+            (ids::PROJECT_SCOPE_PLATFORM, memory(&[scope.id])),
+        ]),
+        "{CASE}: each asked project, a scope row under itself"
+    );
+}
+
 /// MOD-112 M3 plan D8: `index_notes` answers every note of the project's items in
 /// `(created_at, id)` order, a person's and an agent's (with its step) alike, and no other
 /// project's.

@@ -202,7 +202,7 @@ async fn demo_store_loads_the_fixture() {
     );
     assert_eq!(
         conformance::INDEX_CHANGES_CASES.len(),
-        13,
-        "MOD-159 M2's seven and MOD-112 M3's six change-read cases"
+        14,
+        "MOD-159 M2's seven, MOD-112 M3's six and MOD-167 M1's one change-read cases"
     );
 }

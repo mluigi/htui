@@ -48,10 +48,13 @@ pub trait IndexChangesStore: Send + Sync {
     /// `updated_at` is after it or that gained a document version created after it (listed under
     /// the item's current project), requirements whose `updated_at` is after it, owner documents
     /// created after it, and items that gained a note created after it (under
-    /// [`ProjectChanges::noted_items`], MOD-112 M3). A project with no such row has no entry; an
-    /// empty `projects` answers empty. [`ProjectChanges::transcripts`] is always empty here.
+    /// [`ProjectChanges::noted_items`], MOD-112 M3), and memory entries whose `updated_at` is
+    /// after it, in any state (under [`ProjectChanges::memory_entries`], MOD-167 M1: a retire
+    /// moves `updated_at`). A project with no such row has no entry; an empty `projects` answers
+    /// empty. [`ProjectChanges::transcripts`] is always empty here.
     ///
     /// [`ProjectChanges::noted_items`]: crate::model::ProjectChanges::noted_items
+    /// [`ProjectChanges::memory_entries`]: crate::model::ProjectChanges::memory_entries
     /// [`ProjectChanges::transcripts`]: crate::model::ProjectChanges::transcripts
     ///
     /// # Errors

@@ -7,7 +7,7 @@
 //! (`set_updated_at`); a document's `created_at` is its writer's, so a writer whose clock lags the
 //! server's by more than the caller's overlap is left to the full reconcile.
 //!
-//! One statement of four arms joined by `UNION`, not four round trips: an item edited and given a
+//! One statement of six arms joined by `UNION`, not six round trips: an item edited and given a
 //! document version in the same window comes back once, and every arm reads the same snapshot.
 //! An item document is listed under the item's project (it joins `item`), which
 //! `fk_document_item_project` pins to the document's own anyway.
@@ -20,13 +20,16 @@
 //! whatever the run's status, kind or phase. `session_event`'s primary key `(run_step_id, seq)`
 //! serves the `max(seq)` probe, the `seq > seen` range and the `(step, seq)` lookups, so there
 //! is no migration.
+//!
+//! MOD-167 M1 adds a sixth arm, a memory entry whose `updated_at` is after `since` in any state
+//! (a retire moves it), served by `idx_memory_entry_updated_at`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    DocumentId, EventKind, IndexChanges, ItemId, Note, ProjectChanges, ProjectId, RequirementId,
-    RunId, SessionEvent, StepId, StepTranscript, TranscriptKey,
+    DocumentId, EventKind, IndexChanges, ItemId, MemoryEntryId, Note, ProjectChanges, ProjectId,
+    RequirementId, RunId, SessionEvent, StepId, StepTranscript, TranscriptKey,
 };
 use htui_core::store::{IndexChangesStore, Result, StoreError};
 use uuid::Uuid;
@@ -69,6 +72,9 @@ impl IndexChangesStore for PgStore {
             SELECT 'note', i.project_id, i.id
               FROM item_note n JOIN item i ON i.id = n.item_id
              WHERE i.project_id = ANY($1) AND n.created_at > $2
+            UNION
+            SELECT 'memory', m.project_id, m.id
+              FROM memory_entry m WHERE m.project_id = ANY($1) AND m.updated_at > $2
             "#,
             &asked,
             since,
@@ -95,6 +101,11 @@ impl IndexChangesStore for PgStore {
                 }
                 "note" => {
                     entry.noted_items.insert(ItemId::from_uuid(row.id));
+                }
+                "memory" => {
+                    entry
+                        .memory_entries
+                        .insert(MemoryEntryId::from_uuid(row.id));
                 }
                 other => {
                     return Err(StoreError::Backend(format!(
