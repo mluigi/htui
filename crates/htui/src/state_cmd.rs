@@ -1051,7 +1051,7 @@ pub struct SearchDoc {
 pub struct HitDoc {
     /// The item's or requirement's key.
     pub key: String,
-    /// `item`, `document`, `requirement`, `note` or `transcript`.
+    /// `item`, `document`, `requirement`, `note`, `transcript` or `memory`.
     pub place: &'static str,
     /// The document's kind, on document hits.
     pub document_kind: Option<String>,
@@ -1085,7 +1085,8 @@ impl From<&Hit> for HitDoc {
                 Some(phase.clone()),
                 Some(kind.as_str()),
             ),
-            None => (None, None, None),
+            // MOD-167 M1 S11: a memory hit adds no key; `place` says `memory`.
+            Some(HitAbout::Memory { .. }) | None => (None, None, None),
         };
         Self {
             key: hit.key.clone(),
@@ -1993,6 +1994,44 @@ mod tests {
         for field in ["by", "phase", "event_kind"] {
             assert!(item.get(field).is_some(), "`{field}` prints as null");
         }
+    }
+
+    /// MOD-167 M1 S11: `--search-items --json` keeps `HitDoc`'s fields for a memory hit: `place`
+    /// is `memory`, and `by`, `phase` and `event_kind` print as null. No new key.
+    #[test]
+    fn search_json_of_a_memory_hit_keeps_the_fields() {
+        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope};
+        use htui_store::vector::HitAbout;
+        use serde_json::{Value::Null, json};
+
+        let memory = Hit {
+            owner: Owner::Memory(MemoryEntryId(Uuid::nil())),
+            key: "htui".into(),
+            about: Some(HitAbout::Memory {
+                kind: MemoryKind::Gotcha,
+                scope: MemoryScope::Project,
+                subject: "Qdrant create flakes".into(),
+                body: "Retry the create once under load.".into(),
+            }),
+            ..hit(PointType::Memory, None)
+        };
+        let value = serde_json::to_value(HitDoc::from(&memory)).expect("serialises");
+        assert_eq!(
+            ["key", "place", "by", "phase", "event_kind", "document_kind"]
+                .map(|field| value[field].clone()),
+            [json!("htui"), json!("memory"), Null, Null, Null, Null]
+        );
+        let item =
+            serde_json::to_value(HitDoc::from(&hit(PointType::Item, None))).expect("serialises");
+        let keys = |value: &serde_json::Value| {
+            value
+                .as_object()
+                .expect("an object")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&value), keys(&item), "no new key");
     }
 
     #[test]

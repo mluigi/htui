@@ -1842,10 +1842,11 @@ fn index_refusal(err: StoreError) -> IndexAnswer {
 }
 
 /// Where `hit` matched, before a closed item's resolution or a withdrawn requirement's state:
-/// `item`, `<kind> document`, `requirement`, a note's author (`note (person)`, `note (agent)`) or
-/// a transcript event's kind and its step's phase (`agent text (implement)`, MOD-112 M3 D12). The
-/// CLI's [`format_hit`] and the overlay's row both word it here, so the two cannot drift; each
-/// strips control characters from it, since a phase and a document kind are stored text.
+/// `item`, `<kind> document`, `requirement`, a note's author (`note (person)`, `note (agent)`), a
+/// transcript event's kind and its step's phase (`agent text (implement)`, MOD-112 M3 D12) or a
+/// memory entry's kind (`memory (gotcha)`, MOD-167 M1 S11). The CLI's [`format_hit`] and the
+/// overlay's row both word it here, so the two cannot drift; each strips control characters from
+/// it, since a phase and a document kind are stored text.
 #[must_use]
 pub fn place_word(hit: &Hit) -> String {
     match (hit.point_type, &hit.about) {
@@ -1861,8 +1862,13 @@ pub fn place_word(hit: &Hit) -> String {
         (PointType::Transcript, Some(HitAbout::Transcript { kind, phase, .. })) => {
             format!("{} ({phase})", event_word(*kind))
         }
+        (PointType::Memory, Some(HitAbout::Memory { kind, .. })) => {
+            format!("memory ({})", kind.as_str())
+        }
         // A hit without its row, which no index writes: the bare type.
-        (PointType::Note | PointType::Transcript, _) => hit.point_type.as_str().to_owned(),
+        (PointType::Note | PointType::Transcript | PointType::Memory, _) => {
+            hit.point_type.as_str().to_owned()
+        }
     }
 }
 
@@ -2121,6 +2127,44 @@ mod tests {
             assert!(line.contains(&format!(" {place} ")), "{line}");
             assert!(!line.contains(" item "), "{line}");
         }
+    }
+
+    /// MOD-167 M1 S11: a memory hit says its kind, `memory (gotcha)`; the bare `memory` when the
+    /// hit has no row. It has no resolution or state, so no suffix follows.
+    #[test]
+    fn a_memory_hit_prints_its_kind() {
+        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope};
+        use htui_store::vector::HitAbout;
+
+        let memory = |kind: MemoryKind| Hit {
+            point_type: PointType::Memory,
+            owner: Owner::Memory(MemoryEntryId(Uuid::nil())),
+            key: "htui".into(),
+            about: Some(HitAbout::Memory {
+                kind,
+                scope: MemoryScope::Project,
+                subject: "Qdrant create flakes".into(),
+                body: "Retry the create once under load.".into(),
+            }),
+            ..hit(PointType::Memory, None)
+        };
+        for (kind, place) in [
+            (MemoryKind::Gotcha, "memory (gotcha)"),
+            (MemoryKind::Fact, "memory (fact)"),
+            (MemoryKind::Decision, "memory (decision)"),
+            (MemoryKind::Lesson, "memory (lesson)"),
+        ] {
+            let hit = memory(kind);
+            assert_eq!(place_word(&hit), place, "{hit:?}");
+            let line = format_hit(&hit);
+            assert!(line.starts_with("htui"), "{line}");
+            assert!(line.contains(&format!(" {place} ")), "{line}");
+        }
+        let bare = Hit {
+            about: None,
+            ..memory(MemoryKind::Gotcha)
+        };
+        assert_eq!(place_word(&bare), "memory");
     }
 
     #[test]

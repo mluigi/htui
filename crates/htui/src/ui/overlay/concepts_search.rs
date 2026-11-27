@@ -93,6 +93,10 @@ pub const EMPTY_QUERY: &str = "type a query first";
 pub const OWNER_DOCUMENT: &str =
     "a project or workspace document: open it from Settings › Hierarchy";
 
+/// `Enter` on a memory entry (MOD-167 M1 S11): no tab opens it yet, so nothing is revealed and the
+/// overlay stays open.
+pub const MEMORY_ENTRY: &str = "a memory entry: nothing to open from here";
+
 /// A search that found nothing. `reindex` is `ConceptsReindex`'s label through `CONCEPTS_QUERY`
 /// (MOD-67 M6 D4); with none bound the hint goes.
 #[must_use]
@@ -316,6 +320,7 @@ impl ConceptsSearch {
                     ctx.emit(Action::Overlay(OverlayAction::Close));
                     ctx.emit(Action::Reveal(target));
                 }
+                None if matches!(hit.owner, Owner::Memory(_)) => self.notice = Some(MEMORY_ENTRY),
                 None => self.notice = Some(OWNER_DOCUMENT),
             }
         }
@@ -605,8 +610,9 @@ impl Overlay for ConceptsSearch {
 /// its requirement, with the key the tab's miss sentence names (D235, blueprint D248); a
 /// transcript hit reveals its item on the Runs sub-tab at the event's step (MOD-112 M3 D12,
 /// MOD-69 D8), from where `Enter` replays the step. `None` for a project's or a workspace's own
-/// document (MOD-147 M4 D10): it opens from Settings, not a tab `Reveal` reaches; and for a note
-/// or a step hit without its [`HitAbout`], which names no item to open.
+/// document (MOD-147 M4 D10): it opens from Settings, not a tab `Reveal` reaches; for a memory
+/// entry (MOD-167 M1 S11): no tab opens it; and for a note or a step hit without its
+/// [`HitAbout`], which names no item to open.
 fn target(hit: &Hit) -> Option<RevealTarget> {
     match hit.owner {
         Owner::Item(id) => Some(RevealTarget::Item {
@@ -617,7 +623,7 @@ fn target(hit: &Hit) -> Option<RevealTarget> {
             id,
             key: hit.key.clone(),
         }),
-        Owner::Document(_) => None,
+        Owner::Document(_) | Owner::Memory(_) => None,
         Owner::Note(_) | Owner::Step(_) => match hit.about.as_ref()? {
             HitAbout::Note { item, .. } => Some(RevealTarget::Item {
                 id: *item,
@@ -631,6 +637,8 @@ fn target(hit: &Hit) -> Option<RevealTarget> {
                 run: Some(*run),
                 step: Some(*step),
             }),
+            // A note or a step owner never carries a memory row.
+            HitAbout::Memory { .. } => None,
         },
     }
 }
@@ -1362,6 +1370,48 @@ mod tests {
         bench.code(&mut search, KeyCode::Enter);
         assert!(bench.emit.take().is_empty(), "no close, no reveal");
         assert!(bench.render(&search).contains(OWNER_DOCUMENT));
+
+        bench.code(&mut search, KeyCode::Down);
+        bench.code(&mut search, KeyCode::Enter);
+        let emitted = bench.emit.take();
+        assert!(matches!(emitted[0], Action::Overlay(OverlayAction::Close)));
+        assert!(matches!(
+            &emitted[1],
+            Action::Reveal(RevealTarget::Item { id, .. }) if *id == ids::HTUI_FEAT_1
+        ));
+    }
+
+    /// MOD-167 M1 S11: a memory hit's row says its kind, and `Enter` on it reveals nothing, keeps
+    /// the overlay open and says so without sending the reader to Settings; the next hit still
+    /// reveals.
+    #[test]
+    fn a_memory_hit_names_its_kind_and_opens_nothing() {
+        use htui_core::model::{MemoryEntryId, MemoryKind, MemoryScope};
+
+        let memory = Hit {
+            point_type: PointType::Memory,
+            owner: Owner::Memory(MemoryEntryId::new()),
+            key: "htui".to_owned(),
+            about: Some(HitAbout::Memory {
+                kind: MemoryKind::Gotcha,
+                scope: MemoryScope::Project,
+                subject: "Qdrant create flakes".to_owned(),
+                body: "Retry the create once under load.".to_owned(),
+            }),
+            ..item_hit()
+        };
+        assert_eq!(target(&memory), None);
+        assert_eq!(concepts::place_word(&memory), "memory (gotcha)");
+        assert!(hit_row(&memory, 2.0).contains("memory (gotcha)"));
+
+        let bench = Bench::platform();
+        let mut search = ConceptsSearch::new();
+        searched(&bench, &mut search, "postgres", vec![memory, item_hit()]);
+        bench.code(&mut search, KeyCode::Enter);
+        assert!(bench.emit.take().is_empty(), "no close, no reveal");
+        let screen = bench.render(&search);
+        assert!(screen.contains(MEMORY_ENTRY), "{screen}");
+        assert!(!screen.contains(OWNER_DOCUMENT), "{screen}");
 
         bench.code(&mut search, KeyCode::Down);
         bench.code(&mut search, KeyCode::Enter);

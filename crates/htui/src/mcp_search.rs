@@ -150,14 +150,15 @@ fn concept_hit(hit: Hit) -> Option<ConceptHit> {
     })
 }
 
-/// The owner kind of an item, document or requirement hit; `None` for a note or a step owner.
+/// The owner kind of an item, document or requirement hit; `None` for a note, a step or a memory
+/// owner (MOD-167 M1 T4 maps memory hits).
 const fn plain_owner(owner: Owner) -> Option<OwnerKind> {
     match owner {
         Owner::Item(_) => Some(OwnerKind::Item),
         Owner::Requirement(_) => Some(OwnerKind::Requirement),
         // MOD-147 M4 D11: a project's own document; its key is the project's slug.
         Owner::Document(_) => Some(OwnerKind::Project),
-        Owner::Note(_) | Owner::Step(_) => None,
+        Owner::Note(_) | Owner::Step(_) | Owner::Memory(_) => None,
     }
 }
 

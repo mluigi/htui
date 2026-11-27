@@ -618,14 +618,15 @@ also starts.
    htui --search-items "database choice" --decisions --project my-project --limit 5
    ```
 
-Each result says what matched: an item, one of its documents, a requirement, a note or a run
-transcript. A closed item also shows how it closed, for example `item (rejected)`, and a withdrawn
-requirement shows `requirement (withdrawn)`. A note says who wrote it, `note (person)` or
-`note (agent)`. A transcript result is a prompt, a follow-up, the agent's text or its plan, with the
-step's phase, for example `agent text (implement)` or `prompt (plan)`; only these are indexed, not
-tool calls, tool output or edits, and only from item runs, never from a free chat. In the app,
-`Ctrl+f` searches the same index, and `Enter` on a result opens its item, or for a transcript the
-item's Runs sub-tab at that step, where `Enter` replays it.
+Each result says what matched: an item, one of its documents, a requirement, a note, a run
+transcript or a memory entry. A closed item also shows how it closed, for example `item (rejected)`,
+and a withdrawn requirement shows `requirement (withdrawn)`. A note says who wrote it,
+`note (person)` or `note (agent)`. A transcript result is a prompt, a follow-up, the agent's text or
+its plan, with the step's phase, for example `agent text (implement)` or `prompt (plan)`; only these
+are indexed, not tool calls, tool output or edits, and only from item runs, never from a free chat.
+A memory entry shows its kind, for example `memory (gotcha)`. In the app, `Ctrl+f` searches the same
+index, and `Enter` on a result opens its item, or for a transcript the item's Runs sub-tab at that
+step, where `Enter` replays it; on a memory entry it opens nothing.
 
 Run `--index-items` again to pick up changes. When an upgrade changes what the index stores for
 each point, htui drops its collection (`htui_concepts_v2`) on first use and the next

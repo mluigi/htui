@@ -414,11 +414,9 @@ impl Owner {
     pub const fn requirement(self) -> Option<RequirementId> {
         match self {
             Self::Requirement(id) => Some(id),
-            Self::Item(_)
-            | Self::Document(_)
-            | Self::Note(_)
-            | Self::Step(_)
-            | Self::Memory(_) => None,
+            Self::Item(_) | Self::Document(_) | Self::Note(_) | Self::Step(_) | Self::Memory(_) => {
+                None
+            }
         }
     }
 
@@ -2631,7 +2629,10 @@ mod tests {
         assert_eq!(h.project_id, p.project_id);
         assert_eq!(h.document, None);
         assert_eq!(h.resolution, None);
-        assert_eq!(h.state, None, "`state` is a requirement's, not `memory_state`");
+        assert_eq!(
+            h.state, None,
+            "`state` is a requirement's, not `memory_state`"
+        );
         let about = HitAbout::Memory {
             kind: MemoryKind::Gotcha,
             scope: MemoryScope::Project,
