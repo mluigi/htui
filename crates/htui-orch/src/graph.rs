@@ -39,6 +39,7 @@ use htui_core::prompt::{
     MEMORY_TOKEN_CAP, TokenEstimator, resolve_light_model, select_memory,
     settings::resolve_memory_capture,
 };
+use htui_core::qdrant::url_configured;
 use htui_core::store::{
     BindingFacts, BindingHome, CasOutcome, Result, StoreError, UpdateOutcome, WalkEdge, WalkNode,
     WriteStore, check_attachment, edge_predicate, forward_mask, graph_body_shape_refusal,
@@ -764,7 +765,7 @@ pub async fn resolve_with<S: htui_core::store::WorkerStore, G: GraphSource>(
             // here, on a resolved graph only, so neither a refused resolution nor a v1 run's
             // resume (`resolve_or_refused`, phases only) reads it or can fail on it. Boxed for
             // the 2 MiB debug stack, as the graph read is.
-            resolved.snapshot.memory = Box::pin(frozen_memory(store, item.project_id)).await?;
+            resolved.snapshot.memory = Box::pin(frozen_memory(store, item.project_id, app)).await?;
             // MOD-133 D3: here, on a resolved graph only, so a v1 run's resume
             // (`resolve_or_refused`) never meets an integrate refusal.
             resolved.snapshot.integrate = Box::pin(frozen_integrate(
@@ -1211,14 +1212,23 @@ async fn frozen_integrate<S: htui_core::store::WorkerStore>(
 /// [`MEMORY_TOKEN_CAP`] by the shared pure `select` and frozen with their text — what
 /// `GraphSnapshot.memory` holds for the whole run. `None` when the project has no active entry,
 /// and when the store answers `None` ("not available here"), which is no entry.
+///
+/// MOD-167 D7: the selection is marked [`searchable`](SnapshotMemory::searchable) when `app`
+/// configures knowledge search ([`url_configured`]), so the left-out line of every step, retry and
+/// resume of the run points at `search_concepts` or, as before, names no tool.
 async fn frozen_memory<S: htui_core::store::WorkerStore>(
     store: &S,
     project: ProjectId,
+    app: &BTreeMap<String, Value>,
 ) -> std::result::Result<Option<SnapshotMemory>, ResolveError> {
     Ok(store
         .memory_entries(project, Some(vec![MemoryState::Active]))
         .await?
-        .and_then(|entries| select_memory(&entries, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT)))
+        .and_then(|entries| select_memory(&entries, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT))
+        .map(|memory| SnapshotMemory {
+            searchable: url_configured(app),
+            ..memory
+        }))
 }
 
 /// MOD-164 D8: the run-end capture `GraphSnapshot.capture` freezes. `None` when the item's
@@ -6769,6 +6779,84 @@ question and not a test fix. Decide the version bump first, then paste the new d
         );
     }
 
+    /// MOD-167 D7: `resolve` freezes `searchable` from the `app_setting` map it is handed: true
+    /// when the `qdrant_url` row holds a URL `QdrantUrl::parse` takes, false with no row and false
+    /// with one that is not usable. The rest of the freeze is `select`'s, whatever it says.
+    #[tokio::test]
+    async fn resolve_freezes_searchable_from_the_qdrant_url_row() {
+        use htui_core::model::{MemoryKind, MemoryState, SnapshotMemory};
+        use htui_core::prompt::{MEMORY_TOKEN_CAP, TokenEstimator, select_memory};
+        use htui_core::qdrant::QDRANT_URL_KEY;
+
+        let store = MemStore::demo();
+        remember(
+            &store,
+            ids::PROJECT_HTUI,
+            MemoryKind::Gotcha,
+            "Build cache",
+            "Clear target/ when the sqlx offline data goes stale.",
+        )
+        .await;
+        let live =
+            ReadStore::memory_entries(&store, ids::PROJECT_HTUI, Some(vec![MemoryState::Active]))
+                .await
+                .expect("MemStore never fails a read")
+                .expect("MemStore holds every entry");
+        let selected = select_memory(&live, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT)
+            .expect("one active entry");
+        assert!(!selected.searchable, "`select` is pure: the caller sets it");
+
+        let source = TestSource::claude(&store);
+        let item = feat_1(&store).await;
+        let freeze = |app: BTreeMap<String, Value>| {
+            let (store, source, item) = (&store, &source, &item);
+            async move {
+                resolve(
+                    store,
+                    source,
+                    item,
+                    RunMode::Manual,
+                    &app,
+                    None,
+                    ids::BOX,
+                    None,
+                )
+                .await
+                .expect("the seeded feature graph resolves")
+                .snapshot
+                .memory
+                .expect("a project with an active entry freezes memory")
+            }
+        };
+        let row = |value: Value| BTreeMap::from([(QDRANT_URL_KEY.to_owned(), value)]);
+
+        let searchable = freeze(row(Value::String("http://localhost:6334".to_owned()))).await;
+        assert!(searchable.searchable, "a usable `qdrant_url` row");
+        assert_eq!(
+            searchable,
+            SnapshotMemory {
+                searchable: true,
+                ..selected.clone()
+            },
+            "the entries and the count are `select`'s"
+        );
+
+        let none = freeze(BTreeMap::new()).await;
+        assert!(!none.searchable, "no `qdrant_url` row");
+        assert_eq!(none, selected);
+
+        for unusable in [
+            Value::String("ftp://localhost:6334".to_owned()),
+            Value::String("http://user:secret@localhost:6334".to_owned()),
+            Value::String(String::new()),
+            Value::Null,
+            serde_json::json!(6334),
+        ] {
+            let frozen = freeze(row(unusable.clone())).await;
+            assert!(!frozen.searchable, "an unusable row: {unusable}");
+        }
+    }
+
     /// MOD-163 D11: a project with no active entry freezes `None`, so the stored snapshot carries
     /// no `memory` key.
     #[tokio::test]
@@ -9377,6 +9465,7 @@ question and not a test fix. Decide the version bump first, then paste the new d
                         estimator: "chars-v2".to_owned(),
                         total: 0,
                         entries: Vec::new(),
+                        searchable: false,
                     });
                     block.graph.toolbox = Some(htui_core::model::SnapshotToolbox {
                         servers: Vec::new(),

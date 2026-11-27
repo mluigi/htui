@@ -1,6 +1,8 @@
 //! The Qdrant URL every box uses (MOD-158 D1, D2; `R-STO-1`): one `app_setting` row, validated by
 //! [`QdrantUrl::parse`] wherever a URL enters htui (setter, env override, CLI, TUI field).
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -234,6 +236,18 @@ impl StoredQdrantUrl {
     }
 }
 
+/// MOD-167 D7: whether knowledge search is configured, read off the resolved `app_setting` map: the
+/// [`QDRANT_URL_KEY`] row holds a string that [`QdrantUrl::parse`] accepts. No row, a value that is
+/// not a string and a malformed one are all `false`; it is no judgement that Qdrant answers. A run
+/// freezes it (`SnapshotMemory::searchable`) to decide whether its memory section may point at
+/// `search_concepts`.
+#[must_use]
+pub fn url_configured(app: &BTreeMap<String, Value>) -> bool {
+    app.get(QDRANT_URL_KEY)
+        .and_then(Value::as_str)
+        .is_some_and(|text| QdrantUrl::parse(text).is_ok())
+}
+
 /// D1's error sentence for a malformed row.
 #[must_use]
 pub fn stored_url_unusable(why: QdrantUrlError) -> String {
@@ -266,6 +280,42 @@ mod tests {
 
     fn refused(text: &str) -> QdrantUrlError {
         QdrantUrl::parse(text).expect_err(text)
+    }
+
+    /// MOD-167 D7: only a stored, string, parseable URL counts as configured.
+    #[test]
+    fn url_configured_reads_a_usable_url_row_and_nothing_else() {
+        let with = |value: Value| BTreeMap::from([(QDRANT_URL_KEY.to_owned(), value)]);
+        assert!(url_configured(&with(Value::String(
+            "http://host:6334".into()
+        ))));
+        assert!(
+            url_configured(&with(Value::String(
+                "  https://q.example.com/base \n".into()
+            ))),
+            "the parser trims, as every reader does"
+        );
+        assert!(!url_configured(&BTreeMap::new()), "no row");
+        assert!(
+            !url_configured(&BTreeMap::from([(
+                "other_key".to_owned(),
+                Value::String("http://host:6334".into())
+            )])),
+            "another key is not the URL"
+        );
+        for unusable in [
+            Value::String(String::new()),
+            Value::String("   ".into()),
+            Value::String("ftp://host".into()),
+            Value::String("http://user:pw@host".into()),
+            Value::String("not a url".into()),
+            Value::Null,
+            Value::Bool(true),
+            serde_json::json!(6334),
+            serde_json::json!(["http://host:6334"]),
+        ] {
+            assert!(!url_configured(&with(unusable.clone())), "{unusable}");
+        }
     }
 
     #[test]

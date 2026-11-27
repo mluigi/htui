@@ -750,10 +750,12 @@ pub fn memory_entry_block(entry: &SnapshotMemoryEntry) -> String {
 
 /// MOD-163 D15: the `memory` section over `memory.entries[..shown]` (clamped to the length): the
 /// preamble, one LF, the blocks joined by one LF, then — when `shown < total` — one LF and the
-/// left-out line. `None` when `shown` is 0 (no empty section, I-7). No attributes.
+/// left-out line, which names `search_concepts` when the snapshot is
+/// [`searchable`](SnapshotMemory::searchable) (MOD-167 D7). `None` when `shown` is 0 (no empty
+/// section, I-7). No attributes.
 ///
 /// The trimmer re-renders through this with a smaller `shown` (MOD-163 D16), so the left-out line
-/// always counts what reached the prompt and no rendered byte is ever edited.
+/// always counts what reached the prompt, keeps the pointer, and no rendered byte is ever edited.
 #[must_use]
 pub fn memory(memory: &SnapshotMemory, shown: usize) -> Option<Rendered> {
     let shown = shown.min(memory.entries.len());
@@ -765,7 +767,7 @@ pub fn memory(memory: &SnapshotMemory, shown: usize) -> Option<Rendered> {
         .map(memory_entry_block)
         .collect();
     let mut content = format!("{MEMORY_PREAMBLE}\n{}", blocks.join("\n"));
-    if let Some(line) = left_out_line(shown, memory.total) {
+    if let Some(line) = left_out_line(shown, memory.total, memory.searchable) {
         content.push('\n');
         content.push_str(&line);
     }

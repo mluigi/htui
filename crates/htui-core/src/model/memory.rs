@@ -204,6 +204,11 @@ pub struct SnapshotMemory {
     pub total: u32,
     /// The entries that fit the cap, in render order (`updated_at DESC, id ASC`).
     pub entries: Vec<SnapshotMemoryEntry>,
+    /// Knowledge search was configured when the run resolved (MOD-167 D7), so the left-out line
+    /// points at `search_concepts`. Left out of the JSON when `false`, so a snapshot frozen
+    /// without search keeps its bytes, and one frozen before MOD-167 decodes as `false`.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub searchable: bool,
 }
 
 /// Plan D4: the fold `uq_memory_entry_live_subject` compares by, Postgres's
@@ -1135,6 +1140,37 @@ mod tests {
         );
     }
 
+    /// MOD-167 D7: `searchable` is left out of the JSON when false, so a snapshot frozen without
+    /// knowledge search keeps the bytes it had before, and one frozen before the field decodes as
+    /// false. When true it is written and read back.
+    #[test]
+    fn snapshot_memory_searchable_is_left_out_when_false_and_defaults_to_false() {
+        let mut memory = SnapshotMemory {
+            estimator: "chars-v2".to_owned(),
+            total: 1,
+            entries: Vec::new(),
+            searchable: false,
+        };
+        let json = serde_json::to_value(&memory).expect("serialise");
+        assert!(json.get("searchable").is_none(), "{json}");
+        assert_eq!(
+            serde_json::to_string(&memory).expect("serialise"),
+            r#"{"estimator":"chars-v2","total":1,"entries":[]}"#,
+            "the pre-MOD-167 bytes"
+        );
+        let back: SnapshotMemory =
+            serde_json::from_value(json).expect("a snapshot without the key");
+        assert!(!back.searchable);
+        assert_eq!(back, memory);
+
+        memory.searchable = true;
+        let json = serde_json::to_value(&memory).expect("serialise");
+        assert_eq!(json["searchable"], true, "{json}");
+        let back: SnapshotMemory = serde_json::from_value(json).expect("decode");
+        assert!(back.searchable);
+        assert_eq!(back, memory);
+    }
+
     /// Blueprint P-15: a later builder's snapshot (MOD-164, MOD-166 add fields) still decodes.
     #[test]
     fn snapshot_memory_round_trips_with_unknown_fields_ignored() {
@@ -1150,6 +1186,7 @@ mod tests {
                 source: MemorySource::Person,
                 trusted: false,
             }],
+            searchable: false,
         };
         let mut json = serde_json::to_value(&memory).expect("serialise");
         assert_eq!(

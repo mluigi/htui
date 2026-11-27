@@ -866,6 +866,7 @@ pub fn memory_two_of_three() -> SnapshotMemory {
                 trusted: false,
             },
         ],
+        searchable: false,
     }
 }
 

@@ -3172,6 +3172,7 @@ mod tests {
                 source: MemorySource::Person,
                 trusted: false,
             }],
+            searchable: false,
         });
         let value = serde_json::to_value(&with).expect("encodes");
         assert_eq!(value["memory"]["total"], 1, "{value}");
