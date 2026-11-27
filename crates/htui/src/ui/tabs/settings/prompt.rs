@@ -43,8 +43,8 @@ use ratatui::widgets::Paragraph;
 use htui_core::model::{AgentSummary, IntegrateMode, Scope, collect_confirm_paths};
 use htui_core::prompt::settings::{
     resolve_allow_env_files, resolve_box_hostname, resolve_budget, resolve_compete_fan_out,
-    resolve_excerpt_caps, resolve_hops, resolve_light_model, resolve_max_skill_tokens,
-    resolve_memory_capture, resolve_memory_suspect_retire_days,
+    resolve_coordinator, resolve_excerpt_caps, resolve_hops, resolve_light_model,
+    resolve_max_skill_tokens, resolve_memory_capture, resolve_memory_suspect_retire_days,
 };
 use htui_core::prompt::{Budget, BudgetSource, LightModel, SettingKey, SettingKind};
 use htui_core::store::SettingRung;
@@ -134,6 +134,9 @@ const APP_HEADER: &str = "app";
 
 /// The prefix of a project group's line (B-1).
 const PROJECT_HEADER: &str = "project";
+
+/// The prefix of the workspace's scope row's group line, before its `@slug` (MOD-136 M1 S11).
+const WORKSPACE_HEADER: &str = "workspace";
 
 /// What a [`SettingKind::Boolean`] row's effective column says when the switch is on.
 const SWITCH_ON: &str = "on";
@@ -542,10 +545,11 @@ impl PromptSection {
     /// The edit act on a [`SettingKind::AgentModel`] row (MOD-164 D7): one write, never an editor.
     /// An [`SettingKind::Integrate`] row is handed to [`Self::cycle_integrate`].
     ///
-    /// The next of [`light_models`] after the one the `App` rung resolves to, the first when it
-    /// resolves to none or to a pair no enabled agent offers any more, and past the last a clear
-    /// (`not set`), which deletes the row. With nothing to pick and nothing stored there is no
-    /// write, and the notice says why.
+    /// The next of [`light_models`] after the one the row resolves to (the `App` rung's for
+    /// `light_model`; the project's own blob for a project's or a scope row's `coordinator`, MOD-136
+    /// M1 S11), the first when it resolves to none or to a pair no enabled agent offers any more,
+    /// and past the last a clear (`not set`), which deletes the row. With nothing to pick and
+    /// nothing stored there is no write, and the notice says why.
     fn cycle_choice(&mut self, row: Row, ctx: &Ctx<'_>) {
         if self
             .target_of(row)
@@ -554,15 +558,26 @@ impl PromptSection {
             self.cycle_integrate(row, ctx);
             return;
         }
-        let Some((target, expected, next)) = self.target_of(row).and_then(|opening| {
+        let Some((target, expected, holds, next)) = self.target_of(row).and_then(|opening| {
             let snapshot = self.snapshot.as_ref()?;
             let pairs = light_models(&snapshot.agents);
-            let current = resolve_light_model(&snapshot.app_map());
+            let current = match row {
+                Row::Project { p, .. } => {
+                    resolve_coordinator(self.project(p).map(|entry| &entry.project.settings))
+                }
+                Row::App { .. } => resolve_light_model(&snapshot.app_map()),
+                Row::AppHeader | Row::ProjectHeader { .. } => None,
+            };
             let next = match current.and_then(|now| pairs.iter().position(|pair| *pair == now)) {
                 Some(at) => pairs.get(at + 1).cloned(),
                 None => pairs.first().cloned(),
             };
-            Some((opening.target, opening.expected, next))
+            Some((
+                opening.target,
+                opening.expected,
+                opening.stored.is_some(),
+                next,
+            ))
         }) else {
             return;
         };
@@ -578,8 +593,10 @@ impl PromptSection {
                 },
                 ctx,
             ),
-            // `expected` is `Some` exactly when the `App` rung holds a row (D4, F-2).
-            (None, Some(expected)) => self.send(
+            // `expected` is `Some` exactly when the `App` rung holds a row (D4, F-2); a project
+            // row always carries its project's token, so `holds` says whether there is a key to
+            // clear.
+            (None, Some(expected)) if holds => self.send(
                 StoreRequest::ClearSetting {
                     scope: ctx.scope.clone(),
                     rung: target.rung,
@@ -588,7 +605,7 @@ impl PromptSection {
                 },
                 ctx,
             ),
-            (None, None) => self.say(NO_LIGHT_MODELS),
+            (None, _) => self.say(NO_LIGHT_MODELS),
         }
     }
 
@@ -935,7 +952,12 @@ impl PromptSection {
             .map(|(index, row)| match *row {
                 Row::AppHeader => Entry::Heading(APP_HEADER.to_owned()),
                 Row::ProjectHeader { p } => self.project(p).map_or(Entry::Blank, |entry| {
-                    Entry::Heading(format!("{PROJECT_HEADER} {}", entry.project.name))
+                    // A workspace's scope row is headed by its `@slug`, not a name it never had.
+                    Entry::Heading(if entry.project.owner_workspace_id.is_some() {
+                        format!("{WORKSPACE_HEADER} {}", entry.project.slug)
+                    } else {
+                        format!("{PROJECT_HEADER} {}", entry.project.name)
+                    })
                 }),
                 Row::App { .. } | Row::Project { .. } => {
                     let Some((key, stored, effective)) = self.value_at(*row, &app) else {
@@ -1364,6 +1386,18 @@ fn effective(
         SettingKey::LightModel => {
             let resolved = resolve_light_model(app);
             if resolved.is_none() && app.get(key.key()).is_some_and(|value| !value.is_null()) {
+                notes.push(NOT_A_LIGHT_MODEL.to_owned());
+            }
+            let text =
+                resolved.map_or_else(|| NOT_SET.to_owned(), |light| light_text(&light, agents));
+            (text, None, present)
+        }
+        // MOD-136 M1 S11: the coordinator's agent and model as the resolver reads them from the
+        // project's blob (a workspace's scope row is a project), or `not set`; a stored value it
+        // does not read is named under the row, as `light_model`'s is.
+        SettingKey::Coordinator => {
+            let resolved = resolve_coordinator(project);
+            if resolved.is_none() && project_value.is_some_and(|value| !value.is_null()) {
                 notes.push(NOT_A_LIGHT_MODEL.to_owned());
             }
             let text =

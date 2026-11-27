@@ -138,6 +138,8 @@ impl Defaults {
             // MOD-44 M3 P44: no extra path, `collect_confirm_paths`'s absent reading.
             SettingKey::CollectConfirmPaths => Value::Array(Vec::new()),
             SettingKey::CompeteFanOut => Value::Bool(COMPETE_FAN_OUT_DEFAULT),
+            // MOD-136 M1 S11: not configured; the coordinator has no agent part until one is picked.
+            SettingKey::Coordinator => Value::Null,
             SettingKey::ExcerptFileLineCap => Value::from(self.excerpt_file_line_cap),
             SettingKey::ExcerptHeadLines => Value::from(self.excerpt_head_lines),
             SettingKey::ExcerptMaxFileBytes => Value::from(self.excerpt_max_file_bytes),
@@ -182,7 +184,10 @@ impl Defaults {
                 i64::try_from(self.excerpt_provider_deadline_ms).unwrap_or(i64::MAX)
             }
             // No number at all; nothing is `not_above` them, so the zero is never compared.
-            SettingKey::CollectConfirmPaths | SettingKey::Integrate | SettingKey::LightModel => 0,
+            SettingKey::CollectConfirmPaths
+            | SettingKey::Coordinator
+            | SettingKey::Integrate
+            | SettingKey::LightModel => 0,
             SettingKey::LogRetentionDays => LOG_RETENTION_DAYS_DEFAULT.cast_signed(),
             SettingKey::MaxSkillTokens => self.max_skill_tokens,
             SettingKey::MemoryCapture => i64::from(MEMORY_CAPTURE_DEFAULT),
@@ -194,15 +199,17 @@ impl Defaults {
     }
 }
 
-/// The nineteen keys of the registry — ANA-5 §5.3's ten `app_setting` keys, two project-only
+/// The twenty keys of the registry — ANA-5 §5.3's ten `app_setting` keys, two project-only
 /// switches, MOD-33's `box_hostname` and MOD-89's `allow_env_files`, MOD-133's project-only
 /// `integrate` (the project's default [`IntegrateMode`]), MOD-44's project-only
 /// `collect_confirm_paths` (the paths a container run's collect asks about), MOD-163's
 /// `memory_capture`, a switch both the App and the Project rung hold, MOD-141's
 /// `compete_fan_out`, a switch only the App rung holds, MOD-164's `light_model`, an agent and
 /// model only the App rung holds, MOD-122's `log_retention_days`, a number of days only the
-/// App rung holds, and MOD-166's `memory_suspect_retire_days`, a number of days both the App
-/// and the Project rung hold — declared in **key byte order**: the discriminant indexes [`SPECS`].
+/// App rung holds, MOD-166's `memory_suspect_retire_days`, a number of days both the App
+/// and the Project rung hold, and MOD-136's `coordinator`, an agent and model only the Project
+/// rung holds (a workspace's scope row is a project) — declared in **key byte order**: the
+/// discriminant indexes [`SPECS`].
 ///
 /// A typed key rather than a `&str`, because the writer this exists for is the one place a typo
 /// used to be invisible: `positive_i64` treats an unknown key exactly as it treats a malformed
@@ -222,50 +229,55 @@ pub enum SettingKey {
     /// `compete_fan_out`, MOD-141 M2 D5: whether the step-graph editor offers the compete split;
     /// App only, off by default.
     CompeteFanOut = 3,
+    /// `coordinator`, MOD-136 M1 S11: the agent and model a project's coordinator runs on, and on a
+    /// workspace's scope row the workspace's; project only, the second [`SettingKind::AgentModel`].
+    /// Unset gives the close-out checklist alone.
+    Coordinator = 4,
     /// `excerpt_file_line_cap`.
-    ExcerptFileLineCap = 4,
+    ExcerptFileLineCap = 5,
     /// `excerpt_head_lines`.
-    ExcerptHeadLines = 5,
+    ExcerptHeadLines = 6,
     /// `excerpt_max_file_bytes`.
-    ExcerptMaxFileBytes = 6,
+    ExcerptMaxFileBytes = 7,
     /// `excerpt_max_files`.
-    ExcerptMaxFiles = 7,
+    ExcerptMaxFiles = 8,
     /// `excerpt_max_scan_files`.
-    ExcerptMaxScanFiles = 8,
+    ExcerptMaxScanFiles = 9,
     /// `excerpt_provider_deadline_ms`.
-    ExcerptProviderDeadlineMs = 9,
+    ExcerptProviderDeadlineMs = 10,
     /// `integrate`, MOD-133 M2 E7: the project's default [`IntegrateMode`], read by
     /// [`IntegrateMode::project_default`]; project only, the one [`SettingKind::Integrate`].
-    Integrate = 10,
+    Integrate = 11,
     /// `light_model`, MOD-164 D7: the agent and model the run-end memory capture runs on; App
     /// only, the one [`SettingKind::AgentModel`].
-    LightModel = 11,
+    LightModel = 12,
     /// `log_retention_days`, MOD-122 M3 D6: the days stored worker logs and activity events are
     /// kept, on every box; App only.
-    LogRetentionDays = 12,
+    LogRetentionDays = 13,
     /// `max_skill_tokens`.
-    MaxSkillTokens = 13,
+    MaxSkillTokens = 14,
     /// `memory_capture`, MOD-163 D19: automatic memory capture at run end; read by MOD-164.
-    MemoryCapture = 14,
+    MemoryCapture = 15,
     /// `memory_suspect_retire_days`, MOD-166 M1 D9: the days a suspect memory entry waits before
     /// the freshness sweep retires it; App and Project, read by
     /// [`resolve_memory_suspect_retire_days`].
-    MemorySuspectRetireDays = 15,
+    MemorySuspectRetireDays = 16,
     /// `prompt_reserve_fraction`, the one [`SettingKind::Fraction`] of the App keys.
-    PromptReserveFraction = 16,
+    PromptReserveFraction = 17,
     /// `prompt_upstream_hops` on the App rung, `upstream_hops` on a project (flag A).
-    UpstreamHops = 17,
+    UpstreamHops = 18,
     /// `token_budget`, the only key all three rungs accept.
-    TokenBudget = 18,
+    TokenBudget = 19,
 }
 
 impl SettingKey {
     /// Every key, in key byte order. Not the `app_setting` list — that is [`Self::app_keys`].
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::AllowEnvFiles,
         Self::BoxHostname,
         Self::CollectConfirmPaths,
         Self::CompeteFanOut,
+        Self::Coordinator,
         Self::ExcerptFileLineCap,
         Self::ExcerptHeadLines,
         Self::ExcerptMaxFileBytes,
@@ -307,7 +319,7 @@ impl SettingKey {
         self.spec().key
     }
 
-    /// The reverse of [`Self::key`], `None` for a string outside the nineteen.
+    /// The reverse of [`Self::key`], `None` for a string outside the twenty.
     ///
     /// The two MOD-6 cache keys (`cache_refresh_seconds`, `cache_overlap_seconds`) are deliberately
     /// outside: their reader is `connect.rs`'s own `> 0` rule and the `0002` pin asserts exactly
@@ -450,7 +462,7 @@ pub struct SettingSpec {
 const U32_MAX: i64 = u32::MAX as i64;
 
 /// The registry, indexed by [`SettingKey`]'s discriminant.
-pub const SPECS: [SettingSpec; 19] = [
+pub const SPECS: [SettingSpec; 20] = [
     SettingSpec {
         key: "allow_env_files",
         project_key: Some("allow_env_files"),
@@ -495,6 +507,18 @@ pub const SPECS: [SettingSpec; 19] = [
         not_above: None,
         unit: "on/off",
         doc: "Offer the compete split (several agents, one winner) in the step-graph editor.",
+    },
+    SettingSpec {
+        key: "coordinator",
+        project_key: Some("coordinator"),
+        kind: SettingKind::AgentModel,
+        min: 1,
+        max: LIGHT_MODEL_MAX_CHARS as i64,
+        rungs: Rungs::PROJECT,
+        not_above: None,
+        unit: "chars",
+        doc: "The agent and model this project's coordinator runs on; unset gives the close-out \
+              checklist alone.",
     },
     SettingSpec {
         key: "excerpt_file_line_cap",
@@ -1159,6 +1183,15 @@ pub fn resolve_light_model(app: &BTreeMap<String, Value>) -> Option<LightModel> 
     app.get("light_model").and_then(light_model_of)
 }
 
+/// `coordinator` (MOD-136 M1 S11): the agent and model a project's coordinator runs on, read from
+/// `project.settings`, or `None` when it is unset, `null` or malformed: "no agent part", never an
+/// error, as for [`resolve_light_model`]. Project rung only, no compiled default. A workspace's
+/// coordinator is the same key on the workspace's scope row, so the caller passes that row's blob.
+#[must_use]
+pub fn resolve_coordinator(project: Option<&Value>) -> Option<LightModel> {
+    project_key(project, "coordinator").and_then(light_model_of)
+}
+
 /// `project.settings.allow_env_files` (MOD-89 D4): whether a provider project whose session trees
 /// hold env files warns instead of refusing.
 ///
@@ -1493,7 +1526,7 @@ mod tests {
         );
         assert!(rung_refusal(SettingKey::MemoryCapture, Rungs::PHASE).is_some());
         assert_eq!(
-            SettingKey::ALL[14],
+            SettingKey::ALL[15],
             SettingKey::MemoryCapture,
             "`memory_capture` sorts between `max_skill_tokens` and `prompt_reserve_fraction`"
         );
@@ -1552,7 +1585,7 @@ mod tests {
         );
         assert!(!spec.doc.is_empty(), "the editor has a line to show");
         assert_eq!(
-            SettingKey::ALL[15],
+            SettingKey::ALL[16],
             key,
             "`memory_suspect_retire_days` sorts between `memory_capture` and \
              `prompt_reserve_fraction`"
@@ -1737,8 +1770,8 @@ mod tests {
         assert!(rung_refusal(key, Rungs::APP).is_some());
         assert!(rung_refusal(key, Rungs::PHASE).is_some());
         assert_eq!(rung_refusal(key, Rungs::PROJECT), None);
-        assert_eq!(key as usize, 10, "discriminant 10 in key byte order");
-        assert_eq!(SettingKey::ALL[10], key);
+        assert_eq!(key as usize, 11, "discriminant 11 in key byte order");
+        assert_eq!(SettingKey::ALL[11], key);
         assert_eq!(SettingKey::from_key("integrate"), Some(key));
         assert_eq!(
             DEFAULTS.value_of(key),
@@ -2002,7 +2035,7 @@ mod tests {
         );
         assert!(!spec.doc.is_empty(), "the editor has a line to show");
         assert_eq!(
-            SettingKey::ALL[11],
+            SettingKey::ALL[12],
             key,
             "`light_model` sorts between `integrate` and `log_retention_days`"
         );
@@ -2065,6 +2098,152 @@ mod tests {
                 "…and the value it refused ({label}), got `{refused}`"
             );
         }
+    }
+
+    /// MOD-136 M1 S11: `coordinator`, the second [`SettingKind::AgentModel`], is a project key
+    /// only (a workspace's scope row is a project): the agent and model its coordinator runs on,
+    /// unset by default. `null` and `{agent_id, model}` are the two values it takes.
+    #[test]
+    fn coordinator_is_a_project_only_agent_model_key() {
+        let key = SettingKey::Coordinator;
+        let spec = key.spec();
+        assert_eq!(
+            *spec,
+            SettingSpec {
+                key: "coordinator",
+                project_key: Some("coordinator"),
+                kind: SettingKind::AgentModel,
+                min: 1,
+                max: LIGHT_MODEL_MAX_CHARS as i64,
+                rungs: Rungs::PROJECT,
+                not_above: None,
+                unit: "chars",
+                doc: spec.doc,
+            }
+        );
+        assert!(!spec.doc.is_empty(), "the editor has a line to show");
+        assert_eq!(
+            SettingKey::ALL[4],
+            key,
+            "`coordinator` sorts between `compete_fan_out` and `excerpt_file_line_cap`"
+        );
+        assert_eq!(SettingKey::from_key("coordinator"), Some(key));
+        assert_eq!(DEFAULTS.value_of(key), Value::Null, "unset: no agent part");
+        assert_eq!(DEFAULTS.integer(key), 0);
+        assert!(
+            SettingKey::app_keys().all(|app| app != key),
+            "no App rung, so `app_keys` does not hold it"
+        );
+        assert_eq!(rung_refusal(key, Rungs::PROJECT), None);
+
+        assert_eq!(validate(key, Rungs::PROJECT, &Value::Null, None), Ok(()));
+        assert_eq!(
+            validate(key, Rungs::PROJECT, &light(AGENT, "opus"), None),
+            Ok(())
+        );
+        let widest = "\u{e9}".repeat(LIGHT_MODEL_MAX_CHARS);
+        assert_eq!(
+            validate(key, Rungs::PROJECT, &light(AGENT, &widest), None),
+            Ok(()),
+            "characters, not bytes"
+        );
+        for rung in [Rungs::APP, Rungs::PHASE] {
+            assert_eq!(
+                validate(key, rung, &light(AGENT, "opus"), None),
+                Err(rung_refusal(key, rung).expect("a rung refusal")),
+                "the {rung} rung is refused before the shape is looked at"
+            );
+            assert_eq!(
+                validate(key, rung, &Value::Null, None),
+                Err(rung_refusal(key, rung).expect("a rung refusal")),
+                "…even for null"
+            );
+        }
+    }
+
+    /// MOD-136 M1 S11: the shape is `light_model`'s, named with the coordinator's own key.
+    #[test]
+    fn coordinator_refuses_other_shapes() {
+        let key = SettingKey::Coordinator;
+        let too_wide = "m".repeat(LIGHT_MODEL_MAX_CHARS + 1);
+        for (label, value) in [
+            (
+                "an extra field",
+                json!({ "agent_id": AGENT, "model": "opus", "effort": "high" }),
+            ),
+            ("a bad uuid", light("not-a-uuid", "opus")),
+            ("an empty model", light(AGENT, "")),
+            ("an all-space model", light(AGENT, " \t ")),
+            ("a model holding a NUL", light(AGENT, "op\0us")),
+            ("a model of 201 characters", light(AGENT, &too_wide)),
+            ("no model", json!({ "agent_id": AGENT })),
+            ("no agent", json!({ "model": "opus" })),
+            ("a string", json!("opus")),
+            ("a boolean", json!(true)),
+            ("a number", json!(1)),
+        ] {
+            let refused = validate(key, Rungs::PROJECT, &value, None)
+                .expect_err("only null or {agent_id, model} is a coordinator");
+            assert!(
+                refused.starts_with("`coordinator` must be null or "),
+                "the refusal of {label} names the key and the shape, got `{refused}`"
+            );
+            assert!(
+                refused.ends_with(&value.to_string()),
+                "…and the value it refused ({label}), got `{refused}`"
+            );
+        }
+    }
+
+    /// MOD-136 M1 S11: the resolver answers `Some` only for a well-formed pair in the project's
+    /// blob; unset, `null` and anything malformed are "no agent part", never an error.
+    #[test]
+    fn resolve_coordinator_is_none_when_unset_or_malformed() {
+        assert_eq!(resolve_coordinator(None), None, "no project at all");
+        assert_eq!(resolve_coordinator(Some(&json!({}))), None, "unset");
+        assert_eq!(
+            resolve_coordinator(Some(&json!({ "token_budget": 60_000 }))),
+            None,
+            "another key is not this one"
+        );
+        assert_eq!(
+            resolve_coordinator(Some(&json!("not a blob"))),
+            None,
+            "a blob that is not an object"
+        );
+        for dud in [
+            Value::Null,
+            json!("opus"),
+            light("not-a-uuid", "opus"),
+            light(AGENT, ""),
+            light(AGENT, "   "),
+            light(AGENT, "haiku\0"),
+            json!({ "agent_id": AGENT, "model": "opus", "extra": 1 }),
+        ] {
+            assert_eq!(
+                resolve_coordinator(Some(&json!({ "coordinator": dud.clone() }))),
+                None,
+                "{dud} is not a coordinator"
+            );
+        }
+        let haiku = LightModel {
+            agent_id: AGENT.parse().expect("a uuid"),
+            model: "haiku".to_owned(),
+        };
+        assert_eq!(
+            resolve_coordinator(Some(&json!({ "coordinator": haiku.to_value() }))),
+            Some(haiku.clone())
+        );
+        assert_eq!(
+            validate(
+                SettingKey::Coordinator,
+                Rungs::PROJECT,
+                &haiku.to_value(),
+                None
+            ),
+            Ok(()),
+            "what the row writes is what the writer accepts"
+        );
     }
 
     /// MOD-164 D7: the resolver answers `Some` only for a well-formed value; unset, `null` and
@@ -2131,7 +2310,7 @@ mod tests {
             spec.doc
         );
         assert_eq!(
-            SettingKey::ALL[12],
+            SettingKey::ALL[13],
             key,
             "`log_retention_days` sorts between `light_model` and `max_skill_tokens`"
         );
@@ -2205,6 +2384,7 @@ mod tests {
                     SettingKey::AllowEnvFiles
                         | SettingKey::BoxHostname
                         | SettingKey::CollectConfirmPaths
+                        | SettingKey::Coordinator
                         | SettingKey::Integrate
                 ))
                 .collect::<Vec<_>>(),
@@ -2316,10 +2496,10 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         sorted.dedup();
-        assert_eq!(keys.len(), 19, "nineteen keys");
+        assert_eq!(keys.len(), 20, "twenty keys");
         assert_eq!(
             keys, sorted,
-            "nineteen distinct keys, strictly ascending as bytes"
+            "twenty distinct keys, strictly ascending as bytes"
         );
         assert!(
             SettingKey::from_key("cache_refresh_seconds").is_none(),

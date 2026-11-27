@@ -30,7 +30,9 @@ use htui_core::fixtures::ids;
 use htui_core::model::{
     AgentId, AgentSummary, IntegrateMode, ProjectId, Scope, WorkspaceId, collect_confirm_paths,
 };
-use htui_core::prompt::settings::{resolve_allow_env_files, resolve_box_hostname};
+use htui_core::prompt::settings::{
+    resolve_allow_env_files, resolve_box_hostname, resolve_coordinator,
+};
 use htui_core::prompt::{
     BudgetSource, DEFAULTS, LightModel, Rungs, SettingKey, resolve_light_model,
 };
@@ -163,7 +165,11 @@ fn prompt_settings_names_are_stable() {
 /// D276), then `collect_confirm_paths` (MOD-44 M3 P44), then `integrate` (MOD-133 M2 E7), then
 /// `memory_capture` (MOD-163 D19), then `memory_suspect_retire_days` (MOD-166 M1 D9).
 ///
-/// The demo project's own blob already holds `token_budget`, so the eighth project value is a
+/// MOD-136 M1 S11: after the scope's projects comes the workspace's scope row, holding only
+/// `coordinator` (the one key a scope row carries), so the workspace's coordinator has the same
+/// setting a project's has.
+///
+/// The demo project's own blob already holds `token_budget`, so the ninth project value is a
 /// stored number rather than `None` — which is what makes the `project_key` mapping of D2
 /// observable from the first read.
 #[tokio::test]
@@ -188,7 +194,11 @@ async fn the_demo_snapshot_has_eleven_app_entries_and_five_keys_per_project() {
         assert_eq!(entry.updated_at, None, "`{:?}` has no row", entry.key);
     }
 
-    assert_eq!(snapshot.projects.len(), 1);
+    assert_eq!(
+        snapshot.projects.len(),
+        2,
+        "the scope's one project, then the workspace's scope row (MOD-136 M1 S11)"
+    );
     let project = &snapshot.projects[0];
     assert_eq!(project.project.id, ids::PROJECT_VULKAN);
 
@@ -200,6 +210,7 @@ async fn the_demo_snapshot_has_eleven_app_entries_and_five_keys_per_project() {
             SettingKey::AllowEnvFiles,
             SettingKey::BoxHostname,
             SettingKey::CollectConfirmPaths,
+            SettingKey::Coordinator,
             SettingKey::Integrate,
             SettingKey::MemoryCapture,
             SettingKey::MemorySuspectRetireDays,
@@ -207,14 +218,28 @@ async fn the_demo_snapshot_has_eleven_app_entries_and_five_keys_per_project() {
             SettingKey::TokenBudget
         ]
     );
-    for value in &project.values[0..=6] {
+    for value in &project.values[0..=7] {
         assert_eq!(value.value, None, "`{:?}` holds nothing", value.key);
     }
-    assert_eq!(project.values[7].value, Some(json!(120_000)));
+    assert_eq!(project.values[8].value, Some(json!(120_000)));
     assert!(
         !project.has_remote,
         "the demo holds no repo, so no remote (MOD-133 M2 E9)"
     );
+
+    let scope_row = &snapshot.projects[1];
+    assert_eq!(
+        scope_row.project.owner_workspace_id,
+        Some(ids::WORKSPACE_GRAPHICS),
+        "the scope row of the scope's workspace, appended after the real projects"
+    );
+    let scope_keys: Vec<SettingKey> = scope_row.values.iter().map(|value| value.key).collect();
+    assert_eq!(scope_keys, [SettingKey::Coordinator]);
+    assert_eq!(
+        scope_row.values[0].value, None,
+        "`coordinator` holds nothing"
+    );
+    assert!(!scope_row.has_remote, "a scope row holds no repo");
 }
 
 /// MOD-133 M2 E7: `has_remote` is whether any repo of the project carries a non-blank remote URL;
@@ -281,8 +306,16 @@ async fn an_unknown_project_id_is_skipped() {
 
     let snapshot = settings(serve(&demo(), &StoreRequest::PromptSettings(scope)).await);
 
-    assert_eq!(snapshot.projects.len(), 1);
+    assert_eq!(
+        snapshot.projects.len(),
+        2,
+        "the demo project and the scope row; the unknown id is neither"
+    );
     assert_eq!(snapshot.projects[0].project.id, ids::PROJECT_VULKAN);
+    assert_eq!(
+        snapshot.projects[1].project.owner_workspace_id,
+        Some(ids::WORKSPACE_GRAPHICS)
+    );
 }
 
 /// `expected: None` is "I expect no row" and applies only while there is none (F-2): the second
@@ -444,8 +477,8 @@ async fn set_setting_on_project_stores_under_the_project_key_and_keeps_foreign_k
     assert_eq!(blob.get("keep_raw_events"), Some(&json!(false)));
     assert_eq!(blob.get("token_budget"), Some(&json!(120_000)));
 
-    assert_eq!(entry.values[6].key, SettingKey::UpstreamHops);
-    assert_eq!(entry.values[6].value, Some(json!(2)));
+    assert_eq!(entry.values[7].key, SettingKey::UpstreamHops);
+    assert_eq!(entry.values[7].value, Some(json!(2)));
     assert_ne!(
         entry.project.updated_at, token,
         "the project's own token is what a project-rung write moves"
@@ -894,6 +927,12 @@ fn project_row(key: SettingKey) -> usize {
             .expect("a key the project rung accepts")
 }
 
+/// Which row of the tree the workspace's scope row's `coordinator` is (MOD-136 M1 S11): the scope's
+/// projects come first, so after the project group and the scope row's own heading.
+fn scope_row_row() -> usize {
+    SettingKey::app_keys().count() + 2 + project_keys().count() + 1
+}
+
 /// Puts the cursor on `row`, from the top.
 fn move_to(bench: &SectionBench, section: &mut PromptSection, row: usize) {
     for _ in 0..row {
@@ -1236,12 +1275,12 @@ async fn no_key_is_listed_on_a_rung_its_spec_refuses() {
 
     assert_eq!(
         rows.len(),
-        SettingKey::app_keys().count() + project_keys().count(),
-        "fifteen app rows and one group of project rows: {frame}"
+        SettingKey::app_keys().count() + project_keys().count() + 1,
+        "fifteen app rows, one group of project rows and the scope row's one: {frame}"
     );
 
     let project_rows = &rows[SettingKey::app_keys().count()..];
-    assert_eq!(project_rows.len(), project_keys().count());
+    assert_eq!(project_rows.len(), project_keys().count() + 1);
     for row in project_rows {
         let key = SettingKey::from_key(row.split_whitespace().next().unwrap_or(""))
             .expect("every row names a registry key");
@@ -2013,6 +2052,335 @@ async fn a_malformed_light_model_is_refused_by_the_seam() {
     assert!(
         message.contains("`light_model` must be null or "),
         "the seam's own sentence: {message}"
+    );
+}
+
+/// `snapshot` with project entry `p`'s `coordinator` holding `held` (in its blob and in its row),
+/// as a re-read after an applied write would carry it.
+fn with_coordinator(
+    snapshot: &SettingsSnapshot,
+    p: usize,
+    held: Option<Value>,
+) -> SettingsSnapshot {
+    let mut next = snapshot.clone();
+    let entry = &mut next.projects[p];
+    let blob = entry
+        .project
+        .settings
+        .as_object_mut()
+        .expect("the project's settings are an object");
+    match &held {
+        Some(value) => blob.insert("coordinator".to_owned(), value.clone()),
+        None => blob.remove("coordinator"),
+    };
+    entry
+        .values
+        .iter_mut()
+        .find(|row| row.key == SettingKey::Coordinator)
+        .expect("the entry lists `coordinator`")
+        .value = held;
+    next
+}
+
+/// MOD-136 M1 S11: the project's `coordinator` reads `not set` alone, as `light_model` does, and
+/// its help says it cycles and lives on the project rung.
+#[tokio::test]
+async fn the_coordinator_row_shows_not_set() {
+    let (bench, mut section, _) = bench_with(&demo()).await;
+    move_to(&bench, &mut section, project_row(SettingKey::Coordinator));
+    let frame = bench.render_section(&section, 100);
+
+    assert_eq!(
+        row_of(&frame, SettingKey::Coordinator, 0)
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["coordinator", "not", "set"],
+        "{frame}"
+    );
+    let flat = flat(&frame);
+    assert!(
+        flat.contains("The agent and model this project's coordinator runs on"),
+        "{frame}"
+    );
+    assert!(
+        flat.contains(
+            "cycles through the enabled agents' models, then not set \u{b7} rungs project"
+        ),
+        "{frame}"
+    );
+    assert!(!flat.contains("range "), "no numeric range: {frame}");
+}
+
+/// MOD-136 M1 S11: the edit act on a project's `coordinator` opens no editor. Each press writes the
+/// next enabled `(agent, model)` pair to the project rung against the project's token, and past
+/// the last pair it clears the key.
+#[tokio::test]
+async fn the_edit_act_cycles_a_projects_coordinator_through_the_agents_then_clears() {
+    let mut snapshot = demo_settings(&demo()).await;
+    let base = snapshot.agents[0].clone();
+    let alpha = agent_like(&base, "alpha", &["a1", "a2"], Some("a2"), true);
+    let beta = agent_like(&base, "beta", &[], Some("b-default"), true);
+    snapshot.agents = vec![alpha.clone(), beta.clone()];
+    let token = project_token(&snapshot);
+    let (bench, mut section) = bench_from(&snapshot).await;
+    move_to(&bench, &mut section, project_row(SettingKey::Coordinator));
+
+    for (step, (agent, model)) in [
+        (alpha.agent.id, "a1"),
+        (alpha.agent.id, "a2"),
+        (beta.agent.id, "b-default"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(bench.key(&mut section, "e"), Handled::Consumed);
+        assert!(!section.captures_input(), "a choice opens no editor");
+        let asked = bench.drained();
+        let [
+            Action::Store(StoreRequest::SetSetting {
+                rung,
+                key,
+                value,
+                expected,
+                ..
+            }),
+        ] = asked.as_slice()
+        else {
+            panic!("press {step} writes the next pair, once: {asked:?}");
+        };
+        assert_eq!(*rung, SettingRung::Project(ids::PROJECT_VULKAN));
+        assert_eq!(*key, SettingKey::Coordinator);
+        assert_eq!(*value, light(agent, model), "press {step}");
+        assert_eq!(
+            *expected,
+            Some(token),
+            "press {step} carries the project's token"
+        );
+
+        feed(
+            &bench,
+            &mut section,
+            &with_coordinator(&snapshot, 0, Some(value.clone())),
+        );
+    }
+
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        row_of(&frame, SettingKey::Coordinator, 0).contains("beta \u{b7} b-default"),
+        "the row names the agent and the model: {frame}"
+    );
+
+    bench.key(&mut section, "e");
+    let asked = bench.drained();
+    let [
+        Action::Store(StoreRequest::ClearSetting {
+            rung,
+            key,
+            expected,
+            ..
+        }),
+    ] = asked.as_slice()
+    else {
+        panic!("past the last pair is `not set`, a clear: {asked:?}");
+    };
+    assert_eq!(*rung, SettingRung::Project(ids::PROJECT_VULKAN));
+    assert_eq!(*key, SettingKey::Coordinator);
+    assert_eq!(*expected, token);
+
+    feed(&bench, &mut section, &with_coordinator(&snapshot, 0, None));
+    bench.key(&mut section, "e");
+    let asked = bench.drained();
+    let [Action::Store(StoreRequest::SetSetting { value, .. })] = asked.as_slice() else {
+        panic!("from `not set` the cycle starts again: {asked:?}");
+    };
+    assert_eq!(*value, light(alpha.agent.id, "a1"));
+}
+
+/// MOD-136 M1 S11: a stored value the resolver cannot read is read as `not set`, named under the
+/// row, and the next press starts the cycle again rather than clearing a value it never showed.
+#[tokio::test]
+async fn a_stored_coordinator_the_resolver_cannot_read_is_noted() {
+    let snapshot = demo_settings(&demo()).await;
+    let bad = with_coordinator(
+        &snapshot,
+        0,
+        Some(json!({ "agent_id": "nope", "model": "opus" })),
+    );
+    let (bench, mut section) = bench_from(&bad).await;
+    move_to(&bench, &mut section, project_row(SettingKey::Coordinator));
+    let frame = bench.render_section(&section, 100);
+
+    assert_eq!(
+        row_of(&frame, SettingKey::Coordinator, 0)
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["coordinator", "not", "set"],
+        "{frame}"
+    );
+    assert!(
+        flat(&frame).contains("not an agent and a model; read as not set"),
+        "{frame}"
+    );
+
+    bench.key(&mut section, "e");
+    let asked = bench.drained();
+    let [Action::Store(StoreRequest::SetSetting { rung, value, .. })] = asked.as_slice() else {
+        panic!("an unreadable value counts as not set, so the cycle starts: {asked:?}");
+    };
+    assert_eq!(*rung, SettingRung::Project(ids::PROJECT_VULKAN));
+    let agy = demo_agent(&snapshot, "agy").agent.clone();
+    assert_eq!(*value, light(agy.id, &agy.models[0]));
+}
+
+/// MOD-136 M1 S11: with no enabled agent that offers a model and nothing stored, the edit act asks
+/// nothing and says why, on a project's row and on the scope row's alike; a stored pair no agent
+/// offers any more is cleared, so the key is not stuck.
+#[tokio::test]
+async fn with_no_agent_to_pick_the_coordinator_row_says_so() {
+    let (_, _, snapshot) = bench_with(&demo()).await;
+    let mut bare = snapshot.clone();
+    bare.agents
+        .retain(|summary| summary.agent.models.is_empty() && summary.agent.default_model.is_none());
+    assert_eq!(bare.agents.len(), 2, "claude and claude-cli");
+
+    for (row, p) in [
+        (project_row(SettingKey::Coordinator), 0),
+        (scope_row_row(), 1),
+    ] {
+        let (bench, mut section) = bench_from(&bare).await;
+        move_to(&bench, &mut section, row);
+        bench.key(&mut section, "e");
+        assert!(
+            bench.drained().is_empty(),
+            "nothing to pick and nothing stored: nothing asked (entry {p})"
+        );
+        let frame = bench.render_section(&section, 100);
+        assert!(
+            flat(&frame).contains("no enabled agent offers a model"),
+            "{frame}"
+        );
+
+        let stale = with_coordinator(&bare, p, Some(light(AgentId::new(), "gone")));
+        feed(&bench, &mut section, &stale);
+        bench.key(&mut section, "e");
+        let asked = bench.drained();
+        let [Action::Store(StoreRequest::ClearSetting { key, expected, .. })] = asked.as_slice()
+        else {
+            panic!("a pair no enabled agent offers is cleared (entry {p}): {asked:?}");
+        };
+        assert_eq!(*key, SettingKey::Coordinator);
+        assert_eq!(*expected, stale.projects[p].project.updated_at);
+    }
+}
+
+/// MOD-136 M1 S11: the workspace's scope row is a group of its own after the projects, headed by
+/// its `@slug` and the word `workspace`, holding the `coordinator` row and nothing else.
+#[tokio::test]
+async fn the_workspaces_scope_row_is_a_group_with_its_own_coordinator_row() {
+    let (bench, mut section, snapshot) = bench_with(&demo()).await;
+    let scope_row = snapshot.projects[1].project.clone();
+    assert!(scope_row.slug.starts_with('@'), "{}", scope_row.slug);
+    move_to(&bench, &mut section, scope_row_row());
+    let frame = bench.render_section(&section, 100);
+
+    assert!(
+        has_heading(&frame, &format!("workspace {}", scope_row.slug)),
+        "the scope row's group is headed by its slug and the word workspace: {frame}"
+    );
+    assert!(
+        has_heading(&frame, "project Vulkan Tutorials"),
+        "…beside the project's own: {frame}"
+    );
+    let rows = value_rows(&frame);
+    let last = rows.last().expect("rows are drawn");
+    assert_eq!(
+        last.split_whitespace().collect::<Vec<_>>(),
+        ["coordinator", "not", "set"],
+        "the last row of the tree is the scope row's `coordinator`: {frame}"
+    );
+    let coordinators = rows
+        .iter()
+        .filter(|row| row.split_whitespace().next() == Some(SettingKey::Coordinator.key()))
+        .count();
+    assert!(coordinators >= 1, "{frame}");
+    let heading_at = body(&frame)
+        .into_iter()
+        .filter_map(row_text)
+        .position(|line| line.trim_end() == format!("workspace {}", scope_row.slug))
+        .expect("the heading is drawn");
+    let after_heading = body(&frame)
+        .into_iter()
+        .filter_map(row_text)
+        .skip(heading_at + 1)
+        .filter(|line| SettingKey::from_key(line.split_whitespace().next().unwrap_or("")).is_some())
+        .count();
+    assert_eq!(after_heading, 1, "only `coordinator` is under it: {frame}");
+}
+
+/// MOD-136 M1 S11: the same cycle on the scope row writes the scope row's own `project.settings`
+/// against the scope row's token, and the store takes it: the pair reads back from the scope
+/// row's blob and the demo project's blob stays as it was.
+#[tokio::test]
+async fn the_scope_rows_cycle_writes_the_scope_rows_settings() {
+    let backend = demo();
+    let (bench, mut section, snapshot) = bench_with(&backend).await;
+    let scope_row = snapshot.projects[1].project.clone();
+    let agy = demo_agent(&snapshot, "agy").agent.clone();
+    move_to(&bench, &mut section, scope_row_row());
+
+    assert_eq!(bench.key(&mut section, "e"), Handled::Consumed);
+    assert!(!section.captures_input(), "a choice opens no editor");
+    let asked = bench.drained();
+    let [
+        Action::Store(StoreRequest::SetSetting {
+            rung,
+            key,
+            value,
+            expected,
+            ..
+        }),
+    ] = asked.as_slice()
+    else {
+        panic!("one write on the scope row: {asked:?}");
+    };
+    assert_eq!(*rung, SettingRung::Project(scope_row.id));
+    assert_eq!(*key, SettingKey::Coordinator);
+    assert_eq!(*value, light(agy.id, &agy.models[0]));
+    assert_eq!(*expected, Some(scope_row.updated_at));
+
+    let after = applied(
+        &backend,
+        StoreRequest::SetSetting {
+            scope: vulkan_scope(),
+            rung: *rung,
+            key: *key,
+            value: value.clone(),
+            expected: *expected,
+        },
+    )
+    .await;
+    assert_eq!(
+        resolve_coordinator(Some(&after.projects[1].project.settings)),
+        Some(LightModel {
+            agent_id: agy.id,
+            model: agy.models[0].clone(),
+        }),
+        "the store keeps it on the scope row"
+    );
+    assert_eq!(after.projects[1].values[0].value, Some(value.clone()));
+    assert_eq!(
+        resolve_coordinator(Some(&after.projects[0].project.settings)),
+        None,
+        "the demo project's own coordinator is untouched"
+    );
+
+    feed(&bench, &mut section, &after);
+    let frame = bench.render_section(&section, 100);
+    assert!(
+        value_rows(&frame)
+            .last()
+            .is_some_and(|row| row.contains(&format!("agy \u{b7} {}", agy.models[0]))),
+        "{frame}"
     );
 }
 
@@ -3599,7 +3967,8 @@ async fn nothing_read_yet_says_how_to_read() {
 #[tokio::test]
 async fn the_section_scrolls_its_cursor_and_help_into_view() {
     let (bench, mut section, _) = bench_with(&demo()).await;
-    let rows = SettingKey::app_keys().count() + project_keys().count() + 2;
+    // The three headings, and the scope row's one row (MOD-136 M1 S11).
+    let rows = SettingKey::app_keys().count() + project_keys().count() + 4;
     let _ = drawn(&bench, &section, 100);
     let (total, offset) = section
         .scroll()
@@ -3637,8 +4006,9 @@ async fn the_section_scrolls_its_cursor_and_help_into_view() {
         .iter()
         .position(|line| line.starts_with(GUTTER))
         .unwrap_or_else(|| panic!("the cursor is on screen: {text:#?}"));
+    // The last row of the tree is the scope row's `coordinator` (MOD-136 M1 S11).
     assert!(
-        text[at].contains(SettingKey::TokenBudget.key()),
+        text[at].contains(SettingKey::Coordinator.key()),
         "{text:#?}"
     );
     assert!(at + 1 < 7, "its help is on screen too: {text:#?}");
@@ -3652,14 +4022,15 @@ async fn the_section_scrolls_its_cursor_and_help_into_view() {
 /// MOD-81: the section at 80 columns, through the shell. The value rows fit the pane instead of
 /// being cut at its right edge, so every row ends with its unit.
 ///
-/// 29 rows rather than 24 since MOD-122's `log_retention_days` (M3 T7), MOD-133's project
-/// `integrate` (M2 E7), MOD-166's `memory_suspect_retire_days` on both rungs (M1 D9) and MOD-44's
-/// project `collect_confirm_paths` (M3 P44): the case is about the width, and the whole demo tree
-/// has to be on screen for the row count below to hold.
+/// 32 rows rather than 24 since MOD-122's `log_retention_days` (M3 T7), MOD-133's project
+/// `integrate` (M2 E7), MOD-166's `memory_suspect_retire_days` on both rungs (M1 D9), MOD-44's
+/// project `collect_confirm_paths` (M3 P44) and MOD-136's `coordinator` on the project and on the
+/// workspace's scope row (M1 S11): the case is about the width, and the whole demo tree has to be
+/// on screen for the row count below to hold.
 #[tokio::test]
 async fn the_section_at_80_columns() {
     let mut harness = Harness::over(MemStore::demo())
-        .size(80, 29)
+        .size(80, 32)
         .with_tab(Box::new(SettingsTab::with_sections(vec![
             Box::new(AgentsSection::new()),
             Box::new(HierarchySection::new()),
@@ -3681,12 +4052,13 @@ async fn the_section_at_80_columns() {
         .filter_map(row_text)
         .filter(|row| row.contains(" | "))
         .collect();
-    // Every value row but `light_model`, which reads `not set` alone (MOD-164 D7), `integrate`,
-    // which reads `local (default)` alone (MOD-133 M2 E7), and `collect_confirm_paths`, which reads
-    // `none` alone (MOD-44 M3 P44).
+    // Every value row but `light_model` and the project's `coordinator`, which read `not set`
+    // alone (MOD-164 D7, MOD-136 M1 S11), `integrate`, which reads `local (default)` alone
+    // (MOD-133 M2 E7), and `collect_confirm_paths`, which reads `none` alone (MOD-44 M3 P44). The
+    // scope row's `coordinator` is beyond `project_keys`, and reads `not set` too.
     assert_eq!(
         rows.len(),
-        SettingKey::app_keys().count() + project_keys().count() - 3,
+        SettingKey::app_keys().count() + project_keys().count() - 4,
         "{frame}"
     );
     assert!(

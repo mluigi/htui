@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use htui_core::model::{AgentSummary, Project, Scope};
+use htui_core::model::{AgentSummary, Project, ProjectId, Scope};
 use htui_core::prompt::{Rungs, SettingKey};
 use htui_core::store::{CasOutcome, ReadStore, Result, SettingRung, StoreError, WriteStore};
 use htui_store::{Backend, DATABASE_UNREACHABLE, Writer};
@@ -45,7 +45,9 @@ pub struct SettingsSnapshot {
     /// its agent from here and cycles through the enabled agents' models.
     pub agents: Vec<AgentSummary>,
     /// The scope's projects, in `scope.project_ids` order; an id that names no row is skipped
-    /// (D3), exactly as [`crate::catalogue::snapshot`] skips one.
+    /// (D3), exactly as [`crate::catalogue::snapshot`] skips one. After them, the workspace's scope
+    /// row when it has one (MOD-136 M1 S11): it holds the one key a workspace shares with a
+    /// project, `coordinator`, and is told apart by [`Project::owner_workspace_id`].
     pub projects: Vec<ProjectEntry>,
 }
 
@@ -65,7 +67,8 @@ pub struct AppEntry {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-/// One project with the keys the `Project` rung accepts.
+/// One project with the keys the `Project` rung accepts, or the workspace's scope row with the
+/// one it holds (MOD-136 M1 S11).
 ///
 /// `project.updated_at` is the rung's compare-and-set token, held once per project rather than per
 /// key (D4): the write is a key-level merge into one JSONB column. `project.settings` is carried
@@ -74,7 +77,7 @@ pub struct AppEntry {
 pub struct ProjectEntry {
     /// The project row.
     pub project: Project,
-    /// Its settings, in [`project_keys`] order.
+    /// Its settings, in [`row_keys`] order.
     pub values: Vec<ProjectValue>,
     /// Whether any repo of the project carries a non-blank remote URL (MOD-133 M2 E7): without
     /// one the `integrate` row refuses to step to `push`.
@@ -129,6 +132,23 @@ pub fn project_keys() -> impl Iterator<Item = SettingKey> {
         .filter(|key| key.spec().rungs.contains(Rungs::PROJECT))
 }
 
+/// The one key a workspace's scope row holds (MOD-136 M1 S11): the workspace's coordinator is the
+/// same setting a project's is, kept in the scope row's `project.settings`. Every other
+/// project-rung key is about a repo, a run or a prompt of a project, and a scope row has none.
+pub const SCOPE_ROW_KEYS: [SettingKey; 1] = [SettingKey::Coordinator];
+
+/// The keys `project` holds on the `Project` rung, in [`SettingKey::ALL`] order: [`project_keys`]
+/// for a project, [`SCOPE_ROW_KEYS`] for a workspace's scope row. The one place that says which, for
+/// the snapshot and so for the section's rows (B-4).
+#[must_use]
+pub fn row_keys(project: &Project) -> Vec<SettingKey> {
+    if project.owner_workspace_id.is_some() {
+        SCOPE_ROW_KEYS.to_vec()
+    } else {
+        project_keys().collect()
+    }
+}
+
 /// One read of the whole scope: the fifteen `App` rows with their tokens, `agents` as the caller
 /// read them in the same request, then every project of `scope.project_ids` that still names a
 /// row, with the keys the `Project` rung accepts.
@@ -168,29 +188,19 @@ pub async fn snapshot<S: ReadStore + WriteStore + ?Sized>(
         });
     }
 
-    let mut projects = Vec::with_capacity(scope.project_ids.len());
+    let mut projects = Vec::with_capacity(scope.project_ids.len() + 1);
     for id in &scope.project_ids {
-        let Some(project) = store.project(*id).await? else {
-            continue;
-        };
-        let mut values = Vec::new();
-        for key in project_keys() {
-            let stored = store.setting(SettingRung::Project(*id), key).await?;
-            values.push(ProjectValue {
-                key,
-                value: stored.and_then(|row| row.value),
-            });
+        if let Some(entry) = project_entry(store, *id).await? {
+            projects.push(entry);
         }
-        let has_remote = store.repos(*id).await?.iter().any(|repo| {
-            repo.remote_url
-                .as_deref()
-                .is_some_and(|url| !url.trim().is_empty())
-        });
-        projects.push(ProjectEntry {
-            project,
-            values,
-            has_remote,
-        });
+    }
+    // MOD-136 M1 S11: the workspace's scope row, after the real projects, so a project's index is
+    // the one it has in `scope.project_ids`. A workspace with no scope row adds nothing.
+    if let Some(row) = store.scope_project(scope.workspace_id).await?
+        && !projects.iter().any(|entry| entry.project.id == row)
+        && let Some(entry) = project_entry(store, row).await?
+    {
+        projects.push(entry);
     }
 
     Ok(SettingsSnapshot {
@@ -198,6 +208,37 @@ pub async fn snapshot<S: ReadStore + WriteStore + ?Sized>(
         agents,
         projects,
     })
+}
+
+/// One project or scope row of the snapshot: its row, one `setting()` per key of [`row_keys`] and,
+/// for a project, whether any repo carries a remote URL. `None` when the id names no row.
+async fn project_entry<S: ReadStore + WriteStore + ?Sized>(
+    store: &S,
+    id: ProjectId,
+) -> Result<Option<ProjectEntry>> {
+    let Some(project) = store.project(id).await? else {
+        return Ok(None);
+    };
+    let mut values = Vec::new();
+    for key in row_keys(&project) {
+        let stored = store.setting(SettingRung::Project(id), key).await?;
+        values.push(ProjectValue {
+            key,
+            value: stored.and_then(|row| row.value),
+        });
+    }
+    // A scope row has no repo, so there is no remote to read and no `integrate` row to refuse.
+    let has_remote = project.owner_workspace_id.is_none()
+        && store.repos(id).await?.iter().any(|repo| {
+            repo.remote_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
+        });
+    Ok(Some(ProjectEntry {
+        project,
+        values,
+        has_remote,
+    }))
 }
 
 /// Serves one prompt settings request, off the UI task.

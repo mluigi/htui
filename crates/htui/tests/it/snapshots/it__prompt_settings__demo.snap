@@ -1,34 +1,34 @@
 ---
-source: crates/htui/tests/prompt_settings.rs
+source: crates/htui/tests/it/prompt_settings.rs
 expression: frame
 ---
 Graphics   ¹Settings   0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys · ⌫ back
 ╭─ Prompt ─────────────────────────────────────────────────────── Agents  Hierarchy  Kinds  Prompt ╮
-│▌app                                                                                              │
-│   compete_fan_out                unset | off (default) on/off                                    │
-│   excerpt_file_line_cap          unset | 400 (default) lines                                     │
-│   excerpt_head_lines             unset | 200 (default) lines                                     │
-│   excerpt_max_file_bytes         unset | 524288 (default) bytes                                  │
-│   excerpt_max_files              unset | 12 (default) files                                      │
-│   excerpt_max_scan_files         unset | 20000 (default) files                                   │
-│   excerpt_provider_deadline_ms   unset | 1500 (default) ms                                       │
-│   light_model                    not set                                                         │
-│   log_retention_days             unset | 14 (default) days                                       │
-│   max_skill_tokens               unset | 20000 (default) tokens                                  │
-│   memory_capture                 unset | on (default) on/off                                     │
-│   memory_suspect_retire_days     unset | 14 (default) days                                       │
-│   prompt_reserve_fraction        unset | 10% (0.1) (default) fraction                            │
-│   prompt_upstream_hops           unset | 2 (default) hops                                        │
-│   token_budget                   unset | 120000 (default) tokens                                 │
-│ project Vulkan Tutorials                                                                         │
-│   allow_env_files                unset | off (default) on/off                                    │
-│   box_hostname                   unset | on (default) on/off                                     │
-│   collect_confirm_paths          none                                                            │
-│   integrate                      local (default)                                                 │
-│   memory_capture                 unset | on (default) on/off                                     │
-│   memory_suspect_retire_days     unset | 14 (default) days                                       │
+│▌app                                                                                              ┃
+│   compete_fan_out                unset | off (default) on/off                                    ┃
+│   excerpt_file_line_cap          unset | 400 (default) lines                                     ┃
+│   excerpt_head_lines             unset | 200 (default) lines                                     ┃
+│   excerpt_max_file_bytes         unset | 524288 (default) bytes                                  ┃
+│   excerpt_max_files              unset | 12 (default) files                                      ┃
+│   excerpt_max_scan_files         unset | 20000 (default) files                                   ┃
+│   excerpt_provider_deadline_ms   unset | 1500 (default) ms                                       ┃
+│   light_model                    not set                                                         ┃
+│   log_retention_days             unset | 14 (default) days                                       ┃
+│   max_skill_tokens               unset | 20000 (default) tokens                                  ┃
+│   memory_capture                 unset | on (default) on/off                                     ┃
+│   memory_suspect_retire_days     unset | 14 (default) days                                       ┃
+│   prompt_reserve_fraction        unset | 10% (0.1) (default) fraction                            ┃
+│   prompt_upstream_hops           unset | 2 (default) hops                                        ┃
+│   token_budget                   unset | 120000 (default) tokens                                 ┃
+│ project Vulkan Tutorials                                                                         ┃
+│   allow_env_files                unset | off (default) on/off                                    ┃
+│   box_hostname                   unset | on (default) on/off                                     ┃
+│   collect_confirm_paths          none                                                            ┃
+│   coordinator                    not set                                                         ┃
+│   integrate                      local (default)                                                 ┃
+│   memory_capture                 unset | on (default) on/off                                     ┃
+│   memory_suspect_retire_days     unset | 14 (default) days                                       ┃
 │   prompt_upstream_hops           unset | 2 (default) hops                                        │
 │   token_budget                   120000 | 120000 (project) tokens                                │
-│                                                                                                  │
 │                                                                                                  │
 ╰─j/k · e edit · r reload──────────────────────────────────────────────────────────────────────────╯
