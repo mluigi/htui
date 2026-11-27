@@ -64,6 +64,8 @@ table are milestone 2.
 - **S10 Hit shape for agents**: memory hits map to `ConceptType::Memory`, `OwnerKind::Project` (the key is the
   project's slug, unqualified, as an owner document's), and `ConceptAbout::Memory { kind, scope, subject,
   body }`. The wire hit adds `memory_kind`, `scope`, `subject`, `body`, omitted on other hits.
+- **S12 Forbidden literal**: `htui-agent/tests/extensibility.rs` fails on the lowercase literal "zeta" in any
+  `.rs`/`.json` under `crates/`; no task writes it.
 - **S11 People's surfaces**: the place word is `memory (<kind>)`, e.g. `memory (gotcha)`; the bare `memory` is
   used when a hit has no `about`. `Enter` on a memory hit in the `Ctrl+F` overlay opens nothing (`target`
   answers `None`, as for `Owner::Document`). `--search-items --json`'s `HitDoc` keeps its fields: `place` is
@@ -111,9 +113,10 @@ Order and lanes: **T1** first (foundation). Then lane A: **T2**, then **T3** and
     "workspace" }` and `pub fn of(project: &Project) -> Self`. Re-export it beside `MemoryKind` in the
     `model` module.
   - **`ProjectChanges.memory_entries: BTreeSet<MemoryEntryId>`**: the project's memory entries whose
-    `updated_at` is after the instant, in any state. `IndexChanges::has_work` counts it. Fix every
-    `ProjectChanges` literal that does not end in `..Default::default()` (`indexer.rs` tests, `index_feed.rs`).
-    `vector_sync.rs`' `listing` already uses `..ProjectChanges::default()`; do not edit that file.
+    `updated_at` is after the instant, in any state. `IndexChanges::has_work` counts it. Every
+    `ProjectChanges` literal already ends in `..ProjectChanges::default()` (fact-check 8), so none needs
+    fixing; extend the `has_work` test's `rows: [fn(&mut ProjectChanges); 4]` (`indexer.rs` ~L338) to 5.
+    Do not edit `vector_sync.rs`.
   - **`IndexChangesStore::index_changes` doc**: the sixth arm.
   - **PgStore**: a sixth arm `SELECT 'memory', m.project_id, m.id FROM memory_entry m WHERE m.project_id =
     ANY($1) AND m.updated_at > $2` (served by `idx_memory_entry_updated_at`), and a `"memory"` arm in the
@@ -127,7 +130,8 @@ Order and lanes: **T1** first (foundation). Then lane A: **T2**, then **T3** and
     4. An entry of a project not asked is not listed.
     5. An entry of a workspace's scope row is listed under the scope row.
   - Add the case to `INDEX_CHANGES_CASES` and `run_index_changes_case_inline`. Move the count pins (13 → 14)
-    in `mem_store.rs` and `pg_conformance.rs`, and any total that `case_names_are_unique` pins.
+    in `mem_store.rs` (~L204) and `pg_conformance.rs` (L319-322), and name MOD-167's one case in their assert
+    messages ("MOD-159 M2's seven and MOD-112 M3's six…"). `case_names_are_unique` pins no total.
   - Unit tests: `has_work` with only a memory entry is true; `MemoryScope::of` on a scope row and on a plain
     project.
 
@@ -242,7 +246,10 @@ README.md :: L615-630
     a synced active entry is found with `types: [Memory]`, its hit's `about` carries the entry, and after a
     retire and a sync it is gone.
   - `concepts_search` (htui TUI test): a memory entry indexed with the test's `MemIndex` is found by `Ctrl+F`,
-    its row reads `memory (gotcha)`, and `Enter` opens nothing.
+    its row reads `memory (gotcha)`, and `Enter` opens nothing. `seeded()`/`platform_scope()` cannot be reused
+    (the demo holds no memory entries): build a fresh `MemStore::demo()`, `create_memory_entry(ids::PROJECT_HTUI,
+    …)` as `prompt_preview.rs` ~L503 does, wrap it in `Backend::memory`, find the platform workspace scope,
+    then `MemIndex::new().seed(&PLATFORM, …)` (`concepts_worker.rs` `MemIndex::seed`).
 
 ```context
 crates/htui-store/src/vector_sync.rs :: L1-130, Doomed, Indexer::sync, Indexer::sync_changes, sync_listed_rows, Held, sync_notes, rebuilt_requirement, sync_requirements, upsert_requirements, note_points, indexable, holds_credential, L2094-2130, Unlisted::memory_entries, Unlisted::index_notes, sync_changes_indexes_a_new_note_through_its_item, a_requirement_created_after_the_listing_keeps_its_point
@@ -275,7 +282,8 @@ docs/htui-worker.md :: L725-765
     - `point_type` maps `ConceptType::Memory`;
     - `concept_hit` maps `(PointType::Memory, Owner::Memory(_), Some(HitAbout::Memory{..}))` to
       `ConceptType::Memory`, `OwnerKind::Project`, `ConceptAbout::Memory`;
-    - module doc ("six an agent may search").
+    - module doc ("six an agent may search"); every "all five"/"five types" wording moves to six
+      (`htui-mcp/src/tools/search.rs` ~L9, `htui/src/mcp_search.rs` ~L8, L77, L608).
   - **`docs/htui-mcp.md`'s `search_concepts` section**: the `memory` type, all six when omitted, the memory
     hit's fields, and that `statuses` leaves memory out.
 - **Tests first**:
@@ -284,7 +292,8 @@ docs/htui-worker.md :: L725-765
     - a memory hit's wire shape is `point_type` `memory`, `owner_kind` `project`, `key` the slug, and
       `memory_kind`, `scope`, `subject` and `body`;
     - a non-memory hit has none of the four keys;
-    - the tool list snapshot shows the new enum value and description (review it with `cargo insta`).
+    - the tool list snapshot shows the new enum value and description (review it with `cargo insta`);
+    - the existing "every wire name parses" pin (~L877-889, asserts `== ConceptType::ALL`) adds `"memory"`.
   - `search.rs` unit: the wire-name list is six long and round-trips.
   - `mcp_search.rs` unit:
     - a query naming no type asks for all six;
@@ -324,8 +333,9 @@ docs/htui-mcp.md :: L140-185
       finds the rest."`;
     - the pointer is a `pub const` beside `MEMORY_PREAMBLE`.
   - **`render::memory`**: passes `memory.searchable`, so the trimmer's re-render keeps it.
-  - **`graph::frozen_memory`**: takes `app` and sets `searchable` after `select_memory`. The call site in
-    `resolve_with` passes the `app` map it already holds for `frozen_capture`.
+  - **`graph::frozen_memory`**: takes `app` and sets `searchable` after `select_memory`. Its one call site
+    (`resolve_with`, ~L767) passes the `app` map `resolve_with` takes (`frozen_capture` is called from
+    `resolve_or_refused_with`, where `app` is also in scope).
   - **`preview::build`**: sets it the same way from the app settings the backend reads (D18: the preview
     shows what a run started now would get).
   - **`SnapshotMemory` literals** (`model/memory.rs` and `model/run.rs` tests, `prompt/fixtures.rs`,
@@ -376,6 +386,7 @@ The full gate is the maintainer's, on the host, at merge (item runs never run it
 | `about_of` currently requires `item_id` first; a memory arm placed after it never matches | Medium | T2's round-trip test of a memory payload to a `Hit` |
 | Memory hits change an existing TUI or CLI snapshot | Low | No existing test seeds memory points; T3's new TUI test is the only one |
 | `SnapshotMemory` literal sites beyond the five found | Low | `cargo test -p htui-orch` and the workspace clippy step in Validation |
+| M2's neighbour query reads `Hit.score` from the hybrid arm, which is RRF, not cosine | — (M2) | M2 uses `SearchArms::Dense` only (fact-check 13: Qdrant normalises on upload and at query for `Distance::Cosine`, so the dense score is raw cosine) |
 | The incremental pass deletes a point of an entry whose re-activation commits after the listing | Low | That write moves `updated_at`; the next pass rebuilds it (S6) |
 
 ## Acceptance
@@ -387,6 +398,27 @@ The full gate is the maintainer's, on the host, at merge (item runs never run it
 ## Verified claims
 | Claim | Verdict | Evidence |
 |---|---|---|
+| 1 project_id NOT NULL; no global row | TRUE | `0022_memory.sql:24`; only 0026's workspace scope rows; 0038's `htui_global` is a lease row |
+| 2 scope-row entries allowed | TRUE | `pg/write/memory.rs:1044` checks only existence; `mem/memory.rs:284` likewise; no CHECK/trigger |
+| 3 Pg scopes include scope row | TRUE | `vector_sync.rs:943` `workspace_search_scope`; `concepts.rs:551,565-574` |
+| 4 memory_entries answers Some | TRUE | `pg/read.rs:1293`, `mem.rs:1004`; only `CacheStore` answers None (indexer never runs on it) |
+| 5 state/text writes move updated_at | TRUE | only `apply_memory_edit` (`:919`, version+1) and `tally_memory_usage` (counters); MOD-166's three go through `revise_memory_entry`; an FK `SET NULL` can also move it (S6's version compare covers it) |
+| 6 idx_memory_entry_updated_at | TRUE | `0022_memory.sql:43` |
+| 7 13 cases, two pins | TRUE | `conformance.rs:1153-1167`; pins `mem_store.rs:~204`, `pg_conformance.rs:319-322`; `case_names_are_unique` pins no total (T1 amended) |
+| 8 ProjectChanges literals | TRUE | all end in `..ProjectChanges::default()`; T1 amended: extend `indexer.rs:338` array to 5 |
+| 9 exhaustive matches | PARTLY | PointType: `point_counts`, `place_word` only; `mcp_search::point_type` matches `ConceptType` (T4); `concept_hit` has `_`. Owner: as claimed. HitAbout: `target`, `HitDoc::from` only. T2 file list already right |
+| 10 unknown type dropped | TRUE | `vector.rs:136-145` `_ => None`; `hit`/`indexed_point` `?`; `filter_map` callers (Qdrant `limit` applies before the drop) |
+| 11 about_of reads item_id first | TRUE | `vector.rs:987`; `hit` calls it only for Note/Transcript (`:1045`) |
+| 12 state is RequirementState | TRUE | `vector.rs:94`, `Hit.state` L625; `requirement.rs:27` `{Active, Withdrawn}` |
+| 13 dense arm = raw cosine | TRUE | `create_collection` `Distance::Cosine` (`vector.rs:1422`); Qdrant normalises at upload and query; Hybrid score is RRF (M2 note in Risks) |
+| 14 app in scope at frozen_memory | TRUE | `graph.rs:693`, call L767; `frozen_capture` is in `resolve_or_refused_with` (T5 wording amended) |
+| 15 SnapshotMemory literals | TRUE | `model/memory.rs:1084`, `model/run.rs:3163`, `prompt/fixtures.rs:846`, `prompt/memory.rs:49`, `graph.rs:9376` |
+| 16 preview reads app settings | TRUE | `preview::build` `backend.app_settings()` before the memory read |
+| 17 one snapshot holds search_concepts | TRUE | only `it__tools_search__a_fresh_chat_scope_sees_box_profile_and_search_concepts.snap`; T4 amended: the wire-name pin in `tools_search.rs` ~L877 and "five" wording |
+| 18 file-set independence | TRUE | main thread: every shared file is on a Depends-on edge (T1–T5, T2–T3, T2–T4); T3/T4/T5 disjoint; T2's `plain_owner` and `Held::of` arms are the only exhaustive ones there |
+| 19 concepts_search can seed memory | TRUE | `concepts_worker.rs:1379` `MemIndex::seed`; demo has no entries, so T3 builds its own store (T3 amended) |
+| 20 no snapshot moves | TRUE | `from_demo` starts with no memory entries; no `.snap` holds `searchable` or the left-out line |
+| 21 no "zeta" | TRUE | no htui-agent edit; the sweep covers all `crates/` (S12 added) |
 
 Claims for the fact-check step:
 1. `memory_entry.project_id` is `NOT NULL REFERENCES project(id) ON DELETE CASCADE`, and no global scope row
