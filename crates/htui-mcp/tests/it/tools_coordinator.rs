@@ -1,6 +1,7 @@
-//! MOD-136 M2 T6, T7: the coordinator's two reads, `run_query` and `waiting_query`, and its three
-//! proposals, `follow_up_propose`, `resolution_propose` and `citation_propose`, through
-//! `McpHost::client` (M2 S4, S7, S8, S10; `R-ORCH-14`, `R-MCP-1`, `R-ID-6`).
+//! MOD-136 M2 T6, T7, T8: the coordinator's two reads, `run_query` and `waiting_query`, its three
+//! proposals, `follow_up_propose`, `resolution_propose` and `citation_propose`, and its enqueue
+//! request, `item_enqueue`, through `McpHost::client` (M2 S4, S7, S8, S9, S10; `R-ORCH-14`,
+//! `R-MCP-1`, `R-ID-6`).
 //!
 //! The host is `McpHost<Backend>` over a `MemStore::demo()`, as `tools_read.rs` hosts it. A
 //! coordinator's scope is a turn M1's `start_coordinator_run` minted on a demo project, opened with
@@ -8,20 +9,23 @@
 //! nearly every display state, so the reads are checked against it: the below set is the owner's
 //! own project (M2), never `agy` or the `@platform` scope row beside it in the workspace.
 
+use std::sync::{Arc, Mutex};
+
 use chrono::{TimeDelta, Utc};
 use htui_core::fixtures::ids;
 use htui_core::model::{
     CitationAction, Claim, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart, DraftId,
     GraphSnapshot, IntegrateMode, IntegrateSnapshot, IntegrationState, Isolation, ItemId,
     ItemKindId, ItemState, NewDraft, NewItem, NewRepo, NewRun, NewRunStep, NewStatusRequest,
-    ProjectId, Repo, RepoId, Requirement, RunId, RunMode, RunStatus, RunStepCommit, SnapshotGraph,
-    SnapshotSettings, Status, StatusRequestId, StepId, StepRole, StepStatus, Transport, Vcs,
+    ProjectId, Repo, RepoId, Requirement, RunId, RunMode, RunStatus, RunStepCommit,
+    STATUS_REQUEST_REASON_MAX, SnapshotGraph, SnapshotSettings, Status, StatusRequestId, StepId,
+    StepRole, StepStatus, Transport, Vcs, WorkspaceId,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::store::{DraftStore, MemStore, ReadStore, StepFence, WriteStore};
 use htui_mcp::protocol::CallResult;
 use htui_mcp::{ENV_TOKEN, McpClient, McpHost};
-use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
+use htui_orch::tools::{ASKING_TOOLS, RunStarter, StartFuture, ToolHost, ToolLease, ToolScope};
 use htui_store::Backend;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1312,4 +1316,307 @@ async fn a_coordinators_proposals_are_no_agents_reading_but_the_waiting_lists_na
             .any(|(key, reason, _)| *key == "ANA-2" && *reason == "status request"),
         "the resolution waits on its item: {lines:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The enqueue request (T8)
+// ---------------------------------------------------------------------------------------------
+
+/// A [`RunStarter`] that records what it was asked and answers `answer` every time.
+struct Recording {
+    calls: Mutex<Vec<(ItemId, Option<WorkspaceId>)>>,
+    answer: Result<RunId, String>,
+}
+
+impl Recording {
+    fn answering(answer: Result<RunId, String>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            answer,
+        })
+    }
+
+    /// What `start_run` was called with, in order.
+    fn calls(&self) -> Vec<(ItemId, Option<WorkspaceId>)> {
+        self.calls.lock().expect("the calls").clone()
+    }
+}
+
+impl RunStarter for Recording {
+    fn start_run(&self, item: ItemId, workspace: Option<WorkspaceId>) -> StartFuture<'_> {
+        self.calls
+            .lock()
+            .expect("the calls")
+            .push((item, workspace));
+        let answer = self.answer.clone();
+        Box::pin(async move { answer })
+    }
+}
+
+/// `host` with `starter` as the way a run starts.
+fn host_with_starter(store: &MemStore, starter: &Arc<Recording>) -> McpHost<Backend> {
+    let starter: Arc<dyn RunStarter> = starter.clone();
+    host(store).with_starter(starter)
+}
+
+/// S7, S9: `item_enqueue` is offered to a coordinator turn of a host with a starter, and to no
+/// other session: not a coordinator on a host with none, not an item step or a fresh chat even
+/// with one. A call to a tool the session is not offered is refused as an unknown tool, and the
+/// tool is never pre-approved, so the person is asked (`ASKING_TOOLS`).
+#[tokio::test]
+async fn item_enqueue_is_offered_to_a_coordinator_turn_with_a_starter_alone() {
+    let store = MemStore::demo();
+    let starter = Recording::answering(Ok(RunId::new()));
+    let with = host_with_starter(&store, &starter);
+    // A second store: one coordinator turn at a time runs on an owner.
+    let other = MemStore::demo();
+    let without = host(&other);
+
+    let (lease, mut turn) = open(&with, coordinator_scope(&store, HTUI).await).await;
+    let names = turn.tool_names().await.expect("tools/list");
+    let position = |tool: &str| names.iter().position(|name| name == tool).expect(tool);
+    assert_eq!(
+        names.last().map(String::as_str),
+        Some("item_enqueue"),
+        "the table's last: {names:?}"
+    );
+    assert!(
+        position("citation_propose") < position("item_enqueue"),
+        "{names:?}"
+    );
+    assert!(
+        lease.tools.iter().any(|tool| tool == "item_enqueue"),
+        "{:?}",
+        lease.tools
+    );
+    assert!(ASKING_TOOLS.contains(&"item_enqueue"));
+
+    let fresh_chat = ToolScope {
+        item_id: None,
+        output_kind: None,
+        fence: StepFence::Unleased,
+        ..step_scope(ids::HTUI_ANA_2)
+    };
+    let (_turn, mut no_starter) = open(&without, coordinator_scope(&other, HTUI).await).await;
+    let (_step, mut item_step) = open(&with, step_scope(ids::HTUI_ANA_2)).await;
+    let (_chat, mut chat) = open(&with, fresh_chat).await;
+    for (shape, client) in [
+        ("coordinator, no starter", &mut no_starter),
+        ("item step, a starter", &mut item_step),
+        ("fresh chat, a starter", &mut chat),
+    ] {
+        let names = client.tool_names().await.expect("tools/list");
+        assert!(
+            !names.iter().any(|name| name == "item_enqueue"),
+            "{shape}: {names:?}"
+        );
+        assert_eq!(
+            refused(&call(client, "item_enqueue", json!({})).await),
+            "unknown tool: item_enqueue",
+            "{shape}"
+        );
+    }
+    assert!(starter.calls().is_empty());
+}
+
+/// S9: a key below is started once, through the starter, with the item and the scope's workspace;
+/// the answer is the run's id, the item's key as `item_query` prints it, and `queued`. `slug:KEY`
+/// names the same item, and the reason (the permission card's text) is not stored: the item has no
+/// note or request for it.
+#[tokio::test]
+async fn item_enqueue_starts_a_run_of_a_key_below_through_the_starter() {
+    let store = MemStore::demo();
+    let run = RunId::new();
+    let starter = Recording::answering(Ok(run));
+    let host = host_with_starter(&store, &starter);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+    let before = DraftStore::item_pending_status_requests(&store, ids::HTUI_ANA_2)
+        .await
+        .expect("requests");
+
+    let answer = ok(&call(
+        &mut client,
+        "item_enqueue",
+        json!({"key": "ANA-2", "reason": "  The plan is approved; start the run.  "}),
+    )
+    .await);
+    assert_eq!(
+        answer,
+        json!({"run_id": run, "item": "ANA-2", "status": "queued"})
+    );
+    assert_eq!(starter.calls(), [(ids::HTUI_ANA_2, None)]);
+
+    let by_slug = ok(&call(
+        &mut client,
+        "item_enqueue",
+        json!({"key": "htui:ANA-2", "reason": "Again."}),
+    )
+    .await);
+    assert_eq!(by_slug["item"], "ANA-2");
+    assert_eq!(
+        starter.calls(),
+        [(ids::HTUI_ANA_2, None), (ids::HTUI_ANA_2, None)]
+    );
+    let after = DraftStore::item_pending_status_requests(&store, ids::HTUI_ANA_2)
+        .await
+        .expect("requests");
+    assert_eq!(before.len(), after.len(), "the reason is stored nowhere");
+}
+
+/// S9: a workspace coordinator's turn starts its scope row's item with the workspace it was queued
+/// from, which the run records (`run.workspace_id`, MOD-125 D3).
+#[tokio::test]
+async fn a_workspace_coordinators_enqueue_names_its_workspace() {
+    let store = MemStore::demo();
+    let (item, key) = mint(
+        &store,
+        ids::PROJECT_SCOPE_PLATFORM,
+        ids::KIND_SCOPE_PLATFORM_WS,
+    )
+    .await;
+    let owner = CoordinatorOwner::Workspace {
+        workspace: ids::WORKSPACE_PLATFORM,
+        scope_row: ids::PROJECT_SCOPE_PLATFORM,
+    };
+    let starter = Recording::answering(Ok(RunId::new()));
+    let host = host_with_starter(&store, &starter);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, owner).await).await;
+
+    let answer = ok(&call(
+        &mut client,
+        "item_enqueue",
+        json!({"key": key, "reason": "Start it."}),
+    )
+    .await);
+    assert_eq!(answer["item"], key.as_str());
+    assert_eq!(starter.calls(), [(item, Some(ids::WORKSPACE_PLATFORM))]);
+}
+
+/// S9: the starter's refusal is the engine's sentence, answered as `refused: <sentence>`.
+#[tokio::test]
+async fn item_enqueue_answers_the_starters_refusal_as_it_wrote_it() {
+    let store = MemStore::demo();
+    let starter = Recording::answering(Err("FEAT-9 is closed".to_owned()));
+    let host = host_with_starter(&store, &starter);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "item_enqueue",
+                json!({"key": "ANA-2", "reason": "Start it."})
+            )
+            .await
+        ),
+        "refused: FEAT-9 is closed"
+    );
+    assert_eq!(starter.calls(), [(ids::HTUI_ANA_2, None)]);
+}
+
+/// S7, S9: what is not below the coordinator, and what is not a well-formed request, is refused
+/// before the starter is called: another project's key, a key that is no item, a blank, NUL,
+/// over-long or credential-bearing reason, an unknown argument.
+#[tokio::test]
+async fn item_enqueue_refuses_before_it_starts_anything() {
+    let store = MemStore::demo();
+    let starter = Recording::answering(Ok(RunId::new()));
+    let host = host_with_starter(&store, &starter);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+    let enqueue = |extra: Value| {
+        let mut args = json!({"key": "ANA-2", "reason": "Start it."});
+        for (field, value) in extra.as_object().expect("an object") {
+            args[field] = value.clone();
+        }
+        args
+    };
+
+    let elsewhere = refused(
+        &call(
+            &mut client,
+            "item_enqueue",
+            enqueue(json!({"key": "agy:FEAT-1"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(elsewhere.starts_with("out of scope: "), "{elsewhere}");
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "item_enqueue",
+                enqueue(json!({"key": "NOPE-9"}))
+            )
+            .await
+        ),
+        "out of scope: NOPE-9 is not an item of this workspace"
+    );
+    for reason in ["", "   \n\t"] {
+        assert_eq!(
+            refused(
+                &call(
+                    &mut client,
+                    "item_enqueue",
+                    enqueue(json!({"reason": reason}))
+                )
+                .await
+            ),
+            "invalid arguments: reason is empty",
+            "{reason:?}"
+        );
+    }
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "item_enqueue",
+                enqueue(json!({"reason": "a\0b"}))
+            )
+            .await
+        ),
+        "invalid arguments: reason may not contain NUL"
+    );
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "item_enqueue",
+                enqueue(json!({"reason": "x".repeat(STATUS_REQUEST_REASON_MAX + 1)}))
+            )
+            .await
+        ),
+        format!(
+            "refused: reason is {} bytes, the limit is {STATUS_REQUEST_REASON_MAX}",
+            STATUS_REQUEST_REASON_MAX + 1
+        )
+    );
+    let credential = refused(
+        &call(
+            &mut client,
+            "item_enqueue",
+            enqueue(json!({"reason": "Use sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(
+        credential.starts_with("refused: the text matched credential rule ")
+            && credential.ends_with("nothing was written"),
+        "{credential}"
+    );
+    for (args, reason) in [
+        (
+            json!({"key": "ANA-2"}),
+            "invalid arguments: missing field `reason`",
+        ),
+        (
+            enqueue(json!({"run_id": "0190a5b6-0000-7000-8000-000000000000"})),
+            "invalid arguments: unknown field `run_id`",
+        ),
+    ] {
+        let text = refused(&call(&mut client, "item_enqueue", args).await).to_owned();
+        assert!(text.starts_with(reason), "{text}");
+    }
+    assert!(starter.calls().is_empty(), "{:?}", starter.calls());
 }

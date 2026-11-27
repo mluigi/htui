@@ -53,12 +53,15 @@ pub(crate) async fn call<H: htui_core::store::WorkerHost>(
 #[cfg(test)]
 mod tests {
     use htui_core::fixtures::ids;
+    use std::sync::Arc;
+
     use htui_core::model::{
         BoxId, CoordinatorOwner, ItemId, NewChildBox, NewTarget, TargetId, TargetKind, Transport,
+        WorkspaceId,
     };
     use htui_core::prompt::render::{self, HostnameLine};
     use htui_core::store::{MemStore, WriteStore as _};
-    use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
+    use htui_orch::tools::{RunStarter, StartFuture, ToolHost, ToolLease, ToolScope};
     use htui_store::Backend;
     use serde_json::{Value, json};
 
@@ -79,7 +82,14 @@ mod tests {
     /// A client of a fresh session on `scope`; the host and the lease must outlive the client's
     /// calls (dropping either ends the session, §2.9).
     async fn session(scope: ToolScope) -> ((McpHost<Backend>, ToolLease), McpClient) {
-        let host = demo_host();
+        session_on(demo_host(), scope).await
+    }
+
+    /// [`session`] on `host`.
+    async fn session_on(
+        host: McpHost<Backend>,
+        scope: ToolScope,
+    ) -> ((McpHost<Backend>, ToolLease), McpClient) {
         let lease = host.open(scope).expect("a lease");
         let mut client = host
             .client(&lease.spec.env[ENV_TOKEN])
@@ -214,6 +224,15 @@ mod tests {
         assert_eq!(answer.text, format!("not found: box {missing}"));
     }
 
+    /// A starter that starts nothing: only its presence on the host matters to `tools/list`.
+    struct Declining;
+
+    impl RunStarter for Declining {
+        fn start_run(&self, _: ItemId, _: Option<WorkspaceId>) -> StartFuture<'_> {
+            Box::pin(async { Err("not started".to_owned()) })
+        }
+    }
+
     #[tokio::test]
     async fn tools_list_per_scope_shape() {
         let item = Some(ItemId::new());
@@ -238,14 +257,21 @@ mod tests {
             ..scope(Transport::Acp)
         };
         let mut lists = serde_json::Map::new();
-        for (shape, on) in [
-            ("fresh chat", fresh_chat),
-            ("promoted chat", promoted_chat),
-            ("phase step", phase_step),
-            ("CLI phase step", cli_phase_step),
-            ("coordinator turn", coordinator_turn),
+        for (shape, on, starter) in [
+            ("fresh chat", fresh_chat, false),
+            ("promoted chat", promoted_chat, false),
+            ("phase step", phase_step, false),
+            ("CLI phase step", cli_phase_step, false),
+            ("coordinator turn", coordinator_turn.clone(), false),
+            // MOD-136 M2 S9: a host built `with_starter` offers `item_enqueue` to a coordinator.
+            ("coordinator turn, run starter", coordinator_turn, true),
         ] {
-            let (_live, mut client) = session(on).await;
+            let host = if starter {
+                demo_host().with_starter(Arc::new(Declining))
+            } else {
+                demo_host()
+            };
+            let (_live, mut client) = session_on(host, on).await;
             let answer = client
                 .request("tools/list", json!({}))
                 .await
