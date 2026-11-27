@@ -1,0 +1,22 @@
+---
+source: crates/htui/src/ui/overlay/waiting_list.rs
+expression: rendered
+---
+
+
+
+
+
+
+
+
+
+
+
+
+
+      ╭ Waiting on you ──────────────────────────────────────────────────────────────────────╮
+      │▌ htui coordinator  coordinator 0.1  permission  edit: src/lib.rs                     │
+      │  ANA-2             prd 0.1          gate        gate                                 │
+      │  FEAT-2            —                unblock     blocked, no active run: u reopens it │
+      ╰ j/k move · Enter open · Esc close ───────────────────────────────────────────────────╯

@@ -937,7 +937,10 @@ impl Tab for BacklogTab {
                 step,
             } => (*item, key, Some((*run, *step))),
             RevealTarget::CloseOut { item, key } => (*item, key, None),
-            RevealTarget::Requirement { .. } | RevealTarget::RequirementDraft { .. } => {
+            // A requirement is the Workspaces tab's; a coordinator turn (MOD-136 S9) the Chat tab's.
+            RevealTarget::Requirement { .. }
+            | RevealTarget::RequirementDraft { .. }
+            | RevealTarget::Coordinator { .. } => {
                 return false;
             }
             // MOD-112 M5 D12: a draft is no row; it opens the item form, refused as any reveal
@@ -1245,5 +1248,49 @@ mod close_out_runs {
             })
             .count();
         assert_eq!(waiting, 1, "one waiting re-read on ClosedOut: {actions:?}");
+    }
+}
+
+/// MOD-136 S9: a coordinator turn has no item, so the Backlog declines its reveal.
+#[cfg(test)]
+mod coordinator_reveal {
+    use htui_core::model::{CoordinatorOwner, ProjectId, RunId, WorkspaceId};
+
+    use super::*;
+    use crate::app::{Emit, TopBarState};
+    use crate::store_worker::Origin;
+    use crate::ui::Theme;
+
+    #[test]
+    fn the_backlog_declines_a_coordinator_reveal() {
+        let scope = Scope {
+            workspace_id: WorkspaceId::default(),
+            project_ids: Vec::new(),
+        };
+        let (top_bar, keys, theme, emit) = (
+            TopBarState::default(),
+            Keys::compiled().clone(),
+            Theme::default(),
+            Emit::default(),
+        );
+        let mut ctx = Ctx::new(
+            &scope,
+            &[],
+            &top_bar,
+            &keys,
+            &theme,
+            Origin::Tab(BacklogTab::ID),
+            &emit,
+        );
+        let mut tab = BacklogTab::new();
+        let target = RevealTarget::Coordinator {
+            owner: CoordinatorOwner::Project(ProjectId::new()),
+            run: RunId::new(),
+            step: None,
+            key: "api coordinator".to_owned(),
+        };
+        assert!(!tab.reveal(&target, &mut ctx));
+        assert!(tab.pending_reveal.is_none(), "nothing is armed");
+        assert!(emit.take().is_empty(), "nothing is emitted");
     }
 }

@@ -642,8 +642,12 @@ mod tests {
 
     fn row(key: &str) -> WaitingRow {
         WaitingRow {
-            item: ItemId::new(),
-            item_key: key.to_owned(),
+            subject: htui_core::model::WaitingSubject::Item {
+                item: ItemId::new(),
+                item_key: key.to_owned(),
+                key_prefix: key.to_owned(),
+                key_number: 0,
+            },
             project: ProjectId::new(),
             display_key: key.to_owned(),
             run: None,

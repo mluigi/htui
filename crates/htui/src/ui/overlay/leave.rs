@@ -706,8 +706,12 @@ mod tests {
     /// One waiting row; only the count matters here.
     fn row() -> WaitingRow {
         WaitingRow {
-            item: ItemId::new(),
-            item_key: "BL-1".to_owned(),
+            subject: htui_core::model::WaitingSubject::Item {
+                item: ItemId::new(),
+                item_key: "BL-1".to_owned(),
+                key_prefix: "BL".to_owned(),
+                key_number: 1,
+            },
             project: ProjectId::new(),
             display_key: "BL-1".to_owned(),
             run: None,

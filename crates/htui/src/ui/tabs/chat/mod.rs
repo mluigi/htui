@@ -48,7 +48,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
 
-use crate::app::{Ctx, Handled};
+use crate::app::{Ctx, Handled, RevealTarget};
 use crate::keys::{Act, Context, Hint, HintSpec, KeyChord, Keys, Stack, is_plain, views};
 use crate::run_worker::{OrchReply, Via};
 use crate::store_worker::{ChatFrame, StoreReply, StoreRequest};
@@ -637,6 +637,17 @@ impl Tab for ChatTab {
     fn wants_requests(&self, _scope: &Scope) -> Vec<StoreRequest> {
         // Unscoped, like the Settings section that lists the same rows: `agent` is a global table.
         vec![StoreRequest::Agents]
+    }
+
+    /// MOD-136 S9: a coordinator row's reveal (the shell has focused this tab). M1 holds no
+    /// coordinator conversation (M3 binds the row to it, D7), so the tab says so, naming the
+    /// row's key, and leaves whatever it shows alone. Any other target is not this tab's.
+    fn reveal(&mut self, target: &RevealTarget, _ctx: &mut Ctx<'_>) -> bool {
+        let RevealTarget::Coordinator { key, .. } = target else {
+            return false;
+        };
+        self.refusal = Some(format!("{key}: no coordinator conversation is open here"));
+        true
     }
 
     fn on_scope_change(&mut self, _scope: &Scope) {
@@ -2089,6 +2100,45 @@ mod tests {
                 text: "still talking and more".to_owned(),
                 message_id: Some("m1".to_owned()),
             }]
+        );
+    }
+
+    /// MOD-136 S9, M1: a coordinator row's `Enter` lands on the Chat tab, which holds no
+    /// coordinator conversation yet and says so, naming the row's key. It takes the target
+    /// (`true`), starts nothing and leaves a live conversation alone.
+    #[test]
+    fn a_coordinator_reveal_says_no_conversation_is_open() {
+        let shell = Shell::new();
+        let target = RevealTarget::Coordinator {
+            owner: htui_core::model::CoordinatorOwner::Project(htui_core::model::ProjectId::new()),
+            run: htui_core::model::RunId::new(),
+            step: None,
+            key: "api coordinator".to_owned(),
+        };
+
+        let mut idle = ChatTab::new();
+        assert!(idle.reveal(&target, &mut shell.ctx()));
+        assert_eq!(
+            idle.refusal.as_deref(),
+            Some("api coordinator: no coordinator conversation is open here")
+        );
+        assert!(
+            idle.session().is_none() && !idle.pending_start,
+            "nothing starts"
+        );
+
+        let mut talking = live(&shell);
+        let step = talking.session().expect("a session").step_id;
+        assert!(talking.reveal(&target, &mut shell.ctx()));
+        assert_eq!(
+            talking.session().map(|session| session.step_id),
+            Some(step),
+            "the live conversation stays"
+        );
+        assert_eq!(
+            talking.hint_text(shell.ctx().keys()),
+            "api coordinator: no coordinator conversation is open here",
+            "and the notice shows over its hint line"
         );
     }
 

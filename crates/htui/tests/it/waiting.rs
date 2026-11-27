@@ -534,7 +534,7 @@ async fn enter_on_a_close_out_row_opens_its_checklist() {
     assert!(
         !rows
             .iter()
-            .any(|row| row.item == ids::HTUI_ANA_1 && row.reason == WaitingReason::CloseOut),
+            .any(|row| row.item() == Some(ids::HTUI_ANA_1) && row.reason == WaitingReason::CloseOut),
         "its close-out row is gone: {rows:?}"
     );
 }

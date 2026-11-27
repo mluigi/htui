@@ -4,7 +4,8 @@
 //! [`Ctx::emit`](crate::app::Ctx::emit) and `App::update` is the single place that applies it.
 
 use htui_core::model::{
-    DraftRef, ItemId, RequirementId, RunId, StatusRequestId, StepId, WorkspaceSummary,
+    CoordinatorOwner, DraftRef, ItemId, RequirementId, RunId, StatusRequestId, StepId,
+    WorkspaceSummary,
 };
 
 use crate::editor::ExternalEdit;
@@ -236,6 +237,18 @@ pub enum RevealTarget {
         /// The item's key, e.g. `FEAT-1`.
         key: String,
     },
+    /// MOD-136 S9: a coordinator turn, which has no item: the Chat tab's. In M1 the tab holds no
+    /// coordinator conversation and says so (M3 binds it to the conversation, D7).
+    Coordinator {
+        /// Whose coordinator: a project's, or a workspace's scope row's.
+        owner: CoordinatorOwner,
+        /// The turn's run.
+        run: RunId,
+        /// The step the row is about, when it has one.
+        step: Option<StepId>,
+        /// The row's display key, `api coordinator`, for the notice.
+        key: String,
+    },
 }
 
 impl RevealTarget {
@@ -249,6 +262,7 @@ impl RevealTarget {
             | Self::Draft { .. }
             | Self::StatusRequest { .. } => RevealKind::Item,
             Self::Requirement { .. } | Self::RequirementDraft { .. } => RevealKind::Requirement,
+            Self::Coordinator { .. } => RevealKind::Coordinator,
         }
     }
 
@@ -262,7 +276,8 @@ impl RevealTarget {
             | Self::Requirement { key, .. }
             | Self::Draft { key, .. }
             | Self::RequirementDraft { key, .. }
-            | Self::StatusRequest { key, .. } => key,
+            | Self::StatusRequest { key, .. }
+            | Self::Coordinator { key, .. } => key,
         }
     }
 }
@@ -274,6 +289,8 @@ pub enum RevealKind {
     Item,
     /// Requirements (the Workspaces tab's requirements sub-tab, MOD-118 M1 D13).
     Requirement,
+    /// A coordinator turn (the Chat tab, MOD-136 S9).
+    Coordinator,
 }
 
 /// Whether a view took the key.
@@ -347,6 +364,19 @@ mod tests {
         };
         assert_eq!(target.kind(), RevealKind::Requirement);
         assert_eq!(target.key(), "draft:9");
+    }
+
+    /// MOD-136 S9: a coordinator reveal is routed to the Chat tab and keyed by its display key.
+    #[test]
+    fn a_coordinator_target_routes_to_the_chat_and_keeps_its_key() {
+        let target = RevealTarget::Coordinator {
+            owner: CoordinatorOwner::Project(htui_core::model::ProjectId::new()),
+            run: RunId::new(),
+            step: Some(StepId::new()),
+            key: "api coordinator".to_owned(),
+        };
+        assert_eq!(target.kind(), RevealKind::Coordinator);
+        assert_eq!(target.key(), "api coordinator");
     }
 
     /// MOD-135 M2 D7: a close-out reveal is routed to the Backlog, as an item's is, and its miss
