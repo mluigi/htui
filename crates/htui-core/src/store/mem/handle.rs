@@ -138,6 +138,7 @@ impl MemStore {
             activity: Vec::new(),
             activity_last_id: 0,
             indexer_leases: HashMap::new(),
+            memory_neighbour_checks: BTreeMap::new(),
             integrations: BTreeMap::new(),
             run_collects: BTreeMap::new(),
             drafts: Vec::new(),

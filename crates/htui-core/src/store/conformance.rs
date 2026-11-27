@@ -92,6 +92,7 @@ use crate::model::{
 use crate::model::{
     MEMORY_SHOWINGS_MAX, MEMORY_SHOWINGS_SCAN_RUNS, MemoryFacts, MemoryPinChange, MemoryShowing,
 };
+use crate::model::{MemoryNeighbourCheck, MemoryNeighbourScore};
 use crate::model::{
     MemoryPin, MemoryReconfirm, MemorySuspicion, NewMemoryPin, RequirementStamp, SuspectReason,
 };
@@ -107,6 +108,7 @@ use crate::store::activity::ActivityStore;
 use crate::store::error::StoreError;
 use crate::store::index_changes::IndexChangesStore;
 use crate::store::indexer_lease::{IndexerLeaseStore, take_or_request_pass};
+use crate::store::memory_neighbours::MemoryNeighbourStore;
 use crate::store::traits::BindingHome;
 use crate::store::traits::{
     BLANK_PERSONA_BODY, BOX_PROBE_SPEC_CLEAR_NEEDS_A_TOKEN, BOX_PROBE_SPEC_NOT_AN_OBJECT,
@@ -1253,6 +1255,92 @@ where
     }
 }
 
+/// The near-duplicate check half of the suite (MOD-167 M2 plan S1-S9), in run order. A name never
+/// changes.
+///
+/// An eighth list beside [`CASES`], [`READ_CASES`], [`WORKER_LOG_CASES`], [`ACTIVITY_CASES`],
+/// [`INDEXER_LEASE_CASES`], [`INDEX_CHANGES_CASES`] and [`WORKSPACE_READ_CASES`], for the reason the
+/// index change list is one: these cases need [`MemoryNeighbourStore`], a narrow trait only
+/// `MemStore` and `PgStore` implement. Each case writes, so [`run_all_memory_neighbours`] builds a
+/// fresh store per case. Entries are made with `create_memory_entry` in the fixture's two
+/// projects, and a check is recorded in the `Platform` workspace's collection or the global one.
+pub const MEMORY_NEIGHBOUR_CASES: &[&str] = &[
+    "memory_neighbours_of_an_unchecked_or_unknown_entry_answer_none",
+    "a_recorded_check_counts_for_its_collection_and_embedder_only",
+    "recording_a_check_again_replaces_it",
+    "memory_neighbours_union_the_current_versions_checks_across_collections",
+    "a_check_finding_nothing_answers_an_empty_list",
+    "a_check_of_an_unknown_entry_records_nothing",
+    "a_non_finite_cosine_is_refused",
+    "checks_and_neighbours_go_with_their_entrys_project",
+];
+
+/// Runs one [`MEMORY_NEIGHBOUR_CASES`] case by name against an already-loaded store. Every arm is
+/// boxed, as [`run_case`]'s are (MOD-137).
+///
+/// # Panics
+///
+/// On the first failed assertion, naming the case, and on an unknown `name`.
+pub async fn run_memory_neighbour_case<S: WriteStore + MemoryNeighbourStore>(
+    name: &str,
+    store: &S,
+) {
+    Box::pin(run_memory_neighbour_case_inline(name, store)).await;
+}
+
+async fn run_memory_neighbour_case_inline<S: WriteStore + MemoryNeighbourStore>(
+    name: &str,
+    store: &S,
+) {
+    match name {
+        "memory_neighbours_of_an_unchecked_or_unknown_entry_answer_none" => {
+            Box::pin(memory_neighbours_of_an_unchecked_or_unknown_entry_answer_none(store)).await;
+        }
+        "a_recorded_check_counts_for_its_collection_and_embedder_only" => {
+            Box::pin(a_recorded_check_counts_for_its_collection_and_embedder_only(store)).await;
+        }
+        "recording_a_check_again_replaces_it" => {
+            Box::pin(recording_a_check_again_replaces_it(store)).await;
+        }
+        "memory_neighbours_union_the_current_versions_checks_across_collections" => {
+            Box::pin(memory_neighbours_union_the_current_versions_checks_across_collections(store))
+                .await;
+        }
+        "a_check_finding_nothing_answers_an_empty_list" => {
+            Box::pin(a_check_finding_nothing_answers_an_empty_list(store)).await;
+        }
+        "a_check_of_an_unknown_entry_records_nothing" => {
+            Box::pin(a_check_of_an_unknown_entry_records_nothing(store)).await;
+        }
+        "a_non_finite_cosine_is_refused" => {
+            Box::pin(a_non_finite_cosine_is_refused(store)).await;
+        }
+        "checks_and_neighbours_go_with_their_entrys_project" => {
+            Box::pin(checks_and_neighbours_go_with_their_entrys_project(store)).await;
+        }
+        other => panic!(
+            "unknown memory neighbour case `{other}`; MEMORY_NEIGHBOUR_CASES and \
+             run_memory_neighbour_case disagree"
+        ),
+    }
+}
+
+/// Runs every case in [`MEMORY_NEIGHBOUR_CASES`], each against a store `make` produced fresh.
+///
+/// # Panics
+///
+/// On the first failed assertion, naming the case.
+pub async fn run_all_memory_neighbours<S, F, Fut>(make: F)
+where
+    S: WriteStore + MemoryNeighbourStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    for name in MEMORY_NEIGHBOUR_CASES {
+        run_memory_neighbour_case(name, &make().await).await;
+    }
+}
+
 /// The workspace read half of the suite (MOD-112 M1 plan D2-D5, M2 plan D2), in run order. A
 /// name never changes.
 ///
@@ -1346,10 +1434,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVITY_CASES, CASES, INDEX_CHANGES_CASES, INDEXER_LEASE_CASES, READ_CASES,
-        WORKER_LOG_CASES, WORKSPACE_READ_CASES, run_activity_case, run_case,
-        run_index_changes_case, run_indexer_lease_case, run_read_case, run_worker_log_case,
-        run_workspace_read_case,
+        ACTIVITY_CASES, CASES, INDEX_CHANGES_CASES, INDEXER_LEASE_CASES, MEMORY_NEIGHBOUR_CASES,
+        READ_CASES, WORKER_LOG_CASES, WORKSPACE_READ_CASES, run_activity_case, run_case,
+        run_index_changes_case, run_indexer_lease_case, run_memory_neighbour_case, run_read_case,
+        run_worker_log_case, run_workspace_read_case,
     };
     use crate::store::MemStore;
 
@@ -1360,7 +1448,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
 
-        // The seven lists are reported separately by MOD-6's binding, so a name may not be in two
+        // The eight lists are reported separately by MOD-6's binding, so a name may not be in two
         // either: a duplicate across them would be run twice and reported once.
         let mut all: Vec<&str> = CASES
             .iter()
@@ -1369,6 +1457,7 @@ mod tests {
             .chain(ACTIVITY_CASES)
             .chain(INDEXER_LEASE_CASES)
             .chain(INDEX_CHANGES_CASES)
+            .chain(MEMORY_NEIGHBOUR_CASES)
             .chain(WORKSPACE_READ_CASES)
             .copied()
             .collect();
@@ -1382,8 +1471,9 @@ mod tests {
                 + ACTIVITY_CASES.len()
                 + INDEXER_LEASE_CASES.len()
                 + INDEX_CHANGES_CASES.len()
+                + MEMORY_NEIGHBOUR_CASES.len()
                 + WORKSPACE_READ_CASES.len(),
-            "a case name is unique across the seven lists"
+            "a case name is unique across the eight lists"
         );
     }
 
@@ -1609,6 +1699,15 @@ mod tests {
         }
     }
 
+    /// The same guard for the near-duplicate check (MOD-167 M2): each case writes, so each gets a
+    /// fresh store.
+    #[tokio::test]
+    async fn run_memory_neighbour_case_accepts_every_name() {
+        for name in MEMORY_NEIGHBOUR_CASES {
+            run_memory_neighbour_case(name, &MemStore::demo()).await;
+        }
+    }
+
     /// The same guard for the workspace reads (MOD-112 M1 plan D2-D5): each case writes, so each
     /// gets a fresh store.
     #[tokio::test]
@@ -1634,6 +1733,7 @@ mod link_kinds;
 mod logs_activity;
 mod memory_entries;
 mod memory_freshness;
+mod memory_neighbours;
 mod memory_revalidate;
 mod personas;
 mod phase_columns;
@@ -1667,6 +1767,7 @@ use link_kinds::*;
 use logs_activity::*;
 use memory_entries::*;
 use memory_freshness::*;
+use memory_neighbours::*;
 use memory_revalidate::*;
 use personas::*;
 use phase_columns::*;

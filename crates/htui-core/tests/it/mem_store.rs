@@ -52,6 +52,14 @@ async fn mem_store_index_changes_conformance() {
     conformance::run_all_index_changes(|| async { MemStore::demo() }).await;
 }
 
+/// The near-duplicate check half of the suite (MOD-167 M2 plan S1-S9), bound to the same fixture:
+/// an eighth binding, because `run_all_memory_neighbours` is generic over
+/// `WriteStore + MemoryNeighbourStore`.
+#[tokio::test]
+async fn mem_store_memory_neighbour_conformance() {
+    conformance::run_all_memory_neighbours(|| async { MemStore::demo() }).await;
+}
+
 /// The workspace read half of the suite (MOD-112 M1 plan D2-D5), bound to the same fixture: a
 /// seventh binding, because `run_all_workspace_reads` is generic over `WriteStore + WorkerStore`.
 #[tokio::test]
@@ -204,5 +212,10 @@ async fn demo_store_loads_the_fixture() {
         conformance::INDEX_CHANGES_CASES.len(),
         14,
         "MOD-159 M2's seven, MOD-112 M3's six and MOD-167 M1's one change-read cases"
+    );
+    assert_eq!(
+        conformance::MEMORY_NEIGHBOUR_CASES.len(),
+        8,
+        "MOD-167 M2's eight neighbour-check cases (plan S1-S9)"
     );
 }

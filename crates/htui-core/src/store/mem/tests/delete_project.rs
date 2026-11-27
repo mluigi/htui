@@ -197,6 +197,30 @@ async fn delete_project_leaves_no_row_in_any_map() {
         (2, 3),
         "precondition: two entries, three revisions"
     );
+    // MOD-167 M2 plan S1: each entry holds one near-duplicate check, naming the other as its
+    // neighbour; the doomed entry's goes with it, the kept entry's stays.
+    for (entry, neighbour) in [(doomed.id, kept.id), (kept.id, doomed.id)] {
+        crate::store::MemoryNeighbourStore::record_memory_neighbours(
+            &store,
+            &crate::model::MemoryNeighbourCheck {
+                entry,
+                version: 1,
+                collection: crate::model::IndexedCollection::Global,
+                embedder: serde_json::json!({ "model": "staged" }),
+                neighbours: vec![crate::model::MemoryNeighbourScore {
+                    entry: neighbour,
+                    cosine: 0.5,
+                }],
+            },
+        )
+        .await
+        .expect("the staged check");
+    }
+    assert_eq!(
+        store.read(|state| state.memory_neighbour_checks.len()),
+        2,
+        "precondition: two checks"
+    );
     // MOD-139 plan D5: no fixture seeds a `run_plan` row (D8), so one is staged on an `htui`
     // run under one of its steps.
     store.write(|state| {
@@ -500,6 +524,16 @@ async fn delete_project_leaves_no_row_in_any_map() {
                 .iter()
                 .all(|row| state.memory_entries.contains_key(&row.entry_id)),
             "every surviving memory revision has a surviving entry"
+        );
+        // MOD-167 M2 plan S1: a check goes with its entry (`ON DELETE CASCADE`), and only with it.
+        assert_eq!(
+            state
+                .memory_neighbour_checks
+                .keys()
+                .map(|(entry, _, _)| *entry)
+                .collect::<Vec<_>>(),
+            vec![kept.id],
+            "memory_neighbour_check: the kept entry's check stays, the doomed entry's went"
         );
         assert_eq!(
             (

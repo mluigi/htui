@@ -13,6 +13,7 @@ pub mod graph_rules;
 mod index_changes;
 mod indexer_lease;
 pub mod mem;
+mod memory_neighbours;
 pub mod traits;
 mod worker;
 mod worker_log;
@@ -53,6 +54,7 @@ pub use graph_rules::{
 pub use index_changes::IndexChangesStore;
 pub use indexer_lease::{IndexerLeaseStore, PASS_REQUEST_ATTEMPTS, take_or_request_pass};
 pub use mem::MemStore;
+pub use memory_neighbours::MemoryNeighbourStore;
 pub use traits::{
     BLANK_PERSONA_BODY, BLANK_SKILL_BODY, BindingFacts, BindingHome, CasOutcome, DeleteReach,
     DeleteTarget, GLOB_NEEDS_GLOBS, MAX_LEASE_TTL, MAX_PARENT_DEPTH, MAX_UPSTREAM_HOPS,

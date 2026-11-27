@@ -105,6 +105,7 @@ pub mod link;
 pub mod liveness;
 pub mod mcp;
 pub mod memory;
+pub mod memory_neighbour;
 pub mod note;
 pub mod overlap;
 pub mod persona;
@@ -246,6 +247,7 @@ pub use memory::{
     RequirementStamp, RunMemoryWrite, RunProvenance, SnapshotMemory, SnapshotMemoryEntry,
     SuspectNote, SuspectReason, memory_subject_key, normalise_pin_path,
 };
+pub use memory_neighbour::{MemoryNeighbour, MemoryNeighbourCheck, MemoryNeighbourScore};
 pub use note::{NewNote, Note};
 pub use overlap::{
     Claim, OverlapRule, RepoScope, RunScope, missing_tags_failure, missing_tags_in, overlaps,

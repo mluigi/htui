@@ -22,6 +22,7 @@ use crate::clock::Clock;
 #[cfg(feature = "test-support")]
 use crate::clock::TestClock;
 use crate::model::ArtifactLinkId;
+use crate::model::MemoryNeighbourScore;
 use crate::model::box_::{ScopeRepo, no_checkout_of};
 use crate::model::link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, LinkedDocument,
@@ -234,6 +235,7 @@ mod index_activity;
 mod items;
 mod landing;
 mod memory;
+mod memory_neighbours;
 mod reach;
 mod relay;
 mod requirements;
@@ -570,6 +572,12 @@ struct State {
     /// MOD-159 M1 plan D2: `indexer_lease`, keyed by `collection` (an
     /// [`IndexedCollection::name`]). No fixture loads one.
     indexer_leases: HashMap<String, MemIndexerLease>,
+    /// MOD-167 M2 plan S1: `memory_neighbour_check`, keyed by `(entry, version, collection)`, the
+    /// collection by [`IndexedCollection::name`] as [`State::indexer_leases`] is (it derives no
+    /// `Ord`). The value is the embedder the check was made with and its neighbours, highest
+    /// cosine first. Goes with its entry (`ON DELETE CASCADE`); no fixture loads one.
+    memory_neighbour_checks:
+        BTreeMap<(MemoryEntryId, i32, String), (Value, Vec<MemoryNeighbourScore>)>,
     /// MOD-112 M5 plan D1: `item_draft`, in number order. Goes with its target project and with
     /// its run (`ON DELETE CASCADE`); a deleted kind or item leaves it none (`SET NULL`). No
     /// fixture loads one.

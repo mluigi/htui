@@ -767,6 +767,11 @@ impl State {
             .retain(|row| !gone.memory_entries.contains(&row.entry_id));
         self.memory_entries
             .retain(|id, _| !gone.memory_entries.contains(id));
+        // MOD-167 M2 plan S1: an entry's near-duplicate checks go with it (`ON DELETE CASCADE`). A
+        // survivor's check naming a gone neighbour keeps the row: the neighbour id has no foreign
+        // key, and the read leaves a gone neighbour out.
+        self.memory_neighbour_checks
+            .retain(|(entry, _, _), _| !gone.memory_entries.contains(entry));
         for row in self.memory_entries.values_mut().filter(|row| {
             row.superseded_by
                 .is_some_and(|by| gone.memory_entries.contains(&by))
