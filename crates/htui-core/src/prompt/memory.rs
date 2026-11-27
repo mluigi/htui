@@ -50,13 +50,28 @@ pub fn select(
         estimator: estimator.id.to_owned(),
         total,
         entries: kept,
+        // The caller that knows whether knowledge search is configured sets it (`graph::resolve`,
+        // the Backlog preview); `select` is pure.
+        searchable: false,
     })
 }
 
+/// MOD-167 D7: the pointer that ends the left-out line when knowledge search is configured, so a
+/// model that was shown only some of the project's entries knows where the rest are. Byte-exact.
+pub const MEMORY_SEARCH_POINTER: &str = "search_concepts with types [\"memory\"] finds the rest.";
+
 /// D15: `"{shown} of {total} project memory entries shown."` when `shown < total`, else `None`.
-/// A count only: it names no tool (MOD-167 adds `search_concepts`).
+/// A count only, naming no tool, unless `searchable` (the run resolved with knowledge search
+/// configured, MOD-167 D7): then `"{shown} of {total} project memory entries shown; "` and
+/// [`MEMORY_SEARCH_POINTER`].
 #[must_use]
-pub fn left_out_line(shown: usize, total: u32) -> Option<String> {
+pub fn left_out_line(shown: usize, total: u32, searchable: bool) -> Option<String> {
     let all = usize::try_from(total).unwrap_or(usize::MAX);
-    (shown < all).then(|| format!("{shown} of {total} project memory entries shown."))
+    (shown < all).then(|| {
+        if searchable {
+            format!("{shown} of {total} project memory entries shown; {MEMORY_SEARCH_POINTER}")
+        } else {
+            format!("{shown} of {total} project memory entries shown.")
+        }
+    })
 }

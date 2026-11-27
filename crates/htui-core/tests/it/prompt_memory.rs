@@ -12,7 +12,9 @@
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{MemoryEntry, MemoryEntryId, MemoryKind, MemoryState, prompt_summary};
-use htui_core::prompt::memory::{MEMORY_PREAMBLE, MEMORY_TOKEN_CAP, left_out_line, select};
+use htui_core::prompt::memory::{
+    MEMORY_PREAMBLE, MEMORY_SEARCH_POINTER, MEMORY_TOKEN_CAP, left_out_line, select,
+};
 use htui_core::prompt::render::{self, memory_entry_block};
 use htui_core::prompt::{
     AssembleError, AssembledPrompt, Budget, BudgetSource, ExcerptSet, MEMORY_SEPARATOR,
@@ -277,17 +279,19 @@ fn the_memory_section_renders_the_documented_bytes() {
     assert_eq!(render::memory(&memory, 9), render::memory(&memory, 2));
 }
 
+/// MOD-163 D15: without knowledge search the line is a count and names no tool.
 #[test]
-fn the_left_out_line_appears_only_when_entries_are_left_out_and_names_no_tool() {
-    assert_eq!(left_out_line(3, 3), None);
-    assert_eq!(left_out_line(4, 3), None);
-    let line = left_out_line(2, 3).expect("one left out");
+fn the_left_out_line_without_search_is_a_count_that_names_no_tool() {
+    assert_eq!(left_out_line(3, 3, false), None);
+    assert_eq!(left_out_line(4, 3, false), None);
+    let line = left_out_line(2, 3, false).expect("one left out");
     assert_eq!(line, "2 of 3 project memory entries shown.");
     for word in ["search", "tool", "`"] {
         assert!(!line.contains(word), "{line}");
     }
     let mut all = fixtures::memory_two_of_three();
     all.total = 2;
+    assert!(!all.searchable, "the fixture is a snapshot without search");
     let section = render::memory(&all, 2).expect("shown");
     assert!(
         !section.content.contains("project memory entries shown"),
@@ -299,6 +303,44 @@ fn the_left_out_line_appears_only_when_entries_are_left_out_and_names_no_tool() 
     assert!(
         one.content
             .ends_with("</entry>\n1 of 2 project memory entries shown.")
+    );
+}
+
+/// MOD-167 D7: with knowledge search configured the line ends in the pointer to `search_concepts`;
+/// with nothing left out there is no line either way.
+#[test]
+fn the_left_out_line_with_search_ends_in_the_pointer_to_search_concepts() {
+    assert_eq!(left_out_line(3, 3, true), None);
+    assert_eq!(left_out_line(4, 3, true), None);
+    let line = left_out_line(2, 3, true).expect("one left out");
+    assert_eq!(
+        line,
+        "2 of 3 project memory entries shown; search_concepts with types [\"memory\"] finds the \
+         rest."
+    );
+    assert!(line.ends_with(MEMORY_SEARCH_POINTER), "{line}");
+    assert!(
+        line.starts_with("2 of 3 project memory entries shown"),
+        "{line}"
+    );
+
+    let mut all = fixtures::memory_two_of_three();
+    all.total = 2;
+    all.searchable = true;
+    let section = render::memory(&all, 2).expect("shown");
+    assert!(
+        !section.content.contains("project memory entries shown"),
+        "every entry shown: no line, search or not\n{}",
+        section.content
+    );
+    assert!(section.content.ends_with("</entry>"));
+    let one = render::memory(&all, 1).expect("one shown");
+    assert!(
+        one.content.ends_with(&format!(
+            "</entry>\n1 of 2 project memory entries shown; {MEMORY_SEARCH_POINTER}"
+        )),
+        "{}",
+        one.content
     );
 }
 
@@ -566,6 +608,41 @@ fn a_memory_section_is_trimmed_after_excerpts_and_before_upstream() {
     assert_eq!(
         memory_row(&prompt).expect("memory").strategy,
         TrimStrategy::None
+    );
+}
+
+/// MOD-167 D7: the trimmer re-renders through `render::memory`, so a section frozen with
+/// `searchable` keeps the pointer on its shorter left-out line, and one frozen without it does not.
+#[test]
+fn a_trimmed_memory_section_re_renders_with_the_pointer() {
+    let mut bare = trimmable();
+    bare.memory
+        .as_mut()
+        .expect("the fixture carries memory")
+        .searchable = true;
+    let prompt = ok(&at_target(&bare, full_cost(&bare) - 10));
+    let memory = memory_row(&prompt).expect("the memory row");
+    assert_eq!(memory.dropped, Some(1), "{memory:?}");
+    assert_eq!(memory.strategy, TrimStrategy::Dropped);
+    assert!(
+        prompt.text.contains(&format!(
+            "</entry>\n1 of 3 project memory entries shown; {MEMORY_SEARCH_POINTER}\n</section>\n\n"
+        )),
+        "{}",
+        prompt.text
+    );
+
+    let mut plain = trimmable();
+    plain
+        .memory
+        .as_mut()
+        .expect("the fixture carries memory")
+        .searchable = false;
+    let prompt = ok(&at_target(&plain, full_cost(&plain) - 10));
+    assert!(
+        !prompt.text.contains("search_concepts"),
+        "a snapshot without search names no tool\n{}",
+        prompt.text
     );
 }
 
