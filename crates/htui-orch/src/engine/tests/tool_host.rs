@@ -207,6 +207,7 @@ async fn a_phase_session_registers_its_scope() {
             extra_dirs: Vec::new(),
             transport: Transport::Acp,
             toolbox_writes: false,
+            coordinator: None,
         }]
     );
 }

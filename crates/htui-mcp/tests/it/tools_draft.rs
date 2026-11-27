@@ -47,6 +47,7 @@ fn step_scope(project: ProjectId, workspace: Option<WorkspaceId>, item: ItemId) 
         extra_dirs: Vec::new(),
         transport: Transport::Acp,
         toolbox_writes: false,
+        coordinator: None,
     }
 }
 

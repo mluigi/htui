@@ -251,6 +251,7 @@ fn scope() -> ToolScope {
         extra_dirs: Vec::new(),
         transport: Transport::Acp,
         toolbox_writes: false,
+        coordinator: None,
     }
 }
 

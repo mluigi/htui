@@ -119,6 +119,7 @@ fn step_scope(project: ProjectId, workspace: Option<WorkspaceId>) -> ToolScope {
         extra_dirs: Vec::new(),
         transport: Transport::Acp,
         toolbox_writes: false,
+        coordinator: None,
     }
 }
 

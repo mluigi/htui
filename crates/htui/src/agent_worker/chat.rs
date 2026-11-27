@@ -211,6 +211,7 @@ impl AgentRuntime {
                     extra_dirs: Vec::new(),
                     transport: summary.agent.transport,
                     toolbox_writes: false,
+                    coordinator: None,
                 },
             )?),
             None => None,

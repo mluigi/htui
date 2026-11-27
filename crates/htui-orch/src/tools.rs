@@ -16,9 +16,9 @@ use htui_agent::driver::{
 use htui_agent::event::PermissionOptionKind;
 use htui_agent::prompt_bridge::PromptPort;
 use htui_core::model::{
-    BoxId, EnvValue, ItemId, McpPick, McpTransport, ProjectId, RunId, SERVER_NAME,
-    SnapshotEnvPreset, SnapshotMcpServer, SnapshotToolbox, StepId, TogglePick, Transport, UserId,
-    WorkspaceId,
+    BoxId, CoordinatorOwner, EnvValue, ItemId, McpPick, McpTransport, ProjectId, RunId,
+    SERVER_NAME, SnapshotEnvPreset, SnapshotMcpServer, SnapshotToolbox, StepId, TogglePick,
+    Transport, UserId, WorkspaceId,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::prompt::{
@@ -41,7 +41,7 @@ pub struct ToolScope {
     /// run with none recorded and for every chat, whose reads then span every workspace of
     /// `project_id`. Reads only: no write tool reads it.
     pub workspace_id: Option<WorkspaceId>,
-    /// `run.item_id`; `None` for a fresh chat (OQ-8).
+    /// `run.item_id`; `None` for a fresh chat (OQ-8) or a coordinator turn (MOD-136).
     pub item_id: Option<ItemId>,
     /// This box: the one whose `command_run` rows, class limits and notes the session's tools
     /// write and read (MOD-44 M2 P29a).
@@ -71,6 +71,11 @@ pub struct ToolScope {
     /// `false` in every scope M3 builds (item steps, chats, help); MOD-121 sets it for the htui
     /// agent.
     pub toolbox_writes: bool,
+    /// MOD-136 S10 (`R-ORCH-14`): whose coordinator turn the session is. `Some` only with
+    /// `item_id: None`; `None` in every scope built today, since no runtime builds a coordinator
+    /// scope before MOD-136 M3. [`owner.project()`](CoordinatorOwner::project) is
+    /// [`project_id`](Self::project_id).
+    pub coordinator: Option<CoordinatorOwner>,
 }
 
 /// Why [`ToolScope::extra_dir`] named no directory (MOD-152 D11).
@@ -91,6 +96,12 @@ pub enum ExtraDirRefusal {
 }
 
 impl ToolScope {
+    /// MOD-136 S10: the coordinator whose turn this session is; `None` for an item step and a chat.
+    #[must_use]
+    pub const fn coordinator_owner(&self) -> Option<CoordinatorOwner> {
+        self.coordinator
+    }
+
     /// MOD-152 D11: the extra directory whose final path component is `name`.
     ///
     /// # Errors
@@ -917,6 +928,7 @@ mod tests {
             extra_dirs: extra_dirs.iter().map(PathBuf::from).collect(),
             transport: Transport::Acp,
             toolbox_writes: false,
+            coordinator: None,
         }
     }
 
@@ -953,6 +965,43 @@ mod tests {
                 name: "docs".to_owned(),
                 available: Vec::new(),
             })
+        );
+    }
+
+    /// MOD-136 S10: a scope names its coordinator owner and answers it from
+    /// `coordinator_owner()`; the owner's project is the run's (a workspace's scope row). A scope
+    /// built the way every runtime builds one today names none.
+    #[test]
+    fn a_scope_names_its_coordinator_owner() {
+        use htui_core::fixtures::ids;
+        use htui_core::model::CoordinatorOwner;
+        assert_eq!(scope_with(&[]).coordinator_owner(), None);
+
+        let scope_row = htui_core::model::ProjectId::new();
+        let owner = CoordinatorOwner::Workspace {
+            workspace: ids::WORKSPACE_PLATFORM,
+            scope_row,
+        };
+        let scope = ToolScope {
+            project_id: scope_row,
+            workspace_id: Some(ids::WORKSPACE_PLATFORM),
+            coordinator: Some(owner),
+            ..scope_with(&[])
+        };
+        assert_eq!(scope.coordinator_owner(), Some(owner));
+        assert_eq!(
+            scope.coordinator_owner().map(CoordinatorOwner::project),
+            Some(scope.project_id),
+            "the owner's project is the run's"
+        );
+
+        let project = ToolScope {
+            coordinator: Some(CoordinatorOwner::Project(ids::PROJECT_HTUI)),
+            ..scope_with(&[])
+        };
+        assert_eq!(
+            project.coordinator_owner(),
+            Some(CoordinatorOwner::Project(ids::PROJECT_HTUI))
         );
     }
 
