@@ -855,6 +855,32 @@ impl State {
             sr.decided_at = Some(now);
             sr.decision_reason = (!matches).then(|| rejected_reason.clone());
         }
+        // MOD-136 M2 S5, D6: settle every pending citation proposal of `item` the same way, by
+        // the closer: a `reconfirm` is accepted when this close re-stamps its citation, an
+        // `amend` when its requirement draft is accepted; the rest are rejected.
+        let drafts = &self.requirement_drafts;
+        for proposal in self
+            .citation_proposals
+            .values_mut()
+            .filter(|row| row.item_id == item && row.status == crate::model::DraftStatus::Pending)
+        {
+            let accepted = match proposal.action {
+                crate::model::CitationAction::Reconfirm => accept.reconfirm.iter().any(|row| {
+                    row.requirement == proposal.requirement_id && row.kind == proposal.kind
+                }),
+                crate::model::CitationAction::Amend => proposal
+                    .requirement_draft
+                    .and_then(|draft| drafts.get(&draft.id))
+                    .is_some_and(|draft| draft.status == crate::model::DraftStatus::Accepted),
+            };
+            proposal.status = if accepted {
+                crate::model::DraftStatus::Accepted
+            } else {
+                crate::model::DraftStatus::Rejected
+            };
+            proposal.decided_by = Some(document.created_by);
+            proposal.decided_at = Some(now);
+        }
         Ok(document)
     }
 

@@ -1392,6 +1392,44 @@ impl PgStore {
         .await
         .map_err(map_sqlx)?;
 
+        // MOD-136 M2 S5, D6: settle every pending citation proposal of `item` in the same write,
+        // by the closer: a `reconfirm` is accepted when this close re-stamped its
+        // `(requirement, kind)` (the two arrays are `accept.reconfirm`), an `amend` when its
+        // requirement draft is accepted, the rest rejected.
+        let reconfirmed_kinds: Vec<String> = accept
+            .reconfirm
+            .iter()
+            .map(|accepted| accepted.kind.as_str().to_owned())
+            .collect();
+        sqlx::query!(
+            "UPDATE citation_proposal p
+                SET status = CASE
+                        WHEN (p.action = 'reconfirm'
+                              AND EXISTS (SELECT 1
+                                            FROM UNNEST($3::uuid[], $4::text[])
+                                                   AS r(requirement_id, kind)
+                                           WHERE r.requirement_id = p.requirement_id
+                                             AND r.kind = p.kind))
+                          OR (p.action = 'amend'
+                              AND EXISTS (SELECT 1
+                                            FROM requirement_draft d
+                                           WHERE d.id = p.requirement_draft_id
+                                             AND d.status = 'accepted'))
+                        THEN 'accepted'
+                        ELSE 'rejected'
+                    END,
+                    decided_by = $2,
+                    decided_at = clock_timestamp()
+              WHERE p.item_id = $1 AND p.status = 'pending'",
+            item.as_uuid(),
+            written.created_by.as_uuid(),
+            &reconfirmed[..],
+            &reconfirmed_kinds[..],
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
         Ok(Ok(written))
     }
 }

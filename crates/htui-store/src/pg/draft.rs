@@ -11,12 +11,13 @@
 
 use htui_core::model::item_spec::parse_title;
 use htui_core::model::{
-    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CloseOutAccept,
-    CloseOutFollowUps, CloseOutWritten, CoordinatorOwner, DRAFTS_PER_RUN, Draft, DraftId, DraftRef,
-    DraftStatus, DraftSubject, ItemId, ItemKindId, LinkKind, NewDocument, NewDraft, NewItem,
-    NewRequirementDraft, NewStatusRequest, ProjectId, RunId, RunKind, RunStepCommit, Scope, Status,
-    StatusRequest, StatusRequestId, StepId, StoredRequirementDraft, UserId, WaitingDraft,
-    WaitingStatusRequest, WaitingSubject, WorkspaceId,
+    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CitationProposal,
+    CloseOutAccept, CloseOutFollowUps, CloseOutWritten, CoordinatorOwner, DRAFTS_PER_RUN, Draft,
+    DraftId, DraftRef, DraftStatus, DraftSubject, ItemId, ItemKindId, LinkKind,
+    NewCitationProposal, NewDocument, NewDraft, NewItem, NewRequirementDraft, NewStatusRequest,
+    ProjectId, RunId, RunKind, RunStepCommit, Scope, Status, StatusRequest, StatusRequestId,
+    StepId, StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest, WaitingSubject,
+    WorkspaceId,
 };
 use htui_core::store::draft::{
     coordinator_target_not_below, draft_reason_refusal, proposal_for_needs_a_coordinator,
@@ -30,6 +31,7 @@ use htui_core::store::{
 use uuid::Uuid;
 
 use super::PgStore;
+use super::citation_proposal;
 use super::requirement_draft;
 use super::status_request;
 use super::write::{
@@ -763,6 +765,20 @@ impl DraftStore for PgStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)
+    }
+
+    // -- MOD-136 M2: citation proposals, in `citation_proposal.rs`.
+
+    async fn propose_citation(
+        &self,
+        fence: StepFence,
+        new: NewCitationProposal,
+    ) -> Result<CitationProposal> {
+        citation_proposal::propose(self, fence, new).await
+    }
+
+    async fn item_citation_proposals(&self, item: ItemId) -> Result<Vec<CitationProposal>> {
+        citation_proposal::item_pending(self, item).await
     }
 
     // -- MOD-118 M4: requirement drafts, in `requirement_draft.rs` so this impl stays one block.

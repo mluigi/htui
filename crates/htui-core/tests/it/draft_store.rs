@@ -4,15 +4,17 @@
 
 use std::collections::BTreeSet;
 
-use htui_core::store::MemStore;
+use htui_core::fixtures::ids;
+use htui_core::model::{CoordinatorOwner, CoordinatorRunSpec, Scope};
 use htui_core::store::draft::conformance::{DRAFT_CASES, run_all_drafts};
 use htui_core::store::draft::coordinator_conformance::{
-    COORDINATOR_DRAFT_CASES, run_all_coordinator_drafts,
+    COORDINATOR_DRAFT_CASES, plant_coordinator_proposals, run_all_coordinator_drafts,
 };
 use htui_core::store::draft::requirement_conformance::{
     REQUIREMENT_DRAFT_CASES, run_all_requirement_drafts,
 };
 use htui_core::store::draft::status_request_conformance::STATUS_REQUEST_CASES;
+use htui_core::store::{MemStore, WriteStore};
 
 #[tokio::test]
 async fn draft_cases_pass_on_mem_store() {
@@ -67,11 +69,11 @@ async fn coordinator_draft_cases_pass_on_mem_store() {
 }
 
 #[test]
-fn coordinator_draft_case_list_is_eight() {
+fn coordinator_draft_case_list_is_fourteen() {
     assert_eq!(
         COORDINATOR_DRAFT_CASES.len(),
-        8,
-        "MOD-136 M2 T2's eight coordinator draft cases"
+        14,
+        "MOD-136 M2 T2's eight and T3's six coordinator draft cases"
     );
     assert_eq!(
         COORDINATOR_DRAFT_CASES
@@ -92,5 +94,45 @@ fn coordinator_draft_case_list_is_eight() {
             .iter()
             .all(|name| !others.contains(name)),
         "no coordinator draft case shares a name with an item, requirement or status request case"
+    );
+}
+
+/// S10: the reads a trait does not carry (the queue runner's `ready_items` and the Queue pane's
+/// `queue_rows`) answer what they answered before a coordinator's proposals were planted.
+#[tokio::test]
+async fn coordinator_proposals_leave_the_queue_reads_alone_on_mem_store() {
+    let store = MemStore::demo();
+    let spec = CoordinatorRunSpec::mint(
+        CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    WriteStore::start_coordinator_run(&store, &spec)
+        .await
+        .expect("start the coordinator's turn");
+    let scope = Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+    };
+    let reads = || async {
+        (
+            format!(
+                "{:?}",
+                store.ready_items(&scope, ids::BOX).await.expect("ready")
+            ),
+            format!(
+                "{:?}",
+                store.queue_rows(ids::BOX).await.expect("queue rows")
+            ),
+        )
+    };
+    let before = reads().await;
+    plant_coordinator_proposals(&store, spec.run_id, spec.step_id).await;
+    assert_eq!(
+        before,
+        reads().await,
+        "the queue reads do not see a proposal"
     );
 }

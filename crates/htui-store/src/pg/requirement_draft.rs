@@ -261,6 +261,21 @@ pub(super) async fn propose(
             return Err(StoreError::Constraint(coordinator_amend_needs_an_item()));
         }
     }
+    let draft = insert_in(&mut tx, scope.run, new, None).await?;
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(draft)
+}
+
+/// [`propose`]'s checks from the shape on, then the insert, on the caller's transaction `tx` and
+/// for the run `run` (whose step and fence the caller has checked): the shape, the texts, every
+/// part's area, the run's cap, the draft and its parts, read back. `for_item` is the item a
+/// coordinator's amend decides (MOD-136 M2 S3, `for_item_id`): its citation proposal's item.
+pub(super) async fn insert_in(
+    tx: &mut PgConnection,
+    run: RunId,
+    new: NewRequirementDraft,
+    for_item: Option<ItemId>,
+) -> Result<StoredRequirementDraft> {
     if let Some(refusal) = new_requirement_draft_shape_refusal(&new) {
         return Err(StoreError::Constraint(refusal));
     }
@@ -305,10 +320,10 @@ pub(super) async fn propose(
     }
     // The run's proposals count one at a time: two fanned-out steps of one run proposing at once
     // would otherwise both count nineteen and both insert.
-    advisory_xact_lock(&mut tx, format!("requirement_draft:{}", scope.run)).await?;
+    advisory_xact_lock(tx, format!("requirement_draft:{run}")).await?;
     let proposed: i64 = sqlx::query_scalar!(
         r#"SELECT count(*) AS "count!" FROM requirement_draft WHERE run_id = $1"#,
-        scope.run.as_uuid(),
+        run.as_uuid(),
     )
     .fetch_one(&mut *tx)
     .await
@@ -318,8 +333,8 @@ pub(super) async fn propose(
     }
     sqlx::query!(
         r#"INSERT INTO requirement_draft (id, op, project_id, target_id, base_version, body,
-                                          rationale, priority, why, run_id, step_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
+                                          rationale, priority, why, run_id, step_id, for_item_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
         new.id.as_uuid(),
         new.op.as_str(),
         new.project_id.as_uuid(),
@@ -329,8 +344,9 @@ pub(super) async fn propose(
         new.rationale,
         new.priority.map(Priority::as_str),
         new.why,
-        scope.run.as_uuid(),
+        run.as_uuid(),
         new.step.as_uuid(),
+        for_item.map(ItemId::as_uuid),
     )
     .execute(&mut *tx)
     .await
@@ -367,13 +383,12 @@ pub(super) async fn propose(
         .await
         .map_err(map_sqlx)?;
     }
-    let draft = read_on(&mut tx, new.id).await?.ok_or_else(|| {
+    let draft = read_on(&mut *tx, new.id).await?.ok_or_else(|| {
         StoreError::Backend(format!(
             "requirement draft `{}` was not found after its insert",
             new.id
         ))
     })?;
-    tx.commit().await.map_err(map_sqlx)?;
     Ok(draft)
 }
 

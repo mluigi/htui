@@ -21,8 +21,13 @@
 //! A coordinator's turn (MOD-136 M2, S3 and S4) proposes too: an untargeted draft through
 //! [`DraftStore::propose_draft`], a follow-up for an item below it through
 //! [`DraftStore::propose_follow_up`] and a resolution for one through
-//! [`DraftStore::propose_resolution`]. Who reads a coordinator's proposal is the same closed
-//! list (`R-ID-6`): the close-out checklist of the item it is for, and the waiting list.
+//! [`DraftStore::propose_resolution`], and a proposal about a suspect citation of one
+//! ([`DraftStore::propose_citation`]: re-confirm it, or amend the requirement through a
+//! requirement draft written with it). Who reads a coordinator's proposal is the same closed
+//! list (`R-ID-6`): the close-out checklist of the item it is for
+//! ([`DraftStore::follow_ups_for`], [`DraftStore::item_pending_status_requests`],
+//! [`DraftStore::item_citation_proposals`]), which the item's close-out then settles, and the
+//! waiting list (a citation proposal is never a waiting row).
 //!
 //! Requirement drafts (MOD-118 M4, plan D2-D9) ride the same trait: an agent proposes a change to
 //! the requirements ([`DraftStore::propose_requirement_draft`]: new, amend, withdraw or split),
@@ -44,14 +49,15 @@ use std::future::Future;
 
 use crate::model::draft::DRAFT_REASON_MAX;
 use crate::model::{
-    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CloseOutAccept,
-    CloseOutFollowUps, CloseOutWritten, DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft,
-    DraftId, DraftRef, DraftStatus, ItemId, NewDocument, NewDraft, NewRequirementDraft,
-    NewStatusRequest, ProjectId, REQUIREMENT_DRAFT_PARTS_MAX, REQUIREMENT_DRAFT_TEXT_MAX,
-    REQUIREMENT_DRAFT_WHY_MAX, REQUIREMENT_DRAFTS_PER_RUN, RequirementDraftOp,
-    RequirementDraftText, RunId, RunStepCommit, STATUS_REQUEST_REASON_MAX, STATUS_REQUESTS_PER_RUN,
-    Scope, StatusRequest, StatusRequestId, StoredRequirementDraft, UserId, WaitingDraft,
-    WaitingStatusRequest,
+    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft,
+    CITATION_PROPOSAL_RATIONALE_MAX, CITATION_PROPOSALS_PER_RUN, CitationKind, CitationProposal,
+    CloseOutAccept, CloseOutFollowUps, CloseOutWritten, DRAFT_BODY_MAX, DRAFT_TITLE_MAX,
+    DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus, ItemId, NewCitationProposal,
+    NewDocument, NewDraft, NewRequirementDraft, NewStatusRequest, ProjectId,
+    REQUIREMENT_DRAFT_PARTS_MAX, REQUIREMENT_DRAFT_TEXT_MAX, REQUIREMENT_DRAFT_WHY_MAX,
+    REQUIREMENT_DRAFTS_PER_RUN, RequirementDraftOp, RequirementDraftText, RunId, RunStepCommit,
+    STATUS_REQUEST_REASON_MAX, STATUS_REQUESTS_PER_RUN, Scope, StatusRequest, StatusRequestId,
+    StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest,
 };
 use crate::store::StepFence;
 use crate::store::error::Result;
@@ -167,6 +173,12 @@ pub trait DraftStore: Send + Sync {
     /// `item --origin--> the closing item` as a person's link. With an empty map it writes what
     /// `close_out_accepted` writes.
     ///
+    /// The close also settles what a coordinator proposed for `item` (MOD-136 M2 S5, D6), as it
+    /// settles its status requests: every pending citation proposal of the item is decided by the
+    /// closer, a `reconfirm` `accepted` when `accept.reconfirm` re-stamps its
+    /// `(requirement, kind)` and `rejected` otherwise, an `amend` `accepted` when its requirement
+    /// draft is `accepted` and `rejected` otherwise.
+    ///
     /// Decided in this order (D4), every refusal before any write:
     /// 1. each accepted draft, in draft-id order: unknown, not pending, proposed by a run of
     ///    another item (for a coordinator's, proposed for another item), then with no kind;
@@ -246,6 +258,55 @@ pub trait DraftStore: Send + Sync {
     /// Whatever the backend reports.
     fn follow_ups_for(&self, item: ItemId) -> impl Future<Output = Result<Vec<Draft>>> + Send;
 
+    /// MOD-136 M2 S3, S4: a coordinator's turn proposes, for a person to decide at the close-out
+    /// of `new.item`, either to re-confirm one of its **suspect** citations
+    /// ([`CitationAction::Reconfirm`](crate::model::CitationAction::Reconfirm): the person's
+    /// re-confirm stays the only write) or to amend the requirement
+    /// ([`CitationAction::Amend`](crate::model::CitationAction::Amend)). An `Amend` writes its
+    /// requirement draft (op `amend`, the target the requirement, `base_version`
+    /// `version_seen`, the fields of `CitationAmend`, `why` the rationale, proposed for
+    /// `new.item`) and the proposal in one write. Accepting that draft revises the requirement
+    /// with `new.item` the deciding item ([`DraftStore::accept_requirement_draft`]).
+    ///
+    /// Checked in order: the step and `fence`; that the run is a coordinator's turn; that
+    /// `new.item` exists, is below the coordinator and is not closed (as
+    /// [`DraftStore::propose_follow_up`]); the live citation of `(item, requirement, kind)`
+    /// (`NotFound item_requirement`; a tombstoned one is none); that it is suspect
+    /// ([`citation_not_suspect`]); that `version_seen` is the requirement's head
+    /// ([`reconfirm_saw_another_version`](crate::store::traits::reconfirm_saw_another_version)); the
+    /// shape (`amend` is `Some` exactly for `Amend`, [`citation_proposal_shape`]; an amend's
+    /// fields pass [`new_requirement_draft_shape_refusal`] and
+    /// [`new_requirement_draft_text_refusal`]); the rationale
+    /// ([`citation_proposal_rationale_refusal`]); then the run's cap
+    /// ([`citation_proposal_cap_reached`]; an amend's requirement draft also counts against
+    /// [`requirement_draft_cap_reached`]'s).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) (`run_step`) for an unknown
+    /// step, (`item`) for an unknown `new.item`, (`item_requirement`) for no live citation;
+    /// [`StoreError::Fenced`](crate::store::StoreError::Fenced) when the run does not carry
+    /// `fence`'s lease; [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// one of the sentences above, [`proposal_for_needs_a_coordinator`],
+    /// [`coordinator_target_not_below`] or [`status_request_item_closed`]; whatever the backend
+    /// reports. A refusal writes nothing, the requirement draft of an `Amend` included.
+    fn propose_citation(
+        &self,
+        fence: StepFence,
+        new: NewCitationProposal,
+    ) -> impl Future<Output = Result<CitationProposal>> + Send;
+
+    /// MOD-136 M2 S3: the pending citation proposals of `item`, by `(created_at, id)`. The
+    /// close-out preview reads it and no one else does (`R-ID-6`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn item_citation_proposals(
+        &self,
+        item: ItemId,
+    ) -> impl Future<Output = Result<Vec<CitationProposal>>> + Send;
+
     /// MOD-118 M4 D5: writes a pending requirement draft proposed by `new.step`, numbered in the
     /// item drafts' space after every draft before it and stamped by the store's clock. Checked
     /// in order: the step and `fence`, the run's item (a coordinator's turn has none and may
@@ -323,8 +384,9 @@ pub trait DraftStore: Send + Sync {
     /// on the kept parts only, authored by `accept.decided_by` from `accept.box_id`. A `new`
     /// mints its one part and a `split` mints each kept part (in position order, each refining
     /// the draft's target), all or none; an `amend` revises the target at the draft's base
-    /// version with the proposing run's item as the deciding item (its `amends` citation, reason
-    /// `amended`); a `withdraw` withdraws it the same way (its `withdraws` citation, reason
+    /// version with the item the draft was proposed for as the deciding item (the proposing run's
+    /// item, or for a coordinator's amend the item its citation proposal is for,
+    /// [`DraftStore::propose_citation`]; its `amends` citation, reason `amended`); a `withdraw` withdraws it the same way (its `withdraws` citation, reason
     /// `withdrawn`). The text is the person's (`accept.texts`, one per kept part), the draft keeps
     /// what the agent proposed. Then the draft is marked `accepted`, with `applied_version` for an
     /// `amend` or `withdraw` and `minted_id` on each kept part.
@@ -482,6 +544,49 @@ pub fn coordinator_target_not_below(key: &str, owner_slug: &str) -> String {
 pub fn coordinator_amend_needs_an_item() -> String {
     "a coordinator proposes an amend or a withdraw through a citation of the item it decides"
         .to_owned()
+}
+
+/// MOD-136 M2 S4: the citation `kind` of the requirement `key` is not suspect (its stamp is the
+/// requirement's current version), so a proposal to re-confirm or amend it has nothing to say.
+#[must_use]
+pub fn citation_not_suspect(key: &str, kind: CitationKind) -> String {
+    format!("`{key}` `{kind}` is not suspect: nothing to re-confirm")
+}
+
+/// MOD-136 M2 S4: the amend of a citation proposal does not fit its action: `amend` is `Some`
+/// exactly for `Amend`.
+#[must_use]
+pub fn citation_proposal_shape() -> String {
+    "an amend proposal carries the amend, a re-confirm none".to_owned()
+}
+
+/// MOD-136 M2 S4: why a citation proposal's `rationale` may not be stored, judged on the trimmed
+/// text: blank, a NUL, or over [`CITATION_PROPOSAL_RATIONALE_MAX`] bytes. `None` when it may.
+#[must_use]
+pub fn citation_proposal_rationale_refusal(rationale: &str) -> Option<String> {
+    let rationale = rationale.trim();
+    if rationale.is_empty() {
+        return Some("a citation proposal needs a rationale".to_owned());
+    }
+    if rationale.contains('\0') {
+        return Some(has_nul("citation_proposal.rationale"));
+    }
+    (rationale.len() > CITATION_PROPOSAL_RATIONALE_MAX).then(|| {
+        format!(
+            "a citation proposal's rationale is at most {CITATION_PROPOSAL_RATIONALE_MAX} bytes, \
+             this one is {}",
+            rationale.len()
+        )
+    })
+}
+
+/// MOD-136 M2 S4: the run already proposed [`CITATION_PROPOSALS_PER_RUN`] citation proposals, of
+/// any status.
+#[must_use]
+pub fn citation_proposal_cap_reached() -> String {
+    format!(
+        "this run has proposed {CITATION_PROPOSALS_PER_RUN} citation proposals, the most a run may"
+    )
 }
 
 /// Plan D5: the run already proposed [`DRAFTS_PER_RUN`] drafts, of any status.
@@ -1315,6 +1420,47 @@ mod tests {
         );
         assert!(
             status_request_decision_reason_refusal(&"x".repeat(DRAFT_REASON_MAX + 1)).is_some()
+        );
+    }
+
+    #[test]
+    fn citation_proposal_refusals_read_as_the_plan_words_them() {
+        assert_eq!(
+            citation_not_suspect("R-ENT-1", CitationKind::Addresses),
+            "`R-ENT-1` `addresses` is not suspect: nothing to re-confirm"
+        );
+        assert_eq!(
+            citation_proposal_shape(),
+            "an amend proposal carries the amend, a re-confirm none"
+        );
+        assert_eq!(
+            citation_proposal_cap_reached(),
+            "this run has proposed 20 citation proposals, the most a run may"
+        );
+    }
+
+    #[test]
+    fn a_citation_proposal_rationale_is_judged_trimmed() {
+        assert_eq!(
+            citation_proposal_rationale_refusal("  "),
+            Some("a citation proposal needs a rationale".to_owned())
+        );
+        assert!(citation_proposal_rationale_refusal("a\0b").is_some());
+        assert!(
+            citation_proposal_rationale_refusal(&format!(
+                " {} ",
+                "x".repeat(CITATION_PROPOSAL_RATIONALE_MAX)
+            ))
+            .is_none(),
+            "the cap is on the trimmed text"
+        );
+        assert_eq!(
+            citation_proposal_rationale_refusal(&"x".repeat(CITATION_PROPOSAL_RATIONALE_MAX + 1)),
+            Some(format!(
+                "a citation proposal's rationale is at most {CITATION_PROPOSAL_RATIONALE_MAX} \
+                 bytes, this one is {}",
+                CITATION_PROPOSAL_RATIONALE_MAX + 1
+            ))
         );
     }
 

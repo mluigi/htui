@@ -2777,6 +2777,35 @@ impl htui_core::store::DraftStore for Writer {
         }
     }
 
+    async fn propose_citation(
+        &self,
+        fence: StepFence,
+        new: htui_core::model::NewCitationProposal,
+    ) -> Result<htui_core::model::CitationProposal> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::propose_citation(store, fence, new).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::propose_citation(pg, fence, new).await
+            }
+        }
+    }
+
+    async fn item_citation_proposals(
+        &self,
+        item: ItemId,
+    ) -> Result<Vec<htui_core::model::CitationProposal>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::item_citation_proposals(store, item).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::item_citation_proposals(pg, item).await
+            }
+        }
+    }
+
     async fn propose_requirement_draft(
         &self,
         fence: StepFence,

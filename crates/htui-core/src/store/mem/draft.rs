@@ -10,31 +10,34 @@ use super::{MemStore, State, require_author};
 use crate::model::item_spec::parse_title;
 use crate::model::{
     AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, BoxId,
-    CitationKind, CloseOutAccept, CloseOutFollowUps, CloseOutWritten, CoordinatorOwner,
-    DRAFTS_PER_RUN, Draft, DraftId, DraftStatus, DraftSubject, Item, ItemId, LinkKind, NewDocument,
-    NewDraft, NewItem, NewRequirement, NewRequirementDraft, NewStatusRequest, ProjectId,
+    CITATION_PROPOSALS_PER_RUN, CitationAction, CitationKind, CitationProposal, CloseOutAccept,
+    CloseOutFollowUps, CloseOutWritten, CoordinatorOwner, DRAFTS_PER_RUN, Draft, DraftId,
+    DraftStatus, DraftSubject, Item, ItemId, LinkKind, NewCitationProposal, NewDocument, NewDraft,
+    NewItem, NewRequirement, NewRequirementDraft, NewStatusRequest, ProjectId,
     REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementDraftOp, RequirementDraftPart,
     RequirementDraftText, RequirementId, RequirementPatch, RequirementUpdate, Run, RunId, RunKind,
     RunStep, RunStepCommit, STATUS_REQUESTS_PER_RUN, Scope, Status, StatusRequest, StatusRequestId,
     StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest, WaitingSubject,
 };
 use crate::store::draft::{
-    RequirementDraftRevision, coordinator_amend_needs_an_item, coordinator_target_not_below,
-    draft_reason_refusal, proposal_for_needs_a_coordinator, requirement_draft_revision,
-    status_request_accept_closed, status_request_cap_reached, status_request_decided,
-    status_request_decision_reason_refusal, status_request_item_closed,
+    RequirementDraftRevision, citation_not_suspect, citation_proposal_cap_reached,
+    citation_proposal_rationale_refusal, citation_proposal_shape, coordinator_amend_needs_an_item,
+    coordinator_target_not_below, draft_reason_refusal, proposal_for_needs_a_coordinator,
+    requirement_draft_revision, status_request_accept_closed, status_request_cap_reached,
+    status_request_decided, status_request_decision_reason_refusal, status_request_item_closed,
     status_request_needs_an_item_run, status_request_reason_refusal,
     status_request_resolution_needs_closed,
 };
 use crate::store::error::{Result, StoreError};
+use crate::store::traits::reconfirm_saw_another_version;
 use crate::store::{
     DraftStore, StepFence, accept_requirement_draft_text_refusal,
-    accept_requirement_draft_texts_refusal, already_exists, draft_body_refusal, draft_cap_reached,
-    draft_decided, draft_needs_an_item_run, draft_title_refusal, follow_up_has_no_kind,
-    follow_up_of_another_item, item_kind_not_in_project, new_requirement_draft_shape_refusal,
-    new_requirement_draft_text_refusal, references_no_row, requirement_draft_area_refusal,
-    requirement_draft_cap_reached, requirement_draft_shape, requirement_draft_stale,
-    requirement_draft_texts, requirement_draft_title,
+    accept_requirement_draft_texts_refusal, already_exists, citation_key, draft_body_refusal,
+    draft_cap_reached, draft_decided, draft_needs_an_item_run, draft_title_refusal,
+    follow_up_has_no_kind, follow_up_of_another_item, item_kind_not_in_project,
+    new_requirement_draft_shape_refusal, new_requirement_draft_text_refusal, references_no_row,
+    requirement_draft_area_refusal, requirement_draft_cap_reached, requirement_draft_shape,
+    requirement_draft_stale, requirement_draft_texts, requirement_draft_title,
 };
 
 impl DraftStore for MemStore {
@@ -120,6 +123,19 @@ impl DraftStore for MemStore {
 
     async fn follow_ups_for(&self, item: ItemId) -> Result<Vec<Draft>> {
         Ok(self.read(|state| state.follow_ups_for(item)))
+    }
+
+    async fn propose_citation(
+        &self,
+        fence: StepFence,
+        new: NewCitationProposal,
+    ) -> Result<CitationProposal> {
+        let now = self.now();
+        self.write(|state| state.propose_citation(fence, new, now))
+    }
+
+    async fn item_citation_proposals(&self, item: ItemId) -> Result<Vec<CitationProposal>> {
+        Ok(self.read(|state| state.item_citation_proposals(item)))
     }
 
     async fn propose_requirement_draft(
@@ -363,6 +379,135 @@ impl State {
             .cloned()
             .collect();
         rows.sort_by_key(|row| row.number);
+        rows
+    }
+
+    /// MOD-136 M2 S4, in `PgStore`'s order after the step and fence: the coordinator and its
+    /// target, the live citation, that it is suspect, read at its head, the shape, the rationale,
+    /// then the caps. Every refusal is decided before the first write, so an amend's requirement
+    /// draft and its proposal are written together or not at all.
+    fn propose_citation(
+        &mut self,
+        fence: StepFence,
+        new: NewCitationProposal,
+        now: DateTime<Utc>,
+    ) -> Result<CitationProposal> {
+        let (run, _, _) = self.step_scope(new.step, fence)?;
+        self.require_coordinator_target(run, new.item)?;
+        let stamp = self
+            .item_requirements
+            .iter()
+            .find(|row| {
+                row.item_id == new.item
+                    && row.requirement_id == new.requirement
+                    && row.kind == new.kind
+                    && row.deleted_at.is_none()
+            })
+            .map(|row| row.requirement_version)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "item_requirement",
+                id: citation_key(new.item, new.requirement, new.kind),
+            })?;
+        let head = self
+            .requirements
+            .get(&new.requirement)
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "requirement",
+                id: new.requirement.to_string(),
+            })?;
+        if !head.makes_suspect(stamp) {
+            return Err(StoreError::Constraint(citation_not_suspect(
+                &head.key, new.kind,
+            )));
+        }
+        if head.version != new.version_seen {
+            return Err(StoreError::Constraint(reconfirm_saw_another_version(
+                &head.key,
+                new.kind,
+                new.version_seen,
+                head.version,
+            )));
+        }
+        if new.amend.is_some() != (new.action == CitationAction::Amend) {
+            return Err(StoreError::Constraint(citation_proposal_shape()));
+        }
+        let rationale = new.rationale.trim().to_owned();
+        let draft = new.amend.as_ref().map(|(id, amend)| NewRequirementDraft {
+            id: *id,
+            op: RequirementDraftOp::Amend,
+            project_id: head.project_id,
+            target_id: Some(new.requirement),
+            base_version: Some(new.version_seen),
+            body: amend.body.clone(),
+            rationale: amend.rationale.clone(),
+            priority: amend.priority,
+            why: rationale.clone(),
+            parts: Vec::new(),
+            step: new.step,
+        });
+        if let Some(draft) = &draft {
+            if let Some(refusal) = new_requirement_draft_shape_refusal(draft) {
+                return Err(StoreError::Constraint(refusal));
+            }
+            if let Some(refusal) = new_requirement_draft_text_refusal(draft) {
+                return Err(StoreError::Constraint(refusal));
+            }
+        }
+        if let Some(refusal) = citation_proposal_rationale_refusal(&rationale) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        if self
+            .citation_proposals
+            .values()
+            .filter(|row| row.run_id == run)
+            .count()
+            >= CITATION_PROPOSALS_PER_RUN
+        {
+            return Err(StoreError::Constraint(citation_proposal_cap_reached()));
+        }
+        if self.citation_proposals.contains_key(&new.id) {
+            return Err(StoreError::Constraint(already_exists(
+                "citation_proposal",
+                new.id,
+            )));
+        }
+        let requirement_draft = match draft {
+            Some(draft) => Some(
+                self.write_requirement_draft(run, draft, Some(new.item), now)?
+                    .reference(),
+            ),
+            None => None,
+        };
+        let proposal = CitationProposal {
+            id: new.id,
+            item_id: new.item,
+            requirement_id: new.requirement,
+            kind: new.kind,
+            version_seen: new.version_seen,
+            action: new.action,
+            requirement_draft,
+            rationale,
+            run_id: run,
+            step_id: Some(new.step),
+            status: DraftStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            created_at: now,
+        };
+        self.citation_proposals
+            .insert(proposal.id, proposal.clone());
+        Ok(proposal)
+    }
+
+    /// MOD-136 M2 S3: the pending citation proposals of `item`, by `(created_at, id)`.
+    fn item_citation_proposals(&self, item: ItemId) -> Vec<CitationProposal> {
+        let mut rows: Vec<CitationProposal> = self
+            .citation_proposals
+            .values()
+            .filter(|row| row.item_id == item && row.status == DraftStatus::Pending)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|row| (row.created_at, row.id));
         rows
     }
 
@@ -627,6 +772,19 @@ impl State {
                 return Err(StoreError::Constraint(coordinator_amend_needs_an_item()));
             }
         }
+        self.write_requirement_draft(run, new, None, now)
+    }
+
+    /// [`State::propose_requirement_draft`]'s checks from the shape on, then the insert;
+    /// `for_item` is the item a coordinator's amend decides (MOD-136 M2 S3: its citation
+    /// proposal's item).
+    fn write_requirement_draft(
+        &mut self,
+        run: RunId,
+        new: NewRequirementDraft,
+        for_item: Option<ItemId>,
+        now: DateTime<Utc>,
+    ) -> Result<StoredRequirementDraft> {
         if let Some(refusal) = new_requirement_draft_shape_refusal(&new) {
             return Err(StoreError::Constraint(refusal));
         }
@@ -721,6 +879,9 @@ impl State {
             created_at: now,
         };
         self.requirement_drafts.insert(draft.id, draft.clone());
+        if let Some(item) = for_item {
+            self.draft_for.insert(draft.id, item);
+        }
         Ok(draft)
     }
 
@@ -825,7 +986,8 @@ impl State {
     }
 
     /// An accepted `amend` or `withdraw`: the compare-and-set revise of the draft's target at its
-    /// base version, the proposing run's item the deciding item (the `amends` or `withdraws`
+    /// base version, the item it was proposed for the deciding item (the proposing run's item, or
+    /// for a coordinator's amend the item of its citation proposal; the `amends` or `withdraws`
     /// citation), authored by the decider. A head that moved is [`requirement_draft_stale`],
     /// found before the revise so its words do not depend on the revision log.
     fn revise_for_draft(
@@ -1275,6 +1437,34 @@ mod tests {
     use crate::fixtures::ids;
     use crate::model::{NewRun, NewRunStep, RunMode, StepId, StepRole};
     use crate::store::WriteStore;
+
+    /// MOD-136 M2 S5, D6: close-out decides each pending citation proposal of its item by the
+    /// closer (the settlement's conformance case reads only what the traits list, which is the
+    /// pending ones), and leaves another item's proposal pending.
+    #[tokio::test]
+    async fn close_out_decides_each_citation_proposal_by_the_closer() {
+        use crate::store::draft::coordinator_conformance::settle_an_items_citation_proposals;
+
+        let store = MemStore::demo();
+        let settled = settle_an_items_citation_proposals(&store).await;
+        let rows = store.read(|state| state.citation_proposals.clone());
+        for (id, status) in &settled.decided {
+            let row = rows.get(id).expect("the proposal is stored");
+            assert_eq!(
+                (row.status, row.decided_by, row.decided_at.is_some()),
+                (*status, Some(settled.closer), true),
+                "proposal {id}: decided by the closer"
+            );
+        }
+        let theirs = rows
+            .get(&settled.untouched)
+            .expect("the other item's proposal is stored");
+        assert_eq!(
+            (theirs.status, theirs.decided_by, theirs.decided_at),
+            (DraftStatus::Pending, None, None),
+            "another item's proposal is left pending"
+        );
+    }
 
     /// Plan D8: a pending draft is not an item, so the scheduler's read never lists one.
     #[tokio::test]
