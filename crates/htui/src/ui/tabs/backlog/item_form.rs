@@ -1315,8 +1315,8 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        GraphScope, ItemPatch, NewItemKind, NewStepGraph, NewTarget, TargetId, TargetKind,
-        WorkspaceProject,
+        GraphScope, ItemPatch, NewItemKind, NewRepo, NewStepGraph, NewTarget, RepoId, TargetId,
+        TargetKind, WorkspaceProject,
     };
     use htui_core::store::{MemStore, WriteStore as _};
     use htui_store::Backend;
@@ -1591,9 +1591,29 @@ mod tests {
         );
     }
 
+    /// D4: a touched path naming a repo that is not the project's is refused by name before
+    /// anything is sent. The demo has no repos and `MOD-145 P19` refuses a repo-less project
+    /// first, so the test seeds a primary repo `htui`.
     #[tokio::test]
     async fn a_bad_path_is_refused_by_name_before_anything_is_sent() {
-        let mut form = new_form().await;
+        let store = MemStore::demo();
+        store
+            .create_repo(NewRepo {
+                id: RepoId::new(),
+                project_id: ids::PROJECT_HTUI,
+                name: "htui".to_owned(),
+                remote_url: None,
+                default_branch: Some("main".to_owned()),
+                is_primary: true,
+                vcs: htui_core::model::Vcs::Git,
+            })
+            .await
+            .expect("create a repo");
+        let mut form = ItemForm::open_new(
+            context(&store, ids::PROJECT_HTUI, None).await,
+            &projects(),
+            None,
+        );
         type_text(&mut form, "Fresh item");
         focus_on(&mut form, Field::Paths);
         type_text(&mut form, "nope:src");
@@ -1602,7 +1622,10 @@ mod tests {
             ItemFormOutcome::Stay
         ));
         let notice = form.notice().expect("a refusal");
-        assert!(notice.contains("`nope`"), "{notice}");
+        assert!(
+            notice.contains("names `nope`, which is not a repo of this project"),
+            "{notice}"
+        );
         assert_eq!(form.busy(), None);
     }
 

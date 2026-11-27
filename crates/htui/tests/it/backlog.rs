@@ -29,9 +29,9 @@ use htui_core::model::{
     Agent, AgentBox, AgentId, BatchClose, Billing, CitationKind, Claim, DocumentHead, DocumentId,
     Draft, DraftId, DraftStatus, EXECUTOR_GONE, FOLLOW_UP_QUEUED, FOLLOW_UP_SESSION_ENDED,
     FollowUpRequest, FollowUpText, GraphSnapshot, Isolation, Item, ItemFilter, ItemId, ItemPatch,
-    LinkKind, NewDocument, NewDraft, NewFollowUp, NewItem, NewRun, NewRunStep, Note,
+    LinkKind, NewDocument, NewDraft, NewFollowUp, NewItem, NewRepo, NewRun, NewRunStep, Note,
     OpenPermission, PermissionId, PermissionStatus, RelayOption, RelayOptionKind, RelaySessionId,
-    Resolution, RunCommandId, RunCommandStatus, RunId, RunMode, RunStatus, RunStep, Scope,
+    RepoId, Resolution, RunCommandId, RunCommandStatus, RunId, RunMode, RunStatus, RunStep, Scope,
     SnapshotGraph, SnapshotPhase, SnapshotSettings, Status, StepId, StepRole, StepStatus,
     Transport, WorkspaceSummary,
 };
@@ -3069,10 +3069,23 @@ async fn e_edits_the_title_and_the_body_shows_version_2() {
 }
 
 /// D4: a touched path naming no repo of the project is refused by the form, by name, before
-/// anything is sent; nothing is written and the status line stays clean.
+/// anything is sent; nothing is written and the status line stays clean. The demo has no repos
+/// and `MOD-145 P19` refuses a repo-less project first, so the test seeds a primary repo `htui`.
 #[tokio::test]
 async fn an_unknown_repo_in_touched_paths_is_refused_by_name() {
     let store = MemStore::demo();
+    store
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "htui".to_owned(),
+            remote_url: None,
+            default_branch: Some("main".to_owned()),
+            is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
+        })
+        .await
+        .expect("create a repo");
     let before = store.item_count();
     let mut harness = backlog_over(store.clone()).await;
     keys(&mut harness, &["N"]).await;
@@ -3081,7 +3094,11 @@ async fn an_unknown_repo_in_touched_paths_is_refused_by_name() {
     type_text(&mut harness, "nope:src");
     keys(&mut harness, &["ctrl-s"]).await;
     let frame = harness.render();
-    assert!(frame.contains("`nope`"), "the refusal names it:\n{frame}");
+    // The pane wraps the sentence after `names `nope`,`, so each half is matched on its own line.
+    assert!(
+        frame.contains("names `nope`,") && frame.contains("which is not a repo of this project"),
+        "the refusal names it:\n{frame}"
+    );
     assert!(frame.contains("New item"), "the form stays open:\n{frame}");
     assert_eq!(store.item_count(), before, "nothing was written");
     assert_eq!(harness.app().status, None, "a form-side refusal");

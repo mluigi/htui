@@ -18,8 +18,8 @@ use htui::item_writes::{ItemFormContext, ItemWrite};
 use htui::store_worker::{self, StoreReply, StoreRequest};
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    EditReason, GraphScope, Item, ItemFilter, ItemId, ItemSpec, NewStepGraph, Scope, SpecChanges,
-    StepGraphId,
+    EditReason, GraphScope, Item, ItemFilter, ItemId, ItemSpec, NewRepo, NewStepGraph, RepoId,
+    Scope, SpecChanges, StepGraphId,
 };
 use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
 use htui_store::{Backend, CacheStore, PgStore, testkit};
@@ -244,11 +244,26 @@ async fn mint_edit_and_a_stale_edit_on_postgres() {
 }
 
 /// D4: a touched path naming no repo of the project is refused by name, and nothing is written.
+/// The demo has no repos and `MOD-145 P19` refuses a repo-less project first, so the test seeds a
+/// primary repo `htui`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spec_refusal_writes_nothing_on_postgres() {
     let Some(stack) = Stack::new("item-writes-pg-refusal").await else {
         return;
     };
+    let store = &stack.db.store;
+    store
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "htui".to_owned(),
+            remote_url: None,
+            default_branch: Some("main".to_owned()),
+            is_primary: true,
+            vcs: htui_core::model::Vcs::Git,
+        })
+        .await
+        .expect("create a repo");
     let scope = stack.platform().await;
     let before = stack.item_count(&scope).await;
 
@@ -262,7 +277,10 @@ async fn a_spec_refusal_writes_nothing_on_postgres() {
     match store_worker::serve(&stack.backend, &mint).await {
         StoreReply::Failed { request, message } => {
             assert_eq!(request, "mint_item");
-            assert!(message.contains("`nope`"), "the entry is named: {message}");
+            assert!(
+                message.contains("names `nope`, which is not a repo of this project"),
+                "the entry is named: {message}"
+            );
         }
         other => panic!("a bad path is refused: {other:?}"),
     }
