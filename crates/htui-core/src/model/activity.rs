@@ -118,7 +118,7 @@ pub struct ActivityEvent {
     pub item_key: Option<String>,
     /// The run.
     pub run: Option<RunId>,
-    /// `run.kind = 'chat'`.
+    /// An item-less conversation (MOD-136 S6): `run.kind` is `chat` or `coordinator`, not `graph`.
     pub chat: bool,
     /// The step the event jumps to.
     pub step: Option<StepId>,

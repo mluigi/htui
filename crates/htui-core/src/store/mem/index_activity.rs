@@ -492,7 +492,7 @@ impl State {
             item: item.map(|row| row.id),
             item_key: item.map(|row| row.key.clone()),
             run: run.map(|row| row.id),
-            chat: run.is_some_and(|row| row.kind == RunKind::Chat),
+            chat: run.is_some_and(|row| row.kind != RunKind::Graph),
             step: step.map(|row| row.id),
             step_name: step.map(|row| row.phase_name.clone()),
             permission,
@@ -811,5 +811,54 @@ impl State {
         }
         row.updated_at = now;
         Ok(true)
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+
+    /// MOD-136 S6: an event's `chat` flag means "an item-less conversation": a chat's and a
+    /// coordinator turn's runs set it, a graph run's does not, so the feed replays a coordinator
+    /// turn's step rather than marking it deleted (the Pg function `activity_event_write` agrees).
+    #[test]
+    fn a_coordinator_runs_event_reads_as_a_conversation() {
+        let store = MemStore::demo();
+        let flags: Vec<(RunKind, bool)> = store.read(|state| {
+            let graph = state
+                .runs
+                .values()
+                .find(|run| run.kind == RunKind::Graph)
+                .expect("the fixture holds a graph run");
+            RunKind::ALL
+                .iter()
+                .map(|&kind| {
+                    let run = Run {
+                        kind,
+                        item_id: None,
+                        ..graph.clone()
+                    };
+                    let event = state.activity_event(
+                        ActivityKind::StepFailed,
+                        Some(&run),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    assert_eq!(event.run, Some(run.id), "the event names the run");
+                    assert_eq!(event.item, None, "an item-less run names no item");
+                    (kind, event.chat)
+                })
+                .collect()
+        });
+        assert_eq!(
+            flags,
+            vec![
+                (RunKind::Graph, false),
+                (RunKind::Chat, true),
+                (RunKind::Coordinator, true),
+            ]
+        );
     }
 }

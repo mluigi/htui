@@ -301,7 +301,8 @@ pub use requirement_draft::{
 };
 pub use run::{
     CAPTURE_KEY, CAPTURE_POSITION, COLLECT_KEY, COLLECT_POSITION, COMMAND_LOG_CAP,
-    COMMAND_LOG_STORE_MAX, ChatRunSpec, CommandLog, CommandRun, CommandRunStatus, GateOutcome,
+    COMMAND_LOG_STORE_MAX, COORDINATOR_PHASE, ChatRunSpec, CommandLog, CommandRun,
+    CommandRunStatus, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart, GateOutcome,
     GraphSnapshot, IntegrateSnapshot, McpPick, NewCommandRun, NewRun, NewRunPlan, NewRunStep,
     NodeRole, PLAN_SUFFIX, PREPARE_KEY, PREPARE_POSITION, PartMerge, PartPremerge, PlanAdmission,
     PlanStatus, PlanToAdmit, PremergeReport, REVALIDATE_KEY, REVALIDATE_KIND, REVALIDATE_POSITION,
@@ -343,7 +344,7 @@ pub use usage::UsageTotals;
 pub use user::{AppUser, CapabilityTag};
 pub use waiting::{
     CloseOutWaiting, DraftSubject, RefusedLanding, WaitingCandidate, WaitingCollect, WaitingDraft,
-    WaitingPermission, WaitingStatusRequest,
+    WaitingPermission, WaitingStatusRequest, WaitingSubject,
 };
 pub use worker_log::{
     LogShipLevel, NewWorkerLog, WORKER_LOG_TEXT_MAX, WorkerLogLevel, WorkerLogLine,
@@ -509,7 +510,7 @@ mod tests {
 
     #[test]
     fn run_enums_match_check_lists() {
-        check_enum(RunKind::ALL, &["graph", "chat"]);
+        check_enum(RunKind::ALL, &["graph", "chat", "coordinator"]);
         check_enum(RunMode::ALL, &["manual", "auto"]);
         check_enum(
             RunStatus::ALL,

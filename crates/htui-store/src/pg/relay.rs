@@ -36,7 +36,7 @@ use htui_core::model::{
     ItemId, NewFollowUp, OpenPermission, PermissionChoice, PermissionId, PermissionStatus,
     ProjectId, QueuedFollowUp, RelayOption, RelaySessionId, RelayView, RunCommand, RunCommandId,
     RunCommandKind, RunCommandStatus, RunId, RunKind, RunStatus, Scope, SettleOutcome, StepId,
-    StepPermission, StepStatus, UserId, WaitingPermission,
+    StepPermission, StepStatus, UserId, WaitingPermission, WaitingSubject,
 };
 use htui_core::store::{Result, StoreError, references_no_row};
 use sqlx::types::Json;
@@ -778,11 +778,13 @@ pub(super) async fn open_permissions(
     let mut out: Vec<WaitingPermission> = rows
         .into_iter()
         .map(|row| WaitingPermission {
-            item: row.item_id,
+            subject: WaitingSubject::Item {
+                item: row.item_id,
+                item_key: row.item_key,
+                key_prefix: row.key_prefix,
+                key_number: row.key_number,
+            },
             project: row.project_id,
-            item_key: row.item_key,
-            key_prefix: row.key_prefix,
-            key_number: row.key_number,
             run_queued_at: row.run_queued_at,
             step_position: row.step_position,
             step_attempt: row.step_attempt,

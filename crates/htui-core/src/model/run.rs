@@ -28,6 +28,9 @@ str_enum!(
         Graph => "graph",
         /// A free-standing chat, `item_id` null.
         Chat => "chat",
+        /// A coordinator turn (`R-ORCH-14`), `item_id` null, owned by a project or a workspace's
+        /// scope row.
+        Coordinator => "coordinator",
     }
 );
 
@@ -526,6 +529,115 @@ pub struct ChatRunSpec {
     /// [`ChatRunSpec::for_requirement_rewrite`] (MOD-118 M3 D4). No CHECK constrains the column.
     #[serde(default = "chat_phase")]
     pub phase_name: String,
+}
+
+/// `run_step.phase_name` of a coordinator turn's only step (MOD-136 S4).
+pub const COORDINATOR_PHASE: &str = "coordinator";
+
+/// Who a coordinator turn belongs to (MOD-136 S3): a project, or a workspace through its scope
+/// row. Either way the run's `project_id` is [`project`](Self::project), so a scope row's runs
+/// are one per workspace under `uq_run_coordinator_live`; `workspace_id` is
+/// [`workspace`](Self::workspace).
+///
+/// A store refuses `Project(p)` when `p` is a scope row, and `Workspace { workspace, scope_row }`
+/// unless `scope_row`'s `owner_workspace_id` is `workspace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CoordinatorOwner {
+    /// A project's own coordinator.
+    Project(ProjectId),
+    /// A workspace's coordinator, owned by the workspace's scope row.
+    Workspace {
+        /// `run.workspace_id`.
+        workspace: WorkspaceId,
+        /// The scope row (`project.owner_workspace_id = workspace`): `run.project_id`.
+        scope_row: ProjectId,
+    },
+}
+
+impl CoordinatorOwner {
+    /// `run.project_id`: the project, or the workspace's scope row.
+    #[must_use]
+    pub const fn project(self) -> ProjectId {
+        match self {
+            Self::Project(project)
+            | Self::Workspace {
+                scope_row: project, ..
+            } => project,
+        }
+    }
+
+    /// `run.workspace_id`: `None` for a project's coordinator.
+    #[must_use]
+    pub const fn workspace(self) -> Option<WorkspaceId> {
+        match self {
+            Self::Project(_) => None,
+            Self::Workspace { workspace, .. } => Some(workspace),
+        }
+    }
+}
+
+/// The two rows a coordinator turn needs before its first event can be recorded: one `run`
+/// (`kind = 'coordinator'`, `item_id NULL`, owned by [`owner`](Self::owner)) and one `run_step`
+/// ([`COORDINATOR_PHASE`], position 0) (MOD-136 S4).
+///
+/// The ids are minted client-side, as [`ChatRunSpec`]'s are: a start retried after an answer that
+/// never arrived finds its own run already stored and answers [`CoordinatorStart::Started`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorRunSpec {
+    /// `run.id`.
+    pub run_id: RunId,
+    /// `run_step.id` of the turn's only step.
+    pub step_id: StepId,
+    /// Whose coordinator this is: `run.project_id` and `run.workspace_id`.
+    pub owner: CoordinatorOwner,
+    /// `run.target_box_id`, also `run.executing_box_id`: the box the turn runs on.
+    pub target_box_id: BoxId,
+    /// `run.started_by`.
+    pub started_by: UserId,
+    /// `run_step.agent_id`.
+    pub agent_id: AgentId,
+    /// `run_step.model`.
+    pub model: String,
+    /// `run.queued_at`, `run.started_at` and `run_step.started_at`: one clock reading, truncated to
+    /// microseconds by [`CoordinatorRunSpec::mint`] as [`ChatRunSpec::started_at`] is.
+    pub started_at: DateTime<Utc>,
+}
+
+impl CoordinatorRunSpec {
+    /// Mints the ids and stamps the clock, as [`ChatRunSpec::mint`] does.
+    #[must_use]
+    pub fn mint(
+        owner: CoordinatorOwner,
+        target_box_id: BoxId,
+        started_by: UserId,
+        agent_id: AgentId,
+        model: String,
+    ) -> Self {
+        Self {
+            run_id: RunId::new(),
+            step_id: StepId::new(),
+            owner,
+            target_box_id,
+            started_by,
+            agent_id,
+            model,
+            started_at: Utc::now().trunc_subsecs(TIMESTAMPTZ_DIGITS),
+        }
+    }
+}
+
+/// What [`WriteStore::start_coordinator_run`](crate::store::WriteStore) answers (MOD-136 S4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoordinatorStart {
+    /// The turn's rows are stored: written now, or by an earlier attempt of the same spec.
+    Started,
+    /// The owner already has a live coordinator turn, named here; nothing was written.
+    Live {
+        /// The live turn's run.
+        run: RunId,
+        /// Its step.
+        step: StepId,
+    },
 }
 
 impl ChatRunSpec {
@@ -2490,7 +2602,7 @@ mod tests {
         assert_eq!(run.driver(), target);
     }
 
-    /// MOD-144: the latest graph run skips `cancelled` and chat runs, orders by `queued_at`, and
+    /// MOD-144: the latest graph run skips `cancelled`, chat and coordinator runs, orders by `queued_at`, and
     /// breaks a `queued_at` tie on the id, over [`Run`](super::Run) and
     /// [`RunSummary`](super::RunSummary) alike.
     #[test]
@@ -2532,6 +2644,7 @@ mod tests {
             run(3, 2, RunKind::Graph, RunStatus::Failed),
             run(4, 3, RunKind::Graph, RunStatus::Cancelled),
             run(5, 4, RunKind::Chat, RunStatus::Running),
+            run(6, 5, RunKind::Coordinator, RunStatus::Running),
         ];
         assert_eq!(latest_graph_run(&runs).map(|r| r.id), Some(id(3)));
         assert_eq!(latest_graph_run(&runs[..1]).map(|r| r.id), Some(id(1)));
@@ -2605,6 +2718,7 @@ mod tests {
                 run(1, 1, RunKind::Graph, live),
                 run(2, 2, RunKind::Graph, RunStatus::Done),
                 run(3, 3, RunKind::Chat, RunStatus::Running),
+                run(4, 4, RunKind::Coordinator, live),
             ];
             assert_eq!(
                 latest_live_graph_run(&runs).map(|r| (r.id, r.status)),
@@ -3361,6 +3475,97 @@ mod tests {
             chat,
             "for_requirement_rewrite keeps every other field"
         );
+    }
+
+    /// MOD-136 S1: a coordinator turn is a run kind of its own, declared after `chat`.
+    #[test]
+    fn the_coordinator_kind_reads_and_writes_as_coordinator() {
+        use super::RunKind;
+
+        assert_eq!(RunKind::Coordinator.as_str(), "coordinator");
+        assert_eq!("coordinator".parse::<RunKind>(), Ok(RunKind::Coordinator));
+        assert_eq!(
+            serde_json::to_value(RunKind::Coordinator).expect("encodes"),
+            json!("coordinator")
+        );
+        assert_eq!(
+            RunKind::ALL.last().copied(),
+            Some(RunKind::Coordinator),
+            "declared after chat"
+        );
+    }
+
+    /// MOD-136 S3: the owner answers the `project_id` and `workspace_id` its run carries: the
+    /// project, or the workspace's scope row and the workspace.
+    #[test]
+    fn a_coordinator_owner_names_the_runs_project_and_workspace() {
+        use super::CoordinatorOwner;
+        use crate::fixtures::ids;
+        use crate::model::ids::ProjectId;
+
+        let project = CoordinatorOwner::Project(ids::PROJECT_HTUI);
+        assert_eq!(project.project(), ids::PROJECT_HTUI);
+        assert_eq!(project.workspace(), None);
+
+        let scope_row = ProjectId::from_uuid(Uuid::from_u128(7));
+        let workspace = CoordinatorOwner::Workspace {
+            workspace: ids::WORKSPACE_PLATFORM,
+            scope_row,
+        };
+        assert_eq!(
+            workspace.project(),
+            scope_row,
+            "the scope row is the run's project"
+        );
+        assert_eq!(workspace.workspace(), Some(ids::WORKSPACE_PLATFORM));
+        assert_ne!(project, workspace);
+
+        for owner in [project, workspace] {
+            let back: CoordinatorOwner =
+                serde_json::from_value(serde_json::to_value(owner).expect("encodes"))
+                    .expect("decodes");
+            assert_eq!(back, owner, "an owner survives JSON");
+        }
+    }
+
+    /// MOD-136 S4: `CoordinatorRunSpec::mint` mints a run id and a step id apart from every other
+    /// mint's, stamps the clock at `timestamptz`'s microseconds, and keeps what it was given.
+    #[test]
+    fn a_coordinator_spec_mints_distinct_ids_and_truncates_its_clock() {
+        use super::{COORDINATOR_PHASE, CoordinatorOwner, CoordinatorRunSpec};
+        use crate::fixtures::ids;
+        use chrono::Timelike as _;
+
+        assert_eq!(COORDINATOR_PHASE, "coordinator");
+        let owner = CoordinatorOwner::Project(ids::PROJECT_HTUI);
+        let mint = || {
+            CoordinatorRunSpec::mint(
+                owner,
+                ids::BOX,
+                ids::USER,
+                ids::AGENT_CLAUDE,
+                "sonnet".to_owned(),
+            )
+        };
+        let (a, b) = (mint(), mint());
+
+        assert_ne!(a.run_id, b.run_id, "two mints, two runs");
+        assert_ne!(a.step_id, b.step_id, "two mints, two steps");
+        assert_ne!(
+            a.run_id.as_uuid(),
+            a.step_id.as_uuid(),
+            "the run and its step are different rows"
+        );
+        assert_eq!(
+            a.started_at.nanosecond() % 1_000,
+            0,
+            "truncated to microseconds"
+        );
+        assert_eq!(a.owner, owner);
+        assert_eq!(a.target_box_id, ids::BOX);
+        assert_eq!(a.started_by, ids::USER);
+        assert_eq!(a.agent_id, ids::AGENT_CLAUDE);
+        assert_eq!(a.model, "sonnet");
     }
 
     // ---- MOD-138 T1: snapshot v2 (D1, D2, D4) ----

@@ -12,7 +12,7 @@ use htui_core::model::{
     COLLECT_KEY, CollectConsent, CollectState, DocumentHead, DocumentId, IntegrationState, Item,
     ItemId, KeyQualifier, NewDocument, ProjectId, RepoId, Run, RunCollect, RunId, RunStatus,
     RunStep, Scope, SnapshotPhase, StepId, StepStatus, WaitingCandidate, WaitingCollect,
-    WaitingPermission, latest_graph_run,
+    WaitingPermission, WaitingSubject, latest_graph_run,
 };
 use htui_core::model::{
     DraftRef, DraftSubject, RequirementDraftOp, StatusRequestId, WaitingDraft, WaitingStatusRequest,
@@ -1159,6 +1159,16 @@ pub fn waiting(
     }
 
     for p in permissions.unwrap_or_default() {
+        // A coordinator turn's request is a `coordinator` row (MOD-136 T4), not an item's.
+        let WaitingSubject::Item {
+            item,
+            item_key,
+            key_prefix,
+            key_number,
+        } = &p.subject
+        else {
+            continue;
+        };
         let text = p
             .permission
             .summary
@@ -1167,9 +1177,9 @@ pub fn waiting(
             .unwrap_or_else(|| PERMISSION_TEXT.to_owned());
         let key = RowKey {
             project: project_at(p.project),
-            key_prefix: p.key_prefix.as_str(),
-            key_number: p.key_number,
-            item: p.item,
+            key_prefix: key_prefix.as_str(),
+            key_number: *key_number,
+            item: *item,
             run_missing: false,
             run: Some((p.run_queued_at, p.permission.run_id)),
             step_missing: false,
@@ -1177,10 +1187,10 @@ pub fn waiting(
             reason: WaitingReason::Permission,
         };
         let row = WaitingRow {
-            item: p.item,
-            item_key: p.item_key.clone(),
+            item: *item,
+            item_key: item_key.clone(),
             project: p.project,
-            display_key: keys.display(p.project, &p.item_key),
+            display_key: keys.display(p.project, item_key),
             run: Some(p.permission.run_id),
             step: Some(p.permission.run_step_id),
             step_label: slot_label(
@@ -1547,7 +1557,7 @@ mod tests {
         GraphSnapshot, IntegrateMode, Item, ItemId, ItemState, KeyQualifier, PermissionId,
         PermissionStatus, ProjectId, RefusedLanding, RelaySessionId, RepoId, Run, RunCollect,
         RunId, RunMode, RunStatus, RunStep, Scope, Status, StepId, StepPermission, StepRole,
-        StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission,
+        StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission, WaitingSubject,
         latest_graph_run,
     };
     use htui_core::model::{
@@ -1978,11 +1988,13 @@ mod tests {
         created_minute: i64,
     ) -> WaitingPermission {
         WaitingPermission {
-            item: item.id,
+            subject: WaitingSubject::Item {
+                item: item.id,
+                item_key: item.key.clone(),
+                key_prefix: item.key_prefix.clone(),
+                key_number: item.key_number,
+            },
             project: item.project_id,
-            item_key: item.key.clone(),
-            key_prefix: item.key_prefix.clone(),
-            key_number: item.key_number,
             run_queued_at: run.queued_at,
             step_position: step.position,
             step_attempt: step.attempt,

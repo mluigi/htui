@@ -47,8 +47,8 @@ use crate::model::{
     SkillPatch, SkillVersion, SnapshotGraph, SnapshotSettings, Status, StepGraphId, StepGraphPatch,
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, StepTail,
     StopMode, TIMESTAMPTZ_DIGITS, ToolCallCount, Transport, UpstreamEntry, UserId, VerifyOutcome,
-    WaitingCandidate, WaitingPermission, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
-    WorkspaceProject, WorkspaceRunCounts, WorkspaceStop, canonical_declared_tags,
+    WaitingCandidate, WaitingPermission, WaitingSubject, WorkspaceBoxPath, WorkspaceId,
+    WorkspacePatch, WorkspaceProject, WorkspaceRunCounts, WorkspaceStop, canonical_declared_tags,
     executor_scrub_refusal, missing_tags_failure,
 };
 use crate::model::{

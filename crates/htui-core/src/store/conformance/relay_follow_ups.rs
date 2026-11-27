@@ -1402,11 +1402,13 @@ pub(super) async fn open_permissions_list_live_pending_item_requests<S: WriteSto
     );
     let platform = platform_scope();
     let expected = vec![WaitingPermission {
-        item: ids::HTUI_ANA_2,
+        subject: WaitingSubject::Item {
+            item: ids::HTUI_ANA_2,
+            item_key: "ANA-2".to_owned(),
+            key_prefix: "ANA".to_owned(),
+            key_number: 2,
+        },
         project: ids::PROJECT_HTUI,
-        item_key: "ANA-2".to_owned(),
-        key_prefix: "ANA".to_owned(),
-        key_number: 2,
         run_queued_at: run_row(CASE, store, run).await.queued_at,
         step_position: 0,
         step_attempt: 1,

@@ -176,7 +176,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -205,7 +205,8 @@ async fn migrations_apply_on_a_clean_database() {
          0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
          0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql, MOD-131 M1's \
          0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql, MOD-154's 0059_status_requests.sql, \
-         MOD-145's 0060_repo_kinds.sql and MOD-167 M2's 0061_memory_neighbours.sql, in ordinal order"
+         MOD-145's 0060_repo_kinds.sql, MOD-167 M2's 0061_memory_neighbours.sql and MOD-136 M1's \
+         0062_coordinator_runs.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -247,7 +248,8 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-128 M1's 0056_bundle.sql adds bundle_entry, bundle_part and bundle_switch \
          and MOD-118 M4's 0058_requirement_drafts.sql adds requirement_draft and \
          requirement_draft_part and MOD-154's 0059_status_requests.sql adds status_request \
-         and MOD-167 M2's 0061_memory_neighbours.sql adds memory_neighbour_check"
+         and MOD-167 M2's 0061_memory_neighbours.sql adds memory_neighbour_check \
+         (MOD-136 M1's 0062_coordinator_runs.sql adds no table)"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
@@ -273,8 +275,8 @@ async fn migrations_apply_on_a_clean_database() {
          0056_bundle.sql (bundle_entry, bundle_part, bundle_switch), MOD-118 M4's \
          0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and MOD-154's \
          0059_status_requests.sql (status_request) and MOD-167 M2's 0061_memory_neighbours.sql \
-         (memory_neighbour_check) and nothing else, \
-         got {present:?}"
+         (memory_neighbour_check) and nothing else (MOD-136 M1's 0062_coordinator_runs.sql adds no \
+         table), got {present:?}"
     );
 
     db.drop_db().await;
@@ -4906,8 +4908,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(61),
-        "sixty-one embedded migrations, none applied (through MOD-167 M2's 0061_memory_neighbours.sql)"
+        MigrationState::Pending(62),
+        "sixty-two embedded migrations, none applied (through MOD-136 M1's 0062_coordinator_runs.sql)"
     );
 
     db.drop_db().await;
@@ -5007,8 +5009,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(61),
-        "sixty-one embedded migrations, through MOD-167 M2's 0061_memory_neighbours.sql"
+        MigrationState::Pending(62),
+        "sixty-two embedded migrations, through MOD-136 M1's 0062_coordinator_runs.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -5016,8 +5018,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(61),
-        "every one of the sixty-one, through MOD-167 M2's 0061_memory_neighbours.sql, is pending"
+        HeadlessError::MigrationsPending(62),
+        "every one of the sixty-two, through MOD-136 M1's 0062_coordinator_runs.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -5039,8 +5041,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(61),
-        "every one of the sixty-one, through MOD-167 M2's 0061_memory_neighbours.sql, is pending"
+        HeadlessError::MigrationsPending(62),
+        "every one of the sixty-two, through MOD-136 M1's 0062_coordinator_runs.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5191,8 +5193,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        61,
-        "the later applies migrate nothing: the sixty-one embedded migrations (through MOD-167 M2's 0061_memory_neighbours.sql) are applied once"
+        62,
+        "the later applies migrate nothing: the sixty-two embedded migrations (through MOD-136 M1's 0062_coordinator_runs.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -15049,6 +15051,266 @@ async fn migration_0061_creates_memory_neighbour_check() {
         left,
         vec![other],
         "deleting an entry deletes its checks, and a check naming it as a neighbour stays"
+    );
+
+    db.drop_db().await;
+}
+
+/// Inserts one run of the 0062 test, straight into `run`, and answers the statement's result so a
+/// refusal can be asserted. `graph` carries an empty snapshot (`ck_run_graph_snapshot`); a
+/// `coordinator` or `chat` run has none.
+async fn try_coordinator_era_run(
+    pool: &sqlx::PgPool,
+    (project, item): (uuid::Uuid, Option<uuid::Uuid>),
+    (kind, status): (&str, &str),
+    (box_id, user): (uuid::Uuid, uuid::Uuid),
+) -> Result<uuid::Uuid, sqlx::Error> {
+    let id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO run (id, project_id, item_id, kind, mode, status, target_box_id, \
+                          graph_snapshot, started_by) \
+         VALUES ($1, $2, $3, $4, 'manual', $5, $6, \
+                 CASE WHEN $4 = 'graph' THEN '{}'::jsonb END, $7)",
+    )
+    .bind(id)
+    .bind(project)
+    .bind(item)
+    .bind(kind)
+    .bind(status)
+    .bind(box_id)
+    .bind(user)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// MOD-136 M1 S2: `0062_coordinator_runs.sql` over a v61 schema. A `coordinator` run is refused
+/// before it (`run_kind_check`) and admitted after, with no item (`chk_run_coordinator_itemless`);
+/// one project holds one live coordinator turn, at each pair of live statuses
+/// (`uq_run_coordinator_live`), while a finished one, a live graph run and a live chat run sit
+/// beside it; a kind outside the three is refused.
+#[tokio::test]
+async fn migration_0062_admits_one_live_coordinator_turn_per_owner() {
+    use htui_core::model::RunStatus;
+
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(61, &db.pool)
+        .await
+        .expect("apply 0001 through 0061");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod136").await;
+    let box_id = insert_box(pool, user).await;
+    let who = (box_id, user);
+    let project = insert_project(pool, user, "coord").await;
+    let (item_project, kind) = plant_project_kind(pool, user, "coord-items").await;
+    let item = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, project_id, kind_id, key_prefix, key_number, title, status, \
+         created_by) VALUES ($1, $2, $3, 'RES', 1, 'an item', 'open', $4)",
+    )
+    .bind(item)
+    .bind(item_project)
+    .bind(kind)
+    .bind(user)
+    .execute(pool)
+    .await
+    .expect("insert an item");
+
+    let err = try_coordinator_era_run(pool, (project, None), ("coordinator", "running"), who)
+        .await
+        .expect_err("v61 has no coordinator kind");
+    assert_eq!(
+        refusal_of(&err),
+        ("23514".to_owned(), "run_kind_check".to_owned()),
+        "a coordinator run before 0062"
+    );
+
+    MIGRATOR
+        .run_to(62, pool)
+        .await
+        .expect("apply 0062_coordinator_runs.sql");
+
+    try_coordinator_era_run(pool, (project, None), ("coordinator", "done"), who)
+        .await
+        .expect("a finished coordinator run, no item");
+    let live = try_coordinator_era_run(pool, (project, None), ("coordinator", "running"), who)
+        .await
+        .expect("a live coordinator run, no item");
+    let err = try_coordinator_era_run(
+        pool,
+        (item_project, Some(item)),
+        ("coordinator", "done"),
+        who,
+    )
+    .await
+    .expect_err("a coordinator run names no item");
+    assert_eq!(
+        refusal_of(&err),
+        (
+            "23514".to_owned(),
+            "chk_run_coordinator_itemless".to_owned()
+        ),
+        "a coordinator run with an item"
+    );
+
+    let err = try_coordinator_era_run(pool, (project, None), ("coordinator", "queued"), who)
+        .await
+        .expect_err("a second live coordinator run is refused");
+    assert_eq!(
+        refusal_of(&err),
+        ("23505".to_owned(), "uq_run_coordinator_live".to_owned()),
+        "one live coordinator turn per project"
+    );
+    try_coordinator_era_run(pool, (project, None), ("coordinator", "failed"), who)
+        .await
+        .expect("a failed coordinator run beside the live one");
+    try_coordinator_era_run(pool, (project, None), ("coordinator", "cancelled"), who)
+        .await
+        .expect("a cancelled coordinator run beside the live one");
+    try_coordinator_era_run(pool, (project, None), ("graph", "running"), who)
+        .await
+        .expect("a live graph run beside the live coordinator run");
+    try_coordinator_era_run(pool, (project, None), ("chat", "running"), who)
+        .await
+        .expect("a live chat run beside the live coordinator run");
+    let err = try_coordinator_era_run(pool, (project, None), ("swarm", "running"), who)
+        .await
+        .expect_err("a kind outside the three is refused");
+    assert_eq!(
+        refusal_of(&err),
+        ("23514".to_owned(), "run_kind_check".to_owned()),
+        "run.kind = 'swarm'"
+    );
+
+    // Every pair of live statuses collides, each pair on a project of its own.
+    let live_statuses: Vec<&str> = RunStatus::ALL
+        .iter()
+        .filter(|s| s.is_active())
+        .map(|s| s.as_str())
+        .collect();
+    assert_eq!(
+        live_statuses.len(),
+        5,
+        "queued, running, awaiting_approval, stopped, waiting"
+    );
+    for (i, first) in live_statuses.iter().enumerate() {
+        for (j, second) in live_statuses.iter().enumerate() {
+            let pair = insert_project(pool, user, &format!("pair-{i}-{j}")).await;
+            try_coordinator_era_run(pool, (pair, None), ("coordinator", first), who)
+                .await
+                .unwrap_or_else(|err| panic!("a {first} coordinator run: {err}"));
+            let err = try_coordinator_era_run(pool, (pair, None), ("coordinator", second), who)
+                .await
+                .expect_err("a second live coordinator run is refused");
+            assert_eq!(
+                refusal_of(&err),
+                ("23505".to_owned(), "uq_run_coordinator_live".to_owned()),
+                "a {second} coordinator run beside a {first} one"
+            );
+        }
+    }
+
+    // Finishing the live turn frees the owner for the next.
+    sqlx::query("UPDATE run SET status = 'done', finished_at = now() WHERE id = $1")
+        .bind(live)
+        .execute(pool)
+        .await
+        .expect("finish the live turn");
+    try_coordinator_era_run(pool, (project, None), ("coordinator", "running"), who)
+        .await
+        .expect("the next turn once the live one is done");
+
+    db.drop_db().await;
+}
+
+/// MOD-136 M1 S2: `uq_run_coordinator_live` indexes exactly the live run statuses,
+/// `RunStatus::is_active`, of the `coordinator` kind, one row per project, so the index and the
+/// Rust law cannot drift apart (as `uq_run_item_live`'s test pins for graph runs).
+#[tokio::test]
+async fn uq_run_coordinator_live_matches_run_status_is_active() {
+    use htui_core::model::RunStatus;
+
+    let Some(db) = common::fresh_db().await else {
+        return;
+    };
+    let def: String =
+        sqlx::query_scalar("SELECT pg_get_indexdef('uq_run_coordinator_live'::regclass)")
+            .fetch_one(&db.pool)
+            .await
+            .expect("read uq_run_coordinator_live");
+    assert!(
+        def.starts_with(
+            "CREATE UNIQUE INDEX uq_run_coordinator_live ON public.run USING btree (project_id)"
+        ),
+        "one row per project, got {def}"
+    );
+    let quoted: BTreeSet<&str> = def.split('\'').skip(1).step_by(2).collect();
+    let expected: BTreeSet<&str> = RunStatus::ALL
+        .iter()
+        .filter(|s| s.is_active())
+        .map(|s| s.as_str())
+        .chain(["coordinator"])
+        .collect();
+    assert_eq!(
+        quoted, expected,
+        "the index covers coordinator runs at exactly the live statuses, got {def}"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-136 M1 S6: `activity_event_write` flags a coordinator turn's event as a conversation
+/// (`chat`, with no item), as it does a chat's, so the feed replays the step; a graph run's event
+/// keeps `chat = false`.
+#[tokio::test]
+async fn migration_0062_flags_a_coordinator_turns_events_as_a_conversation() {
+    let Some(db) = common::fresh_db().await else {
+        return;
+    };
+    let pool = &db.pool;
+    let user = db.store.this_user().as_uuid();
+    let box_id = db.store.this_box().as_uuid();
+    let who = (box_id, user);
+    let (project, _) = plant_project_kind(pool, user, "flags").await;
+
+    let mut seen = Vec::new();
+    for kind in ["coordinator", "chat", "graph"] {
+        let run = try_coordinator_era_run(pool, (project, None), (kind, "done"), who)
+            .await
+            .unwrap_or_else(|err| panic!("a finished {kind} run: {err}"));
+        sqlx::query(
+            "INSERT INTO run_step (run_id, position, phase_name, status) \
+             VALUES ($1, 0, 'turn', 'running')",
+        )
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("insert a running step");
+        sqlx::query("UPDATE run_step SET status = 'failed' WHERE run_id = $1")
+            .bind(run)
+            .execute(pool)
+            .await
+            .expect("fail the step");
+        let event: (String, bool, Option<uuid::Uuid>, Option<uuid::Uuid>) = sqlx::query_as(
+            "SELECT kind, chat, item_id, step_id FROM activity_event WHERE run_id = $1",
+        )
+        .bind(run)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|err| panic!("read the {kind} run's event: {err}"));
+        seen.push((kind, event.0, event.1, event.2, event.3.is_some()));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("coordinator", "step_failed".to_owned(), true, None, true),
+            ("chat", "step_failed".to_owned(), true, None, true),
+            ("graph", "step_failed".to_owned(), false, None, true),
+        ],
+        "a coordinator turn's failed step reads as a conversation, as a chat's does"
     );
 
     db.drop_db().await;

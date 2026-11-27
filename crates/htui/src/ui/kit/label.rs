@@ -346,12 +346,14 @@ pub const fn gate_outcome(outcome: GateOutcome) -> &'static str {
     }
 }
 
-/// What a run is: a step graph against an item, or a free-standing chat.
+/// What a run is: a step graph against an item, a free-standing chat, or a coordinator turn. The
+/// coordinator reads `coord`: the Runs grid's kind column is 6 cells (MOD-136 S1).
 #[must_use]
 pub const fn run_kind(kind: RunKind) -> &'static str {
     match kind {
         RunKind::Graph => "graph",
         RunKind::Chat => "chat",
+        RunKind::Coordinator => "coord",
     }
 }
 
@@ -938,7 +940,7 @@ mod tests {
         );
         assert_eq!(
             labels(&words(RunKind::ALL, RunKind::as_str, run_kind)),
-            ["graph", "chat"]
+            ["graph", "chat", "coord"]
         );
         assert_eq!(
             words(RunMode::ALL, RunMode::as_str, run_mode),

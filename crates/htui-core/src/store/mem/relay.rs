@@ -268,11 +268,13 @@ impl State {
                         && sibling.fanout_index != 0
                 });
                 Some(WaitingPermission {
-                    item: item.id,
+                    subject: WaitingSubject::Item {
+                        item: item.id,
+                        item_key: item.key.clone(),
+                        key_prefix: item.key_prefix.clone(),
+                        key_number: item.key_number,
+                    },
                     project: item.project_id,
-                    item_key: item.key.clone(),
-                    key_prefix: item.key_prefix.clone(),
-                    key_number: item.key_number,
                     run_queued_at: run.queued_at,
                     step_position: step.position,
                     step_attempt: step.attempt,

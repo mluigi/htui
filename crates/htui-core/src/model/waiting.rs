@@ -15,7 +15,7 @@ use crate::model::integration::IntegrateMode;
 use crate::model::item::{Item, Resolution, Status};
 use crate::model::relay::StepPermission;
 use crate::model::requirement_draft::RequirementDraftOp;
-use crate::model::run::{Run, RunStep};
+use crate::model::run::{CoordinatorOwner, Run, RunStep};
 use crate::model::scope::Scope;
 
 /// One item of [`crate::store::ReadStore::waiting_candidates`] (MOD-69 plan D2): an item in scope
@@ -190,21 +190,58 @@ impl WaitingCandidate {
     }
 }
 
+/// What a waiting permission request is about (MOD-136 S7): the item whose run asked, or the
+/// coordinator turn that asked, which has no item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaitingSubject {
+    /// An item run's request.
+    Item {
+        /// `run.item_id`.
+        item: ItemId,
+        /// `item.key`, e.g. `FEAT-2`.
+        item_key: String,
+        /// `item.key_prefix`: the key's sort parts, so `FEAT-2` sorts before `FEAT-10`.
+        key_prefix: String,
+        /// `item.key_number`.
+        key_number: i32,
+    },
+    /// A coordinator turn's request: the owner's coordinator, no item.
+    Coordinator(CoordinatorOwner),
+}
+
+impl WaitingSubject {
+    /// The item of an item run's request; `None` for a coordinator's.
+    #[must_use]
+    pub const fn item(&self) -> Option<ItemId> {
+        match self {
+            Self::Item { item, .. } => Some(*item),
+            Self::Coordinator(_) => None,
+        }
+    }
+
+    /// `item.key`; empty for a coordinator, which has no item.
+    #[must_use]
+    pub fn item_key(&self) -> &str {
+        match self {
+            Self::Item { item_key, .. } => item_key.as_str(),
+            Self::Coordinator(_) => "",
+        }
+    }
+}
+
 /// One row of [`crate::store::WriteStore::open_permissions`] (MOD-69 plan D4, blueprint A-1, A-2):
 /// a pending permission request of an item run whose owner holds the run's lease live, with what
 /// the list sorts and labels it by (plan D9), so the classifier needs no second read.
+///
+/// A coordinator turn's request is listed too (MOD-136 S8) while its run is `running` and either
+/// holds no lease (the TUI host) or holds a live one under the request's owner; its subject is
+/// [`WaitingSubject::Coordinator`]. A chat run's request is never listed (plan D4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaitingPermission {
-    /// `run.item_id`; never a chat run's (plan D4).
-    pub item: ItemId,
-    /// `item.project_id`: plan D9's project position.
+    /// The item run's item and key, or the coordinator that asked (MOD-136 S7).
+    pub subject: WaitingSubject,
+    /// `item.project_id`, or a coordinator run's `project_id`: plan D9's project position.
     pub project: ProjectId,
-    /// `item.key`, e.g. `FEAT-2`.
-    pub item_key: String,
-    /// `item.key_prefix`: the key's sort parts, so `FEAT-2` sorts before `FEAT-10`.
-    pub key_prefix: String,
-    /// `item.key_number`.
-    pub key_number: i32,
     /// `run.queued_at`: plan D9's run creation.
     pub run_queued_at: DateTime<Utc>,
     /// `run_step.position` of `permission.run_step_id`.
@@ -544,11 +581,13 @@ mod tests {
     fn waiting_permissions_sort_by_creation_then_id() {
         let t = demo_at(1, 0);
         let row = |id: u128, created_at: DateTime<Utc>| WaitingPermission {
-            item: ItemId::new(),
+            subject: WaitingSubject::Item {
+                item: ItemId::new(),
+                item_key: "FEAT-1".to_owned(),
+                key_prefix: "FEAT".to_owned(),
+                key_number: 1,
+            },
             project: ProjectId::new(),
-            item_key: "FEAT-1".to_owned(),
-            key_prefix: "FEAT".to_owned(),
-            key_number: 1,
             run_queued_at: t,
             step_position: 0,
             step_attempt: 1,
@@ -582,6 +621,31 @@ mod tests {
             .map(|row| row.permission.id.as_uuid().as_u128())
             .collect();
         assert_eq!(ids, [2, 3, 1]);
+    }
+
+    /// MOD-136 S7: an item subject answers its item and key; a coordinator subject has neither
+    /// (an empty key, no item) and says whose coordinator it is.
+    #[test]
+    fn a_waiting_subject_names_an_item_or_a_coordinator() {
+        let item = ItemId::new();
+        let on_item = WaitingSubject::Item {
+            item,
+            item_key: "FEAT-1".to_owned(),
+            key_prefix: "FEAT".to_owned(),
+            key_number: 1,
+        };
+        assert_eq!(on_item.item(), Some(item));
+        assert_eq!(on_item.item_key(), "FEAT-1");
+
+        let owner = CoordinatorOwner::Project(ProjectId::new());
+        let coordinator = WaitingSubject::Coordinator(owner);
+        assert_eq!(coordinator.item(), None);
+        assert_eq!(coordinator.item_key(), "");
+        assert_ne!(on_item, coordinator);
+        let back: WaitingSubject =
+            serde_json::from_value(serde_json::to_value(&coordinator).expect("encodes"))
+                .expect("decodes");
+        assert_eq!(back, coordinator, "a subject survives JSON");
     }
 
     #[test]
