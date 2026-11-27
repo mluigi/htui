@@ -1701,7 +1701,16 @@ fn the_engine_scrubs_the_record_with_the_scrubber_it_holds() {
     // CLEAN-13 M3 D12: `engine.rs` no longer holds them all. The engine's methods live in
     // `engine.rs` and in the files of `engine/` (the walk, the fan-out, the judge, the run-end
     // capture), so the source is `engine.rs` plus every `.rs` under `engine/` except its `tests/`
-    // subtree, in path order, and each line is reported as `<path under src/>:<line>`.
+    // subtree and the three test-only modules below, in path order, and each line is reported as
+    // `<path under src/>:<line>`.
+    //
+    // `walk_scopes.rs`, `queued_cancel.rs` and `settle_walk_writes.rs` are `#[cfg(test)]` modules
+    // of `engine.rs` (`mod walk_scopes;` and the two after it): test code, no production site.
+    const TEST_ONLY_MODULES: [&str; 3] = [
+        "walk_scopes.rs",
+        "queued_cancel.rs",
+        "settle_walk_writes.rs",
+    ];
     fn rs_files_under(
         dir: &std::path::Path,
         skip: &std::path::Path,
@@ -1727,6 +1736,11 @@ fn the_engine_scrubs_the_record_with_the_scrubber_it_holds() {
     let engine_dir = src.join("engine");
     let mut files = vec![src.join("engine.rs")];
     rs_files_under(&engine_dir, &engine_dir.join("tests"), &mut files);
+    files.retain(|file| {
+        !TEST_ONLY_MODULES
+            .iter()
+            .any(|name| *file == engine_dir.join(name))
+    });
 
     let mut sites = 0;
     for file in &files {
