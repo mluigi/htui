@@ -546,7 +546,7 @@ crates/htui-mcp/tests/it/tools_read.rs :: L30-100, L200-260
   `crates/htui-mcp/src/tools/snapshots/htui_mcp__tools__box_profile__tests__tools_list_per_scope_shape.snap`,
   `crates/htui-mcp/tests/it/tools_coordinator.rs`
 - **Check**: `cargo test -p htui-mcp --all-features --lib -- tools::`,
-  `cargo test -p htui-mcp --all-features --test it tools_coordinator:: tools_draft:: tools_read::`, no `.snap.new` left,
+  `cargo test -p htui-mcp --all-features --test it -- tools_coordinator:: tools_draft:: tools_read::`, no `.snap.new` left,
   `cargo clippy -p htui-mcp --all-features --all-targets -- -D warnings`, `cargo clippy -p htui-mcp -- -D warnings`,
   `bash scripts/gate.sh --only doc`
 - **Action** (S4, S7): three files per S7, mirroring `item_create.rs` and `status.rs`: args with `schemars(description = …)`
@@ -657,7 +657,7 @@ crates/htui/src/state_cmd.rs :: WaitingCoordinatorRowDoc, coordinator_row_doc, w
 - **Depends on**: T4
 - **Files**: `crates/htui/src/ui/tabs/backlog/detail/runs/checklist.rs`, new snapshots only
 - **Check**: `cargo test -p htui --features testkit --lib -- ui::tabs::backlog::detail::runs::`,
-  `cargo test -p htui --features testkit --test it waiting:: backlog_runs::`, no `.snap.new` left,
+  `cargo test -p htui --features testkit --test it -- waiting:: backlog_runs::`, no `.snap.new` left,
   `cargo clippy -p htui --all-features --all-targets -- -D warnings`, `cargo clippy -p htui -- -D warnings`
 - **Action** (S5): `Checklist::lines` (198-): a suspect citation with a proposal shows it after its choice:
   `"… : leave · proposed: re-confirm"` or `"… : leave · proposed: amend draft:9"`, then one dim line
