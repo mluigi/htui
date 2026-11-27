@@ -5,7 +5,7 @@
 //! maps them to `SearchQuery` and back from `Hit` by hand. The query is scoped to the session's
 //! read reach by the tool (I-1, MOD-112 M4 D1): its projects, searched in its workspaces'
 //! collections and the global one, never asking for resolutions. A query naming no type asks
-//! for the five an agent may search, notes and transcripts included. [`production`] searches the
+//! for the six an agent may search, notes, transcripts and memory entries included. [`production`] searches the
 //! process-wide index the TUI's concepts runtime searches too ([`shared_index`], H-26).
 //!
 //! [`shared_index`]: crate::concepts_worker::shared_index
@@ -74,13 +74,15 @@ impl ConceptSearch for McpSearch {
 }
 
 /// What an agent's search asks for when the tool names no type (MOD-112 M4 D4): exactly these
-/// five, never "every type", so a later point type joins agent search by a deliberate edit.
-const AGENT_TYPES: [PointType; 5] = [
+/// six (MOD-167 M1 S7), never "every type", so a later point type joins agent search by a
+/// deliberate edit.
+const AGENT_TYPES: [PointType; 6] = [
     PointType::Item,
     PointType::Document,
     PointType::Requirement,
     PointType::Note,
     PointType::Transcript,
+    PointType::Memory,
 ];
 
 /// The index's name for a tool's type.
@@ -91,13 +93,15 @@ const fn point_type(t: ConceptType) -> PointType {
         ConceptType::Requirement => PointType::Requirement,
         ConceptType::Note => PointType::Note,
         ConceptType::Transcript => PointType::Transcript,
+        ConceptType::Memory => PointType::Memory,
     }
 }
 
 /// A hit as the tool receives it: field by field, nothing looked up (MOD-112 M4 D6). A note or a
-/// transcript hit is owned by its item. `None` on a type, owner and about that do not agree,
-/// as a defensive arm: a note needs a note owner and a note about, a transcript a step owner and
-/// a transcript about, and an item, document or requirement hit no about.
+/// transcript hit is owned by its item, a memory hit by its project (MOD-167 M1 S10). `None` on a
+/// type, owner and about that do not agree, as a defensive arm: a note needs a note owner and a
+/// note about, a transcript a step owner and a transcript about, a memory entry a memory owner and
+/// a memory about, and an item, document or requirement hit no about.
 fn concept_hit(hit: Hit) -> Option<ConceptHit> {
     let (point_type, owner_kind, about) = match (hit.point_type, hit.owner, hit.about) {
         (PointType::Note, Owner::Note(_), Some(HitAbout::Note { by_step, .. })) => (
@@ -129,6 +133,25 @@ fn concept_hit(hit: Hit) -> Option<ConceptHit> {
                 role,
             }),
         ),
+        (
+            PointType::Memory,
+            Owner::Memory(_),
+            Some(HitAbout::Memory {
+                kind,
+                scope,
+                subject,
+                body,
+            }),
+        ) => (
+            ConceptType::Memory,
+            OwnerKind::Project,
+            Some(ConceptAbout::Memory {
+                kind,
+                scope,
+                subject,
+                body,
+            }),
+        ),
         (PointType::Item, owner, None) => (ConceptType::Item, plain_owner(owner)?, None),
         (PointType::Document, owner, None) => (ConceptType::Document, plain_owner(owner)?, None),
         (PointType::Requirement, owner, None) => {
@@ -151,7 +174,7 @@ fn concept_hit(hit: Hit) -> Option<ConceptHit> {
 }
 
 /// The owner kind of an item, document or requirement hit; `None` for a note, a step or a memory
-/// owner (MOD-167 M1 T4 maps memory hits).
+/// owner (a memory hit is mapped in [`concept_hit`]).
 const fn plain_owner(owner: Owner) -> Option<OwnerKind> {
     match owner {
         Owner::Item(_) => Some(OwnerKind::Item),
@@ -178,8 +201,9 @@ mod tests {
 
     use chrono::{DateTime, Utc};
     use htui_core::model::{
-        DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, NoteId, Priority,
-        ProjectId, RequirementId, RequirementState, Resolution, RunId, Status, StepId, WorkspaceId,
+        DocumentId, EventKind, EventRole, IndexedCollection, ItemId, ItemKindId, MemoryEntryId,
+        MemoryKind, MemoryScope, NoteId, Priority, ProjectId, RequirementId, RequirementState,
+        Resolution, RunId, Status, StepId, WorkspaceId,
     };
     use htui_mcp::search::{
         ConceptAbout, ConceptAnswer, ConceptHit, ConceptQuery, ConceptSearch, ConceptType,
@@ -267,6 +291,30 @@ mod tests {
                 version: 1,
                 chunk: 0,
             }),
+            text: format!("{slug} {WORDS}"),
+        }
+    }
+
+    /// A memory entry point of `project`, keyed by the project's `slug` (MOD-167 M1 S1).
+    fn memory(
+        project: ProjectId,
+        slug: &str,
+        kind: MemoryKind,
+        scope: MemoryScope,
+    ) -> ConceptPoint {
+        ConceptPoint {
+            subject: Subject::Memory {
+                id: MemoryEntryId::new(),
+                kind,
+                scope,
+                version: 2,
+                subject: format!("{slug} subject"),
+                body: format!("{slug} body"),
+            },
+            key: slug.to_owned(),
+            project_id: project,
+            updated_at: at(),
+            document: None,
             text: format!("{slug} {WORDS}"),
         }
     }
@@ -373,6 +421,7 @@ mod tests {
             document(project, "HTUI-2", "plan"),
             requirement(project, "R-STO-8"),
             owner_document(project, "htui", "goals"),
+            memory(project, "mem", MemoryKind::Gotcha, MemoryScope::Workspace),
             about(
                 project,
                 "HTUI-3",
@@ -457,6 +506,16 @@ mod tests {
                     document_kind: Some("goals".to_owned()),
                     ..plain(ConceptType::Document, OwnerKind::Project, "htui")
                 },
+                // MOD-167 M1 S10: a memory hit is the project's, with its whole entry.
+                ConceptHit {
+                    about: Some(ConceptAbout::Memory {
+                        kind: MemoryKind::Gotcha,
+                        scope: MemoryScope::Workspace,
+                        subject: "mem subject".to_owned(),
+                        body: "mem body".to_owned(),
+                    }),
+                    ..plain(ConceptType::Memory, OwnerKind::Project, "mem")
+                },
             ]
         );
         assert!(found.iter().all(|hit| hit.score > 0.0), "{found:?}");
@@ -480,6 +539,15 @@ mod tests {
         )
         .await;
         assert_eq!(sorted_keys(&notes), ["HTUI-3", "HTUI-4"]);
+        let memories = hits(
+            &search,
+            ConceptQuery {
+                types: vec![ConceptType::Memory],
+                ..query(&[project], workspace)
+            },
+        )
+        .await;
+        assert_eq!(sorted_keys(&memories), ["mem"]);
         let closed = hits(
             &search,
             ConceptQuery {
@@ -606,10 +674,10 @@ mod tests {
         }
     }
 
-    /// MOD-112 M4 D4: a query naming no type asks for all five, notes and transcripts included.
-    /// The note and the transcript match the query more strongly than the item, so only they come
-    /// back when two hits are asked for. A hit whose type, owner and about disagree maps to
-    /// nothing (D6's defensive arm).
+    /// MOD-112 M4 D4, MOD-167 M1 S7: a query naming no type asks for all six, notes, transcripts
+    /// and memory entries included. The note, the transcript and the memory entry match the query
+    /// more strongly than the item, so only they come back when three hits are asked for. A hit
+    /// whose type, owner and about disagree maps to nothing (D6's defensive arm).
     #[tokio::test]
     async fn a_query_naming_no_type_finds_notes_and_transcripts() {
         const STRONGER: &str = "transcript note words";
@@ -635,20 +703,24 @@ mod tests {
                 EventKind::Prompt,
                 EventRole::Htui,
             )),
+            ConceptPoint {
+                text: format!("{WORDS} {STRONGER}"),
+                ..memory(project, "htui", MemoryKind::Fact, MemoryScope::Project)
+            },
         ])
         .await;
         let found = hits(
             &search,
             ConceptQuery {
                 text: format!("{WORDS} {STRONGER}"),
-                limit: 2,
+                limit: 3,
                 ..query(&[project], workspace)
             },
         )
         .await;
         let mut types: Vec<&str> = found.iter().map(|hit| hit.point_type.as_str()).collect();
         types.sort_unstable();
-        assert_eq!(types, ["note", "transcript"], "{found:?}");
+        assert_eq!(types, ["memory", "note", "transcript"], "{found:?}");
 
         let hit = |point_type, owner, about| Hit {
             point_type,
@@ -675,8 +747,23 @@ mod tests {
             kind: EventKind::Prompt,
             role: EventRole::Htui,
         };
+        let memory_about = HitAbout::Memory {
+            kind: MemoryKind::Gotcha,
+            scope: MemoryScope::Project,
+            subject: "subject".to_owned(),
+            body: "body".to_owned(),
+        };
+        let memory_owner = Owner::Memory(MemoryEntryId::new());
         let note_owner = Owner::Note(NoteId::new());
         assert!(super::concept_hit(hit(PointType::Note, note_owner, Some(note.clone()))).is_some());
+        assert!(
+            super::concept_hit(hit(
+                PointType::Memory,
+                memory_owner,
+                Some(memory_about.clone())
+            ))
+            .is_some()
+        );
         assert!(
             super::concept_hit(hit(
                 PointType::Transcript,
@@ -693,6 +780,28 @@ mod tests {
             (PointType::Transcript, note_owner, Some(transcript.clone())),
             (PointType::Transcript, Owner::Step(step), Some(note.clone())),
             (PointType::Transcript, Owner::Step(step), None),
+            // A memory hit under another owner or about, or with none.
+            (PointType::Memory, note_owner, Some(memory_about.clone())),
+            (
+                PointType::Memory,
+                Owner::Step(step),
+                Some(memory_about.clone()),
+            ),
+            (
+                PointType::Memory,
+                Owner::Item(item_id),
+                Some(memory_about.clone()),
+            ),
+            (PointType::Memory, memory_owner, Some(note.clone())),
+            (PointType::Memory, memory_owner, Some(transcript.clone())),
+            (PointType::Memory, memory_owner, None),
+            // A memory owner or about under another type.
+            (PointType::Item, memory_owner, None),
+            (PointType::Document, memory_owner, None),
+            (PointType::Requirement, memory_owner, None),
+            (PointType::Note, memory_owner, Some(note.clone())),
+            (PointType::Note, note_owner, Some(memory_about.clone())),
+            (PointType::Transcript, Owner::Step(step), Some(memory_about)),
             // Either owner, or an about, under another type.
             (PointType::Item, Owner::Step(step), None),
             (PointType::Document, note_owner, Some(note.clone())),

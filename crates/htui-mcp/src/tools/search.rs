@@ -6,12 +6,13 @@
 //! workspaces' collections and the global one. `project` (a slug of the reach; a scope row's is
 //! `@ws`) narrows the projects to one; a slug outside the reach is `out of scope` (D3). `types`
 //! are parsed here with [`ConceptType::parse`] (`htui-store`'s `PointType::parse` is private,
-//! B-3): items, documents, requirements, notes and transcripts, all five when omitted; `limit` is
-//! 1..=20, ten when omitted.
+//! B-3): items, documents, requirements, notes, transcripts and memory entries, all six when
+//! omitted; `limit` is 1..=20, ten when omitted.
 //!
 //! A hit is what the index carries, with no title or status lookups: its key qualified by the
 //! reach (bare at home, `slug:KEY` elsewhere; an owner document keeps its slug), its project's
-//! slug, a note's author and a transcript event's step and role (`R-ID-6`, D7). A hit outside
+//! slug, a note's author, a transcript event's step and role (`R-ID-6`, D7) and a memory entry's
+//! kind, scope, subject and body (MOD-167 M1 S10). A hit outside
 //! the reach is dropped. The whole answer is scrubbed leaf by leaf, failing closed (D9). A
 //! workspace whose collection failed while another answered is named under `unavailable` by its
 //! scope row's slug (D10).
@@ -20,7 +21,9 @@
 //! opened (MOD-160 D5); an index that cannot answer is `isError` with
 //! `knowledge search unavailable: <cause>` (R-STO-8, MOD-160 D6).
 
-use htui_core::model::{EventKind, EventRole, ReadReach, RunId, Status, StepId};
+use htui_core::model::{
+    EventKind, EventRole, MemoryKind, MemoryScope, ReadReach, RunId, Status, StepId,
+};
 use htui_core::qdrant::unavailable;
 use htui_core::reads::{Author, ReadRefusal};
 use htui_core::store::{WorkerHost, WorkerStore};
@@ -92,8 +95,8 @@ fn statuses_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 pub(crate) const DEF: ToolDef = ToolDef {
     name: "search_concepts",
     description: "Searches this session's workspace (its projects and the workspace's own items) \
-                  by meaning: items, documents, requirements, notes and run transcripts; \
-                  `project` narrows to one project.",
+                  by meaning: items, documents, requirements, notes, run transcripts and \
+                  memory entries; `project` narrows to one project.",
     schema: schema_of::<SearchArgs>,
     advertised: |_, caps| caps.search,
 };
@@ -139,6 +142,15 @@ struct WireHit {
     /// A transcript event's author mark (`R-ID-6`), as `transcript_read` gives it.
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<EventRole>,
+    /// A memory entry's kind, scope, subject and body (MOD-167 M1 S10), whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_kind: Option<MemoryKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<MemoryScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
     score: f32,
     snippet: String,
 }
@@ -169,6 +181,10 @@ impl WireHit {
             seq: None,
             event_kind: None,
             role: None,
+            memory_kind: None,
+            scope: None,
+            subject: None,
+            body: None,
             score: hit.score,
             snippet: hit.snippet,
         };
@@ -198,6 +214,17 @@ impl WireHit {
                 wire.seq = Some(seq);
                 wire.event_kind = Some(kind);
                 wire.role = Some(role);
+            }
+            Some(ConceptAbout::Memory {
+                kind,
+                scope,
+                subject,
+                body,
+            }) => {
+                wire.memory_kind = Some(kind);
+                wire.scope = Some(scope);
+                wire.subject = Some(subject);
+                wire.body = Some(body);
             }
         }
         Some(wire)

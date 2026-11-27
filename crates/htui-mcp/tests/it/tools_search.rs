@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    EventKind, EventRole, ItemId, ProjectId, RunId, Status, StepId, Transport, WorkspaceId,
-    WorkspaceProject,
+    EventKind, EventRole, ItemId, MemoryKind, MemoryScope, ProjectId, RunId, Status, StepId,
+    Transport, WorkspaceId, WorkspaceProject,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::scrub::MinimalScrubber;
@@ -768,6 +768,93 @@ async fn a_project_document_hit_carries_owner_kind_project() {
     );
 }
 
+/// MOD-167 M1 S10: a memory hit is the project's (`owner_kind` `project`, `key` its slug) and
+/// carries the entry's kind, scope, whole subject and body; every other hit carries none of the
+/// four keys.
+#[tokio::test]
+async fn a_memory_hit_carries_its_kind_scope_subject_and_body() {
+    let memory = |kind, scope, subject: &str, body: &str, key: &str| ConceptHit {
+        about: Some(ConceptAbout::Memory {
+            kind,
+            scope,
+            subject: subject.to_owned(),
+            body: body.to_owned(),
+        }),
+        snippet: format!("{subject}\n\n{body}"),
+        ..hit(
+            ConceptType::Memory,
+            OwnerKind::Project,
+            ids::PROJECT_HTUI,
+            key,
+        )
+    };
+    let index = Recording::hits(vec![
+        memory(
+            MemoryKind::Gotcha,
+            MemoryScope::Project,
+            "Qdrant create flakes",
+            "Retry the create once under load.",
+            "htui",
+        ),
+        memory(
+            MemoryKind::Decision,
+            MemoryScope::Workspace,
+            "One lease per box",
+            "Only the lease holder writes.",
+            "htui",
+        ),
+        requirement_hit(),
+    ]);
+    let host = host(Some(Arc::clone(&index)));
+    let (_lease, mut client) = open(&host, htui_step()).await;
+
+    let answer = ok(&search(&mut client, json!({"query": "qdrant", "types": ["memory"]})).await);
+    assert_eq!(
+        index.queries()[0].types,
+        [ConceptType::Memory],
+        "`memory` parses and reaches the index"
+    );
+    let wire = |kind: &str, scope: &str, subject: &str, body: &str| {
+        json!({
+            "point_type": "memory",
+            "owner_kind": "project",
+            "key": "htui",
+            "project": "htui",
+            "memory_kind": kind,
+            "scope": scope,
+            "subject": subject,
+            "body": body,
+            "score": 1.0,
+            "snippet": format!("{subject}\n\n{body}")
+        })
+    };
+    let hits = answer["hits"].as_array().expect("hits");
+    assert_eq!(
+        hits[..2],
+        [
+            wire(
+                "gotcha",
+                "project",
+                "Qdrant create flakes",
+                "Retry the create once under load."
+            ),
+            wire(
+                "decision",
+                "workspace",
+                "One lease per box",
+                "Only the lease holder writes."
+            ),
+        ]
+    );
+    for key in ["memory_kind", "scope", "subject", "body"] {
+        assert!(
+            hits[2].get(key).is_none(),
+            "a requirement hit has no `{key}`: {}",
+            hits[2]
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_unavailable_index_is_is_error_with_its_cause() {
     let cause = "Qdrant is unreachable at http://qdrant:6334";
@@ -877,7 +964,7 @@ async fn unknown_types_are_refused() {
         &mut client,
         json!({
             "query": "anything",
-            "types": ["item", "document", "requirement", "note", "transcript"]
+            "types": ["item", "document", "requirement", "note", "transcript", "memory"]
         }),
     )
     .await);

@@ -10,7 +10,9 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use htui_core::model::{EventKind, EventRole, ProjectId, RunId, Status, StepId, WorkspaceId};
+use htui_core::model::{
+    EventKind, EventRole, MemoryKind, MemoryScope, ProjectId, RunId, Status, StepId, WorkspaceId,
+};
 
 /// The concept index, as `search_concepts` sees it, scoped to the session's read reach by the
 /// tool (I-1). Object-safe, `Send + Sync`.
@@ -67,19 +69,22 @@ pub enum ConceptType {
     Note,
     /// A section of a run step's transcript event (MOD-112 M4 D4).
     Transcript,
+    /// A memory entry (MOD-167 M1 S7).
+    Memory,
 }
 
 impl ConceptType {
     /// Every type, in wire order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Item,
         Self::Document,
         Self::Requirement,
         Self::Note,
         Self::Transcript,
+        Self::Memory,
     ];
 
-    /// The wire name: `item`, `document`, `requirement`, `note` or `transcript`.
+    /// The wire name: `item`, `document`, `requirement`, `note`, `transcript` or `memory`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -88,6 +93,7 @@ impl ConceptType {
             Self::Requirement => "requirement",
             Self::Note => "note",
             Self::Transcript => "transcript",
+            Self::Memory => "memory",
         }
     }
 
@@ -107,7 +113,8 @@ pub enum OwnerKind {
     Item,
     /// A requirement.
     Requirement,
-    /// A project's or a workspace's own document (MOD-147 M4 D11); `key` is its slug.
+    /// A project's or a workspace's own document (MOD-147 M4 D11), or one of its memory entries
+    /// (MOD-167 M1 S10); `key` is its slug.
     Project,
 }
 
@@ -119,7 +126,8 @@ pub struct ConceptHit {
     pub point_type: ConceptType,
     /// The point's owner.
     pub owner_kind: OwnerKind,
-    /// The owner's key (`HTUI-12`, `R-STO-8`), or a project's slug (`htui`) on its own document.
+    /// The owner's key (`HTUI-12`, `R-STO-8`), or a project's slug (`htui`) on its own document or
+    /// memory entry.
     pub key: String,
     /// A document point's kind.
     pub document_kind: Option<String>,
@@ -133,11 +141,11 @@ pub struct ConceptHit {
     pub snippet: String,
     /// The point's project.
     pub project_id: ProjectId,
-    /// What a note or a transcript hit says about its row; `None` on every other hit.
+    /// What a note, a transcript or a memory hit says about its row; `None` on every other hit.
     pub about: Option<ConceptAbout>,
 }
 
-/// The row a note or a transcript hit came from (MOD-112 M4 D6).
+/// The row a note, a transcript or a memory hit came from (MOD-112 M4 D6, MOD-167 M1 S10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConceptAbout {
     /// A note of the hit's item.
@@ -159,6 +167,18 @@ pub enum ConceptAbout {
         kind: EventKind,
         /// The event's role (`R-ID-6`).
         role: EventRole,
+    },
+    /// A memory entry of the hit's project (a workspace's scope row for a workspace entry): the
+    /// whole entry, so the answer needs no store read.
+    Memory {
+        /// The entry's kind.
+        kind: MemoryKind,
+        /// Whose memory it is.
+        scope: MemoryScope,
+        /// The entry's subject.
+        subject: String,
+        /// The entry's body.
+        body: String,
     },
 }
 
@@ -196,7 +216,14 @@ mod tests {
         let names: Vec<&str> = ConceptType::ALL.iter().map(|t| t.as_str()).collect();
         assert_eq!(
             names,
-            ["item", "document", "requirement", "note", "transcript"]
+            [
+                "item",
+                "document",
+                "requirement",
+                "note",
+                "transcript",
+                "memory"
+            ]
         );
         for t in ConceptType::ALL {
             assert_eq!(ConceptType::parse(t.as_str()), Some(t));

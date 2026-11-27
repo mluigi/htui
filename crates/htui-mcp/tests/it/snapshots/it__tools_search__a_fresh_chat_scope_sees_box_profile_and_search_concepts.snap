@@ -14,7 +14,7 @@ expression: "serde_json::to_string_pretty(&listed[\"result\"][\"tools\"]).expect
   },
   {
     "name": "search_concepts",
-    "description": "Searches this session's workspace (its projects and the workspace's own items) by meaning: items, documents, requirements, notes and run transcripts; `project` narrows to one project.",
+    "description": "Searches this session's workspace (its projects and the workspace's own items) by meaning: items, documents, requirements, notes, run transcripts and memory entries; `project` narrows to one project.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -35,7 +35,8 @@ expression: "serde_json::to_string_pretty(&listed[\"result\"][\"tools\"]).expect
               "document",
               "requirement",
               "note",
-              "transcript"
+              "transcript",
+              "memory"
             ]
           },
           "description": "Point types to keep; every type when omitted.",

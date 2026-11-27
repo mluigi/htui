@@ -153,10 +153,10 @@ those workspaces' collections and the global one. `project` narrows the search t
 reach by slug (`api`, or `@shop` for workspace `shop`'s own items); a project outside it answers
 `out of scope: project <slug> is not in this workspace`.
 
-- **`types`** keeps `item`, `document`, `requirement`, `note` or `transcript` points, all five when
-  omitted (an unknown name answers `invalid arguments: unknown type <name>`). **`statuses`** keeps
-  items in those statuses and their documents: naming any status leaves requirements, project
-  documents, notes and transcripts out.
+- **`types`** keeps `item`, `document`, `requirement`, `note`, `transcript` or `memory` points, all
+  six when omitted (an unknown name answers `invalid arguments: unknown type <name>`).
+  **`statuses`** keeps items in those statuses and their documents: naming any status leaves
+  requirements, project documents, notes, transcripts and memory entries out.
 - **A hit** carries `point_type`, `owner_kind` (`item`, `requirement` or `project`), `key`,
   `project` (the slug of the hit's project), `score` and `snippet`, and when they apply
   `document_kind`, `resolution` (a closed item's) and `state` (a requirement's). `key` is
@@ -165,8 +165,12 @@ reach by slug (`api`, or `@shop` for workspace `shop`'s own items); a project ou
   project's slug. A `note` hit's `author` is `{"by":"person"}` or `{"by":"agent"}`, as
   `item_read`'s notes mark it. A `transcript` hit, one event of a step's transcript, carries
   `run_id`, `step_id`, `phase`, `seq`, `event_kind` and `role`, `transcript_read`'s author mark:
-  `htui` on a prompt or follow-up, `agent` on agent text or a plan. A hit is what the index
-  holds: the search looks nothing else up.
+  `htui` on a prompt or follow-up, `agent` on agent text or a plan. A `memory` hit is an active
+  memory entry of the project (or of the workspace's `@slug` scope row, for a workspace-wide one):
+  its `owner_kind` is `project`, its `key` the project's slug, and it carries `memory_kind`
+  (`fact`, `decision`, `gotcha` or `lesson`), `scope` (`project` or `workspace`), and the entry's
+  whole `subject` and `body`, which no other hit carries. A hit is what the index holds: the
+  search looks nothing else up.
 - **Following a hit up.** `item_read` reads the `key` of any hit, the note's phase, attempt and
   agent included. `transcript_read` reads a hit's `step_id` only when the step is one of the
   session's own item; another item's transcript stays a snippet (`R-PRM-1`).
