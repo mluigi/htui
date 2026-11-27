@@ -1,10 +1,10 @@
 # Plan: CLEAN-13 — Split the giant, most-changed Rust files into logical modules
 
 **Source**: `HANDOFF.md` CLEAN-13 (no PRD: a refactor, no requirement to cite)
-**Selected Milestone**: M3 (production code by area, every touched file ≤ 3K lines) fully detailed and done; M1 done; M2 outlined
+**Selected Milestone**: M2 (conformance suites by area, every touched file ≤ 3K lines) planned in detail; M1 and M3 done
 **Complexity**: Large (≈52K lines moved in M1, ≈54K production lines move in M3), but every move is mechanical
-**Status**: M1 landed (`a4ce0117`..`58d6f980`); M3 landed (`ece492067`..`278fa6048`, reviewed, fix round F3/F4 applied); next: plan M2 to the 3K cap. M1 was planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1);
-the M1 facts below were read through Gortex and `git show`/`git grep` on that commit, M3's on `bc0f9900f`.
+**Status**: M1 landed (`a4ce0117`..`58d6f980`); M3 landed (`ece492067`..`278fa6048`, reviewed, fix round F3/F4 applied); M2 planned against `1c5e1b150` (tasks T12, T13; no splitter change). M1 was planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1);
+the M1 facts below were read through Gortex and `git show`/`git grep` on that commit, M3's on `bc0f9900f`, M2's on `1c5e1b150`.
 
 ## Maintainer decisions (2026-11-26, during M1)
 
@@ -1069,23 +1069,394 @@ cargo test -p htui-agent --all-features --test extensibility
 # the maintainer's, on the host, at merge: bash scripts/gate.sh
 ```
 
-## M2 — conformance suites by area (outline; plan in detail after M3 lands)
+## M2 — conformance suites by area, every touched file to ≤ 3K lines
 
-- **Scope**: `crates/htui-core/src/store/conformance.rs` (59.7K; ≈875 top-level fns, 77 section rules; seven case lists
-  `CASES` L190, `READ_CASES`, `WORKER_LOG_CASES`, `ACTIVITY_CASES`, `INDEXER_LEASE_CASES`, `INDEX_CHANGES_CASES`,
-  `WORKSPACE_READ_CASES`, each with a `run_*_case` match and `run_all_*`) and `crates/htui-orch/src/conformance.rs`
-  (26.3K; ≈590 fns; `CASES` L781, `run_case` L1370, `run_all` L1630; inline `tests`, `fanout_paths`, `recovery_paths`,
-  `concurrency_paths`). One task per file, every resulting file ≤ 3K (maintainer's cap).
-- **Approach**: the case fns move with T6's `split --vis` into `conformance/<area>.rs` by the existing section rules:
-  private fns become `pub(super)` and the parent gains a private `use <area>::*;` (M3-D2, M3-D4), so `CASES` and the
-  dispatchers keep naming them bare and `verify` proves the move as in M3 (no new option needed any more). The orch
-  file's four inline test modules `extract` with paths kept. **Measure first** whether what stays (the case lists,
-  the `run_*case*` dispatchers, `run_all*`, the harness traits) fits 3K: seven lists and matches over ≈875 cases may
-  not, and then they split by area too (a per-area slice of a list that the parent concatenates is a behaviour edit,
-  not a move: the M2 plan decides it and how it is proved). No test-list change is expected for the core suite: its
-  cases run from `htui-core`/`htui-store` integration tests by name, not as test paths.
-- **Risks**: the core `every_cross_referenced_test_name_exists` reads `include_str!("conformance.rs")` as `SELF` and
-  must read `conformance/**` too (as D9 did for `mem`); `pg_conformance` sits near the debug stack limit (MOD-137 boxed
-  every `run_case` arm; shard 3 overflows on `main` since 2026-11): a pure move keeps frames, but compare
-  `pg_conformance` alone against the base if it overflows; the case lists are named by string in other crates' tests
-  (unchanged while `CASES` stays).
+Planned at `1c5e1b150` (`hr/CLEAN-13`, HR_SANDBOX=1), after M3 landed. Line numbers below are at that commit; spans are
+given by item **names**, which do not move. Every command in the tasks below was run once in a scratch worktree of that
+commit (since removed): both files split as tabled, `verify --base HEAD --no-cargo` passed on both, the two crates
+checked and the conformance tests passed (H9). The trial measured the sizes; it is not a work product to reuse.
+
+## Open questions (M2)
+
+None for the maintainer. Decisions a reader might want to revisit are recorded with their reason: M2-D3 (the case
+lists stay whole; only `run_case`'s big `match` moves, to `dispatch.rs`), M2-D4 (orch's early frame fns stay in the
+parent), M2-D5 (the core `tests` module stays inline), M2-D6 (the name scanner's edit lands first, in its own commit,
+and skips a missing directory).
+
+## Measurements (M2, HEAD `1c5e1b150`)
+
+Measured with `python3 -I scripts/split-rs.py outline <file>` (and `outline --impl` for the orch file's impls) over the
+working tree at HEAD.
+
+| File | Lines | What stays in the parent (spans at HEAD) | What moves |
+|---|---|---|---|
+| `crates/htui-core/src/store/conformance.rs` | 59732 (954 items, 9 tests) | `//!` + use block L1–187; `CASES` L189–743 (**555**); `run_case` L745–762; `boxed` L764–774 and `run_case_inline` L776–2407 (**1632**, one arm per `CASES` name); `run_all` L2409–2427; then per list the `const`, the `pub` dispatcher, its private `*_inline` match where it has one, and `run_all_*`: `READ_CASES` L2429–2517, `WORKER_LOG_CASES` L2519–2587, `ACTIVITY_CASES` L2888–2958, `INDEXER_LEASE_CASES` L3932–4056, `INDEX_CHANGES_CASES` L5147–5255, `WORKSPACE_READ_CASES` L5257–5345; inline `#[cfg(test)] mod tests` L59464–59732 (269, 9 tests) | ≈ 900 case bodies and helpers in L2589–59462, between and after the lists; 49 section banners (double-rule blocks and `// ---- … ----` lines), none in L1–7130 |
+| `crates/htui-orch/src/conformance.rs` | 26339 (659 items, 25 tests) | L1–2270: use block, `trait CaseHarness` (16), `trait Orchestrate` L87–355 (269), `impl Orchestrate for FakeOrchestrator` L357–559 (203), `until_stalled`, `CASES` L576–1363 (**788**), `run_case`, `case` (the frame chain), `earlier_case` L1414–1627 (214), `run_all`, 14 frame fns `hand_back_case` .. `branch_case` L1636–2083, then three case bodies `a_queued_cancel_writes_no_item`, `a_stopped_run_holds_its_item`, `a_rework_run_on_a_finished_item_is_admitted` L2085–2269 | case bodies L2271–24435 and L26072–26339 (34 `// -- … --` banners at column 0; a 35th, indented, sits inside `fanout_paths`); inline test modules `tests` L24436–24613 (178, 2 tests), `fanout_paths` L24615–25738 (1124, 19), `recovery_paths` L25740–25978 (239, 3), `concurrency_paths` L25980–26070 (91, 1) |
+
+**Does the parent fit?** Core: with every list, dispatcher and the `tests` module kept, the parent is ≈ 3.3K; without
+`run_case_inline` and `boxed` it is **1677** lines (trial, after `cargo fmt`). So the lists stay whole and only that
+one `match` moves, by a pure move (M2-D3). Orch: L1–2270 plus the five structs that stay (M3-D3) and the `mod`/glob
+lines is **2466** (trial), ≈ 2.37K with the four `Place*` impls moved to `placement` (M2-D8).
+
+Three core sections exceed 2.6K and are cut at item names: MOD-127 M3 T4 (L20961–24692, 3.7K: env presets, box edits,
+then the step law cases), MOD-166 M1 (L42986–47208, 4.2K), MOD-130 M1 (L51806–55946, 4.1K).
+
+## Facts (M2, checked)
+
+- **H1 — Cases are reached by name, never by test path; every consumer.** Core suite: `htui-core/tests/it/mem_store.rs`
+  (`run_all*`, every list's `.len()`), `htui-store/tests/it/pg_conformance.rs` (`CASES.iter().skip(shard).step_by(SHARDS)`
+  with `run_case`, L169–176; the six other lists with their dispatchers, L221–344), `htui-store/tests/it/cache.rs:3087`
+  (`READ_CASES` over the mirror), `htui-store/tests/it/pg_criteria.rs:38` (`use htui_core::store::conformance::assert_leased_for;`,
+  a `pub fn` at L10482 that moves with `run_seam`), and the inline `store::conformance::tests` (9 tests). Orch suite:
+  `htui-orch/tests/it/fake_conformance.rs:1` (`CASES`, `CaseHarness`, `run_all`), `htui-orch/tests/it/gix_isolator.rs:38`
+  (`until_stalled`), `htui-worker/src/views.rs:1558` (`Orchestrate as _`), `conformance::tests` (2). `htui-agent`'s
+  `conformance` and the `bundle`/`component`/`component_kind`/`draft` `conformance` modules are other files with their
+  own lists; they cite `store::conformance::run_case` in prose only. `htui-orch/src` does not use `store::conformance`.
+  Every name keeps its path: the lists, dispatchers, `run_all*` and traits stay; `assert_leased_for` stays reachable
+  through `pub use run_seam::*;` (M3-D4, computed by `split --vis`).
+- **H2 — Declarations and lints.** `#[cfg(feature = "test-support")] pub mod conformance;` in
+  `htui-core/src/store/mod.rs:20-21` and `htui-orch/src/lib.rs:46-47`; `htui-orch` is `#![warn(missing_docs)]`. Moved
+  items become `pub(super)` in private child modules, so nothing new is exported: the trial's `cargo check
+  --all-features --tests` of both crates printed 0 warnings, `cargo clippy -p htui-core --all-features --lib --tests --
+  -D warnings` and `cargo doc -p htui-core --all-features --no-deps` were clean.
+- **H3 — Dispatch and stack.** Core: `run_case` = `Box::pin(run_case_inline(name, store)).await`; each arm is
+  `boxed(case, store).await`, building the case's future in `boxed`'s own frame (MOD-137, MOD-150 M2). The six other
+  lists dispatch with `Box::pin` per arm (`run_read_case` calls directly). Orch: `run_case` → `case`, a chain of
+  `Option`-returning frame fns (`hand_back_case` .. `folder_case`) ending in `earlier_case`, each arm `Box::pin(..)`.
+  M2 moves function items between modules and changes no body, signature, future type or call; visibility does not
+  reach codegen, and at `opt-level = 0` (F9) nothing is inlined across modules, so every frame is the one of today
+  (G8's argument). Stack-sensitive runs to compare against the base alone if one overflows: `pg_conformance` shards
+  (shard 3 overflows on `main` since 2026-11 in `every_graph_write_bumps_revision`, memory note) and
+  `conformance::tests::every_case_name_dispatches`.
+- **H4 — The name scanner.** `store::conformance::tests::every_cross_referenced_test_name_exists` (L59508–59664, docs included) reads
+  `const SELF: &str = include_str!("conformance.rs");` (L59533): its token loop runs over `SELF.lines()`, the
+  `"conformance"` arm returns `SELF`, and bare names are checked with `defines(SELF, token) || defines(&mem, token)`;
+  `mem` is already read at run time from `src/store/mem.rs` plus `src/store/mem/**` (D9). After the split the parent
+  holds 1.7K lines: names cited in its docs live in children and the children's docs go unchecked. Trial: the test
+  fails with "a doc comment names the test `set_step_usage_writes_usage_and_digest`, but neither `conformance.rs` …
+  defines a fn by that name". `include_str!` resolves relative to the file holding it, so moving the `tests` module to
+  `conformance/tests.rs` would have to change that line anyway (M2-D5, M2-D6).
+- **H5 — No textual hazards.** In both files: no `macro_rules!`, `include!`, `file!()`, `module_path!()`, `line!()`,
+  `#[path]`, `tracing` macro, `insta`, `#[ignore]` or `slow_sweep`; path-leading `super::` in top-level code 0 (it
+  occurs only inside the test modules, whose `super::` stays valid at the same depth, M2-D7), `self::` 0, `pub(super)`/`pub(crate)` 0;
+  one raw string in the orch file (L25522, inside `fanout_paths`) and none in the core file; the only `include_str!` is
+  H4's (plus a mention of it in a `//` comment at L59549).
+- **H6 — What `split --vis` keeps and moves.** Every item in the area spans is private except `assert_leased_for`
+  (`pub`). Orch spans hold five structs, which stay (M3-D3): `Seed` L10456 (`revalidate`), `Round` L13862
+  (`graph_walker`), `PlaceDecorator`, `PlaceSnapshots`, `PlaceParts` L23402–23487 (`placement`); their four impls
+  (`impl htui_agent::placement::LaunchDecorator for PlaceDecorator`, `impl PlaceSnapshots`,
+  `impl crate::target::ops::TreeSnapshots for PlaceSnapshots`, `impl PlaceParts`) move with `--item` (trial dry run:
+  "moved impl …" for all four). `enum Act`, consts and type aliases move with their spans. The core file holds no
+  struct, enum or impl.
+- **H7 — Source scanners and name consumers.** `htui-agent/tests/extensibility.rs`: the vocabulary sweeps read every
+  `.rs` under a `src/` through `production_half` (L583), which cuts at `"\n#[cfg(test)]\nmod tests {"`. Today that cut
+  hides the orch file from L24436 on (its `tests`, the three sibling test modules and the MOD-145 folder cases); after
+  M2 those sit in files read whole. Trial: none of the 13 strings (`VENDOR` 4, `ANTHROPIC_`, the 8 auth-flow strings)
+  nor `zeta` occurs in any of the 54 resulting files, cut or not. The path-keyed sweeps read `htui-agent/src/install/**`,
+  `htui/src/ui/tabs/skills/tools.rs` and files whose stem is `bundle`/`readiness`/`bundle_ready` or that sit in a
+  `bundle/` directory: no area below is named so. `token_scan` reads only `crates/htui/src`.
+  `htui-agent/tests/it/estimator_live.rs` reads a frozen fixture (`include_str!("../fixtures/estimator_code.txt")`), not
+  the suite. No other source names either file in a string literal (`git grep`: only H4's line).
+- **H8 — Test paths do not change.** The core `tests` module stays inline (M2-D5): `store::conformance::tests::*`.
+  The orch modules are extracted with their paths: `conformance::{tests, fanout_paths, recovery_paths,
+  concurrency_paths}::*`. `.config/nextest.toml`'s filters name no conformance test; `SLOW_SWEEP_PATHS` is
+  `crates/htui/src/keys/`; `docs/decisions/mod/mod-128.md:96` cites `conformance::tests::every_case_name_dispatches`,
+  a path kept. No snapshot exists for either module (no `insta`, H5).
+- **H9 — The splitter suffices; no T12-style foundation task.** `selfcheck` on both files: ok (0.6 s; orch: 7 impl
+  bodies, 53 members). Trial: 33 `split --vis` calls on the core file (one per table row), 4 `extract` + 15 `split --vis` on the orch
+  file, then `cargo fmt`; `verify --base HEAD --no-cargo`: core "904 items identical, tests 9/9", orch "711 items
+  identical (53 members, delegated 0), tests 25/25". D7 refused one name, `requirement_keys` (a fn of that name at
+  L26642 of the core file), hence `requirement_refinement`; every other name below passed. Tests on the trial tree:
+  `mem_store::` (8, including `mem_store_conformance`, every `CASES` case on `MemStore`) and htui-orch's
+  `conformance::` lib tests plus `fake_conformance::` (28, including `every_case_name_dispatches`) passed; the core
+  lib's 9 `store::conformance::tests` passed but for H4's scanner.
+- **H10 — Sizes (trial, after `cargo fmt`).** Core: parent 1677; largest children `relay_follow_ups` 2520, `targets`
+  2486, `memory_revalidate` 2287, `hierarchy` 2285. Orch: parent 2466 (Place impls not moved in the trial), largest
+  `concurrency` 2422, `divided` 2135. `pub(super)` prefixes made rustfmt rewrap some signatures: 0–2.6 % per child.
+
+## Verified claims (M2 fact-check)
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| Measurements: core 59732 lines (954 items, 9 tests), orch 26339 lines (659 items, 25 tests) | TRUE | `split-rs.py outline` headers |
+| Core parent spans: use block L1–187, `CASES` L189–743 (555), `run_case` L745–762, `boxed` L764–774, `run_case_inline` L776–2407 (1632), `run_all` L2409–2427, the six lists and dispatchers at L2429–2517, 2519–2587, 2888–2958, 3932–4056, 5147–5255, 5257–5345, `tests` L59464–59732 (269, 9 tests) | TRUE | outline; every start/end matches |
+| Core: 49 section banners (28 double-rule blocks, 21 `// ---- … ----`), none in L1–7130; ≈ 900 case bodies in L2589–59462 | TRUE | first rule line L7131; 869 items move in all, plus the 16 list items that stay inside L2589–59462 |
+| Core: three sections over 2.6K: MOD-127 M3 T4 L20961–24692 (3.7K), MOD-166 M1 L42986–47208 (4.2K), MOD-130 M1 L51806–55946 (4.1K) | TRUE | banner lines 20961, 42986, 51806 and the next banners 24693, 47209, 55947: 3732, 4223, 4141 lines |
+| Orch parent L1–2270: `CaseHarness` 16, `Orchestrate` 269, impl 203, `CASES` 788, `earlier_case` 214, 14 frame fns L1636–2083 | PARTLY → amended | sizes and spans TRUE; L2085–2269 also holds three case bodies (`a_queued_cancel_writes_no_item`, `a_stopped_run_holds_its_item`, `a_rework_run_on_a_finished_item_is_admitted`) that stay; added to Measurements and M2-D4 |
+| Orch case bodies hold 37 `// -- … --` banners | FALSE → amended | 34 at column 0 (35th, indented, L25517 in `fanout_paths`); Measurements now says 34 |
+| Orch inline test modules: `tests` L24436–24613 (178, 2 tests), `fanout_paths` L24615–25738 (1124, 19), `recovery_paths` L25740–25978 (239, 3), `concurrency_paths` L25980–26070 (91, 1) | TRUE | outline |
+| Parent sizes: core ≈ 3.3K with the match kept and 1677 without; orch 2466 (trial), ≈ 2.37K with the four `Place*` impls moved | TRUE | scratch copy of HEAD, real split and rustfmt: core parent 1677; orch parent 2367 with the impls, and a dry run without `--item` removes 99 fewer lines (2367 + 99 = 2466) |
+| H1: consumers `mem_store.rs`, `pg_conformance.rs` L169–176 and L221–344, `cache.rs:3087`, `pg_criteria.rs:38` (`assert_leased_for` `pub fn` at L10482), orch `fake_conformance.rs:1`, `gix_isolator.rs:38`, `views.rs:1558`, inline tests | TRUE | `git grep`, each line read; the four other `conformance` modules cite `store::conformance::run_case` in prose only |
+| H1: `htui-orch/src` does not use `store::conformance`; no consumer names a case by test path | TRUE | `git grep` over crates, `.config`, `scripts`: only prose and `mod-128.md:96` |
+| T12 check filter lists five htui-store modules as "H1's consumers" | PARTLY → amended | `activity_pg` and `worker_log_pg` exist but only name the lists in docs; wording fixed, filter kept |
+| H2: `#[cfg(feature = "test-support")] pub mod conformance;` at `store/mod.rs:20-21` and `lib.rs:46-47`; htui-orch `#![warn(missing_docs)]` | TRUE | read; `lib.rs:41` (htui-core has it too, `lib.rs:9`) |
+| H2: check, clippy (`-D warnings`), doc of both crates clean after the move | TRUE | scratch trial: `cargo check -p htui-core -p htui-orch --all-features --tests` 0 warnings; clippy `--all-features --lib --tests` and featureless `--lib` exit 0; `cargo doc --no-deps` both clean; `cargo check -p htui-worker --all-features --tests` clean |
+| H3: dispatcher shapes (`run_case` = `Box::pin(run_case_inline(..))`, arms `boxed(..)`; the five inline lists `Box::pin` per arm, `run_read_case` direct; orch `run_case` → `case` → Option frame fns → `earlier_case`) | TRUE | bodies read at HEAD; nothing in M2 touches a body |
+| H3: no frame change; stack | TRUE (argument) | scratch trial: core lib `store::conformance::` 9/9, `mem_store::` 8/8, orch `conformance::` 25/25 and `fake_conformance::` 3/3 pass under `cargo test`; pg shard 3 and the `main` overflow of 2026-11 not re-run (needs Postgres) |
+| H4: scanner at L59508–59664, `SELF` at L59533, `let mem` block L59564–59589, token loop, `"conformance"` arm, bare names checked by `defines` over `SELF` or `mem` | TRUE | read |
+| H4: after the split the scanner fails on `set_step_usage_writes_usage_and_digest`; M2-D6's edit fixes it | TRUE | scratch trial: same panic text on the split tree; with the edit, 9/9 pass on the split tree and 9/9 on the unsplit file (step 1), diff 20 lines inside that test |
+| H5: zero `macro_rules!`, `include!`, `file!()`, `module_path!()`, `line!()`, `#[path]`, tracing, `insta`, `#[ignore]`, `slow_sweep`, `self::`, `pub(super)`/`pub(crate)`; `super::` only in test modules | TRUE | regex over `git show HEAD:` of both files |
+| H5: one raw string each | FALSE → amended | core has none; orch has one (L25522 in `fanout_paths`) |
+| H5: the only `include_str!` is H4's | TRUE | L59533, plus a `//` comment at L59549 |
+| H6: `assert_leased_for` (L10482) is the only `pub` item in the spans; five orch structs stay; four impls move with `--item`; core has no struct, enum or impl | TRUE | outline `[pub]` flags (all other `pub` items are the stay-list); dry run prints "moved impl" four times and keeps the three `Place*` structs; `Seed` L10456, `Round` L13862 |
+| H7: `production_half` at L583 cuts at `"\n#[cfg(test)]\nmod tests {"`; the orch cut hides L24436 on | TRUE | `extensibility.rs:583`; orch L24436–24437 |
+| H7: none of the "14 strings" nor `zeta` occurs in the files | PARTLY → amended | the strings are 4 + 1 + 8 = 13; none occurs in either whole file; `zeta` count 0; sweep passes on the split scratch tree (14 tests) |
+| H7: path-keyed sweeps (`install/`, `tools.rs`, stems `bundle`/`readiness`/`bundle_ready`, `bundle/` dirs) hit no area; `token_scan` reads `crates/htui/src` only; `estimator_live` reads a frozen fixture | TRUE | `extensibility.rs:395-431`, `token_scan/mod.rs:174-176`, `estimator_live.rs:171` |
+| H7: no other source names either file in a string literal | TRUE | only the scanner's `include_str!`; `estimator_live.rs`, `htui-agent/src/conformance.rs:9` and `htui-orch/src/conformance.rs:4-5` cite the paths in doc comments; `prompt_digest.rs` walkers match content, not these paths |
+| H8: test paths unchanged; `.config/nextest.toml` names no conformance test; `SLOW_SWEEP_PATHS` is `crates/htui/src/keys/`; `mod-128.md:96` cites `conformance::tests::every_case_name_dispatches`; no snapshots | TRUE | `nextest.toml`, `gate.sh:57`, `mod-128.md:96`; test names in the scratch run are `conformance::{tests, fanout_paths, recovery_paths, concurrency_paths}::*` and `store::conformance::tests::*` |
+| H9: `selfcheck` ok on both (0.6 s; orch 7 impl bodies, 53 members) | TRUE | re-run: 0.54 s, same counts |
+| H9: trial `verify --base HEAD --no-cargo`: core "904 items identical, tests 9/9", orch "711 items identical (53 members, delegated 0), tests 25/25" | TRUE | reproduced in a scratch copy of HEAD with the plan's commands |
+| H9: 35 `split --vis` calls on the core file | FALSE → amended | the table has 33 rows, one call each (33 files in `conformance/`) |
+| H9: D7 refused `requirement_keys`, a fn at L1367 | PARTLY → amended | refusal reproduced (dry run); the fn is at L26642 of the core file (L1367 is a case arm) |
+| H10: core parent 1677, children `relay_follow_ups` 2520, `targets` 2486, `memory_revalidate` 2287, `hierarchy` 2285; orch `concurrency` 2422, `divided` 2135 | TRUE | scratch trial after `rustfmt`: every child of both tables equals its Lines cell (0 differences) |
+| H10: `pub(super)` rewrap adds +0.5–3 % per child | PARTLY → amended | dry run (before fmt) against fmt: 0–2.6 % |
+| M2-D3: "the six small `run_*_case_inline` fns" stay | FALSE → amended | five (worker log, activity, indexer lease, index changes, workspace read); `run_read_case` has none (M2-D3 and T12 stay-list fixed) |
+| M2-D3: per-area slices of `CASES` cannot be concatenated without a macro or a runtime `Vec` | UNVERIFIABLE | design reasoning, not a tree fact |
+| M2-D6: the scanner edit lands first, reads `conformance/` like `mem/`, skips a missing directory | TRUE | trial above |
+| T12 table: 33 rows; every first and last name exists once, spans ascending inside an area, no span holds a staying item, the spans cover all 869 moved items once; Items and Lines cells | TRUE | outline script plus 33 real dry runs (item counts equal) and the scratch trial (lines equal) |
+| T12 count "33 children plus `dispatch`: 34 files" and "the 34 files" | FALSE → amended | 33 rows including `dispatch`: 32 children plus `dispatch` = 33 new files (34 with the parent; 33 `mod` lines and 33 globs as written; with the 20 orch files that is the 54 of H7) |
+| T13 table: 15 rows; names, spans, Lines (`placement` 1049 ≈ 1.05K), Items (38, 36, 43 count the staying structs `Seed`, `Round`, `Place*`) | TRUE | same method; 15 dry runs (moved impls four) and the scratch trial |
+| T13 extracted test modules 178, 1118, 237, 90 lines | FALSE → amended | 177, 1117, 236, 89 after `rustfmt` |
+| T13/T12 parent contents: 15 + 4 `mod` lines, 15 private globs; 33 + 33 in core with one `pub use run_seam::*;` | TRUE | scratch parents |
+| T12 and T13 Files are disjoint; neither suite imports the other; htui-orch/src does not import `store::conformance` | TRUE | Files bullets (two paths each); `git grep` |
+| Patterns: `mem/runs.rs:1-5`, `engine/walk_scopes.rs` (no inner `#![cfg]`, declared under `#[cfg(test)]` at `engine.rs:944-945`), `pg/write.rs` `mod`/glob lines (L2135–2156), scanner `let mem` block | TRUE | read |
+| Check lines are well formed (`-p <crate> --all-features`, `--test it`, nextest `-E 'binary(it) and test(/^…::/)'`, `--test extensibility` is a top-level target) | TRUE | forms match AGENTS.md; all named test modules exist |
+| `git grep -c ''` size check "prints nothing" | PARTLY → amended | plain `git grep` skips untracked files, so before the commit it saw only the parent and passed vacuously; T12, T13 and Validation now use `git grep --untracked -c ''` |
+| `context` blocks of T12 and T13 | TRUE | `brief-pack.py --check` on a brief holding both blocks: exit 0; windows cover the cited items |
+| Postgres-dependent checks (`pg_conformance`, `pg_criteria`, `cache`), pg shard 3 overflow on `main`, host gate | UNVERIFIABLE | not run (needs `HTUI_TEST_DATABASE_URL` and the host) |
+
+## M2 shared decisions
+
+M1's D1 (the tool), D4 (file headers), D5 (order), D7 (names), D11 (when the hook refuses) and M3's M3-D2 (visibility
+moves with its scope), M3-D3 (structs stay), M3-D4 (globs), M3-D7 (paths), M3-D8 (the proof), M3-D10 (hand edits) and
+M3-D13 (area names, the implementer may merge or move an item to a neighbour while every file stays under the cap)
+apply unchanged.
+
+- **M2-D1 — Scope and cap.** The two files, their new children (`conformance/` beside each), and in the core file the
+  one scanner test (M2-D6). Every touched file ends at ≤ 3K lines; the tables aim at ≤ ~2.6K (largest 2.52K).
+- **M2-D2 — Areas.** By the section banners, merged up to ≈ 2.5K, cut at an item name where a section is larger (core
+  MOD-127 M3 T4, MOD-166 M1, MOD-130 M1). An area may gather non-adjacent sections of one theme by repeating
+  `--span` (core `workspace_stops`, `integrations`, `graph_writers`, `memory_entries`); a child holds its items in
+  source order. Spans never include an item that stays: a list, a dispatcher, a `run_*_inline`, `run_all*`.
+- **M2-D3 — The case lists stay whole; only `run_case`'s `match` moves.** Every `*_CASES` const, every `pub`
+  dispatcher, the five small `run_*_case_inline` fns (`run_read_case` has none) and every `run_all*` stay in `conformance.rs`, byte for byte.
+  `run_case_inline` (the 1632-line `match`) and `boxed` move together to `conformance/dispatch.rs` by
+  `split --vis --span boxed..run_case_inline`: they become `pub(super)`, the parent gains `mod dispatch;` and
+  `use dispatch::*;`, and `run_case`'s `Box::pin(run_case_inline(name, store))` resolves through the glob. This is a
+  pure move, proven by `verify` like every other (H3: frames unchanged). Per-area slices of the lists were weighed
+  and rejected: `CASES: &[&str]` cannot be concatenated from per-area consts at compile time without a macro or a
+  runtime `Vec`, which changes the type that `pg_conformance`'s `skip/step_by` sharding and every `.len()` pin read,
+  and it would need a pinned-name-list test to prove order; with the parent at 1.68K nothing needs it. Case order and
+  names are unchanged because the list bytes are.
+- **M2-D4 — Orch's parent keeps L1–2270.** Harness traits, `impl Orchestrate for FakeOrchestrator`, `until_stalled`,
+  `CASES`, `run_case`, `case`, `earlier_case`, `run_all` and the 14 frame fns that sit there today
+  (`hand_back_case` .. `branch_case`) and the three case bodies after them (`a_queued_cancel_writes_no_item`,
+  `a_stopped_run_holds_its_item`, `a_rework_run_on_a_finished_item_is_admitted`, L2085–2269). The 12 frame fns that open later sections (`concurrency_case` ..
+  `folder_case`) move with their section. Reason: spans follow source position, so no item is singled out; the parent
+  fits (≈ 2.37K) and moving the 14 out would buy only symmetry.
+- **M2-D5 — The core `tests` module stays inline.** It is 269 lines, the parent fits, its test paths stay, and an
+  extracted `conformance/tests.rs` would need H4's `include_str!` path changed anyway. The splitter writes the `mod`
+  and glob lines after it, at the end of the file (M3-D4's fallback); rustfmt keeps that order.
+- **M2-D6 — The name scanner reads `conformance/` as it reads `mem/`, in a commit of its own, first.** In
+  `every_cross_referenced_test_name_exists` only: one local closure builds a module's text at run time from
+  `src/store/<stem>.rs` plus every `.rs` under `src/store/<stem>/` (recursive, sorted, joined with `"\n"`, as `mem`
+  is built today); a directory that does not exist contributes nothing. `mem` and a new `own` (for `"conformance"`)
+  both come from it; `const SELF` goes; the token loop, the `"conformance"` arm and `defines(…)` read `own`. The doc
+  comment says this module's own files are read the same way as `mem`'s, and the new text puts no `.rs::name` and no
+  snake_case name of four or more underscores in backticks (the test scans itself, D9's fact-check). Why first and
+  apart: `verify` compares every item of `conformance.rs`, so a hand edit inside it cannot share the split's commit;
+  with the edit committed first (the directory does not exist yet, hence the skip), the split commit is a pure move and
+  `verify --base HEAD` proves it alone. The cumulative proof at close uses `--base <the scanner commit>` for this file.
+  The skip is permanent but harmless: `mem/` and `conformance/` exist from then on, and a missing one would fail the
+  test on its first reference.
+- **M2-D7 — Orch's test modules.** Each of `tests`, `fanout_paths`, `recovery_paths`, `concurrency_paths` is extracted
+  with `extract --doc …` to `conformance/<name>.rs`, without `--inner-cfg`, as M1 extracted engine's sibling test
+  modules (`engine/walk_scopes.rs`); its `#[cfg(test)] mod <name>;` stays where the inline
+  module was (D5), its path unchanged, its `super::` paths byte-identical (same module depth).
+- **M2-D8 — Orch's `Place*` impls go to `placement`.** The three structs stay (M3-D3); their four impls move by `--item`
+  with the `placement` span: −≈ 95 lines from the parent, which is where every future case adds a `CASES` line and an
+  arm.
+- **M2-D9 — `--doc` text.** Plain words naming the area's sections, no backticks (M2-D6).
+- **M2-D10 — Commits, order, lanes.** T12: `test(core): CLEAN-13 M2 T12 the name scanner reads conformance/ as it
+  reads mem/`, then `refactor(core): CLEAN-13 M2 T12 store/conformance.rs by area into conformance/`. T13:
+  `refactor(orch): CLEAN-13 M2 T13 conformance.rs by area into conformance/`. Each refactor body lists the areas with
+  item counts and the `verify` summary line. T12 and T13 share no file and neither suite imports the other (H1), so
+  they may run as lanes in separate worktrees; in one checkout run T12 then T13 (T13's checks build `htui-core`).
+
+## Patterns to mirror (M2)
+
+| Category | Source | Pattern |
+|---|---|---|
+| A child of cases | M3's `crates/htui-core/src/store/mem/runs.rs:1-5` | `//!` line, `use super::*;`, items in source order, private items now `pub(super)` |
+| Glob lines in the parent | `crates/htui-store/src/pg/write.rs` (after M3) | `mod area;` lines then `[vis] use area::*;`, written by `split --vis` |
+| Run-time module text | `crates/htui-core/src/store/conformance.rs` L59564–59589 (`let mem = { … }`) | `CARGO_MANIFEST_DIR`, `read_dir` stack walk, sorted, joined with `"\n"` |
+| Extracted sibling test module | M1's `crates/htui-orch/src/engine/walk_scopes.rs` (T2 extracted it beside `engine/tests/`) | `//!` line, then the body de-indented; no inner `#![cfg]` (the declaration's `#[cfg(test)]` stays in the parent); path unchanged |
+
+## Tasks (M2)
+
+T12 owns the core suite, T13 the orch suite. No foundation task: the splitter needs no new feature (H9). Depends:
+none on each other (M2-D10); both on M3 having landed.
+
+### T12 — `store/conformance.rs`: the name scanner reads `conformance/`, then the cases by area
+
+- **Files**: `crates/htui-core/src/store/conformance.rs`; `crates/htui-core/src/store/conformance/` (new: the 33 files of
+  the table below).
+- **Depends on**: none.
+- **Step 1 — the scanner (commit 1, M2-D6).** Hand edit of `tests::every_cross_referenced_test_name_exists` only; then
+  `cargo nextest run -p htui-core --all-features --lib -E 'test(/^store::conformance::/)'` (9 pass on the unsplit file:
+  `conformance/` does not exist yet) and commit. The diff touches that fn only.
+- **Step 2 — the areas (commit 2).** `S="python3 -I scripts/split-rs.py"; F=crates/htui-core/src/store/conformance.rs`;
+  `$S outline $F > /tmp/clean13-T12.outline`; then one call per row, in table order:
+  `$S split $F --into <area> --vis --doc "<plain words>" --span <first>..<last> [--span <first>..<last>]…`
+  (spans by name; the splitter lists anything it keeps). `cargo check -p htui-core --all-features --tests`;
+  `cargo fmt -p htui-core`; the checks; `$S verify --base HEAD --crate htui-core $F`.
+- **Hand edits allowed** (M3-D10): `use`/`mod` lines only in step 2 (none were needed in the trial). A compile error that
+  would need a body, signature or visibility edit stops the sequence: `git checkout -- <files>` for that step, leave
+  the items where they were, note it in the commit body.
+- **Areas** (spans at `1c5e1b150`; items = items in the spans; lines = the child after `cargo fmt` in the trial):
+
+  | Area | Spans (first .. last) | What | Items | Lines |
+  |---|---|---|---|---|
+  | `dispatch` | `boxed..run_case_inline` | `run_case`'s `match` over `CASES` and `boxed` (M2-D3) | 2 | 1648 |
+  | `logs_activity` | `worker_line..worker_log_set_box_log_level_keeps_the_rest_of_the_blob`; `feed..text_is_cut_at_a_char_boundary` | `WORKER_LOG_CASES` and `ACTIVITY_CASES` bodies (MOD-122 M2, M3) | 28 | 1284 |
+  | `index_feed` | `PLATFORM_COLLECTION..take_or_request_pass_takes_a_free_lease_and_asks_a_live_holder`; `index_since..index_events_read_the_named_events_in_order` | `INDEXER_LEASE_CASES`, `INDEX_CHANGES_CASES` bodies (MOD-159 M1, M2) | 38 | 1815 |
+  | `items` | `platform_scope..set_step_prompt_writes_digest_and_trim` | item mint, edit, status, links, documents, notes, events; MOD-2's five write paths | 32 | 1972 |
+  | `hierarchy` | `applied..settings_phase_rung_writes_token_budget_only` | MOD-15 M1: the hierarchy | 23 | 2285 |
+  | `run_seam` | `seam_clock..release_lease_frees_the_run_for_its_own_sweep` | ANA-2 §8 run seam: runs, claims, leases (`assert_leased_for`, `pub`: glob `pub use`) | 31 | 2202 |
+  | `workspace_stops` | `stop_workspace_upserts_and_escalates_never_downgrades..a_waiting_run_is_live_everywhere_a_live_run_is`; `claimed_in..workspace_run_counts_tally_every_workspace_and_its_stop` | MOD-125 M1 stops, M2 the executor's read, M3 resume | 25 | 2063 |
+  | `child_waits` | `subgraph_step..a_deleted_workspace_unscopes_its_runs_and_drops_its_stop` | MOD-143 T3: a parent's children and the wait | 19 | 1165 |
+  | `step_fence` | `leased_step..boxes_lists_every_box_with_its_tools` | MOD-40 M1 step fence, MOD-41 T1 | 42 | 1670 |
+  | `skills` | `new_template..skill_binding_stores_expanded_globs_and_languages_as_typed` | MOD-9 M1 templates, M3 skills | 21 | 1678 |
+  | `registries` | `new_mcp..deleting_a_command_takes_its_bindings` | MOD-127 M2 MCP servers, M3 T3 commands | 24 | 1992 |
+  | `presets_boxes` | `env_literal..set_box_probe_spec_refuses_a_non_object_and_a_clear_without_a_token` | MOD-127 M3 T4 env presets; box edits, executor, box probe spec | 25 | 1687 |
+  | `step_law` | `interrupt_step_is_a_cas_on_running..transition_never_reaches_closed` | interrupt, step law, settle, gate answers, fan-out selection, trees, verify, documents, close-out law, transitions | 13 | 2059 |
+  | `status_requirements` | `run_at..spec_is_cas` | MOD-144 status reduction; MOD-38 requirements and citations | 30 | 1935 |
+  | `requirement_refinement` | `refining..requirement_batch_splits_an_existing_workspace_requirement` | MOD-149 keys and refinement; MOD-118 M3 batch mint (`requirement_keys` is a fn: D7) | 16 | 1009 |
+  | `integrations` | `integration_repo..update_repo_sets_and_clears_integrate`; `settle_landing..finish_run_moves_run_and_item_together` | MOD-133 M1 records, M2 landing, M3 `pull_request` | 27 | 2055 |
+  | `repo_law` | `new_folder..set_isolation_path_refuses_a_step_with_trees` | MOD-106 / MOD-145 T3 | 27 | 1070 |
+  | `read_cases` | `platform_prompt_scope..step_tail_reads_from_a_seq` | `READ_CASES` bodies (plan D96); MOD-38 D12 requirement reads | 23 | 1215 |
+  | `relay_follow_ups` | `relay_options..closing_a_dropped_walks_windows_needs_the_lease` | MOD-42 T0 relay; MOD-70 T0 follow-ups | 42 | 2520 |
+  | `personas` | `new_persona..record_opening_lands_on_the_run_summary_and_bumps_updated_at` | MOD-26 M1, M2; MOD-72 T1 tool-call counts | 20 | 1183 |
+  | `agent_writes` | `agent_step..queue_setting_refuses_a_foreign_key_and_a_bad_value_before_the_row` | MOD-11 T1 agent writes, T8 command queue; MOD-152 T1 command log | 26 | 2217 |
+  | `graph_writers` | `scratch_graph..edge_shape`; `leased_done_step..create_phase_keeps_split_in_step_with_fan_out` | MOD-137 graph v2; MOD-138 M2 `record_branch`, M1 per-row writers | 37 | 2269 |
+  | `memory_entries` | `memory_scrubber..replace_graph_refuses_a_back_asks_you_beside_another_asks_you`; `CAPTURE_COMMIT..memory_freshness_starts_empty`; `trim_showing..project_delete_counts_memory` | MOD-163 M1 entries; MOD-164 capture and `finish_run`'s usage tally | 43 | 1694 |
+  | `phase_columns` | `a_judge_model_needs_a_judge_agent..memory_unknown_rows_and_authors_are_refused` | MOD-141 M2 judge and deadline columns | 16 | 1579 |
+  | `memory_freshness` | `PIN_COMMIT..memory_set_facts_refuses_in_order` | MOD-166 M1: pins, stamps, flag, retire, reconfirm, facts | 24 | 1674 |
+  | `memory_revalidate` | `showing_run..run_memory_refuses_evidence_outside_the_run` | MOD-166 M1: showings, trusted, revalidate verbs, run-memory supersede and refusals | 31 | 2287 |
+  | `workspace_scope` | `new_owner_document..upstream_counts_the_scope_row_in_scope` | MOD-147 M1, M2 | 28 | 1614 |
+  | `divided_fanout` | `new_run_plan..resolve_inputs_skips_part_documents` | MOD-139 M1, M2 | 30 | 1296 |
+  | `link_kinds` | `feat..document_links_are_leaves_of_the_walk` | MOD-150 M1–M3 | 31 | 1733 |
+  | `targets` | `the_local_target_is_seeded..attach_child_box_creates_reuses_and_refuses` | MOD-130 M1: targets, probes, remote boxes and containers, create/edit, child boxes | 25 | 2486 |
+  | `target_runs` | `item_target_is_a_spec_field..claim_run_counts_a_child_box_run_on_the_driver` | MOD-130 M1: item/project/graph/default targets, retire/delete, runs' target and driving box | 18 | 1681 |
+  | `collects` | `COLLECT_BASE..liveness_reads_leases_stored_events_deadlines_and_windows` | MOD-132 M2 T1 `run_collect` rows; box targets, box choices, liveness | 26 | 1792 |
+  | `close_out` | `reach_project..delete_workspace_refuses_a_graph_a_subgraph_node_holds` | reach reads, text match, worker reads; MOD-135 M1 close-out law; subgraph-node refusals | 26 | 1773 |
+
+  **Stays in `conformance.rs`** (M2-D3, M2-D5): the use block, the seven lists with their dispatchers and `run_all*`,
+  `run_case`, the five small `run_*_case_inline`, the `tests` module with step 1's edit, then 33 `mod` lines and 33
+  glob lines (`pub use run_seam::*;`, the rest private): ≈ 1.68K. 32 children, plus `dispatch`: 33 new files (34 with the parent).
+- **Tests**: none new; step 1's test is the scanner itself, now over the whole module; the suites run every case.
+- **Stack watch** (H3: none expected): if a `pg_conformance` shard overflows, run it on the base alone first:
+  `cargo nextest run -p htui-store --all-features --no-capture --retries 0 -E 'test(=pg_conformance::pg_store_conformance_shard_3)'`.
+- **Check**: `python3 -I scripts/split-rs.py verify --base HEAD --crate htui-core crates/htui-core/src/store/conformance.rs` (by hand, HEAD = step 1's commit);
+  `git grep --untracked -c '' -- crates/htui-core/src/store/conformance.rs 'crates/htui-core/src/store/conformance/*.rs' | awk -F: '$2 > 3000'` prints nothing (by hand; `--untracked`, because the new children are not tracked before the commit and plain `git grep` skips them);
+  `cargo nextest run -p htui-core --all-features` (lib `store::conformance::tests` incl. the scanner, `it` `mem_store::`);
+  `cargo clippy -p htui-core --all-features --lib --tests -- -D warnings`;
+  `cargo doc -p htui-core --all-features --no-deps`;
+  `cargo nextest run -p htui-store --all-features -E 'binary(it) and test(/^(pg_conformance|pg_criteria|cache|activity_pg|worker_log_pg)::/)'`
+  (H1's consumers `pg_conformance`, `pg_criteria`, `cache`, plus `activity_pg` and `worker_log_pg`, which only name the lists in their docs; needs `HTUI_TEST_DATABASE_URL`, else the Postgres cases return early and prove only the build);
+  `cargo test -p htui-agent --all-features --test extensibility` (H7).
+- **Verifier**: no.
+
+```context
+crates/htui-core/src/store/conformance.rs :: L1-10, L186-195, L740-800, L2380-2470, L2530-2550
+crates/htui-core/src/store/conformance.rs :: L59464-59475, L59508-59664
+crates/htui-core/src/store/mod.rs :: L15-25
+```
+
+### T13 — orch `conformance.rs`: its test modules out, the cases by area
+
+- **Files**: `crates/htui-orch/src/conformance.rs`; `crates/htui-orch/src/conformance/` (new: `tests.rs`, `fanout_paths.rs`,
+  `recovery_paths.rs`, `concurrency_paths.rs` and the 15 area files of the table below).
+- **Depends on**: none.
+- **Approach** (`S="python3 -I scripts/split-rs.py"; F=crates/htui-orch/src/conformance.rs`): `$S outline $F > /tmp/clean13-T13.outline`;
+  `$S extract $F --module <name> --doc "<plain words>"` for `tests`, `fanout_paths`, `recovery_paths`,
+  `concurrency_paths` (M2-D7); then one `$S split $F --into <area> --vis --doc "<plain words>" --span <first>..<last>`
+  per row in table order, `placement` adding
+  `--item 'impl htui_agent::placement::LaunchDecorator for PlaceDecorator' --item 'impl PlaceSnapshots' --item 'impl crate::target::ops::TreeSnapshots for PlaceSnapshots' --item 'impl PlaceParts'`
+  (M2-D8; re-run `outline` if a name is in doubt). `cargo check -p htui-orch --all-features --tests`;
+  `cargo fmt -p htui-orch`; the checks; `$S verify --base HEAD --crate htui-orch $F`.
+- **Hand edits allowed** (M3-D10): `use`/`mod` lines only; a compile error needing more stops that step as in T12.
+- **Areas** (spans at `1c5e1b150`; lines = trial child after `cargo fmt`; structs in a span stay, H6):
+
+  | Area | Span (first .. last) | What | Items | Lines |
+  |---|---|---|---|---|
+  | `basics` | `steps_of..harness_cleanups` | what every case needs; the eleven cases | 38 | 1946 |
+  | `candidates` | `latch_quota..a_walk_woken_after_done_records_no_commits` | MOD-4 M4 stage-1 walk and three candidates; M5 overlap and the engine's lease | 46 | 1871 |
+  | `recovery` | `crash..close_out_records_the_named_canonical` | MOD-4 M5 recovery sweep; M6 carried fixes, the maintainer drives | 41 | 1860 |
+  | `hand_back` | `Shape..a_persona_run_leaves_the_agent_row_untouched` | MOD-41 T9 hand-back; MOD-26 M1 personas | 37 | 1012 |
+  | `memory_capture` | `remember..a_live_capture_admits_nothing_new` | MOD-163 M2 memory; MOD-164 run-end capture | 47 | 1608 |
+  | `revalidate` | `REVALIDATE_PINNED..an_entry_too_large_to_revalidate_is_declined_and_the_others_judged` | MOD-166 M2 (`Seed` stays) | 38 | 1596 |
+  | `guards` | `session..a_v1_run_on_a_refused_graph_whose_phases_changed_parks` | MOD-11 T8 queue exposure; MOD-12 M1 auto-mode, M2 spend guard; MOD-138 M1 T5 pinned resume | 35 | 1163 |
+  | `graph_walker` | `edit_graph..a_reject_of_a_failed_park_on_an_asks_you_node_ends_the_run` | MOD-138 M2 T4 loops, T5 `if` and `asks_you` (`Round` stays) | 36 | 1521 |
+  | `concurrency` | `concurrency_case..a_rejection_handed_back_beside_an_interrupted_park_ends_the_run_as_in_process` | MOD-138 M3 T3, T4, R1 | 67 | 2422 |
+  | `divided` | `divided_case..cut_retirement_replays` | MOD-139 M2 T3, T4, R1 | 48 | 2135 |
+  | `integrate` | `integrate_case..an_integrate_read_error_on_recovery_fails_the_run` | MOD-139 M3 T3, R1 | 24 | 1211 |
+  | `stops` | `stop_case..a_stopped_judge_reruns_fresh_and_reads_the_reruns_verdict` | MOD-125 M2, M3 T3, T4 | 36 | 1266 |
+  | `driven` | `driven_case..capture_runs_after_collect_not_at_the_park` | MOD-132 M2 T3 | 54 | 1899 |
+  | `placement` | `RELAY_BINARY..a_driven_runs_notes_and_lease_name_this_box` + the four `--item` impls | MOD-44 M2 T8, M3 T8 (the `Place*` structs stay) | 43 | ≈ 1.05K |
+  | `folders` | `folder_case..a_driven_run_over_a_folder_is_refused_before_its_target_opens` | MOD-145 T6 | 9 | 280 |
+
+  Extracted test modules: `tests` 177, `fanout_paths` 1117, `recovery_paths` 236, `concurrency_paths` 89.
+  **Stays in `conformance.rs`** (M2-D4): L1–2270, the five structs, the four `#[cfg(test)] mod …;` declarations, 15
+  `mod` lines and 15 private globs: ≈ 2.37K.
+- **Tests**: none new; the moved test modules keep their paths (H8).
+- **Stack watch** (H3: none expected): `conformance::tests::every_case_name_dispatches` walks every case; if it overflows,
+  run it on the base alone first.
+- **Check**: `python3 -I scripts/split-rs.py verify --base HEAD --crate htui-orch crates/htui-orch/src/conformance.rs` (by hand);
+  `git grep --untracked -c '' -- crates/htui-orch/src/conformance.rs 'crates/htui-orch/src/conformance/*.rs' | awk -F: '$2 > 3000'` prints nothing (by hand; `--untracked`, as in T12);
+  `cargo nextest run -p htui-orch --all-features`;
+  `cargo clippy -p htui-orch --all-features --lib --tests -- -D warnings`;
+  `cargo doc -p htui-orch --all-features --no-deps`;
+  `cargo check -p htui-worker --all-features --tests` (H1: `views.rs` imports `Orchestrate`);
+  `cargo test -p htui-agent --all-features --test extensibility` (H7: the moved test modules are now swept whole).
+- **Verifier**: no.
+
+```context
+crates/htui-orch/src/conformance.rs :: L1-16, L60-90, L560-580, L1360-1415, L1625-1640
+crates/htui-orch/src/conformance.rs :: L2265-2275, L23380-23525, L24430-24445, L26064-26076
+```
+
+## Risks (M2)
+
+| Risk | Likelihood | Mitigation |
+|---|---|---|
+| A case or test silently drops | Low | `verify` (items identical, tests one to one, cargo list equal); `run_case_accepts_every_name_in_cases`, `every_case_name_dispatches` and the `run_*_accepts_every_name` guards run every list through its dispatcher |
+| The name scanner misses or wrongly fails (H4) | Known | M2-D6: its own commit, green on the unsplit file, then green over `conformance/**` after the split; the trial showed the failure it prevents |
+| A glob resolves a name to another item | Low | names were unique in each module; a glob-vs-glob clash on use is a compile error; trial built clean |
+| A stack overflow blamed on the move | Low | H3 (no frame changes); compare the overflowing run on the base alone (pg shard 3 already overflows on `main`) |
+| `assert_leased_for` loses its path | Low | `pub use run_seam::*;` (M3-D4, written by the splitter); `pg_criteria` in T12's check builds it |
+| Area names collide (D7) or hit a scanner stem | Low | splitter refusal (`requirement_keys` already renamed); no `bundle`/`readiness` names (H7) |
+| A child over the cap after rustfmt | Low | largest trial child 2520 after fmt; the cap check in every task |
+| Merge conflicts with open branches that add cases | Item's own | a branch adding a case touches `CASES`, the `match` (now `dispatch.rs`) and a case body (now a child): rebase by re-applying it there (F11 advice) |
+
+## Acceptance (M2)
+
+- [ ] T12: the scanner commit is green on the unsplit file; `verify --base HEAD` passes for the split commit; htui-core's
+      tests (scanner included), clippy, doc, the htui-store consumers and the extensibility sweep pass
+- [ ] T13: `verify --base HEAD` passes; htui-orch's tests, clippy, doc, htui-worker's build and the extensibility sweep pass
+- [ ] Every file T12 and T13 touch or create is ≤ 3K lines; no list, dispatcher or test path changed
+- [ ] Three commits (two for T12, one for T13), each refactor body carrying its verify summary; nothing typed by hand
+      beyond M2-D6 and M3-D10
+
+## Validation (M2)
+
+```bash
+python3 -I scripts/split-rs.py verify --base <T12 scanner commit> --crate htui-core crates/htui-core/src/store/conformance.rs
+python3 -I scripts/split-rs.py verify --crate htui-orch crates/htui-orch/src/conformance.rs
+git grep --untracked -c '' -- crates/htui-core/src/store/conformance.rs 'crates/htui-core/src/store/conformance/*.rs' crates/htui-orch/src/conformance.rs 'crates/htui-orch/src/conformance/*.rs' | awk -F: '$2 > 3000'
+cargo nextest run -p htui-core --all-features
+cargo nextest run -p htui-orch --all-features
+cargo nextest run -p htui-store --all-features   # with HTUI_TEST_DATABASE_URL set
+cargo test -p htui-agent --all-features --test extensibility
+# the maintainer's, on the host, at merge: bash scripts/gate.sh
+```
