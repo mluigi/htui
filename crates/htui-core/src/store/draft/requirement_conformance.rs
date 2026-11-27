@@ -25,7 +25,7 @@ use crate::model::{
     Priority, REQUIREMENT_DRAFT_PARTS_MAX, REQUIREMENT_DRAFT_TEXT_MAX, REQUIREMENT_DRAFT_WHY_MAX,
     REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementAreaId, RequirementDraftOp,
     RequirementDraftText, RequirementFilter, RequirementId, RequirementPatch, RequirementState,
-    StepId, StoredRequirementDraft, WaitingDraft,
+    StepId, StoredRequirementDraft, WaitingDraft, WaitingSubject,
 };
 use crate::model::{DRAFT_TITLE_MAX, DRAFTS_PER_RUN, ProjectId};
 use crate::store::draft::draft_reason_refusal;
@@ -2457,11 +2457,13 @@ where
     };
     let row = |draft: &StoredRequirementDraft, target_slug: String, place: &str, title: &str| {
         WaitingDraft {
-            item: item.id,
+            proposer: WaitingSubject::Item {
+                item: item.id,
+                item_key: item.key.clone(),
+                key_prefix: item.key_prefix.clone(),
+                key_number: item.key_number,
+            },
             project: item.project_id,
-            item_key: item.key.clone(),
-            key_prefix: item.key_prefix.clone(),
-            key_number: item.key_number,
             run_id: by.run,
             run_queued_at: run.queued_at,
             step_id: by.step,

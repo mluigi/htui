@@ -1239,15 +1239,26 @@ pub fn waiting(
     // MOD-112 M5 D11: one row per pending draft, on the proposing item and step; the target
     // rides in the text.
     for d in drafts {
+        // A coordinator turn's draft (MOD-136 M2 S6) has no item and no key: its row is built
+        // apart (T9), so this loop is the item runs' alone.
+        let WaitingSubject::Item {
+            item,
+            item_key,
+            key_prefix,
+            key_number,
+        } = &d.proposer
+        else {
+            continue;
+        };
         let reason = match d.subject {
             DraftSubject::Item => WaitingReason::Draft(d.draft),
             DraftSubject::Requirement { .. } => WaitingReason::RequirementDraft(d.draft),
         };
         let key = RowKey {
             project: project_at(d.project),
-            key_prefix: d.key_prefix.as_str(),
-            key_number: d.key_number,
-            item: Some(d.item),
+            key_prefix: key_prefix.as_str(),
+            key_number: *key_number,
+            item: Some(*item),
             run_missing: false,
             run: Some((d.run_queued_at, d.run_id)),
             step_missing: false,
@@ -1255,14 +1266,9 @@ pub fn waiting(
             reason,
         };
         let row = WaitingRow {
-            subject: WaitingSubject::Item {
-                item: d.item,
-                item_key: d.item_key.clone(),
-                key_prefix: d.key_prefix.clone(),
-                key_number: d.key_number,
-            },
+            subject: d.proposer.clone(),
             project: d.project,
-            display_key: keys.display(d.project, &d.item_key),
+            display_key: keys.display(d.project, item_key),
             run: Some(d.run_id),
             step: Some(d.step_id),
             step_label: slot_label(
@@ -3517,11 +3523,8 @@ mod tests {
         created_minute: i64,
     ) -> WaitingDraft {
         WaitingDraft {
-            item: item.id,
+            proposer: item_subject(item),
             project: item.project_id,
-            item_key: item.key.clone(),
-            key_prefix: item.key_prefix.clone(),
-            key_number: item.key_number,
             run_id: run.id,
             run_queued_at: run.queued_at,
             step_id: step.id,

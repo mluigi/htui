@@ -16,7 +16,7 @@ use crate::model::{
     Requirement, RequirementDraftOp, RequirementDraftPart, RequirementDraftText, RequirementId,
     RequirementPatch, RequirementUpdate, RunId, RunStep, RunStepCommit, STATUS_REQUESTS_PER_RUN,
     Scope, Status, StatusRequest, StatusRequestId, StoredRequirementDraft, UserId, WaitingDraft,
-    WaitingStatusRequest,
+    WaitingStatusRequest, WaitingSubject,
 };
 use crate::store::draft::{
     RequirementDraftRevision, draft_reason_refusal, requirement_draft_revision,
@@ -789,11 +789,13 @@ impl State {
                     None => draft.parts.first()?.area_code.clone(),
                 };
                 Some(WaitingDraft {
-                    item: item.id,
+                    proposer: WaitingSubject::Item {
+                        item: item.id,
+                        item_key: item.key.clone(),
+                        key_prefix: item.key_prefix.clone(),
+                        key_number: item.key_number,
+                    },
                     project: item.project_id,
-                    item_key: item.key.clone(),
-                    key_prefix: item.key_prefix.clone(),
-                    key_number: item.key_number,
                     run_id: run.id,
                     run_queued_at: run.queued_at,
                     step_id: step.id,
@@ -846,11 +848,13 @@ impl State {
                 let target = self.projects.get(&draft.project_id)?;
                 let step_fanned = self.step_is_fanned(step);
                 Some(WaitingDraft {
-                    item: item.id,
+                    proposer: WaitingSubject::Item {
+                        item: item.id,
+                        item_key: item.key.clone(),
+                        key_prefix: item.key_prefix.clone(),
+                        key_number: item.key_number,
+                    },
                     project: item.project_id,
-                    item_key: item.key.clone(),
-                    key_prefix: item.key_prefix.clone(),
-                    key_number: item.key_number,
                     run_id: run.id,
                     run_queued_at: run.queued_at,
                     step_id: step.id,

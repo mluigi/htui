@@ -16,6 +16,7 @@ use htui_core::model::{
     DraftSubject, ItemId, ItemKindId, LinkKind, NewDocument, NewDraft, NewItem,
     NewRequirementDraft, NewStatusRequest, ProjectId, RunId, RunStepCommit, Scope, StatusRequest,
     StatusRequestId, StepId, StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest,
+    WaitingSubject,
 };
 use htui_core::store::draft::draft_reason_refusal;
 use htui_core::store::{
@@ -420,11 +421,13 @@ impl DraftStore for PgStore {
         let mut out: Vec<WaitingDraft> = rows
             .into_iter()
             .map(|row| WaitingDraft {
-                item: row.item,
+                proposer: WaitingSubject::Item {
+                    item: row.item,
+                    item_key: row.item_key,
+                    key_prefix: row.key_prefix,
+                    key_number: row.key_number,
+                },
                 project: row.project,
-                item_key: row.item_key,
-                key_prefix: row.key_prefix,
-                key_number: row.key_number,
                 run_id: row.run_id,
                 run_queued_at: row.run_queued_at,
                 step_id: row.step_id,

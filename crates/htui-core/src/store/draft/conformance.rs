@@ -18,7 +18,7 @@ use crate::model::{
     AcceptDraft, Claim, DRAFT_TITLE_MAX, DRAFTS_PER_RUN, Draft, DraftStatus, DraftSubject,
     GraphSnapshot, Isolation, ItemFilter, ItemId, ItemKindId, LinkEdge, LinkKind, NewDraft,
     NewItem, NewItemKind, NewRun, NewRunStep, ProjectId, PromptScope, RunId, RunMode, Scope,
-    SnapshotGraph, SnapshotSettings, StepId, StepRole, WaitingDraft,
+    SnapshotGraph, SnapshotSettings, StepId, StepRole, WaitingDraft, WaitingSubject,
 };
 use crate::model::{
     AcceptedReconfirm, ChatRunSpec, CitationKind, CloseOutAccept, CloseOutFollowUps, DocumentId,
@@ -753,11 +753,13 @@ where
             .slug
     };
     let row = |draft: &Draft, target_slug: String, kind_prefix: &str| WaitingDraft {
-        item: item.id,
+        proposer: WaitingSubject::Item {
+            item: item.id,
+            item_key: item.key.clone(),
+            key_prefix: item.key_prefix.clone(),
+            key_number: item.key_number,
+        },
         project: item.project_id,
-        item_key: item.key.clone(),
-        key_prefix: item.key_prefix.clone(),
-        key_number: item.key_number,
         run_id: by.run,
         run_queued_at: run.queued_at,
         step_id: by.step,

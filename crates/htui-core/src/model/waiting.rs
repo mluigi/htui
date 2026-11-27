@@ -272,18 +272,17 @@ impl WaitingPermission {
 /// [`crate::store::DraftStore::pending_requirement_drafts`] (MOD-118 M4 D4): a pending draft
 /// proposed by a step of an item run in scope, with what the `draft` waiting row words, sorts and
 /// labels it by. The row is the **proposing** item's and step's; the target rides in the text.
+///
+/// A coordinator turn's draft (MOD-136 M2 S6) is listed too: its `proposer` is
+/// [`WaitingSubject::Coordinator`], it has no item and no key, and it sorts before every item's
+/// ([`Self::sort_canonical`]). An item draft's `proposer` is [`WaitingSubject::Item`], as before.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaitingDraft {
-    /// `run.item_id` of the proposing run.
-    pub item: ItemId,
-    /// `item.project_id` of the proposing item.
+    /// The proposing item run's item and key, or the coordinator turn that proposed (MOD-136 M2
+    /// S2, M1 S7's move for a permission).
+    pub proposer: WaitingSubject,
+    /// `item.project_id` of the proposing item, or the coordinator run's `project_id`.
     pub project: ProjectId,
-    /// `item.key`, e.g. `FEAT-1`.
-    pub item_key: String,
-    /// `item.key_prefix`.
-    pub key_prefix: String,
-    /// `item.key_number`.
-    pub key_number: i32,
     /// `item_draft.run_id`.
     pub run_id: RunId,
     /// `run.queued_at`.
@@ -331,9 +330,17 @@ pub enum DraftSubject {
 }
 
 impl WaitingDraft {
-    /// `(created_at, number)`, applied in Rust on every backend.
+    /// A coordinator's draft first (it has no key: the empty key that sorts a coordinator row
+    /// first, MOD-136 M1 S9), then `(created_at, number)`, which keeps the item drafts in their
+    /// order; applied in Rust on every backend.
     pub fn sort_canonical(rows: &mut [Self]) {
-        rows.sort_by_key(|row| (row.created_at, row.draft.number));
+        rows.sort_by_key(|row| {
+            (
+                row.proposer.item().is_some(),
+                row.created_at,
+                row.draft.number,
+            )
+        });
     }
 }
 
@@ -393,7 +400,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{demo_at, demo_data};
-    use crate::model::ids::{PermissionId, RelaySessionId, StepId, WorkspaceId};
+    use crate::model::ids::{DraftId, PermissionId, RelaySessionId, StepId, WorkspaceId};
     use crate::model::relay::PermissionStatus;
 
     /// A demo item re-keyed as `prefix-number` on `project`, with a fresh id.
@@ -678,5 +685,57 @@ mod tests {
             .map(|row| row.request.as_uuid().as_u128())
             .collect();
         assert_eq!(ids, [2, 3, 1]);
+    }
+    /// MOD-136 M2 S2: a coordinator's draft sorts before every item's; the item drafts keep
+    /// `(created_at, number)`, which is the order they had before the proposer was a subject.
+    #[test]
+    fn waiting_drafts_sort_a_coordinator_first_then_by_creation_and_number() {
+        let t = demo_at(1, 0);
+        let project = ProjectId::new();
+        let on_item = WaitingSubject::Item {
+            item: ItemId::new(),
+            item_key: "FEAT-1".to_owned(),
+            key_prefix: "FEAT".to_owned(),
+            key_number: 1,
+        };
+        let row =
+            |proposer: &WaitingSubject, number: i64, created_at: DateTime<Utc>| WaitingDraft {
+                proposer: proposer.clone(),
+                project,
+                run_id: RunId::new(),
+                run_queued_at: t,
+                step_id: StepId::new(),
+                step_position: 0,
+                step_attempt: 1,
+                step_fanout_index: 0,
+                step_fanned: false,
+                phase_name: "implement".to_owned(),
+                draft: DraftRef {
+                    number,
+                    id: DraftId::new(),
+                },
+                target_slug: "htui".to_owned(),
+                kind_prefix: Some("FEAT".to_owned()),
+                title: format!("draft {number}"),
+                created_at,
+                subject: DraftSubject::Item,
+            };
+        let coordinator = WaitingSubject::Coordinator(CoordinatorOwner::Project(project));
+        let mut rows = vec![
+            row(&on_item, 5, t + Duration::minutes(1)),
+            row(&coordinator, 9, t + Duration::minutes(3)),
+            row(&on_item, 4, t + Duration::minutes(1)),
+            row(&on_item, 6, t),
+            row(&coordinator, 8, t + Duration::minutes(2)),
+        ];
+
+        WaitingDraft::sort_canonical(&mut rows);
+
+        let numbers: Vec<i64> = rows.iter().map(|row| row.draft.number).collect();
+        assert_eq!(
+            numbers,
+            [8, 9, 6, 4, 5],
+            "the coordinator's drafts first, then the items' by creation and number"
+        );
     }
 }

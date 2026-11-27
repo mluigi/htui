@@ -22,7 +22,7 @@ use htui_core::model::{
     DraftStatus, DraftSubject, ItemId, NewRequirement, NewRequirementDraft, Priority, ProjectId,
     REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementAreaId, RequirementDraftOp,
     RequirementDraftPart, RequirementDraftText, RequirementId, RequirementState, RequirementUpdate,
-    RunId, Scope, StepId, StoredRequirementDraft, UserId, WaitingDraft,
+    RunId, Scope, StepId, StoredRequirementDraft, UserId, WaitingDraft, WaitingSubject,
 };
 use htui_core::store::draft::{
     RequirementDraftRevision, draft_reason_refusal, requirement_draft_revision,
@@ -459,11 +459,13 @@ pub(super) async fn pending(store: &PgStore, scope: &Scope) -> Result<Vec<Waitin
         .filter_map(|row| {
             let place = row.target_key.or(row.first_area_code)?;
             Some(WaitingDraft {
-                item: row.item,
+                proposer: WaitingSubject::Item {
+                    item: row.item,
+                    item_key: row.item_key,
+                    key_prefix: row.key_prefix,
+                    key_number: row.key_number,
+                },
                 project: row.project,
-                item_key: row.item_key,
-                key_prefix: row.key_prefix,
-                key_number: row.key_number,
                 run_id: row.run_id,
                 run_queued_at: row.run_queued_at,
                 step_id: row.step_id,

@@ -152,4 +152,7 @@ id_newtype!(
     ComponentId,
     /// `status_request.id` (MOD-154 D1): one typed status request proposed by a run.
     StatusRequestId,
+    /// `citation_proposal.id` (MOD-136 M2 S2): one proposal a coordinator's turn made about a
+    /// suspect citation of an item below it.
+    CitationProposalId,
 );
