@@ -64,12 +64,12 @@ table are milestone 2.
 - **S10 Hit shape for agents**: memory hits map to `ConceptType::Memory`, `OwnerKind::Project` (the key is the
   project's slug, unqualified, as an owner document's), and `ConceptAbout::Memory { kind, scope, subject,
   body }`. The wire hit adds `memory_kind`, `scope`, `subject`, `body`, omitted on other hits.
-- **S12 Forbidden literal**: `htui-agent/tests/extensibility.rs` fails on the lowercase literal "zeta" in any
-  `.rs`/`.json` under `crates/`; no task writes it.
 - **S11 People's surfaces**: the place word is `memory (<kind>)`, e.g. `memory (gotcha)`; the bare `memory` is
   used when a hit has no `about`. `Enter` on a memory hit in the `Ctrl+F` overlay opens nothing (`target`
   answers `None`, as for `Owner::Document`). `--search-items --json`'s `HitDoc` keeps its fields: `place` is
   `"memory"` and `by`, `phase` and `event_kind` are `null`. No new key, so `keys.toml` is untouched.
+- **S12 Forbidden literal**: `htui-agent/tests/extensibility.rs` fails on the lowercase literal "zeta" in any
+  `.rs`/`.json` under `crates/`; no task writes it.
 
 ## Files to Change
 | File | Action | Why |
