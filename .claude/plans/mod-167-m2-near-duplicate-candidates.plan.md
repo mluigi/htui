@@ -202,7 +202,7 @@ crates/htui-core/src/store/index_changes.rs
 crates/htui-core/src/store/mod.rs :: L1-60
 crates/htui-core/src/model/mod.rs :: L195-230
 crates/htui-core/src/model/indexer.rs :: IndexedCollection
-crates/htui-core/src/model/memory.rs :: MemoryEntry, MemoryState
+crates/htui-core/src/model/memory.rs :: MemoryEntry, L85-115
 crates/htui-core/src/store/mem.rs :: L225-240, L545-570, L1165-1210
 crates/htui-core/src/store/mem/handle.rs :: L120-140
 crates/htui-core/src/store/mem/reach.rs :: L740-790
