@@ -561,12 +561,14 @@ impl PromptSection {
         let Some((target, expected, holds, next)) = self.target_of(row).and_then(|opening| {
             let snapshot = self.snapshot.as_ref()?;
             let pairs = light_models(&snapshot.agents);
-            let current = match row {
-                Row::Project { p, .. } => {
+            let current = match (opening.target.key, row) {
+                (SettingKey::Coordinator, Row::Project { p, .. }) => {
                     resolve_coordinator(self.project(p).map(|entry| &entry.project.settings))
                 }
-                Row::App { .. } => resolve_light_model(&snapshot.app_map()),
-                Row::AppHeader | Row::ProjectHeader { .. } => None,
+                (SettingKey::LightModel, Row::App { .. }) => {
+                    resolve_light_model(&snapshot.app_map())
+                }
+                _ => None,
             };
             let next = match current.and_then(|now| pairs.iter().position(|pair| *pair == now)) {
                 Some(at) => pairs.get(at + 1).cloned(),

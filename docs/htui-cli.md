@@ -192,7 +192,7 @@ General rules:
 | `box.id` | uuid | The id in `box.toml`. |
 | `box.hostname` | string | The `box` row's hostname when the box is registered; otherwise this machine's current hostname. |
 | `box.registered` | boolean | Whether the store holds a `box` row with this id. `false` when the TUI or `htui worker` has never connected from this machine to this database. |
-| `working` | integer | Active runs in the scope that own no waiting row. Chat runs count too. The top bar's first count. |
+| `working` | integer | Active runs in the scope that own no waiting row. Chat runs count too. A coordinator turn does not. The top bar's first count. |
 | `waiting` | integer | How many rows wait on a person: the length of `htui waiting`'s `rows` and `coordinator_rows` together. The top bar's second count. |
 | `permissions_known` | boolean | Whether the open permission requests could be listed. When `false`, permission rows are missing from the count, because that read failed with something other than an unreachable store. |
 
@@ -287,7 +287,7 @@ workspace's own coordinator; with either, that one project's only.
 | `project` | string | The slug of the coordinator's project, such as `api`; `@<workspace>` for a workspace's coordinator, such as `@platform`. |
 | `coordinator` | string | The owner's slug, as `project` reads it: `api`, or `@platform`. |
 | `reason` | string | Why the row waits: `permission`, the one reason a coordinator row has. |
-| `run_id` | uuid | The turn's run. |
+| `run_id` | uuid or `null` | The turn's run. A permission row, the one kind a coordinator row has, always carries it. |
 | `step_id` | uuid or `null` | The step the row is about. |
 | `step` | string or `null` | The step as the Runs pane labels it, `coordinator 0.1`. |
 | `text` | string | The tool the request asks for. |

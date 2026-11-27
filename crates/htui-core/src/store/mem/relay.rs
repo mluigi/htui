@@ -265,7 +265,7 @@ impl State {
                                 key_prefix: item.key_prefix.clone(),
                                 key_number: item.key_number,
                             },
-                            item.project_id,
+                            run.project_id,
                         )
                     }
                     (RunKind::Coordinator, None)

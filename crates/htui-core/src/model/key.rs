@@ -74,7 +74,7 @@ impl KeyQualifier {
 
     /// A coordinator turn's row key (MOD-136 S9): `<slug> coordinator`, `api coordinator` for a
     /// project and `@platform coordinator` for a workspace's scope row. A project the set does not
-    /// hold prints `coordinator`. It holds no `:` and no `-`, so it cannot be read as an item key.
+    /// hold prints `coordinator`. It holds a space and no `:`, so it cannot be read as an item key.
     #[must_use]
     pub fn coordinator(&self, project: ProjectId) -> String {
         self.slug(project).map_or_else(

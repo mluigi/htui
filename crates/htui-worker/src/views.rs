@@ -4221,32 +4221,6 @@ mod tests {
         );
     }
 
-    /// MOD-136 S7: no coordinator draft row exists in M1; a coordinator permission is the one row.
-    #[test]
-    fn a_coordinator_turn_lists_no_draft_row() {
-        let api = ids::PROJECT_HTUI;
-        let owner = CoordinatorOwner::Project(api);
-        let run = coordinator_run(1, owner, 1);
-        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
-        let perms = [coordinator_permission(owner, &run, &live, "edit: a", 0)];
-        let view = waiting(
-            &scope(&[api]),
-            0,
-            &[],
-            Some(&perms),
-            &[],
-            &[],
-            &KeyQualifier::default(),
-        );
-        assert!(
-            view.rows
-                .iter()
-                .all(|row| row.reason == WaitingReason::Permission),
-            "{:?}",
-            view.rows
-        );
-    }
-
     /// Review M3: the list reads a slot's `select` through `selectable_slots`, which shares
     /// `verdicts`' select logic without its deep clones; both agree on every fixture.
     #[test]

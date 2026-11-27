@@ -1043,7 +1043,9 @@ pub struct WaitingCoordinatorRowDoc {
     pub coordinator: String,
     /// Why it waits.
     pub reason: ReasonDoc,
-    /// The turn's run.
+    /// The turn's run: a permission row, the one kind a coordinator row has, always carries it,
+    /// but `WaitingRow::run` is an `Option` the row type cannot narrow, so the document says
+    /// `null` is possible rather than drop a row.
     pub run_id: Option<RunId>,
     /// The step; `null` when the row focuses a run or nothing.
     pub step_id: Option<StepId>,
