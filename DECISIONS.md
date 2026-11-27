@@ -2,6 +2,7 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[MOD-167](docs/decisions/mod/mod-167.md)** - Memory in Qdrant: point type and near-duplicate candidates (done, 2026-11-27)
 - **[MOD-191](docs/decisions/mod/mod-191.md)** - Three htui refusal tests seed a repo before naming an unknown one (done, 2026-11-27)
 - **[CLEAN-13](docs/decisions/clean/clean-13.md)** - Split the giant, most-changed Rust files into logical modules (done, 2026-11-27)
 - **[MOD-145](docs/decisions/mod/mod-145.md)** - Plain-folder repos and repo-less runs (done, 2026-11-26)

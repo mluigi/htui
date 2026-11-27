@@ -2,7 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-167-memory-in-qdrant.prd.md`
 **Selected Milestone**: 2 - Near-duplicate candidates
-**Status**: in-progress
+**Status**: complete (d5c3de5f8..04543f5cc, 2026-11-27; review fix round F1 applied)
 **Complexity**: Large (five tasks over htui-core, htui-store, htui; one migration, `0061`, not mirrored)
 
 ## Summary
