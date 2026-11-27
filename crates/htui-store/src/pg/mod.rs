@@ -13,6 +13,7 @@ mod demo;
 mod draft;
 mod index_changes;
 mod indexer_lease;
+mod memory_neighbours;
 mod read;
 mod relay;
 mod requirement_draft;

@@ -22,7 +22,7 @@ use sqlx::Row as _;
 /// The `connect_timeout` every headless connect here passes.
 const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The 75 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
+/// The 76 tables, in creation order: blueprint B.1's 32, then the one `0003_orchestration.sql`
 /// adds (`run_step_tree`, ANA-2 §9), then the six of `0006_requirements.sql` (ANA-11 §5), then
 /// the two of `0011_permission_relay.sql` (MOD-42 plan D1), then the one of `0012_persona.sql`
 /// (MOD-26 plan D1), then the two of `0016_auto_queue.sql` (MOD-12 plan D1, D2), then the one of
@@ -45,7 +45,8 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0055_workspace_components.sql` (MOD-117 M2) adds `component` and `component_use`, and
 /// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`, and
 /// then the two of `0058_requirement_drafts.sql` (MOD-118 M4), and then the one of
-/// `0059_status_requests.sql` (MOD-154).
+/// `0059_status_requests.sql` (MOD-154), and then the one of `0061_memory_neighbours.sql`
+/// (MOD-167 M2).
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -150,6 +151,8 @@ const TABLES: &[&str] = &[
     "requirement_draft_part",
     // 0059_status_requests.sql (MOD-154)
     "status_request",
+    // 0061_memory_neighbours.sql (MOD-167 M2)
+    "memory_neighbour_check",
 ];
 
 #[tokio::test]
@@ -173,7 +176,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -201,8 +204,8 @@ async fn migrations_apply_on_a_clean_database() {
          0051_memory_revalidation.sql, MOD-143 T1's 0052_subgraph_nodes.sql, MOD-44 M1's \
          0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
          0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql, MOD-131 M1's \
-         0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql, MOD-154's 0059_status_requests.sql \
-         and MOD-145's 0060_repo_kinds.sql, in ordinal order"
+         0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql, MOD-154's 0059_status_requests.sql, \
+         MOD-145's 0060_repo_kinds.sql and MOD-167 M2's 0061_memory_neighbours.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -220,7 +223,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        75,
+        76,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -243,13 +246,14 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-117 M2's 0055_workspace_components.sql adds component and component_use \
          and MOD-128 M1's 0056_bundle.sql adds bundle_entry, bundle_part and bundle_switch \
          and MOD-118 M4's 0058_requirement_drafts.sql adds requirement_draft and \
-         requirement_draft_part and MOD-154's 0059_status_requests.sql adds status_request"
+         requirement_draft_part and MOD-154's 0059_status_requests.sql adds status_request \
+         and MOD-167 M2's 0061_memory_neighbours.sql adds memory_neighbour_check"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 75 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 76 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -268,7 +272,8 @@ async fn migrations_apply_on_a_clean_database() {
          0055_workspace_components.sql (component, component_use) and MOD-128 M1's \
          0056_bundle.sql (bundle_entry, bundle_part, bundle_switch), MOD-118 M4's \
          0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and MOD-154's \
-         0059_status_requests.sql (status_request) and nothing else, \
+         0059_status_requests.sql (status_request) and MOD-167 M2's 0061_memory_neighbours.sql \
+         (memory_neighbour_check) and nothing else, \
          got {present:?}"
     );
 
@@ -1145,6 +1150,31 @@ const MOD163_TABLE_COMMENTS: [(&str, &str); 2] = [
     ),
 ];
 
+/// The `COMMENT ON TABLE` text of `0061_memory_neighbours.sql` (MOD-167 M2 S1), verbatim.
+const MOD167_TABLE_COMMENTS: [(&str, &str); 1] = [(
+    "memory_neighbour_check",
+    "MOD-167 M2 S1: the near-duplicate check of a memory entry, one row per (entry, version, \
+     collection), written by the indexer of the collection's lease holder. Candidates for a \
+     person to judge, by raw cosine; nothing acts on them (R-STO-8). Not mirrored (D5).",
+)];
+
+/// The two `COMMENT ON COLUMN` texts of `0061_memory_neighbours.sql` (MOD-167 M2 S1, S2),
+/// verbatim, for [`ANA_COLUMN_COMMENTS`]'s reason.
+const MOD167_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
+    (
+        "memory_neighbour_check",
+        "embedder",
+        "MOD-167 M2 S2: the EmbedderIdentity of the model the collection held when the check was \
+         made, as serde_json writes it; a check counts as done only for that exact value.",
+    ),
+    (
+        "memory_neighbour_check",
+        "neighbours",
+        "MOD-167 M2 S1: a JSON array of {\"entry\": uuid, \"cosine\": number}, highest cosine \
+         first, never floored; candidates for a person to judge, nothing acts on them (R-STO-8).",
+    ),
+];
+
 /// The eleven `COMMENT ON COLUMN` texts `0033_memory_capture.sql` adds to `memory_entry`
 /// (MOD-164 plan D1), verbatim and in migration order, for [`ANA_COLUMN_COMMENTS`]'s reason.
 const MOD164_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
@@ -1838,6 +1868,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD44_COLUMN_COMMENTS)
         .chain(MOD131_COLUMN_COMMENTS)
         .chain(MOD145_COLUMN_COMMENTS)
+        .chain(MOD167_COLUMN_COMMENTS)
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.col_description(c.oid, a.attnum) \
@@ -1856,8 +1887,8 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             Some(*expected),
             "{table}.{column}'s comment is the ANA (or MOD-7, MOD-9, MOD-23, MOD-33, MOD-26, \
              MOD-11, MOD-12, MOD-125, MOD-137, MOD-146, MOD-163, MOD-163 M2, MOD-139, MOD-164, \
-             MOD-166, MOD-130, MOD-127, MOD-127 M2, MOD-127 M3, MOD-43 M3 or MOD-143) text byte for \
-             byte"
+             MOD-166, MOD-130, MOD-127, MOD-127 M2, MOD-127 M3, MOD-43 M3, MOD-143 or MOD-167 M2) \
+             text byte for byte"
         );
     }
 
@@ -1875,6 +1906,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
     .into_iter()
     .chain(MOD137_TABLE_COMMENTS.iter().copied())
     .chain(MOD163_TABLE_COMMENTS)
+    .chain(MOD167_TABLE_COMMENTS)
     .chain(MOD127_M3_TABLE_COMMENTS.iter().copied())
     {
         let actual: Option<String> = sqlx::query_scalar(
@@ -1888,8 +1920,8 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         assert_eq!(
             actual.as_deref(),
             Some(expected),
-            "{table}'s table comment is the ANA-2 §9 (or MOD-125, MOD-137, MOD-146, MOD-163, MOD-139 or \
-             MOD-164) text byte for byte"
+            "{table}'s table comment is the ANA-2 §9 (or MOD-125, MOD-137, MOD-146, MOD-163, MOD-139, \
+             MOD-164 or MOD-167 M2) text byte for byte"
         );
     }
 
@@ -1932,6 +1964,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD44_COLUMN_COMMENTS)
             .chain(MOD131_COLUMN_COMMENTS)
             .chain(MOD145_COLUMN_COMMENTS)
+            .chain(MOD167_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -1967,6 +2000,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD44_COLUMN_COMMENTS)
         .chain(MOD131_COLUMN_COMMENTS)
         .chain(MOD145_COLUMN_COMMENTS)
+        .chain(MOD167_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
         .collect();
     expected.sort();
@@ -4872,8 +4906,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(60),
-        "sixty embedded migrations, none applied (through MOD-145's 0060_repo_kinds.sql)"
+        MigrationState::Pending(61),
+        "sixty-one embedded migrations, none applied (through MOD-167 M2's 0061_memory_neighbours.sql)"
     );
 
     db.drop_db().await;
@@ -4973,8 +5007,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(60),
-        "sixty embedded migrations, through MOD-145's 0060_repo_kinds.sql"
+        MigrationState::Pending(61),
+        "sixty-one embedded migrations, through MOD-167 M2's 0061_memory_neighbours.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -4982,8 +5016,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(60),
-        "every one of the sixty, through MOD-145's 0060_repo_kinds.sql, is pending"
+        HeadlessError::MigrationsPending(61),
+        "every one of the sixty-one, through MOD-167 M2's 0061_memory_neighbours.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -5005,8 +5039,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(60),
-        "every one of the sixty, through MOD-145's 0060_repo_kinds.sql, is pending"
+        HeadlessError::MigrationsPending(61),
+        "every one of the sixty-one, through MOD-167 M2's 0061_memory_neighbours.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5157,8 +5191,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        60,
-        "the later applies migrate nothing: the sixty embedded migrations (through MOD-145's 0060_repo_kinds.sql) are applied once"
+        61,
+        "the later applies migrate nothing: the sixty-one embedded migrations (through MOD-167 M2's 0061_memory_neighbours.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -14857,6 +14891,164 @@ async fn migration_0060_holds_one_live_primary_and_the_repo_kinds() {
         common::count(pool, "repo").await,
         1,
         "only the solo project's archived repo is left"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-167 M2 S1: `0061_memory_neighbours.sql` over a v61 schema. One row per (entry, version,
+/// collection): a second row of a key is refused and another version or collection is admitted;
+/// the collection CHECK is `IndexedCollection::name`'s shape and refuses the legacy
+/// `htui_concepts_v2`; `neighbours` must be a JSON array; the entry is a foreign key and its
+/// delete takes its checks, while a neighbour's id (inside the array) carries none.
+#[tokio::test]
+async fn migration_0061_creates_memory_neighbour_check() {
+    use serde_json::json;
+
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(61, &db.pool)
+        .await
+        .expect("apply 0001 through 0061");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod167").await;
+    let project = insert_project(pool, user, "neighbours").await;
+    let mut conn = pool.acquire().await.expect("acquire");
+    let entry = insert_memory_entry(&mut conn, project, user, "first")
+        .await
+        .expect("plant an entry");
+    let other = insert_memory_entry(&mut conn, project, user, "second")
+        .await
+        .expect("plant another entry");
+    drop(conn);
+
+    let workspace = "htui_ws_0123456789abcdef0123456789abcdef";
+    let insert = async |entry: uuid::Uuid,
+                        version: i32,
+                        collection: &str,
+                        neighbours: serde_json::Value|
+           -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO memory_neighbour_check (entry_id, version, collection, embedder, \
+                                                 neighbours) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(entry)
+        .bind(version)
+        .bind(collection)
+        .bind(json!({"model": "m", "dim": 3}))
+        .bind(neighbours)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    };
+    let refused = |err: &sqlx::Error, code: &str, constraint: &str, what: &str| {
+        assert_eq!(
+            refusal_of(err),
+            (code.to_owned(), constraint.to_owned()),
+            "{what}"
+        );
+    };
+
+    let gone = uuid::Uuid::now_v7();
+    insert(
+        entry,
+        1,
+        workspace,
+        json!([{"entry": other, "cosine": 0.9}, {"entry": gone, "cosine": 0.5}]),
+    )
+    .await
+    .expect("a workspace collection, with a neighbour no row holds");
+    insert(entry, 1, "htui_global", json!([]))
+        .await
+        .expect("the global collection, nothing near");
+    insert(entry, 2, workspace, json!([]))
+        .await
+        .expect("an older version's row stays beside the newer one's");
+    assert_eq!(
+        common::count(pool, "memory_neighbour_check").await,
+        3,
+        "one row per (entry, version, collection)"
+    );
+    let stamped: bool =
+        sqlx::query_scalar("SELECT bool_and(checked_at <= now()) FROM memory_neighbour_check")
+            .fetch_one(pool)
+            .await
+            .expect("read checked_at");
+    assert!(stamped, "checked_at defaults to now()");
+
+    let err = insert(entry, 1, workspace, json!([]))
+        .await
+        .expect_err("a second row of one key is refused");
+    refused(
+        &err,
+        "23505",
+        "memory_neighbour_check_pkey",
+        "the same (entry, version, collection)",
+    );
+    for (collection, what) in [
+        ("htui_concepts_v2", "the legacy shared collection"),
+        (
+            "htui_ws_0123456789abcdef0123456789abcde",
+            "a short workspace id",
+        ),
+        (
+            "htui_ws_0123456789ABCDEF0123456789ABCDEF",
+            "an upper-case workspace id",
+        ),
+        ("htui_global_", "a suffixed global name"),
+        ("", "an empty collection"),
+    ] {
+        let err = insert(other, 1, collection, json!([]))
+            .await
+            .expect_err(what);
+        refused(&err, "23514", "chk_memory_neighbour_check_collection", what);
+    }
+    for (neighbours, what) in [
+        (json!({"entry": other, "cosine": 0.9}), "an object"),
+        (json!("none"), "a string"),
+        (json!(3), "a number"),
+        (serde_json::Value::Null, "a JSON null"),
+    ] {
+        let err = insert(other, 1, workspace, neighbours)
+            .await
+            .expect_err(what);
+        refused(&err, "23514", "chk_memory_neighbour_check_neighbours", what);
+    }
+    let err = insert(uuid::Uuid::now_v7(), 1, workspace, json!([]))
+        .await
+        .expect_err("a check of an entry no row holds is refused");
+    refused(
+        &err,
+        "23503",
+        "fk_memory_neighbour_check_entry",
+        "an unknown entry",
+    );
+
+    insert(
+        other,
+        1,
+        workspace,
+        json!([{"entry": entry, "cosine": 0.9}]),
+    )
+    .await
+    .expect("the other entry's check");
+    sqlx::query("DELETE FROM memory_entry WHERE id = $1")
+        .bind(entry)
+        .execute(pool)
+        .await
+        .expect("delete the checked entry");
+    let left: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT entry_id FROM memory_neighbour_check ORDER BY 1")
+            .fetch_all(pool)
+            .await
+            .expect("read the rows left");
+    assert_eq!(
+        left,
+        vec![other],
+        "deleting an entry deletes its checks, and a check naming it as a neighbour stays"
     );
 
     db.drop_db().await;

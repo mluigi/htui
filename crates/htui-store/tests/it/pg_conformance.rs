@@ -331,6 +331,33 @@ async fn pg_store_index_changes_conformance() {
     }
 }
 
+/// MOD-167 M2's near-duplicate check suite (`MEMORY_NEIGHBOUR_CASES`, plan S1, S2, S8, S9) run
+/// against `PgStore`.
+///
+/// A sixth loop for `pg_store_index_changes_conformance`'s reason: `run_memory_neighbour_case` is
+/// bound to `WriteStore + MemoryNeighbourStore`, a narrow trait only the two stores implement.
+/// Every case writes, so each gets its own database, boxed as `pg_store_conformance`'s are
+/// (MOD-137).
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_store_memory_neighbour_conformance() {
+    use htui_core::store::conformance;
+
+    assert_eq!(
+        conformance::MEMORY_NEIGHBOUR_CASES.len(),
+        8,
+        "MOD-167 M2's eight near-duplicate check cases, as `mem_store.rs` pins them"
+    );
+    for name in conformance::MEMORY_NEIGHBOUR_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return; // `common` printed the skip line already (plan D13).
+        };
+        println!("memory neighbour case {name}");
+        conformance::run_memory_neighbour_case(name, &db.store).await;
+        db.drop_db().await;
+    }
+}
+
 /// MOD-112 M1-M2's workspace read suite (`WORKSPACE_READ_CASES`, M1 plan D2-D5, M2 D2) run
 /// against `PgStore`, one database per case: every case writes.
 #[tokio::test]

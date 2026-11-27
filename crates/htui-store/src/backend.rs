@@ -21,7 +21,7 @@
 //! ever dialling Postgres again. Both claims are documented here and deliberately not covered by a
 //! compile-fail test: they are not worth a `trybuild` dependency.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use htui_core::model::CloseOutChecklist;
@@ -37,9 +37,13 @@ use htui_core::model::{
     StepGraphId, StepId, StepTail, ToolCallCount, UpstreamEntry, UserId, WaitingCandidate,
     WorkspaceId, WorkspaceSummary,
 };
-use htui_core::model::{IndexChanges, IndexedCollection, IndexerLease, LeaseTake, StepTranscript};
+use htui_core::model::{
+    IndexChanges, IndexedCollection, IndexerLease, LeaseTake, MemoryNeighbour,
+    MemoryNeighbourCheck, StepTranscript,
+};
 use htui_core::store::{
-    IndexChangesStore, IndexerLeaseStore, MemStore, ReadStore, Result, StoreError, WriteStore,
+    IndexChangesStore, IndexerLeaseStore, MemStore, MemoryNeighbourStore, ReadStore, Result,
+    StoreError, WriteStore,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -1247,6 +1251,52 @@ impl IndexChangesStore for Backend {
     }
 }
 
+/// MOD-167 M2 plan S11: the near-duplicate check rows go to the arm's store, `MemStore` for
+/// `--demo` and the overlay tests, Postgres online, because the indexer records through a
+/// [`Backend`] and the entry detail reads through it. Offline every method is refused with
+/// [`DATABASE_UNREACHABLE`], as the change read's are: the mirror holds no check rows, and an
+/// indexer that cannot hold its lease offline records nothing.
+impl MemoryNeighbourStore for Backend {
+    async fn memory_neighbour_checks(
+        &self,
+        collection: &IndexedCollection,
+        embedder: &Value,
+        entries: &[MemoryEntryId],
+    ) -> Result<BTreeSet<(MemoryEntryId, i32)>> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .memory_neighbour_checks(collection, embedder, entries)
+                    .await
+            }
+            Self::Online { pg, .. } => {
+                pg.memory_neighbour_checks(collection, embedder, entries)
+                    .await
+            }
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
+    async fn record_memory_neighbours(&self, check: &MemoryNeighbourCheck) -> Result<()> {
+        match self {
+            Self::Memory(store) => store.record_memory_neighbours(check).await,
+            Self::Online { pg, .. } => pg.record_memory_neighbours(check).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+
+    async fn memory_neighbours(
+        &self,
+        entry: MemoryEntryId,
+    ) -> Result<Option<Vec<MemoryNeighbour>>> {
+        match self {
+            Self::Memory(store) => store.memory_neighbours(entry).await,
+            Self::Online { pg, .. } => pg.memory_neighbours(entry).await,
+            Self::Offline { .. } => Err(orchestration_offline()),
+        }
+    }
+}
+
 /// The dispatch rule of plan D12: [`Backend::Online`] reads go to **Postgres**, never to the
 /// mirror — live reads come from the source of truth while it is reachable (ANA-9 §4.4's last
 /// paragraph) — and [`Backend::Offline`] reads come from the mirror.
@@ -1945,6 +1995,130 @@ mod tests {
             "index_transcripts",
         );
         refused(offline.index_events(&keys).await.map(drop), "index_events");
+        cache.close().await;
+    }
+
+    /// MOD-167 M2 plan S11: the neighbour checks forward in memory, so `Indexer::sync` records
+    /// through a memory backend and the entry detail reads back through it; offline each of the
+    /// three is refused with the orchestration-offline sentence, as the change read's are.
+    #[tokio::test]
+    async fn the_neighbour_checks_forward_in_memory_and_are_refused_offline() {
+        use std::collections::BTreeSet;
+
+        use htui_core::fixtures::ids;
+        use htui_core::model::{
+            IndexedCollection, MemoryBody, MemoryEntryId, MemoryKind, MemoryNeighbour,
+            MemoryNeighbourCheck, MemoryNeighbourScore, MemoryState, MemorySubject, NewMemoryEntry,
+        };
+        use htui_core::scrub::MinimalScrubber;
+        use htui_core::store::{MemoryNeighbourStore, StoreError, WriteStore};
+
+        use crate::writer::DATABASE_UNREACHABLE;
+
+        let scrubber = MinimalScrubber::new(Vec::<String>::new());
+        let store = MemStore::demo();
+        let mut entries = Vec::new();
+        for subject in ["First", "Second"] {
+            let entry = store
+                .create_memory_entry(
+                    ids::PROJECT_HTUI,
+                    NewMemoryEntry {
+                        id: MemoryEntryId::new(),
+                        kind: MemoryKind::Fact,
+                        subject: MemorySubject::new(subject, &scrubber).expect("a plain subject"),
+                        body: MemoryBody::new("A plain body.", &scrubber).expect("a plain body"),
+                        created_by: ids::USER,
+                        box_id: None,
+                    },
+                )
+                .await
+                .expect("the store takes the entry");
+            entries.push(entry);
+        }
+        let (first, second) = (entries[0].id, entries[1].id);
+        let collection = IndexedCollection::Workspace(ids::WORKSPACE_PLATFORM);
+        let embedder = serde_json::json!({"model": "mem-terms"});
+        let check = MemoryNeighbourCheck {
+            entry: first,
+            version: 1,
+            collection,
+            embedder: embedder.clone(),
+            neighbours: vec![MemoryNeighbourScore {
+                entry: second,
+                cosine: 0.75,
+            }],
+        };
+
+        let memory = Backend::memory(store);
+        assert_eq!(
+            memory
+                .memory_neighbour_checks(&collection, &embedder, &[first, second])
+                .await
+                .expect("checks in memory"),
+            BTreeSet::new(),
+            "nothing is checked yet"
+        );
+        assert_eq!(
+            memory
+                .memory_neighbours(first)
+                .await
+                .expect("neighbours in memory"),
+            None,
+            "an entry nobody has checked"
+        );
+        memory
+            .record_memory_neighbours(&check)
+            .await
+            .expect("record in memory");
+        assert_eq!(
+            memory
+                .memory_neighbour_checks(&collection, &embedder, &[first, second])
+                .await
+                .expect("checks in memory"),
+            BTreeSet::from([(first, 1)]),
+            "the recorded check counts"
+        );
+        assert_eq!(
+            memory
+                .memory_neighbours(first)
+                .await
+                .expect("neighbours in memory"),
+            Some(vec![MemoryNeighbour {
+                entry: second,
+                subject: "Second".to_owned(),
+                state: MemoryState::Active,
+                cosine: 0.75,
+            }]),
+            "the neighbour reads back with its current subject and state"
+        );
+
+        let root = tempfile::tempdir().expect("temp root");
+        let cache = cache(root.path()).await;
+        let offline = Backend::Offline {
+            cache: cache.clone(),
+            since: None,
+        };
+        let refused = |answer: Result<(), StoreError>, read: &str| {
+            assert!(
+                matches!(&answer, Err(StoreError::Unreachable(said)) if said == DATABASE_UNREACHABLE),
+                "{read} offline answered {answer:?}"
+            );
+        };
+        refused(
+            offline
+                .memory_neighbour_checks(&collection, &embedder, &[first])
+                .await
+                .map(drop),
+            "memory_neighbour_checks",
+        );
+        refused(
+            offline.record_memory_neighbours(&check).await,
+            "record_memory_neighbours",
+        );
+        refused(
+            offline.memory_neighbours(first).await.map(drop),
+            "memory_neighbours",
+        );
         cache.close().await;
     }
 }
