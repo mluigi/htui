@@ -214,8 +214,8 @@ pub enum RevealTarget {
     Draft {
         /// The draft.
         draft: DraftRef,
-        /// The proposing item: the waiting row's.
-        item: ItemId,
+        /// The proposing item, none for a coordinator's draft (MOD-136 M2 S6): the waiting row's.
+        item: Option<ItemId>,
         /// The draft's reference, `draft:7`.
         key: String,
     },
@@ -334,20 +334,23 @@ mod tests {
     }
 
     /// MOD-112 M5 D12: a draft reveal is routed to the Backlog, as an item's is, and its key is
-    /// the draft's reference.
+    /// the draft's reference; with or without the proposing item.
     #[test]
     fn a_draft_target_routes_as_an_item_and_keys_by_its_reference() {
         let draft = DraftRef {
             number: 7,
             id: htui_core::model::DraftId::new(),
         };
-        let target = RevealTarget::Draft {
-            draft,
-            item: ItemId::new(),
-            key: draft.to_string(),
-        };
-        assert_eq!(target.kind(), RevealKind::Item);
-        assert_eq!(target.key(), "draft:7");
+        // A coordinator turn's draft (MOD-136 M2 S6) has no proposing item: it routes the same.
+        for item in [Some(ItemId::new()), None] {
+            let target = RevealTarget::Draft {
+                draft,
+                item,
+                key: draft.to_string(),
+            };
+            assert_eq!(target.kind(), RevealKind::Item);
+            assert_eq!(target.key(), "draft:7");
+        }
     }
 
     /// MOD-118 M4 D12: a requirement draft reveal is routed to the Workspaces tab, as a

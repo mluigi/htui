@@ -1068,7 +1068,7 @@ async fn agy_draft(store: &MemStore) -> htui_core::model::Draft {
 fn draft_target(draft: &htui_core::model::Draft) -> RevealTarget {
     RevealTarget::Draft {
         draft: draft.reference(),
-        item: htui_core::fixtures::ids::HTUI_ANA_2,
+        item: Some(htui_core::fixtures::ids::HTUI_ANA_2),
         key: draft.reference().to_string(),
     }
 }

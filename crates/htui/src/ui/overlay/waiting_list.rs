@@ -5,7 +5,8 @@
 //! checklist (MOD-135 M2 D7). A `draft` row's `Enter` reveals the draft instead, which the
 //! Backlog opens as a prefilled item form (MOD-112 M5 D12), or, for a requirement draft, the
 //! Workspaces tab opens as its review form (MOD-118 M4 D12). A coordinator turn's row has no
-//! item: its `Enter` reveals the turn on the Chat tab (MOD-136 S9).
+//! item: its `Enter` reveals the turn on the Chat tab (MOD-136 S9); the turn's own draft reveals
+//! as any draft does, with no proposing item (M2 S6).
 //!
 //! Drawn on the MOD-115 kit: [`Modal`] is the frame, `kit::list` the rows (the `▌` gutter and the
 //! selection band mark the cursor), `kit::empty` the empty state, and the key hint sits on the
@@ -140,19 +141,35 @@ impl WaitingList {
             return;
         };
         // MOD-136 S9: a coordinator row has no item; it reveals its turn on the Chat tab. A turn
-        // row without a run (none is built) reveals nothing and leaves the list open.
+        // row without a run (none is built) reveals nothing and leaves the list open. A
+        // coordinator turn's draft (M2 S6) is the draft's to open, not the turn's: the same
+        // reveal as an item run's draft, with no proposing item.
         let (item, item_key) = match &row.subject {
             WaitingSubject::Coordinator(owner) => {
-                let Some(run) = row.run else {
-                    return;
+                let target = match row.reason {
+                    WaitingReason::Draft(draft) => RevealTarget::Draft {
+                        draft,
+                        item: None,
+                        key: draft.to_string(),
+                    },
+                    WaitingReason::RequirementDraft(draft) => RevealTarget::RequirementDraft {
+                        draft,
+                        key: draft.to_string(),
+                    },
+                    _ => {
+                        let Some(run) = row.run else {
+                            return;
+                        };
+                        RevealTarget::Coordinator {
+                            owner: *owner,
+                            run,
+                            step: row.step,
+                            key: row.display_key.clone(),
+                        }
+                    }
                 };
                 ctx.emit(Action::Overlay(OverlayAction::Close));
-                ctx.emit(Action::Reveal(RevealTarget::Coordinator {
-                    owner: *owner,
-                    run,
-                    step: row.step,
-                    key: row.display_key.clone(),
-                }));
+                ctx.emit(Action::Reveal(target));
                 return;
             }
             WaitingSubject::Item { item, item_key, .. } => (*item, item_key),
@@ -162,7 +179,7 @@ impl WaitingList {
         let target = match row.reason {
             WaitingReason::Draft(draft) => RevealTarget::Draft {
                 draft,
-                item,
+                item: Some(item),
                 key: draft.to_string(),
             },
             // MOD-118 M4 D12: a requirement draft opens in the Workspaces tab, not the Backlog.
@@ -1046,7 +1063,7 @@ mod tests {
                     *target,
                     RevealTarget::Draft {
                         draft: proposed,
-                        item: row.item().expect("an item row"),
+                        item: Some(row.item().expect("an item row")),
                         key: "draft:7".to_owned(),
                     }
                 );
@@ -1307,6 +1324,92 @@ mod tests {
                     }
                 );
                 assert_eq!(target.key(), "htui coordinator");
+            }
+            other => panic!("expected Close then Reveal: {other:?}"),
+        }
+    }
+
+    /// A coordinator turn's draft row (MOD-136 M2 S6): no item, keyed `htui coordinator`, its
+    /// reason `reason` over `draft`.
+    fn coordinator_draft(
+        draft: DraftRef,
+        reason: fn(DraftRef) -> WaitingReason,
+        text: &str,
+    ) -> WaitingRow {
+        WaitingRow {
+            reason: reason(draft),
+            text: text.to_owned(),
+            ..coordinator()
+        }
+    }
+
+    /// MOD-136 M2 S6: `Enter` on a coordinator turn's item draft closes the list and reveals the
+    /// draft with no proposing item, keyed by its reference: the Backlog opens its form as for
+    /// any draft, and a coordinator permission row beside it still reveals the turn.
+    #[test]
+    fn enter_on_a_coordinator_draft_row_reveals_the_draft_with_no_item() {
+        let proposed = DraftRef {
+            number: 7,
+            id: DraftId::new(),
+        };
+        let row = coordinator_draft(
+            proposed,
+            WaitingReason::Draft,
+            "draft:7 \u{b7} htui \u{b7} FEAT \u{b7} Title",
+        );
+        let bench = Bench::over(Some(view(vec![row.clone(), coordinator()])));
+        let rendered = bench.render(&WaitingList::new());
+        assert!(rendered.contains("htui coordinator"), "{rendered}");
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        match bench.emit.take().as_slice() {
+            [
+                Action::Overlay(OverlayAction::Close),
+                Action::Reveal(target),
+            ] => {
+                assert_eq!(
+                    *target,
+                    RevealTarget::Draft {
+                        draft: proposed,
+                        item: None,
+                        key: "draft:7".to_owned(),
+                    }
+                );
+                assert_eq!(target.key(), "draft:7");
+            }
+            other => panic!("expected Close then Reveal: {other:?}"),
+        }
+    }
+
+    /// MOD-136 M2 S6: `Enter` on a coordinator turn's requirement draft reveals it as any
+    /// requirement draft is: the Workspaces tab's review form.
+    #[test]
+    fn enter_on_a_coordinator_requirement_draft_row_reveals_the_requirement_draft() {
+        let proposed = DraftRef {
+            number: 9,
+            id: DraftId::new(),
+        };
+        let row = coordinator_draft(
+            proposed,
+            WaitingReason::RequirementDraft,
+            "draft:9 \u{b7} @platform \u{b7} new in ENT \u{b7} Fix",
+        );
+        let bench = Bench::over(Some(view(vec![row])));
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        match bench.emit.take().as_slice() {
+            [
+                Action::Overlay(OverlayAction::Close),
+                Action::Reveal(target),
+            ] => {
+                assert_eq!(
+                    *target,
+                    RevealTarget::RequirementDraft {
+                        draft: proposed,
+                        key: "draft:9".to_owned(),
+                    }
+                );
+                assert_eq!(target.key(), "draft:9");
             }
             other => panic!("expected Close then Reveal: {other:?}"),
         }
