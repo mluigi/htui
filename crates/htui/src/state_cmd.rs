@@ -1033,8 +1033,8 @@ pub struct WaitingRowDoc {
     pub position: usize,
 }
 
-/// One coordinator turn's waiting row (MOD-136 S9): a permission request of a coordinator turn,
-/// which has no item. Listed in `coordinator_rows`, never in `rows`.
+/// One coordinator turn's waiting row (MOD-136 S9): a permission request or a pending draft of a
+/// coordinator turn (M2 S6), which has no item. Listed in `coordinator_rows`, never in `rows`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WaitingCoordinatorRowDoc {
     /// The slug of the coordinator's project: `@<workspace>` for a workspace's coordinator.
@@ -1043,9 +1043,9 @@ pub struct WaitingCoordinatorRowDoc {
     pub coordinator: String,
     /// Why it waits.
     pub reason: ReasonDoc,
-    /// The turn's run: a permission row, the one kind a coordinator row has, always carries it,
-    /// but `WaitingRow::run` is an `Option` the row type cannot narrow, so the document says
-    /// `null` is possible rather than drop a row.
+    /// The turn's run: a permission or draft row, the two kinds a coordinator row has, always
+    /// carries it, but `WaitingRow::run` is an `Option` the row type cannot narrow, so the
+    /// document says `null` is possible rather than drop a row.
     pub run_id: Option<RunId>,
     /// The step; `null` when the row focuses a run or nothing.
     pub step_id: Option<StepId>,
@@ -2575,6 +2575,92 @@ mod tests {
                 lines[second].starts_with(&format!("{:<15} gate ", "MOD-4")),
                 "the key column is as wide as the longest: {text}"
             );
+        }
+    }
+
+    /// A coordinator turn's draft row (MOD-136 M2 S6): `coordinator_row`, waiting on `reason`.
+    fn coordinator_draft_row(n: u128, reason: WaitingReason, text: &str) -> WaitingRow {
+        WaitingRow {
+            reason,
+            text: text.into(),
+            ..coordinator_row(
+                n,
+                CoordinatorOwner::Project(project(0x10)),
+                "api coordinator",
+                demo_at(2, 23),
+            )
+        }
+    }
+
+    /// MOD-136 M2 S6: a coordinator turn's draft rows (an item draft's and a requirement draft's)
+    /// are in `coordinator_rows` with reason `draft` and the turn's run and step, and in no
+    /// item row; the human form prints their display key in the list's order.
+    #[test]
+    fn a_coordinator_draft_row_is_listed_in_coordinator_rows() {
+        let workspaces = [workspace()];
+        let target = first_workspace(&workspaces);
+        let keys = coordinator_keys();
+        let item_draft = coordinator_draft_row(
+            12,
+            WaitingReason::Draft(DRAFT_1),
+            "draft:1 \u{b7} agy \u{b7} MOD \u{b7} Title",
+        );
+        let requirement_draft = coordinator_draft_row(
+            13,
+            WaitingReason::RequirementDraft(DRAFT_1),
+            "draft:1 \u{b7} api \u{b7} new in ENT \u{b7} Why",
+        );
+        let mut rows = vec![item_draft, requirement_draft];
+        rows.extend(nine_rows());
+        let body = waiting_body(&target, &view(rows), now(), &keys);
+        let answer = Answer {
+            kind: Kind::Waiting,
+            outcome: Outcome::Waiting(body.clone()),
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&pretty(&answer)).expect("the answer is JSON");
+
+        assert_eq!(json["version"], 1);
+        assert_eq!(
+            json["coordinator_rows"],
+            serde_json::json!([
+                {
+                    "project": "api",
+                    "coordinator": "api",
+                    "reason": "draft",
+                    "run_id": RunId::from_uuid(Uuid::from_u128(0x20c)),
+                    "step_id": StepId::from_uuid(Uuid::from_u128(0x30c)),
+                    "step": "coordinator 0.1",
+                    "text": "draft:1 \u{b7} agy \u{b7} MOD \u{b7} Title",
+                    "since": "2026-09-03T23:00:00Z",
+                    "age_seconds": 3_600,
+                },
+                {
+                    "project": "api",
+                    "coordinator": "api",
+                    "reason": "draft",
+                    "run_id": RunId::from_uuid(Uuid::from_u128(0x20d)),
+                    "step_id": StepId::from_uuid(Uuid::from_u128(0x30d)),
+                    "step": "coordinator 0.1",
+                    "text": "draft:1 \u{b7} api \u{b7} new in ENT \u{b7} Why",
+                    "since": "2026-09-03T23:00:00Z",
+                    "age_seconds": 3_600,
+                },
+            ])
+        );
+        let item_rows = json["rows"].as_array().expect("rows");
+        assert_eq!(item_rows.len(), nine_rows().len(), "item rows only");
+        for item in item_rows {
+            assert!(item.get("item_id").is_some(), "{item}");
+        }
+
+        let text = human_waiting(&body);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2 + nine_rows().len(), "{text}");
+        for line in &lines[..2] {
+            let words: Vec<&str> = line.split_whitespace().take(3).collect();
+            assert_eq!(words, ["api", "coordinator", "draft"], "{text}");
+            assert!(line.contains("coordinator 0.1"), "{text}");
         }
     }
 

@@ -941,7 +941,8 @@ fn collect_clause(collect: &WaitingCollect) -> String {
 /// turn's permission request (MOD-136 S8) is a `Permission` row of the
 /// [`WaitingSubject::Coordinator`] subject, keyed by [`KeyQualifier::coordinator`] and sorted
 /// first in its project; it owns no run, so `active` (item work, S5) is not reduced by it. A
-/// coordinator draft has no row until M2.
+/// coordinator turn's pending draft (MOD-136 M2 S6) is the same: a `Draft` or `RequirementDraft`
+/// row of that subject, keyed and sorted as its permission row is, and `Enter` reveals the draft.
 #[must_use]
 pub fn waiting(
     scope: &Scope,
@@ -1239,16 +1240,22 @@ pub fn waiting(
     // MOD-112 M5 D11: one row per pending draft, on the proposing item and step; the target
     // rides in the text.
     for d in drafts {
-        // A coordinator turn's draft (MOD-136 M2 S6) has no item and no key: its row is built
-        // apart (T9), so this loop is the item runs' alone.
-        let WaitingSubject::Item {
-            item,
-            item_key,
-            key_prefix,
-            key_number,
-        } = &d.proposer
-        else {
-            continue;
+        // A coordinator turn's draft (MOD-136 M2 S6) has no item: empty key parts and `item: None`
+        // sort it first in its project beside the turn's permission rows, and its key is
+        // `<slug> coordinator`.
+        let (key_prefix, key_number, item, display_key) = match &d.proposer {
+            WaitingSubject::Item {
+                item,
+                item_key,
+                key_prefix,
+                key_number,
+            } => (
+                key_prefix.as_str(),
+                *key_number,
+                Some(*item),
+                keys.display(d.project, item_key),
+            ),
+            WaitingSubject::Coordinator(_) => ("", 0, None, keys.coordinator(d.project)),
         };
         let reason = match d.subject {
             DraftSubject::Item => WaitingReason::Draft(d.draft),
@@ -1256,9 +1263,9 @@ pub fn waiting(
         };
         let key = RowKey {
             project: project_at(d.project),
-            key_prefix: key_prefix.as_str(),
-            key_number: *key_number,
-            item: Some(*item),
+            key_prefix,
+            key_number,
+            item,
             run_missing: false,
             run: Some((d.run_queued_at, d.run_id)),
             step_missing: false,
@@ -1268,7 +1275,7 @@ pub fn waiting(
         let row = WaitingRow {
             subject: d.proposer.clone(),
             project: d.project,
-            display_key: keys.display(d.project, item_key),
+            display_key,
             run: Some(d.run_id),
             step: Some(d.step_id),
             step_label: slot_label(
@@ -4219,6 +4226,230 @@ mod tests {
         );
         assert_eq!(
             view.rows[1..],
+            without.rows[..],
+            "the item rows do not move"
+        );
+    }
+
+    /// `proposed`, proposed by the coordinator turn of `owner` instead (MOD-136 M2 S6): the turn's
+    /// subject, its project, and the coordinator's phase.
+    fn by_coordinator(owner: CoordinatorOwner, proposed: WaitingDraft) -> WaitingDraft {
+        WaitingDraft {
+            proposer: WaitingSubject::Coordinator(owner),
+            project: owner.project(),
+            phase_name: "coordinator".to_owned(),
+            ..proposed
+        }
+    }
+
+    /// MOD-136 M2 S6: a coordinator turn's item draft and requirement draft are `Draft` and
+    /// `RequirementDraft` rows of the `Coordinator` subject, keyed `<slug> coordinator`, labelled
+    /// by the turn's step, their text as an item run's draft's; they own no run.
+    #[test]
+    fn a_coordinator_draft_is_a_coordinator_row() {
+        let api = ids::PROJECT_HTUI;
+        let owner = CoordinatorOwner::Project(api);
+        let anchor = item("FEAT", 1, api, Status::Open);
+        let run = coordinator_run(1, owner, 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let on = (&anchor, &run, &live);
+        let proposed = by_coordinator(
+            owner,
+            draft(&anchor, &run, &live, 3, ("agy", Some("FEAT"), "Title"), 30),
+        );
+        let amend = by_coordinator(
+            owner,
+            requirement_draft(
+                on,
+                9,
+                "@platform",
+                (RequirementDraftOp::Amend, "W-PLT-1"),
+                ("Tighten the wording.", 31),
+            ),
+        );
+        let keys = KeyQualifier::new([(api, "api".to_owned(), vec!["FEAT".to_owned()])]);
+
+        let view = waiting(
+            &scope(&[api]),
+            1,
+            &[],
+            Some(&[]),
+            &[amend.clone(), proposed.clone()],
+            &[],
+            &keys,
+        );
+
+        let row = |proposed: &WaitingDraft, reason, text: &str| WaitingRow {
+            subject: WaitingSubject::Coordinator(owner),
+            project: api,
+            display_key: "api coordinator".to_owned(),
+            run: Some(run.id),
+            step: Some(live.id),
+            step_label: "coordinator 0.1".to_owned(),
+            reason,
+            text: text.to_owned(),
+            since: proposed.created_at,
+        };
+        assert_eq!(
+            view.rows,
+            [
+                row(
+                    &proposed,
+                    WaitingReason::Draft(proposed.draft),
+                    "draft:3 · agy · FEAT · Title",
+                ),
+                row(
+                    &amend,
+                    WaitingReason::RequirementDraft(amend.draft),
+                    "draft:9 · @platform · amend W-PLT-1 · Tighten the wording.",
+                ),
+            ]
+        );
+        assert_eq!(view.rows[0].item(), None);
+        assert_eq!(view.rows[0].item_key(), "");
+        assert_eq!(view.waiting(), 2, "a coordinator draft waits on a person");
+        assert_eq!(view.working, 1, "a coordinator draft owns no run");
+    }
+
+    /// MOD-136 M2 S6: a workspace coordinator's draft reads `@platform coordinator` and sits in
+    /// the scope row's project.
+    #[test]
+    fn a_workspace_coordinator_draft_reads_at_platform_coordinator() {
+        let scope_row = ProjectId::from_uuid(Uuid::from_u128(0x5c0));
+        let owner = CoordinatorOwner::Workspace {
+            workspace: ids::WORKSPACE_PLATFORM,
+            scope_row,
+        };
+        let anchor = item("FEAT", 1, scope_row, Status::Open);
+        let run = coordinator_run(1, owner, 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let proposed = by_coordinator(
+            owner,
+            draft(&anchor, &run, &live, 4, ("htui", Some("FEAT"), "Title"), 0),
+        );
+        let keys = KeyQualifier::new([(scope_row, "@platform".to_owned(), Vec::new())]);
+
+        let view = waiting(
+            &scope(&[ids::PROJECT_HTUI, scope_row]),
+            0,
+            &[],
+            Some(&[]),
+            std::slice::from_ref(&proposed),
+            &[],
+            &keys,
+        );
+
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].display_key, "@platform coordinator");
+        assert_eq!(view.rows[0].project, scope_row);
+        assert_eq!(
+            view.rows[0].subject,
+            WaitingSubject::Coordinator(owner),
+            "the subject names the owner, scope row and workspace"
+        );
+        assert_eq!(view.rows[0].reason, WaitingReason::Draft(proposed.draft));
+    }
+
+    /// MOD-136 M2 S6: a coordinator's drafts sort first in their project beside its permission
+    /// rows (permission, draft, requirement draft, one turn's step), before every item row; the
+    /// item rows and `working` do not move for them.
+    #[test]
+    fn coordinator_drafts_sort_first_in_their_project_beside_its_permissions() {
+        let api = ids::PROJECT_HTUI;
+        let owner = CoordinatorOwner::Project(api);
+        let blocked = item("FEAT", 1, api, Status::Blocked);
+        let tool = item("TOOL", 1, api, Status::Open);
+        let tool_run = run(5, &tool, RunStatus::Running, Some(snapshot(1)), 3);
+        let tool_step = step(5, &tool_run, (0, 1, 0), StepStatus::Running);
+        // The coordinator's run is the newest, its drafts the latest: only its subject puts them
+        // first.
+        let coord_run = coordinator_run(9, owner, 20);
+        let coord_step = step(9, &coord_run, (0, 1, 0), StepStatus::Running);
+        let perms = [coordinator_permission(
+            owner,
+            &coord_run,
+            &coord_step,
+            "edit: a",
+            30,
+        )];
+        let item_draft = draft(
+            &tool,
+            &tool_run,
+            &tool_step,
+            2,
+            ("htui", Some("TOOL"), "Item"),
+            1,
+        );
+        let coordinator_item_draft = by_coordinator(
+            owner,
+            draft(
+                &tool,
+                &coord_run,
+                &coord_step,
+                7,
+                ("htui", Some("FEAT"), "Mine"),
+                40,
+            ),
+        );
+        let coordinator_requirement = by_coordinator(
+            owner,
+            requirement_draft(
+                (&tool, &coord_run, &coord_step),
+                1,
+                "htui",
+                (RequirementDraftOp::New, "ENT"),
+                ("A", 41),
+            ),
+        );
+        let candidates = [candidate(&blocked, Vec::new())];
+        let all = [
+            item_draft.clone(),
+            coordinator_requirement.clone(),
+            coordinator_item_draft.clone(),
+        ];
+
+        let view = waiting(
+            &scope(&[api]),
+            2,
+            &candidates,
+            Some(&perms),
+            &all,
+            &[],
+            &KeyQualifier::default(),
+        );
+
+        let order: Vec<(Option<ItemId>, WaitingReason)> = view
+            .rows
+            .iter()
+            .map(|row| (row.item(), row.reason))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (None, WaitingReason::Permission),
+                (None, WaitingReason::Draft(coordinator_item_draft.draft)),
+                (
+                    None,
+                    WaitingReason::RequirementDraft(coordinator_requirement.draft)
+                ),
+                (Some(blocked.id), WaitingReason::Unblock),
+                (Some(tool.id), WaitingReason::Draft(item_draft.draft)),
+            ]
+        );
+        assert_eq!(view.working, 2, "no coordinator row owns a run");
+
+        let without = waiting(
+            &scope(&[api]),
+            2,
+            &candidates,
+            Some(&[]),
+            &all[..1],
+            &[],
+            &KeyQualifier::default(),
+        );
+        assert_eq!(without.working, view.working, "they add nothing");
+        assert_eq!(
+            view.rows[3..],
             without.rows[..],
             "the item rows do not move"
         );
