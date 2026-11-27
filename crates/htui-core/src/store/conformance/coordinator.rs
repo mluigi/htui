@@ -353,6 +353,73 @@ pub(super) async fn a_coordinator_turn_must_name_its_owner_rightly<S: WriteStore
         CoordinatorStart::Started,
         "{CASE}: the refusals left the owner free"
     );
+
+    // The owner now has a live turn, and `valid` is stored. A box, user or agent that names no
+    // row is still refused before the live turn or the stored spec is looked at: on a new run that
+    // finds the live turn (it would answer `Live`), and on a replay of `valid` (it would answer
+    // `Started`). `unknown_box` and `unknown_agent` above share `valid`'s ids, so they are
+    // the replays; the nil user is a refusal on both stores.
+    let nil_user = CoordinatorRunSpec {
+        started_by: UserId::default(),
+        ..valid.clone()
+    };
+    let fresh = coordinator_spec(CoordinatorOwner::Project(ids::PROJECT_HTUI));
+    let beside_live = [
+        (
+            "box",
+            CoordinatorRunSpec {
+                target_box_id: BoxId::new(),
+                ..fresh.clone()
+            },
+        ),
+        (
+            "user",
+            CoordinatorRunSpec {
+                started_by: UserId::default(),
+                ..fresh.clone()
+            },
+        ),
+        (
+            "agent",
+            CoordinatorRunSpec {
+                agent_id: AgentId::new(),
+                ..fresh.clone()
+            },
+        ),
+    ];
+    for (what, spec) in &beside_live {
+        let refused = store.start_coordinator_run(spec).await;
+        assert!(
+            matches!(refused, Err(StoreError::Constraint(_))),
+            "{CASE}: an unknown {what} beside a live turn is a constraint, got {refused:?}"
+        );
+    }
+    for (what, spec) in [
+        ("box", &unknown_box),
+        ("user", &nil_user),
+        ("agent", &unknown_agent),
+    ] {
+        let refused = store.start_coordinator_run(spec).await;
+        assert!(
+            matches!(refused, Err(StoreError::Constraint(_))),
+            "{CASE}: an unknown {what} on a replay is a constraint, got {refused:?}"
+        );
+    }
+    assert_eq!(
+        store.run(fresh.run_id).await.expect(CASE),
+        None,
+        "{CASE}: the refusals beside a live turn wrote no run"
+    );
+    assert_eq!(
+        store.run_steps(valid.run_id).await.expect(CASE).len(),
+        1,
+        "{CASE}: and the replays left the stored turn its one step"
+    );
+    assert_eq!(
+        store.start_coordinator_run(&valid).await.expect(CASE),
+        CoordinatorStart::Started,
+        "{CASE}: a replay of the stored spec still answers Started"
+    );
 }
 
 /// What the graph-run readers answer for the items under test, in one value to compare.

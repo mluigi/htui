@@ -866,6 +866,10 @@ impl PgStore {
     ///
     /// The project's `owner_workspace_id` and slug are read first (no row: the `run.project_id`
     /// reference sentence `start_chat_run` answers with) and the owner is checked against them (S3).
+    /// Then one read finds whether the box, the user and the agent exist, and the first that does
+    /// not is refused in `MemStore`'s words and order, before anything is inserted: a start that
+    /// finds the owner's live turn or is a replay inserts nothing, so the foreign keys would never
+    /// see its ids (the `23503` stays the backstop for one deleted after that read).
     /// The run is inserted `ON CONFLICT DO NOTHING RETURNING id`, without a conflict target, so the
     /// one statement covers its primary key and `uq_run_coordinator_live`: `kind 'coordinator'`,
     /// `mode 'manual'`, `status 'running'`, `item_id NULL`, `workspace_id` and `project_id` the owner's,
@@ -881,7 +885,8 @@ impl PgStore {
     /// # Errors
     ///
     /// [`StoreError::Constraint`] for an owner that is wrong (S3) or a project, box, user or agent
-    /// that does not exist (`23503`); [`StoreError::Backend`] if the owner's turns keep ending
+    /// that does not exist (read up front, or `23503` for one deleted since); [`StoreError::Backend`]
+    /// if the owner's turns keep ending
     /// under the insert.
     pub(super) async fn start_coordinator_run_impl(
         &self,
@@ -917,6 +922,36 @@ impl PgStore {
                 )));
             }
             CoordinatorOwner::Project(_) | CoordinatorOwner::Workspace { .. } => {}
+        }
+
+        let known = sqlx::query!(
+            r#"SELECT EXISTS (SELECT 1 FROM box WHERE id = $1) AS "box_known!",
+                      EXISTS (SELECT 1 FROM app_user WHERE id = $2) AS "user_known!",
+                      EXISTS (SELECT 1 FROM agent WHERE id = $3) AS "agent_known!""#,
+            spec.target_box_id.as_uuid(),
+            spec.started_by.as_uuid(),
+            spec.agent_id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if !known.box_known {
+            return Err(StoreError::Constraint(format!(
+                "run.target_box_id `{}` references no box",
+                spec.target_box_id
+            )));
+        }
+        if !known.user_known {
+            return Err(StoreError::Constraint(unknown_author(
+                "run.started_by",
+                spec.started_by,
+            )));
+        }
+        if !known.agent_known {
+            return Err(StoreError::Constraint(format!(
+                "run_step.agent_id `{}` references no agent",
+                spec.agent_id
+            )));
         }
 
         for _attempt in 0..2 {
