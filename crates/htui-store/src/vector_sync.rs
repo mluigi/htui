@@ -3954,7 +3954,7 @@ mod tests {
         }
         async fn memory_neighbours(
             &self,
-            entry: htui_core::model::MemoryEntryId,
+            entry: MemoryEntryId,
             projects: &[ProjectId],
             limit: u64,
         ) -> Result<Vec<crate::vector::Neighbour>, StoreError> {
@@ -4821,9 +4821,9 @@ mod tests {
         let changes = IndexChanges {
             projects: BTreeMap::from([(
                 ids::PROJECT_HTUI,
-                htui_core::model::ProjectChanges {
+                ProjectChanges {
                     memory_entries: BTreeSet::from([era.id, fresh.id]),
-                    ..htui_core::model::ProjectChanges::default()
+                    ..ProjectChanges::default()
                 },
             )]),
         };
@@ -5003,9 +5003,9 @@ mod tests {
         IndexChanges {
             projects: BTreeMap::from([(
                 project,
-                htui_core::model::ProjectChanges {
+                ProjectChanges {
                     memory_entries: entries.iter().copied().collect(),
-                    ..htui_core::model::ProjectChanges::default()
+                    ..ProjectChanges::default()
                 },
             )]),
         }
