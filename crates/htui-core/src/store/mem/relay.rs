@@ -1,4 +1,4 @@
-//! The `relay` topic of `mem`.
+//! `State`'s permissions, relay view, commands to cancel and follow-ups.
 
 use super::*;
 

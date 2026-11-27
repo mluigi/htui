@@ -1,4 +1,5 @@
-//! Settings, the queue setting and the Qdrant URL, and the queue itself: `impl WriteStore for PgStore` bodies and the inherent members behind them (CLEAN-13 M3).
+//! Settings, the queue setting and the Qdrant URL, and the queue itself: `impl WriteStore for
+//! PgStore` bodies and the inherent members behind them (CLEAN-13 M3).
 
 use super::*;
 

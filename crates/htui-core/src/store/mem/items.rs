@@ -1,4 +1,4 @@
-//! The `items` topic of `mem`.
+//! `State`'s reads and item writes: step events, agents, boxes and chat runs.
 
 use super::*;
 

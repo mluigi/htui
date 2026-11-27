@@ -1,4 +1,5 @@
-//! The `runs` topic of `mem`.
+//! `State`'s graph runs: create, claim, leases, stop and resume, children, steps, plans and
+//! commands.
 
 use super::*;
 

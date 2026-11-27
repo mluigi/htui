@@ -1,4 +1,4 @@
-//! The `requirements` topic of `mem`.
+//! `State`'s requirements, their citations and document links.
 
 use super::*;
 

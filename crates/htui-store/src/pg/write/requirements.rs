@@ -1,4 +1,5 @@
-//! Requirements: the spec, areas, mint, amend, withdraw, cite and reconfirm: `impl WriteStore for PgStore` bodies and the requirement helpers (CLEAN-13 M3).
+//! Requirements: the spec, areas, mint, amend, withdraw, cite and reconfirm: `impl WriteStore for
+//! PgStore` bodies and the requirement helpers (CLEAN-13 M3).
 
 use super::*;
 

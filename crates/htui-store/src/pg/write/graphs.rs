@@ -1,4 +1,5 @@
-//! Step graphs, their phases, edges and parts: `impl WriteStore for PgStore` bodies and the graph helpers (CLEAN-13 M3).
+//! Step graphs, their phases, edges and parts: `impl WriteStore for PgStore` bodies and the graph
+//! helpers (CLEAN-13 M3).
 
 use super::*;
 

@@ -1,4 +1,4 @@
-//! The `write_store` topic of `mem`.
+//! `impl WriteStore for MemStore`: each trait member locks the state and calls `State`.
 
 use super::*;
 

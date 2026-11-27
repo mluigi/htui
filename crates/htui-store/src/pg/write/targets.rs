@@ -1,4 +1,5 @@
-//! Targets and box bindings: `impl WriteStore for PgStore` bodies and the target helpers (CLEAN-13 M3).
+//! Targets and box bindings: `impl WriteStore for PgStore` bodies and the target helpers (CLEAN-13
+//! M3).
 
 use super::*;
 

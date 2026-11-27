@@ -1,4 +1,5 @@
-//! Commands: enqueue and claim, refusals, gate answers, retries, fan-out selection, promotion, openings, accept and unblock, close-out and cancel.
+//! Commands: enqueue and claim, refusals, gate answers, retries, fan-out selection, promotion,
+//! openings, accept and unblock, close-out and cancel.
 
 use super::*;
 

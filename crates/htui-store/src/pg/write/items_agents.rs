@@ -1,4 +1,5 @@
-//! Items, agents and their boxes, and the chat-run and step-prompt writes: `impl WriteStore for PgStore` bodies and their helpers (CLEAN-13 M3).
+//! Items, agents and their boxes, and the chat-run and step-prompt writes: `impl WriteStore for
+//! PgStore` bodies and their helpers (CLEAN-13 M3).
 
 use super::*;
 

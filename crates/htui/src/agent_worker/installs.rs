@@ -1,4 +1,5 @@
-//! Tool paths, plans, installs, target installs, tool plans, the catalogue update, tool versions and bundle readiness.
+//! Tool paths, plans, installs, target installs, tool plans, the catalogue update, tool versions
+//! and bundle readiness.
 
 use super::*;
 

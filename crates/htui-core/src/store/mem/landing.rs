@@ -1,4 +1,5 @@
-//! The `landing` topic of `mem`.
+//! `State`'s landing: documents, promote, park, fail and finish, integrations, collects, close-out,
+//! links and notes.
 
 use super::*;
 

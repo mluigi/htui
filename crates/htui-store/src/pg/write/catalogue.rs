@@ -1,4 +1,5 @@
-//! The catalogue: prompt templates, skills, personas, MCP servers, commands and env presets: `impl WriteStore for PgStore` bodies and helpers (CLEAN-13 M3).
+//! The catalogue: prompt templates, skills, personas, MCP servers, commands and env presets: `impl
+//! WriteStore for PgStore` bodies and helpers (CLEAN-13 M3).
 
 use super::*;
 

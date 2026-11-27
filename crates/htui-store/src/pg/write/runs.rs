@@ -1,4 +1,5 @@
-//! Runs, their leases, stops, resumes, waits and fan-out children: `impl WriteStore for PgStore` bodies and the run helpers (CLEAN-13 M3).
+//! Runs, their leases, stops, resumes, waits and fan-out children: `impl WriteStore for PgStore`
+//! bodies and the run helpers (CLEAN-13 M3).
 
 use super::*;
 

@@ -1,4 +1,5 @@
-//! A step's settle and cleanup, prompt assembly, phase specs, sessions, env files, `drive_once` and row lookups.
+//! A step's settle and cleanup, prompt assembly, phase specs, sessions, env files, `drive_once` and
+//! row lookups.
 
 use super::*;
 

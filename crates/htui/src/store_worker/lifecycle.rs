@@ -1,4 +1,5 @@
-//! The `lifecycle` topic of `store_worker`.
+//! The worker's lifecycle: spawning, hosting the runtimes, beats, dial, online and offline, hints
+//! and the refresher.
 
 use super::*;
 

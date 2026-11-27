@@ -1,4 +1,5 @@
-//! The `reply` topic of `store_worker`.
+//! `StoreReply` and the frames it carries: queue writes, write outcomes, chat, install and auth
+//! frames.
 
 use super::*;
 

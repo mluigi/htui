@@ -1,4 +1,5 @@
-//! The `catalogue` topic of `mem`.
+//! `State`'s catalogue: skills, MCP servers, commands, env presets, personas, settings and the box
+//! probe spec.
 
 use super::*;
 

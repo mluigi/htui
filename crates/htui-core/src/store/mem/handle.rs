@@ -1,4 +1,5 @@
-//! The `handle` topic of `mem`.
+//! `MemStore` itself: constructors, the fixture readers, the inherent reads, the queue and the test
+//! seams.
 
 use super::*;
 

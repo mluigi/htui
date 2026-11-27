@@ -1,4 +1,4 @@
-//! The `request` topic of `store_worker`.
+//! `StoreRequest`: every request the store worker serves, and its names.
 
 use super::*;
 

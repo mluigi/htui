@@ -1,4 +1,5 @@
-//! The request verbs: probes, tool paths, preview, checks, installs, auth, tool versions, readiness, catalogue and components.
+//! The request verbs: probes, tool paths, preview, checks, installs, auth, tool versions,
+//! readiness, catalogue and components.
 
 use super::*;
 

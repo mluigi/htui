@@ -1,4 +1,5 @@
-//! The walk: cursor, subgraph children, resume, admission, a live step and its session, integrate and verify.
+//! The walk: cursor, subgraph children, resume, admission, a live step and its session, integrate
+//! and verify.
 
 use super::*;
 

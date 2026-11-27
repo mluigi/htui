@@ -1,4 +1,4 @@
-//! The `memory` topic of `mem`.
+//! Memory entries: `MemoryEdit`, and `State`'s edits, revisions, showings and run memory.
 
 use super::*;
 

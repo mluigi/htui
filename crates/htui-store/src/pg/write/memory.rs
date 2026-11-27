@@ -1,4 +1,5 @@
-//! Memory entries: writes, revisions, run capture, suspicion and showings: `impl WriteStore for PgStore` bodies and the memory helpers (CLEAN-13 M3).
+//! Memory entries: writes, revisions, run capture, suspicion and showings: `impl WriteStore for
+//! PgStore` bodies and the memory helpers (CLEAN-13 M3).
 
 use super::*;
 

@@ -1,4 +1,5 @@
-//! Workspaces, projects, repos and item kinds, and the reach counts their deletes take: `impl WriteStore for PgStore` bodies and helpers (CLEAN-13 M3).
+//! Workspaces, projects, repos and item kinds, and the reach counts their deletes take: `impl
+//! WriteStore for PgStore` bodies and helpers (CLEAN-13 M3).
 
 use super::*;
 

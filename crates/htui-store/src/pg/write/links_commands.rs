@@ -1,4 +1,5 @@
-//! Step documents and notes, links, and the command queue with its logs: `impl WriteStore for PgStore` bodies and the link helpers (CLEAN-13 M3).
+//! Step documents and notes, links, and the command queue with its logs: `impl WriteStore for
+//! PgStore` bodies and the link helpers (CLEAN-13 M3).
 
 use super::*;
 

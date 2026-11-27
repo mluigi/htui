@@ -1,4 +1,4 @@
-//! The `reach` topic of `mem`.
+//! `State`'s workspace graphs, reach, and the workspace and project deletes.
 
 use super::*;
 

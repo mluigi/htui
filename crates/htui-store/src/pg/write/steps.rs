@@ -1,4 +1,5 @@
-//! Steps and what a run records on them: transitions, gates, fan-out, isolation, commits, plans and command runs: `impl WriteStore for PgStore` bodies and the step helpers (CLEAN-13 M3).
+//! Steps and what a run records on them: transitions, gates, fan-out, isolation, commits, plans and
+//! command runs: `impl WriteStore for PgStore` bodies and the step helpers (CLEAN-13 M3).
 
 use super::*;
 

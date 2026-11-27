@@ -1,4 +1,4 @@
-//! The `targets` topic of `mem`.
+//! `State`'s targets, child boxes, remote binds and liveness.
 
 use super::*;
 

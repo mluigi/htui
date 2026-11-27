@@ -1,4 +1,5 @@
-//! Documents, run end, integrations, collects and close-out: `impl WriteStore for PgStore` bodies and the landing helpers (CLEAN-13 M3).
+//! Documents, run end, integrations, collects and close-out: `impl WriteStore for PgStore` bodies
+//! and the landing helpers (CLEAN-13 M3).
 
 use super::*;
 

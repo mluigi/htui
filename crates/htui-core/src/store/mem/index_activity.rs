@@ -1,4 +1,4 @@
-//! The `index_activity` topic of `mem`.
+//! `State`'s index feed, indexer lease, activity and worker logs.
 
 use super::*;
 

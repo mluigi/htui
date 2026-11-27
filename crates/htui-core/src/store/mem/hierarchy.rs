@@ -1,4 +1,4 @@
-//! The `hierarchy` topic of `mem`.
+//! `State`'s workspaces, projects, repos, item kinds, graphs, phases and prompt templates.
 
 use super::*;
 
