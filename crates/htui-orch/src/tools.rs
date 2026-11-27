@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use htui_agent::driver::{
     DriverCaps, McpServerSpec, PermissionDefault, PermissionMatch, PermissionPolicy, PermissionRule,
@@ -172,12 +173,35 @@ impl ToolLease {
 /// the default `ask` a human sees it; `permission_prompt` is `claude-cli`'s own permission channel.
 /// MOD-152 D9: `command_start` runs one too and `command_cancel` ends one, so both ask;
 /// `command_wait` and `command_output_read` run nothing and are pre-approved.
-pub const ASKING_TOOLS: [&str; 4] = [
+/// MOD-136 M2 S9: `item_enqueue` starts a run, so a person allows it (ANA-34 §7.1).
+pub const ASKING_TOOLS: [&str; 5] = [
     "command_run",
     "command_start",
     "command_cancel",
+    "item_enqueue",
     "permission_prompt",
 ];
+
+/// MOD-136 M2 S9: what [`RunStarter::start_run`] answers: the new run's id, or the refusal
+/// sentence.
+pub type StartFuture<'a> = Pin<Box<dyn Future<Output = Result<RunId, String>> + Send + 'a>>;
+
+/// MOD-136 M2 S9: the host's way to start a run for `item_enqueue`, so the tool server never
+/// reaches the store's `create_run` (which skips the engine's checks). Object-safe,
+/// `Send + Sync`.
+///
+/// `start_run` starts a run of `item` as the Runs pane's start does, `Command::StartRun` in
+/// `manual` mode over the item's default scope, the engine's deterministic `enqueue_on` checks
+/// first; `Err` is the refusal sentence. `workspace` is the workspace the asking session's run
+/// was queued from (`ToolScope::workspace_id`).
+pub trait RunStarter: Send + Sync {
+    /// Starts a run of `item`.
+    ///
+    /// # Errors
+    ///
+    /// The refusal sentence, which `item_enqueue` answers as `refused: <sentence>`.
+    fn start_run(&self, item: ItemId, workspace: Option<WorkspaceId>) -> StartFuture<'_>;
+}
 
 /// MOD-11 R1 M2: `tool` of the MCP server `server` as an agent calls it — and as both transports
 /// title the call a permission request names: `mcp__<server>__<tool>`.
@@ -701,8 +725,9 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        ASKING_TOOLS, EnvPlan, ExtraDirRefusal, McpPlan, McpTools, ToolLease, ToolScope,
-        apply_mcp_tools, frozen_commands, plan_env, plan_mcp, pre_approve, pre_approve_server,
+        ASKING_TOOLS, EnvPlan, ExtraDirRefusal, McpPlan, McpTools, RunStarter, StartFuture,
+        ToolLease, ToolScope, apply_mcp_tools, frozen_commands, plan_env, plan_mcp, pre_approve,
+        pre_approve_server,
     };
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -797,6 +822,7 @@ mod tests {
             "command_wait",
             "command_cancel",
             "command_output_read",
+            "item_enqueue",
             "permission_prompt",
         ]);
         pre_approve(&mut policy, &lease);
@@ -864,18 +890,46 @@ mod tests {
         );
     }
 
-    /// MOD-152 D9: the asking set is exactly the tools that run or stop a command and the CLI's
-    /// own permission channel; the two read-only command tools are pre-approved.
+    /// MOD-152 D9, MOD-136 M2 S9: the asking set is exactly the tools that run or stop a command,
+    /// the CLI's own permission channel and the request to start a run (ANA-34 §7.1: a person
+    /// allows it); the two read-only command tools are pre-approved.
     #[test]
-    fn the_asking_tools_are_the_command_runners_and_the_permission_channel() {
+    fn the_asking_tools_are_the_command_runners_the_permission_channel_and_the_enqueue_request() {
         assert_eq!(
             ASKING_TOOLS,
             [
                 "command_run",
                 "command_start",
                 "command_cancel",
+                "item_enqueue",
                 "permission_prompt"
             ]
+        );
+    }
+
+    /// MOD-136 M2 S9: `RunStarter` is object safe, so a host hands the tool server an
+    /// `Arc<dyn RunStarter>`, and its refusal sentence reaches the caller as it was written.
+    #[tokio::test]
+    async fn a_run_starter_is_object_safe_and_answers_its_refusal() {
+        use htui_core::fixtures::ids;
+
+        struct Refusing;
+        impl RunStarter for Refusing {
+            fn start_run(
+                &self,
+                _item: htui_core::model::ItemId,
+                _workspace: Option<htui_core::model::WorkspaceId>,
+            ) -> StartFuture<'_> {
+                Box::pin(async { Err("item `HTUI-FEAT-1` is closed".to_owned()) })
+            }
+        }
+
+        let starter: Arc<dyn RunStarter> = Arc::new(Refusing);
+        assert_eq!(
+            starter
+                .start_run(ids::HTUI_FEAT_1, Some(ids::WORKSPACE_PLATFORM))
+                .await,
+            Err("item `HTUI-FEAT-1` is closed".to_owned())
         );
     }
 

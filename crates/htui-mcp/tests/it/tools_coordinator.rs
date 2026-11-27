@@ -1,0 +1,730 @@
+//! MOD-136 M2 T6: the coordinator's two reads, `run_query` and `waiting_query`, through
+//! `McpHost::client` (M2 S7, S8, S10; `R-ORCH-14`, `R-MCP-1`, `R-ID-6`).
+//!
+//! The host is `McpHost<Backend>` over a `MemStore::demo()`, as `tools_read.rs` hosts it. A
+//! coordinator's scope is a turn M1's `start_coordinator_run` minted on a demo project, opened with
+//! `StepFence::Unleased`, no item, `coordinator: Some(owner)`. The demo's `htui` holds an item in
+//! nearly every display state, so the reads are checked against it: the below set is the owner's
+//! own project (M2), never `agy` or the `@platform` scope row beside it in the workspace.
+
+use chrono::{TimeDelta, Utc};
+use htui_core::fixtures::ids;
+use htui_core::model::{
+    Claim, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart, DraftId, GraphSnapshot,
+    IntegrateMode, IntegrateSnapshot, IntegrationState, Isolation, ItemId, ItemKindId, ItemState,
+    NewDraft, NewItem, NewRepo, NewRun, NewRunStep, NewStatusRequest, ProjectId, Repo, RepoId,
+    RunId, RunMode, RunStatus, RunStepCommit, SnapshotGraph, SnapshotSettings, Status,
+    StatusRequestId, StepId, StepRole, StepStatus, Transport, Vcs,
+};
+use htui_core::prompt::render::HostnameLine;
+use htui_core::store::{DraftStore, MemStore, ReadStore, StepFence, WriteStore};
+use htui_mcp::protocol::CallResult;
+use htui_mcp::{ENV_TOKEN, McpClient, McpHost};
+use htui_orch::tools::{ToolHost, ToolLease, ToolScope};
+use htui_store::Backend;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+/// `htui`'s own coordinator: the owner every case but the workspace one uses.
+const HTUI: CoordinatorOwner = CoordinatorOwner::Project(ids::PROJECT_HTUI);
+
+/// A phase step's scope in `htui` on `item`; the run and step need not exist for a read.
+fn step_scope(item: ItemId) -> ToolScope {
+    ToolScope {
+        run_id: RunId::new(),
+        step_id: StepId::new(),
+        project_id: ids::PROJECT_HTUI,
+        workspace_id: None,
+        item_id: Some(item),
+        box_id: ids::BOX,
+        work_box_id: ids::BOX,
+        user: ids::USER,
+        fence: StepFence::Lease(Uuid::new_v4()),
+        output_kind: Some("plan".to_owned()),
+        hostname: HostnameLine::Omitted,
+        command_queue: false,
+        cwd: std::env::temp_dir(),
+        extra_dirs: Vec::new(),
+        transport: Transport::Acp,
+        toolbox_writes: false,
+        coordinator: None,
+    }
+}
+
+/// A coordinator turn of `owner` started on the store, and the scope of its one step: no item, no
+/// lease, the reach of its owner's project and workspace (`workspace_id: owner.workspace()`).
+async fn coordinator_scope(store: &MemStore, owner: CoordinatorOwner) -> ToolScope {
+    let spec = CoordinatorRunSpec::mint(
+        owner,
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    assert_eq!(
+        store
+            .start_coordinator_run(&spec)
+            .await
+            .expect("the turn starts"),
+        CoordinatorStart::Started
+    );
+    ToolScope {
+        run_id: spec.run_id,
+        step_id: spec.step_id,
+        project_id: owner.project(),
+        workspace_id: owner.workspace(),
+        item_id: None,
+        output_kind: None,
+        fence: StepFence::Unleased,
+        coordinator: Some(owner),
+        ..step_scope(ids::HTUI_ANA_2)
+    }
+}
+
+/// A host over `store` with no concept index.
+fn host(store: &MemStore) -> McpHost<Backend> {
+    McpHost::new(Backend::memory(store.clone())).expect("a host")
+}
+
+/// A live session on `scope` and its initialised client. The host and the lease must outlive the
+/// client's calls: dropping either ends the session.
+async fn open(host: &McpHost<Backend>, scope: ToolScope) -> (ToolLease, McpClient) {
+    let lease = host.open(scope).expect("a lease");
+    let mut client = host
+        .client(&lease.spec.env[ENV_TOKEN])
+        .expect("a live session");
+    client.initialize().await.expect("initialize");
+    (lease, client)
+}
+
+/// The successful call's JSON.
+fn ok(result: &CallResult) -> Value {
+    assert!(!result.is_error, "{}", result.text);
+    serde_json::from_str(&result.text).expect("the result is JSON")
+}
+
+/// The refused call's one-line reason.
+fn refused(result: &CallResult) -> &str {
+    assert!(result.is_error, "expected a refusal, got {}", result.text);
+    &result.text
+}
+
+/// `call`'s answer to `name` with `args`.
+async fn call(client: &mut McpClient, name: &str, args: Value) -> CallResult {
+    client.call(name, args).await.expect("a call")
+}
+
+/// The smallest snapshot `create_run` accepts, freezing `integrate`.
+fn snapshot(integrate: &[&Repo]) -> GraphSnapshot {
+    GraphSnapshot {
+        v: GraphSnapshot::V,
+        graph: SnapshotGraph {
+            id: ids::GRAPH_HTUI_FEAT,
+            name: "feature".to_owned(),
+            is_override: false,
+            scope: None,
+            revision: None,
+        },
+        topology: "sha256:tools-coordinator".to_owned(),
+        mode: RunMode::Manual,
+        phases: Vec::new(),
+        settings: SnapshotSettings {
+            default_isolation: Isolation::Worktree,
+            per_token_cap_run: None,
+            per_token_cap_batch: None,
+            max_fan_out: 4,
+            max_agents_per_run: 8,
+            max_parallel_sessions: SnapshotSettings::DEFAULT_MAX_PARALLEL_SESSIONS,
+            max_plan_revisions: SnapshotSettings::DEFAULT_MAX_PLAN_REVISIONS,
+            max_child_runs: SnapshotSettings::DEFAULT_MAX_CHILD_RUNS,
+            runtime_changes: htui_core::model::RuntimeChanges::Ask,
+        },
+        scope: None,
+        personas: Vec::new(),
+        memory: None,
+        capture: None,
+        source: None,
+        edges: Vec::new(),
+        integrate: integrate
+            .iter()
+            .map(|repo| {
+                (
+                    repo.id,
+                    IntegrateSnapshot {
+                        mode: IntegrateMode::Push,
+                        remote: repo.remote_url.clone().expect("a remote"),
+                        target_branch: repo.default_branch.clone().expect("a branch"),
+                        run_branch: None,
+                    },
+                )
+            })
+            .collect(),
+        toolbox: None,
+    }
+}
+
+/// A repo of `htui` named `name`, with a remote and a branch.
+async fn repo(store: &MemStore, name: &str) -> Repo {
+    store
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: name.to_owned(),
+            remote_url: Some(format!("git@example.invalid:{name}.git")),
+            default_branch: Some("main".to_owned()),
+            is_primary: false,
+            vcs: Vcs::Git,
+        })
+        .await
+        .expect("a repo")
+}
+
+/// A new item of `project` that no run holds.
+async fn mint(store: &MemStore, project: ProjectId, kind: ItemKindId) -> (ItemId, String) {
+    let item = store
+        .mint_item(NewItem {
+            id: ItemId::new(),
+            project_id: project,
+            kind_id: kind,
+            title: "a coordinator fixture".to_owned(),
+            body: String::new(),
+            required_tags: Vec::new(),
+            touched_paths: Vec::new(),
+            priority: 0,
+            step_graph_id: None,
+            target_id: None,
+            created_by: ids::USER,
+            box_id: Some(ids::BOX),
+        })
+        .await
+        .expect("a minted item");
+    (item.id, item.key)
+}
+
+/// A graph run of `item` in `project` claimed by a fresh owner, with one step, its snapshot freezing
+/// `integrate`; `committed` repos got a commit. It is left running: the leased scope of its step.
+async fn running_run(
+    store: &MemStore,
+    project: ProjectId,
+    item: ItemId,
+    integrate: &[&Repo],
+    committed: &[&Repo],
+) -> ToolScope {
+    let owner = Uuid::new_v4();
+    let run = RunId::new();
+    store
+        .create_run(NewRun {
+            workspace_id: None,
+            id: run,
+            project_id: project,
+            item_id: item,
+            mode: RunMode::Manual,
+            target_box_id: ids::BOX,
+            executing_box_id: None,
+            started_by: ids::USER,
+            graph_snapshot: snapshot(integrate),
+            repo_scope: integrate.iter().map(|repo| repo.id).collect(),
+            queued_at: Utc::now(),
+            batch_id: None,
+            target: None,
+            parent_run_id: None,
+            parent_step_id: None,
+        })
+        .await
+        .expect("the run is created");
+    assert_eq!(
+        store
+            .claim_run(run, ids::BOX, owner, Utc::now(), TimeDelta::minutes(5))
+            .await
+            .expect("the claim is answered"),
+        Claim::Admitted
+    );
+    let step = store
+        .create_step(NewRunStep {
+            id: StepId::new(),
+            run_id: run,
+            position: 0,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: "implement".to_owned(),
+            agent_id: Some(ids::AGENT_CLAUDE),
+            model: Some("opus".to_owned()),
+            role: StepRole::Step,
+            parent_step_id: None,
+            node_key: None,
+        })
+        .await
+        .expect("the step is created")
+        .id;
+    let at = Utc::now();
+    assert!(
+        store
+            .transition_step(step, StepStatus::Pending, StepStatus::Running, at)
+            .await
+            .expect("the step runs")
+    );
+    let commits: Vec<RunStepCommit> = committed
+        .iter()
+        .map(|repo| RunStepCommit {
+            run_step_id: step,
+            repo_id: repo.id,
+            before_hash: "0".repeat(40),
+            after_hash: Some("1".repeat(40)),
+        })
+        .collect();
+    store
+        .record_commits(StepFence::Lease(owner), step, &commits)
+        .await
+        .expect("the commits are recorded");
+    ToolScope {
+        run_id: run,
+        step_id: step,
+        project_id: project,
+        fence: StepFence::Lease(owner),
+        ..step_scope(item)
+    }
+}
+
+/// `running_run`, then finished: `to` with its step done (a failed run keeps `boom`).
+async fn finished_run(
+    store: &MemStore,
+    project: ProjectId,
+    item: ItemId,
+    integrate: &[&Repo],
+    to: RunStatus,
+) -> RunId {
+    let scope = running_run(store, project, item, integrate, integrate).await;
+    let at = Utc::now();
+    assert!(
+        store
+            .transition_step(scope.step_id, StepStatus::Running, StepStatus::Done, at)
+            .await
+            .expect("the step finishes")
+    );
+    let failure = (to == RunStatus::Failed).then_some("boom: the box ran out of disk");
+    store
+        .finish_run(scope.run_id, to, failure, at)
+        .await
+        .expect("the run finishes");
+    scope.run_id
+}
+
+/// The `key`s of an answer's `field` list.
+fn keys(answer: &Value, field: &str) -> Vec<String> {
+    answer[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("{field} is a list: {answer}"))
+        .iter()
+        .map(|row| row["key"].as_str().expect("a key").to_owned())
+        .collect()
+}
+
+/// The row of `key` in an answer's `field` list.
+fn row<'a>(answer: &'a Value, field: &str, key: &str) -> &'a Value {
+    answer[field]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|row| row["key"] == key)
+        .unwrap_or_else(|| panic!("no {key} in {field}: {answer}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------------------------
+
+/// S7: a coordinator's scope is offered `run_query` and `waiting_query` and none of the item
+/// tools; an item step and a fresh chat are offered neither, and a call from a step is refused as
+/// a tool the session does not have.
+#[tokio::test]
+async fn the_two_reads_are_offered_to_a_coordinator_turn_alone() {
+    let store = MemStore::demo();
+    let host = host(&store);
+
+    let (_turn, mut turn) = open(&host, coordinator_scope(&store, HTUI).await).await;
+    let names = turn.tool_names().await.expect("tools/list");
+    for offered in ["run_query", "waiting_query", "item_query", "item_read"] {
+        assert!(
+            names.iter().any(|name| name == offered),
+            "{offered}: {names:?}"
+        );
+    }
+    for withheld in ["note_add", "item_create", "item_status", "transcript_read"] {
+        assert!(
+            !names.iter().any(|name| name == withheld),
+            "{withheld} needs an item: {names:?}"
+        );
+    }
+
+    let fresh_chat = ToolScope {
+        item_id: None,
+        output_kind: None,
+        fence: StepFence::Unleased,
+        ..step_scope(ids::HTUI_ANA_2)
+    };
+    for (shape, scope) in [
+        ("item step", step_scope(ids::HTUI_ANA_2)),
+        ("fresh chat", fresh_chat),
+    ] {
+        let (_lease, mut client) = open(&host, scope).await;
+        let names = client.tool_names().await.expect("tools/list");
+        for tool in ["run_query", "waiting_query"] {
+            assert!(!names.iter().any(|name| name == tool), "{shape}: {names:?}");
+            assert_eq!(
+                refused(&call(&mut client, tool, json!({})).await),
+                format!("unknown tool: {tool}"),
+                "{shape}"
+            );
+        }
+    }
+}
+
+/// S8: the items below with a non-cancelled graph run and not closed, by attention then key, each
+/// with its state word, its latest run and its integration records by repo name; a closed item and
+/// an item with no run are not listed, nor is the coordinator's own turn, nor another project's.
+#[tokio::test]
+async fn run_query_lists_the_items_below_by_attention_with_their_records() {
+    let store = MemStore::demo();
+    let web = repo(&store, "web").await;
+    // ANA-2 holds no run in the demo: a done run with a pending record puts it in `landing`.
+    finished_run(
+        &store,
+        ids::PROJECT_HTUI,
+        ids::HTUI_ANA_2,
+        &[&web],
+        RunStatus::Done,
+    )
+    .await;
+    let (_idle, idle_key) = mint(&store, ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT).await;
+    // A blocked item that holds a run is listed; the demo's blocked FEAT-2 holds none.
+    let (stuck, stuck_key) = mint(&store, ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT).await;
+    finished_run(&store, ids::PROJECT_HTUI, stuck, &[], RunStatus::Done).await;
+    assert!(
+        store
+            .transition(stuck, Status::Open, Status::Blocked)
+            .await
+            .expect("a transition")
+    );
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+
+    let answer = ok(&call(&mut client, "run_query", json!({})).await);
+    let listed = keys(&answer, "runs");
+    for held in ["TOOL-1", "CLEAN-1", "FEAT-1", "ANA-2", "FEAT-3", "ANA-1"] {
+        assert!(listed.iter().any(|key| key == held), "{held}: {listed:?}");
+    }
+    assert!(
+        listed.contains(&stuck_key),
+        "blocked, with a run: {listed:?}"
+    );
+    assert_eq!(row(&answer, "runs", &stuck_key)["state"], "blocked");
+    assert!(!listed.contains(&"FIX-1".to_owned()), "closed: {listed:?}");
+    assert!(
+        !listed.contains(&"FEAT-2".to_owned()),
+        "blocked, no run: {listed:?}"
+    );
+    assert!(!listed.contains(&idle_key), "no run: {listed:?}");
+    assert!(
+        listed
+            .iter()
+            .all(|key| !key.contains(':') && !key.contains("coordinator")),
+        "the owner's own project, bare keys: {listed:?}"
+    );
+    assert_eq!(answer["total"], listed.len());
+    assert!(answer.get("next_cursor").is_none(), "{answer}");
+
+    // The attention order: `ItemState::ALL`, then the key.
+    let rank = |word: &str| {
+        ItemState::ALL
+            .iter()
+            .position(|state| state.word() == word)
+            .unwrap_or_else(|| panic!("a state word: {word}"))
+    };
+    let states: Vec<usize> = answer["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .map(|run| rank(run["state"].as_str().expect("a state")))
+        .collect();
+    assert!(
+        states.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{states:?}"
+    );
+
+    let needs_you = row(&answer, "runs", "TOOL-1");
+    assert_eq!(needs_you["state"], "needs you");
+    assert_eq!(needs_you["run"]["status"], "awaiting_approval");
+    assert_eq!(needs_you["integrations"], json!([]));
+
+    let failed = row(&answer, "runs", "CLEAN-1");
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["run"]["status"], "failed");
+    assert!(failed["run"]["queued_at"].is_string(), "{failed}");
+    assert!(failed["run"]["mode"].is_string(), "{failed}");
+
+    let landing = row(&answer, "runs", "ANA-2");
+    assert_eq!(landing["state"], "landing");
+    assert_eq!(landing["run"]["status"], "done");
+    assert_eq!(
+        landing["integrations"],
+        json!([{
+            "repo": "web",
+            "mode": "push",
+            "state": IntegrationState::Pending,
+            "target_branch": "main",
+        }])
+    );
+    assert_eq!(landing["title"], store_title(&store, ids::HTUI_ANA_2).await);
+
+    // A failure's text rides in the latest run, capped.
+    let failed_run = finished_run(
+        &store,
+        ids::PROJECT_HTUI,
+        mint(&store, ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT).await.0,
+        &[],
+        RunStatus::Failed,
+    )
+    .await;
+    let again = ok(&call(&mut client, "run_query", json!({"limit": 50})).await);
+    let failures: Vec<&Value> = again["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|run| run["run"].get("failure"))
+        .collect();
+    assert!(
+        failures.contains(&&json!("boom: the box ran out of disk")),
+        "{failed_run}: {failures:?}"
+    );
+}
+
+/// The stored title of `item`.
+async fn store_title(store: &MemStore, item: ItemId) -> String {
+    store
+        .item(item)
+        .await
+        .expect("a read")
+        .expect("the item")
+        .title
+}
+
+/// S8: `limit` pages by an opaque cursor over the same order; the pages join to the whole list;
+/// a bad limit, a cursor this read did not hand out and an unknown argument are refused.
+#[tokio::test]
+async fn run_query_pages_by_cursor_and_refuses_what_it_did_not_hand_out() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+
+    let whole = ok(&call(&mut client, "run_query", json!({"limit": 50})).await);
+    let all = keys(&whole, "runs");
+    assert!(all.len() > 2, "{all:?}");
+
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = json!({"limit": 1});
+        if let Some(at) = &cursor {
+            args["cursor"] = json!(at);
+        }
+        let page = ok(&call(&mut client, "run_query", args).await);
+        assert_eq!(page["runs"].as_array().expect("runs").len(), 1, "{page}");
+        assert_eq!(page["total"], all.len());
+        paged.extend(keys(&page, "runs"));
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, all, "the pages join to the whole list");
+
+    for limit in [json!(0), json!(51), json!(-1), json!(2.5)] {
+        assert_eq!(
+            refused(&call(&mut client, "run_query", json!({"limit": limit})).await),
+            "invalid arguments: limit is 1 to 50",
+            "{limit}"
+        );
+    }
+    for cursor in ["q:1", "r:", "r:not-an-item", "x"] {
+        assert_eq!(
+            refused(&call(&mut client, "run_query", json!({"cursor": cursor})).await),
+            "invalid arguments: unknown cursor",
+            "{cursor}"
+        );
+    }
+    let unknown = call(&mut client, "run_query", json!({"project": "agy"})).await;
+    assert!(
+        refused(&unknown).starts_with("invalid arguments: unknown field `project`"),
+        "{}",
+        unknown.text
+    );
+}
+
+/// S8, S10: a workspace's coordinator reads its scope row's items, bare; the demo's `htui` and `agy`
+/// beside it are not below it in M2.
+#[tokio::test]
+async fn a_workspace_coordinator_reads_its_scope_rows_items() {
+    let store = MemStore::demo();
+    let (item, key) = mint(
+        &store,
+        ids::PROJECT_SCOPE_PLATFORM,
+        ids::KIND_SCOPE_PLATFORM_WS,
+    )
+    .await;
+    finished_run(
+        &store,
+        ids::PROJECT_SCOPE_PLATFORM,
+        item,
+        &[],
+        RunStatus::Failed,
+    )
+    .await;
+    let owner = CoordinatorOwner::Workspace {
+        workspace: ids::WORKSPACE_PLATFORM,
+        scope_row: ids::PROJECT_SCOPE_PLATFORM,
+    };
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, owner).await).await;
+
+    let answer = ok(&call(&mut client, "run_query", json!({})).await);
+    assert_eq!(keys(&answer, "runs"), std::slice::from_ref(&key));
+    assert_eq!(row(&answer, "runs", &key)["state"], "failed");
+    let waiting = ok(&call(&mut client, "waiting_query", json!({})).await);
+    assert_eq!(keys(&waiting, "waiting"), std::slice::from_ref(&key));
+    assert_eq!(row(&waiting, "waiting", &key)["reason"], "failed");
+}
+
+/// S8, S10: the waiting list names an item by the state a person acts on, and the proposals of an
+/// item run by their reference; no proposal's title, body or reason is in the answer.
+#[tokio::test]
+async fn waiting_query_lists_what_waits_and_withholds_every_proposals_text() {
+    const TITLE: &str = "TITLE-MARKER-4f1c";
+    const BODY: &str = "BODY-MARKER-9b2e";
+    const REASON: &str = "REASON-MARKER-3d7a";
+    let store = MemStore::demo();
+    // ANA-2 is free: a running run proposes a draft and a request to close it.
+    let step = running_run(&store, ids::PROJECT_HTUI, ids::HTUI_ANA_2, &[], &[]).await;
+    let draft = DraftStore::propose_draft(
+        &store,
+        step.fence,
+        NewDraft {
+            id: DraftId::new(),
+            project_id: ids::PROJECT_HTUI,
+            kind_id: ids::KIND_HTUI_FEAT,
+            title: TITLE.to_owned(),
+            body: BODY.to_owned(),
+            step: step.step_id,
+        },
+    )
+    .await
+    .expect("a draft");
+    DraftStore::propose_status_request(
+        &store,
+        step.fence,
+        NewStatusRequest {
+            id: StatusRequestId::new(),
+            requested_status: Status::Closed,
+            resolution: Some(htui_core::model::Resolution::Done),
+            reason: REASON.to_owned(),
+            step: step.step_id,
+        },
+    )
+    .await
+    .expect("a request");
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+
+    let result = call(&mut client, "waiting_query", json!({})).await;
+    let answer = ok(&result);
+    for marker in [TITLE, BODY, REASON] {
+        assert!(
+            !result.text.contains(marker),
+            "{marker} leaked: {}",
+            result.text
+        );
+    }
+    assert_eq!(answer["total"], keys(&answer, "waiting").len());
+
+    let reasons = |key: &str| -> Vec<String> {
+        answer["waiting"]
+            .as_array()
+            .expect("waiting")
+            .iter()
+            .filter(|line| line["key"] == key)
+            .map(|line| line["reason"].as_str().expect("a reason").to_owned())
+            .collect()
+    };
+    assert_eq!(reasons("FEAT-2"), ["blocked"]);
+    assert_eq!(reasons("ANA-1"), ["close-out"]);
+    assert_eq!(reasons("TOOL-1"), ["needs you"]);
+    assert_eq!(reasons("CLEAN-1"), ["failed"]);
+    assert_eq!(reasons("ANA-2"), ["draft", "status request"]);
+    assert!(reasons("FEAT-1").is_empty(), "running waits on nobody");
+    assert!(reasons("FIX-1").is_empty(), "closed waits on nobody");
+
+    let proposed = answer["waiting"]
+        .as_array()
+        .expect("waiting")
+        .iter()
+        .filter(|line| line["key"] == "ANA-2")
+        .collect::<Vec<_>>();
+    assert_eq!(proposed[0]["draft"], draft.reference().to_string());
+    assert_eq!(proposed[0]["by"], "implement 0.1");
+    assert!(proposed[0]["since"].is_string(), "{}", proposed[0]);
+    assert!(proposed[1].get("draft").is_none(), "{}", proposed[1]);
+    assert_eq!(proposed[1]["by"], "implement 0.1");
+    let blocked = row(&answer, "waiting", "FEAT-2");
+    assert!(
+        blocked.get("by").is_none() && blocked.get("draft").is_none(),
+        "{blocked}"
+    );
+
+    // By key, then reason: `TOOL-1` (`needs you`) sorts after `ANA` and `CLEAN`, never among `agy`.
+    let listed = keys(&answer, "waiting");
+    let mut sorted = listed.clone();
+    sorted.sort_by_key(|key| {
+        let (prefix, number) = key.rsplit_once('-').expect("a key");
+        (prefix.to_owned(), number.parse::<i32>().expect("a number"))
+    });
+    assert_eq!(listed, sorted, "by key");
+    assert!(listed.iter().all(|key| !key.contains(':')), "{listed:?}");
+}
+
+/// S8: the waiting list pages by an opaque cursor as `run_query` does, and refuses a foreign one.
+#[tokio::test]
+async fn waiting_query_pages_by_cursor() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+
+    let whole = ok(&call(&mut client, "waiting_query", json!({"limit": 50})).await);
+    let all = keys(&whole, "waiting");
+    assert!(all.len() > 2, "{all:?}");
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = json!({"limit": 2});
+        if let Some(at) = &cursor {
+            args["cursor"] = json!(at);
+        }
+        let page = ok(&call(&mut client, "waiting_query", args).await);
+        paged.extend(keys(&page, "waiting"));
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, all);
+    assert_eq!(
+        refused(&call(&mut client, "waiting_query", json!({"cursor": "q:1"})).await),
+        "invalid arguments: unknown cursor"
+    );
+    assert_eq!(
+        refused(&call(&mut client, "waiting_query", json!({"limit": 0})).await),
+        "invalid arguments: limit is 1 to 50"
+    );
+}
