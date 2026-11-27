@@ -2,6 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-167-memory-in-qdrant.prd.md`
 **Selected Milestone**: 1 - Memory in the index and in search
+**Status**: complete (2a8b3cd81..7e25a09d3, 2026-11-27; review fix round F1 applied)
 **Complexity**: Large (five tasks over htui-core, htui-store, htui-mcp, htui-orch, htui, htui-bench; no
 migration)
 
@@ -390,10 +391,10 @@ The full gate is the maintainer's, on the host, at merge (item runs never run it
 | The incremental pass deletes a point of an entry whose re-activation commits after the listing | Low | That write moves `updated_at`; the next pass rebuilds it (S6) |
 
 ## Acceptance
-- [ ] All tasks complete
-- [ ] Validation passes
-- [ ] Patterns mirrored, not reinvented
-- [ ] No migration, no `PAYLOAD_SCHEMA` bump, no key added
+- [x] All tasks complete
+- [x] Validation passes
+- [x] Patterns mirrored, not reinvented
+- [x] No migration, no `PAYLOAD_SCHEMA` bump, no key added
 
 ## Verified claims
 | Claim | Verdict | Evidence |

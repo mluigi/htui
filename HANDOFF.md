@@ -393,6 +393,13 @@ items it follows are done.
   `docs/ANA-37.md` §5.4) unless MOD-169 measures a usable threshold and the maintainer amends both; no run
   waits on Qdrant (`R-NF-2`), and there is no full-text fallback. Not blocked:
   MOD-112 is done (`docs/decisions/mod/mod-112.md`: `search_concepts` searches the session's workspace and takes `types`; MOD-159 done, `docs/decisions/mod/mod-159.md`; MOD-163 and MOD-164 done). "Must" (`R-ENT-13`, 2026-10-20).
+  **Phase 1 landed (2a8b3cd81..7e25a09d3, 2026-11-27):** active project and workspace memory entries are a
+  `memory` point type, indexed by the lease holder (reconcile and incremental pass), rebuilt on `version`,
+  removed when not active or gone, re-scrubbed in the reconcile; `search_concepts` takes `memory` and returns
+  the whole entry with its source and trust; the TUI and CLI searches list `memory (<kind>)`; the prompt's
+  left-out line points at `search_concepts` when a Qdrant URL was configured at resolve. Global entries wait
+  for MOD-168 (none can exist). PRD `.claude/prds/mod-167-memory-in-qdrant.prd.md`; M2 (raw-cosine neighbour
+  query, candidate table, Memory pane list) is next.
 - [ ] **MOD-168 - Global memory scope and automatic promotion** (from ANA-38, `docs/ANA-38.md` §7.2 P6).
   `R-ENT-13`, `R-PRM-1`, `R-ID-7`, `R-SEC-3`. A third hidden scope row (global), on the pattern of
   ANA-35's workspace scope row; an automatic promotion pipeline (a generalization check by the light model,
