@@ -563,6 +563,108 @@ async fn the_preview_selects_the_memory_a_run_would_freeze() {
     );
 }
 
+/// The demo store with five active memory entries, each large enough that the cap leaves some out,
+/// and the `qdrant_url` row set to `url` (none when `None`).
+async fn crowded_memory_store(url: Option<serde_json::Value>) -> MemStore {
+    use htui_core::model::{MemoryBody, MemoryEntryId, MemoryKind, MemorySubject, NewMemoryEntry};
+
+    let store = MemStore::demo();
+    let scrubber = htui_core::scrub::MinimalScrubber::new([]);
+    for number in 0..5 {
+        let body = format!(
+            "Entry {number}. {}",
+            "plain words here ".repeat(100).trim_end()
+        );
+        store
+            .create_memory_entry(
+                ids::PROJECT_HTUI,
+                NewMemoryEntry {
+                    id: MemoryEntryId::new(),
+                    kind: MemoryKind::Fact,
+                    subject: MemorySubject::new(&format!("Fact {number}"), &scrubber)
+                        .expect("a plain subject"),
+                    body: MemoryBody::new(&body, &scrubber).expect("a plain body"),
+                    created_by: ids::USER,
+                    box_id: None,
+                },
+            )
+            .await
+            .expect("the store takes the entry");
+    }
+    if let Some(url) = url {
+        store.set_app_setting(htui_core::qdrant::QDRANT_URL_KEY, url);
+    }
+    store
+}
+
+/// MOD-167 D7, D18: the preview freezes `searchable` from the same app settings a run would, so its
+/// left-out line names `search_concepts` exactly when a run started now would, and its memory is
+/// what `select` plus that flag gives, the pointer included.
+#[tokio::test]
+async fn the_preview_points_at_search_concepts_only_when_a_run_would() {
+    use htui_core::model::MemoryState;
+    use htui_core::prompt::memory::MEMORY_SEARCH_POINTER;
+    use htui_core::prompt::render;
+    use htui_core::prompt::{MEMORY_TOKEN_CAP, TokenEstimator, select_memory};
+
+    for (url, searchable) in [
+        (Some(serde_json::json!("http://localhost:6334")), true),
+        (None, false),
+        (Some(serde_json::json!("ftp://localhost:6334")), false),
+    ] {
+        let backend = Backend::memory(crowded_memory_store(url.clone()).await);
+        let assembled = feat_1_prompt(&backend).await;
+        let live = backend
+            .memory_entries(ids::PROJECT_HTUI, Some(vec![MemoryState::Active]))
+            .await
+            .expect("the memory store never fails")
+            .expect("the memory store holds every entry");
+        let mut frozen = select_memory(&live, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT)
+            .expect("five active entries");
+        frozen.searchable = searchable;
+        let audit = assembled
+            .trim
+            .memory
+            .as_ref()
+            .expect("the preview carried the project's memory");
+        let shown = audit.shown.len();
+        assert_eq!(audit.total, 5, "{url:?}");
+        assert!(
+            0 < shown && shown < 5,
+            "the cap leaves some entries out: {shown} shown ({url:?})"
+        );
+        assert_eq!(
+            audit.shown.iter().map(|shown| shown.id).collect::<Vec<_>>(),
+            frozen.entries[..shown]
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            "{url:?}"
+        );
+        let section = render::memory(&frozen, shown).expect("entries shown");
+        assert!(
+            assembled.text.contains(&section.content),
+            "the preview renders what a run started now would freeze ({url:?})\n{}",
+            assembled.text
+        );
+        let left_out = if searchable {
+            format!("{shown} of 5 project memory entries shown; {MEMORY_SEARCH_POINTER}")
+        } else {
+            format!("{shown} of 5 project memory entries shown.")
+        };
+        assert!(
+            section.content.ends_with(&left_out),
+            "{}\n{left_out}",
+            section.content
+        );
+        assert_eq!(
+            assembled.text.contains("search_concepts"),
+            searchable,
+            "the pointer appears only with a usable `qdrant_url` ({url:?})"
+        );
+    }
+}
+
 /// MOD-163 D18's stand-in, verbatim.
 const MEMORY_NOTE: &str = "preview: memory is selected now from the project's active entries; a \
                            run freezes its own at StartRun";

@@ -31,12 +31,15 @@
 //! four missing tables; `htui` is an online-only program and says so in one sentence.
 
 use htui_agent::excerpt::{PassInput, excerpt_roots, step_pass, touched_prefixes};
-use htui_core::model::{ItemId, MemoryState, PromptScope, RepoId, ResolveScope, Scope, StepFiles};
+use htui_core::model::{
+    ItemId, MemoryState, PromptScope, RepoId, ResolveScope, Scope, SnapshotMemory, StepFiles,
+};
 use htui_core::prompt::excerpt::ExcerptSet;
 use htui_core::prompt::{
     AssembledPrompt, DEFAULT_TEMPLATES, InputDocument, MEMORY_TOKEN_CAP, PromptSpec, TemplateRef,
     TemplateRole, TokenEstimator, assemble, select_memory, settings,
 };
+use htui_core::qdrant::url_configured;
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{ReadStore as _, Result as StoreResult, StoreError, WriteStore as _};
 use htui_store::Backend;
@@ -278,11 +281,17 @@ pub async fn build(
     // MOD-163 D18: what a run started now would freeze — the same `select`, over the project's
     // live `Active` entries. Read after the templates, so an offline arm refuses with the prompt
     // sentence before it gets here; a `None` ("not available here") is no memory, as the engine's
-    // `graph::frozen_memory` treats it.
+    // `graph::frozen_memory` treats it. MOD-167 D7: `searchable` is set from the same app settings
+    // the backend just read, so the left-out line carries the `search_concepts` pointer exactly
+    // when a run started now would freeze it.
     let memory = backend
         .memory_entries(row.project_id, Some(vec![MemoryState::Active]))
         .await?
-        .and_then(|entries| select_memory(&entries, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT));
+        .and_then(|entries| select_memory(&entries, MEMORY_TOKEN_CAP, TokenEstimator::DEFAULT))
+        .map(|memory| SnapshotMemory {
+            searchable: url_configured(&app),
+            ..memory
+        });
     // MOD-7 milestone 4 (plan D120): ANA-5 §4.5 step 1's "otherwise the project's repos". A
     // preview has no run, so no `run_step_tree` row: each root is this box's `repo_box_path` row,
     // else `no_path`. Read after every other read, so an offline arm still refuses with the prompt
