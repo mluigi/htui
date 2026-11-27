@@ -1,8 +1,9 @@
-//! The tool table (MOD-11 blueprint §2.10): twenty-one tools, fixed here once (MOD-127 M3 D11
+//! The tool table (MOD-11 blueprint §2.10): twenty-three tools, fixed here once (MOD-127 M3 D11
 //! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`;
 //! MOD-112 M2 appends `document_read`, `requirement_query`, `requirement_read` and
 //! `transcript_read`; MOD-112 M5 appends `item_create`; MOD-118 M4 D6 appends
-//! `requirement_propose`).
+//! `requirement_propose`; MOD-136 M2 S7 appends the coordinator's reads `run_query` and
+//! `waiting_query`, offered to a coordinator turn alone).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
@@ -34,10 +35,12 @@ mod permission;
 mod requirement_propose;
 mod requirement_query;
 mod requirement_read;
+mod run_query;
 mod search;
 mod status;
 mod toolbox;
 mod transcript_read;
+mod waiting_query;
 
 /// One tool: its name, its one-sentence description, its argument schema and when it is offered.
 pub(crate) struct ToolDef {
@@ -59,7 +62,7 @@ pub(crate) struct HostCaps {
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 21] = [
+pub(crate) const ALL: [&ToolDef; 23] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -81,6 +84,8 @@ pub(crate) const ALL: [&ToolDef; 21] = [
     &transcript_read::DEF,
     &item_create::DEF,
     &requirement_propose::DEF,
+    &run_query::DEF,
+    &waiting_query::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -133,6 +138,9 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         "item_create" => Box::pin(item_create::call(ctx, args)).await,
         // MOD-118 M4 D6: boxed as `item_create` is, the call awaits the proposal's reads.
         "requirement_propose" => Box::pin(requirement_propose::call(ctx, args)).await,
+        // MOD-136 M2 S7: boxed as the reads are, each awaits several store reads.
+        "run_query" => Box::pin(run_query::call(ctx, args)).await,
+        "waiting_query" => Box::pin(waiting_query::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -324,6 +332,8 @@ mod tests {
                 "transcript_read",
                 "item_create",
                 "requirement_propose",
+                "run_query",
+                "waiting_query",
             ]
         );
     }

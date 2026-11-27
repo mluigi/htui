@@ -54,7 +54,7 @@ pub(crate) async fn call<H: htui_core::store::WorkerHost>(
 mod tests {
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        BoxId, ItemId, NewChildBox, NewTarget, TargetId, TargetKind, Transport,
+        BoxId, CoordinatorOwner, ItemId, NewChildBox, NewTarget, TargetId, TargetKind, Transport,
     };
     use htui_core::prompt::render::{self, HostnameLine};
     use htui_core::store::{MemStore, WriteStore as _};
@@ -233,12 +233,17 @@ mod tests {
             transport: Transport::Cli,
             ..phase_step.clone()
         };
+        let coordinator_turn = ToolScope {
+            coordinator: Some(CoordinatorOwner::Project(ids::PROJECT_HTUI)),
+            ..scope(Transport::Acp)
+        };
         let mut lists = serde_json::Map::new();
         for (shape, on) in [
             ("fresh chat", fresh_chat),
             ("promoted chat", promoted_chat),
             ("phase step", phase_step),
             ("CLI phase step", cli_phase_step),
+            ("coordinator turn", coordinator_turn),
         ] {
             let (_live, mut client) = session(on).await;
             let answer = client
