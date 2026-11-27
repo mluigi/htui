@@ -25,7 +25,7 @@ use qdrant_client::qdrant::{
     DeletePointsBuilder, Distance, FieldType, Filter, Fusion, Modifier, NamedVectors, PointId,
     PointStruct, PrefetchQueryBuilder, Query, QueryPoints, QueryPointsBuilder, ScrollPointsBuilder,
     SparseVectorParamsBuilder, SparseVectorsConfigBuilder, UpdateCollectionBuilder,
-    UpsertPointsBuilder, Value, VectorParamsBuilder, VectorsConfigBuilder,
+    UpsertPointsBuilder, Value, VectorInput, VectorParamsBuilder, VectorsConfigBuilder,
     point_id::PointIdOptions, vectors_config,
 };
 use qdrant_client::{Qdrant, QdrantError};
@@ -763,8 +763,23 @@ pub struct Hit {
     pub about: Option<HitAbout>,
 }
 
+/// One memory point near another (MOD-167 M2 S5): what [`VectorStore::memory_neighbours`] lists.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Neighbour {
+    /// The neighbouring memory entry.
+    pub entry: MemoryEntryId,
+    /// The neighbour's project.
+    pub project_id: ProjectId,
+    /// Raw cosine to the asked entry's point, comparable across searches of one embedder, unlike
+    /// [`Hit::score`].
+    pub cosine: f32,
+}
+
 /// The index seam. [`QdrantStore`] is the production one; `MemVectorStore` (test-support) is a
 /// fake with the same bookkeeping and a naive search.
+///
+/// [`VectorStore::memory_neighbours`] and [`VectorStore::embedder`] have one caller, the indexer's
+/// neighbour check, which only a lease holder runs (MOD-167 M2 S3).
 #[allow(async_fn_in_trait)]
 pub trait VectorStore {
     /// Writes points, replacing any with the same ID.
@@ -793,6 +808,20 @@ pub trait VectorStore {
     }
     /// Hybrid search.
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Hit>, StoreError>;
+    /// The model this store's dense vectors come from, which a neighbour check is recorded under
+    /// (MOD-167 M2 S7).
+    fn embedder(&self) -> EmbedderIdentity;
+    /// The (at most `limit`) memory points of `projects` nearest to memory entry `entry`'s own
+    /// point, highest raw cosine first, with no score floor (MOD-167 M2 S5). The entry's own point
+    /// is never listed. Empty for an empty `projects` or a `limit` of 0. An entry with no point
+    /// answers empty from `MemVectorStore` and a backend error from Qdrant, which refuses a by-id
+    /// query for a point it does not hold.
+    async fn memory_neighbours(
+        &self,
+        entry: MemoryEntryId,
+        projects: &[ProjectId],
+        limit: u64,
+    ) -> Result<Vec<Neighbour>, StoreError>;
 }
 
 fn backend(context: &str, e: impl std::fmt::Display) -> StoreError {
@@ -1275,6 +1304,46 @@ fn search_filter(query: &SearchQuery) -> Filter {
         ));
     }
     Filter::must(must)
+}
+
+/// The request [`VectorStore::memory_neighbours`] sends, or `None` when it would find nothing (no
+/// project, or a `limit` of 0). Pure, so the request shape is unit-tested (MOD-167 M2 S5).
+///
+/// A nearest query by the entry's own point on the dense vector alone, so Qdrant scores by its
+/// `Distance::Cosine` with no prefetch, fusion or sparse arm. Its filter keeps memory points of
+/// `projects` and leaves out the entry's own point, which Qdrant leaves out of a by-id query
+/// itself: this is the second guard. The point id goes as a string, as an upsert sends it, because
+/// qdrant-client's `uuid` feature is off.
+fn neighbour_request(
+    collection: &str,
+    entry: MemoryEntryId,
+    projects: &[ProjectId],
+    limit: u64,
+) -> Option<QueryPoints> {
+    if projects.is_empty() || limit == 0 {
+        return None;
+    }
+    let own = memory_point_id(entry).to_string();
+    let filter = Filter {
+        must: vec![
+            Condition::matches(TYPE, PointType::Memory.as_str().to_owned()),
+            Condition::matches(
+                PROJECT_ID,
+                projects.iter().map(|p| p.0.to_string()).collect::<Vec<_>>(),
+            ),
+        ],
+        must_not: vec![Condition::has_id([own.clone()])],
+        ..Filter::default()
+    };
+    Some(
+        QueryPointsBuilder::new(collection)
+            .query(Query::new_nearest(VectorInput::new_id(own)))
+            .using(DENSE)
+            .filter(filter)
+            .limit(limit)
+            .with_payload(true)
+            .build(),
+    )
 }
 
 /// The request one search sends, or `None` when it would find nothing (a `Sparse` search with
@@ -2031,6 +2100,41 @@ impl<E: DenseEmbedder> VectorStore for QdrantStore<E> {
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Hit>, StoreError> {
         self.search_arms(query, SearchArms::Hybrid).await
     }
+
+    fn embedder(&self) -> EmbedderIdentity {
+        self.embedder.identity()
+    }
+
+    /// MOD-167 M2 S5: a nearest query by the entry's own point, scored by Qdrant's cosine, so the
+    /// score is the raw cosine and not a fused rank.
+    async fn memory_neighbours(
+        &self,
+        entry: MemoryEntryId,
+        projects: &[ProjectId],
+        limit: u64,
+    ) -> Result<Vec<Neighbour>, StoreError> {
+        let Some(request) = neighbour_request(&self.collection, entry, projects, limit) else {
+            return Ok(Vec::new());
+        };
+        let response = self
+            .client
+            .query(request)
+            .await
+            .map_err(|e| qdrant("neighbours", e))?;
+        Ok(response
+            .result
+            .iter()
+            .filter_map(|p| hit(&p.payload, p.score))
+            .filter_map(|h| match h.owner {
+                Owner::Memory(id) => Some(Neighbour {
+                    entry: id,
+                    project_id: h.project_id,
+                    cosine: h.score,
+                }),
+                _ => None,
+            })
+            .collect())
+    }
 }
 
 impl<E> QdrantStore<E> {
@@ -2099,6 +2203,39 @@ impl MemVectorStore {
     pub fn upserted(&self) -> usize {
         self.upserts.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// What [`VectorStore::embedder`] answers (MOD-167 M2 S7): a fixed identity, the same for
+    /// every store, named for the term bags [`VectorStore::memory_neighbours`] compares.
+    #[must_use]
+    pub fn embedder_identity() -> EmbedderIdentity {
+        EmbedderIdentity {
+            model: "mem-terms".to_owned(),
+            revision: String::new(),
+            onnx_sha256: String::new(),
+            dim: 0,
+            pooling: "none".to_owned(),
+            normalisation: "l2".to_owned(),
+        }
+    }
+}
+
+/// How many times each term of `text` occurs, by [`bm25::tokenize`].
+#[cfg(any(test, feature = "test-support"))]
+fn term_counts(text: &str) -> HashMap<String, f32> {
+    let mut counts = HashMap::new();
+    for term in bm25::tokenize(text) {
+        *counts.entry(term).or_insert(0.0) += 1.0;
+    }
+    counts
+}
+
+/// Cosine of two term-count vectors; 0 when either has no term.
+#[cfg(any(test, feature = "test-support"))]
+fn term_cosine(a: &HashMap<String, f32>, b: &HashMap<String, f32>) -> f32 {
+    let dot: f32 = a.iter().filter_map(|(t, x)| b.get(t).map(|y| x * y)).sum();
+    let norm = |v: &HashMap<String, f32>| v.values().map(|x| x * x).sum::<f32>().sqrt();
+    let norms = norm(a) * norm(b);
+    if norms == 0.0 { 0.0 } else { dot / norms }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2184,6 +2321,49 @@ impl VectorStore for MemVectorStore {
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(usize::try_from(query.limit).unwrap_or(usize::MAX));
         Ok(hits)
+    }
+
+    fn embedder(&self) -> EmbedderIdentity {
+        Self::embedder_identity()
+    }
+
+    /// The score is the cosine of the two points' term-count vectors ([`bm25::tokenize`]), enough to
+    /// prove scoping, order and self-exclusion, not relevance. Low scores stay in, as Qdrant has no
+    /// floor here either.
+    async fn memory_neighbours(
+        &self,
+        entry: MemoryEntryId,
+        projects: &[ProjectId],
+        limit: u64,
+    ) -> Result<Vec<Neighbour>, StoreError> {
+        if projects.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let own = memory_point_id(entry);
+        let map = self.points.lock().expect("poisoned");
+        let Some(point) = map.get(&own) else {
+            return Ok(Vec::new());
+        };
+        let asked = term_counts(&point.text);
+        let mut found: Vec<Neighbour> = map
+            .values()
+            .filter(|p| projects.contains(&p.project_id))
+            .filter_map(|p| match p.subject {
+                Subject::Memory { id, .. } if id != entry => Some(Neighbour {
+                    entry: id,
+                    project_id: p.project_id,
+                    cosine: term_cosine(&asked, &term_counts(&p.text)),
+                }),
+                _ => None,
+            })
+            .collect();
+        found.sort_by(|a, b| {
+            b.cosine
+                .total_cmp(&a.cosine)
+                .then_with(|| a.entry.0.cmp(&b.entry.0))
+        });
+        found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(found)
     }
 }
 
@@ -3904,5 +4084,209 @@ mod tests {
                 "{arms:?}"
             );
         }
+    }
+
+    /// MOD-167 M2 T3, S5: a neighbour request is a nearest query by the entry's own point on the
+    /// dense vector alone (no prefetch, fusion or sparse arm), over memory points of the asked
+    /// projects, with the entry's own point id as a second guard against listing itself.
+    #[test]
+    fn neighbour_request_queries_the_entrys_own_point_on_the_dense_vector_alone() {
+        let other = ProjectId(Uuid::from_u128(3));
+        let projects = [ProjectId(Uuid::from_u128(2)), other];
+        let request = neighbour_request("c", MEMORY, &projects, 5).expect("a request");
+        assert!(request.prefetch.is_empty());
+        assert_eq!(request.collection_name, "c");
+        assert_eq!(
+            request.query,
+            Some(Query::new_nearest(VectorInput::new_id(
+                memory_point_id(MEMORY).to_string()
+            )))
+        );
+        assert_eq!(request.using.as_deref(), Some("dense"));
+        assert_eq!(request.limit, Some(5));
+        assert_eq!(
+            request.filter,
+            Some(Filter {
+                must: vec![
+                    Condition::matches(TYPE, "memory".to_owned()),
+                    Condition::matches(
+                        PROJECT_ID,
+                        vec![projects[0].0.to_string(), projects[1].0.to_string()]
+                    ),
+                ],
+                must_not: vec![Condition::has_id([memory_point_id(MEMORY).to_string()])],
+                ..Filter::default()
+            })
+        );
+        assert!(request.with_payload.is_some());
+        assert_eq!(request.score_threshold, None, "no score floor (D4)");
+    }
+
+    #[test]
+    fn neighbour_request_is_none_for_no_projects_or_no_limit() {
+        let projects = [ProjectId(Uuid::from_u128(2))];
+        assert_eq!(neighbour_request("c", MEMORY, &[], 5), None);
+        assert_eq!(neighbour_request("c", MEMORY, &projects, 0), None);
+    }
+
+    const GOTCHA_TEXT: &str = "qdrant create flakes under load";
+
+    /// A memory point `id` of project `project` with `text` (S5 tests).
+    fn memory_in(id: u128, project: u128, text: &str) -> ConceptPoint {
+        ConceptPoint {
+            subject: Subject::Memory {
+                id: MemoryEntryId(Uuid::from_u128(id)),
+                kind: MemoryKind::Gotcha,
+                scope: MemoryScope::Project,
+                version: 1,
+                source: MemorySource::Person,
+                trusted: false,
+                subject: "s".into(),
+                body: "b".into(),
+            },
+            project_id: ProjectId(Uuid::from_u128(project)),
+            text: text.into(),
+            ..memory()
+        }
+    }
+
+    fn mem_id(id: u128) -> MemoryEntryId {
+        MemoryEntryId(Uuid::from_u128(id))
+    }
+
+    fn project(id: u128) -> ProjectId {
+        ProjectId(Uuid::from_u128(id))
+    }
+
+    /// MOD-167 M2 T3: the entry is never listed, an item point (even one with the entry's text) and
+    /// another project's memory point are left out, and low scores stay in, since the fake has
+    /// no floor either.
+    #[tokio::test]
+    async fn mem_neighbours_never_list_the_entry_and_leave_out_items_and_other_projects() {
+        let store = MemVectorStore::new();
+        store
+            .upsert(vec![
+                memory_in(21, 2, GOTCHA_TEXT),
+                memory_in(22, 2, GOTCHA_TEXT),
+                memory_in(23, 2, "qdrant retry once"),
+                memory_in(24, 2, "completely unrelated words here"),
+                memory_in(25, 3, GOTCHA_TEXT),
+                ConceptPoint {
+                    project_id: project(2),
+                    text: GOTCHA_TEXT.into(),
+                    ..open_item()
+                },
+            ])
+            .await
+            .unwrap();
+
+        let found = store
+            .memory_neighbours(mem_id(21), &[project(2)], 10)
+            .await
+            .unwrap();
+        let ids: Vec<_> = found.iter().map(|n| n.entry).collect();
+        assert_eq!(ids, [mem_id(22), mem_id(23), mem_id(24)], "{found:?}");
+        assert!(
+            found.iter().all(|n| n.project_id == project(2)),
+            "{found:?}"
+        );
+        assert!(
+            found[2].cosine.abs() < 1e-6,
+            "a point sharing no term scores 0 and is still listed: {found:?}"
+        );
+
+        // Both projects: the other project's point is now in, the entry still out.
+        let both = store
+            .memory_neighbours(mem_id(21), &[project(2), project(3)], 10)
+            .await
+            .unwrap();
+        assert!(both.iter().any(|n| n.entry == mem_id(25)), "{both:?}");
+        assert!(both.iter().all(|n| n.entry != mem_id(21)), "{both:?}");
+    }
+
+    /// MOD-167 M2 T3: highest cosine first, equal cosines by entry id, cut to `limit`, and an
+    /// identical text scores 1.0.
+    #[tokio::test]
+    async fn mem_neighbours_are_ordered_by_cosine_then_id_and_cut_to_the_limit() {
+        let store = MemVectorStore::new();
+        // Inserted out of order on purpose: the order is the score's, then the id's.
+        store
+            .upsert(vec![
+                memory_in(24, 2, "qdrant retry once"),
+                memory_in(23, 2, GOTCHA_TEXT),
+                memory_in(21, 2, GOTCHA_TEXT),
+                memory_in(22, 2, "qdrant create flakes"),
+                memory_in(25, 2, GOTCHA_TEXT),
+            ])
+            .await
+            .unwrap();
+        let all = store
+            .memory_neighbours(mem_id(21), &[project(2)], 10)
+            .await
+            .unwrap();
+        let ids: Vec<_> = all.iter().map(|n| n.entry).collect();
+        assert_eq!(
+            ids,
+            [mem_id(23), mem_id(25), mem_id(22), mem_id(24)],
+            "{all:?}"
+        );
+        assert!((all[0].cosine - 1.0).abs() < 1e-6, "{all:?}");
+        assert!((all[1].cosine - 1.0).abs() < 1e-6, "{all:?}");
+        assert!(all[1].cosine >= all[2].cosine && all[2].cosine >= all[3].cosine);
+        assert!(all[2].cosine < 1.0 && all[2].cosine > 0.0, "{all:?}");
+
+        let cut = store
+            .memory_neighbours(mem_id(21), &[project(2)], 2)
+            .await
+            .unwrap();
+        assert_eq!(cut, all[..2], "the first two of the full answer");
+        assert!(
+            store
+                .memory_neighbours(mem_id(21), &[project(2)], 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .memory_neighbours(mem_id(21), &[], 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// MOD-167 M2 T3: an entry with no point has no neighbours, whatever else the store holds.
+    #[tokio::test]
+    async fn mem_neighbours_of_an_entry_with_no_point_are_empty() {
+        let store = MemVectorStore::new();
+        store
+            .upsert(vec![memory_in(22, 2, GOTCHA_TEXT)])
+            .await
+            .unwrap();
+        let found = store
+            .memory_neighbours(mem_id(21), &[project(2)], 10)
+            .await
+            .unwrap();
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// MOD-167 M2 T3, S7: the fake's identity is fixed, and is not the hash embedder's.
+    #[test]
+    fn mem_store_embedder_is_the_fixed_term_bag_identity() {
+        let identity = MemVectorStore::new().embedder();
+        assert_eq!(identity, MemVectorStore::embedder_identity());
+        assert_eq!(
+            identity,
+            EmbedderIdentity {
+                model: "mem-terms".into(),
+                revision: String::new(),
+                onnx_sha256: String::new(),
+                dim: 0,
+                pooling: "none".into(),
+                normalisation: "l2".into(),
+            }
+        );
+        assert_ne!(identity, EmbedderIdentity::hash(384));
     }
 }

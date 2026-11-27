@@ -11,8 +11,8 @@
 use htui_core::fixtures::ids;
 use htui_core::model::document::GOALS_KIND;
 use htui_core::model::{
-    DocumentId, EventKind, EventRole, IndexedCollection, ItemFilter, ItemId, MemoryBody,
-    MemoryEntryId, MemoryKind, MemoryScope, MemorySource, MemorySubject, MemoryUpdate,
+    DocumentId, EventKind, EventRole, IndexedCollection, ItemFilter, ItemId, ItemKindId,
+    MemoryBody, MemoryEntryId, MemoryKind, MemoryScope, MemorySource, MemorySubject, MemoryUpdate,
     NewMemoryEntry, NewOwnerDocument, NoteId, RequirementFilter, RequirementState, Resolution,
     RunId, Scope, Status, StepId, WorkspaceId,
 };
@@ -1750,6 +1750,158 @@ async fn an_active_memory_entry_is_found_and_leaves_with_its_retire() {
     assert!(
         hits.iter().all(|h| h.owner != Owner::Memory(entry.id)),
         "{hits:?}"
+    );
+    store.drop_collection().await.expect("drop");
+}
+
+/// Cosine of two vectors, to check a score against what the embedder made.
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    dot / (norm(a) * norm(b))
+}
+
+/// MOD-167 M2 T3 S5: `memory_neighbours` ranks the entry's own point's neighbours by Qdrant's raw
+/// cosine, not the hybrid search's fused rank, and leaves out the entry itself, an item point
+/// with the entry's very text, and another project's memory point.
+#[tokio::test]
+async fn memory_neighbours_rank_by_raw_cosine_and_leave_out_the_entry() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    let at = chrono::DateTime::parse_from_rfc3339("2026-11-27T10:00:00Z")
+        .expect("timestamp")
+        .with_timezone(&chrono::Utc);
+    let text_a = "Clear the quokka cache when the sqlx data goes stale.";
+    let text_b = "Clear the quokka cache whenever the sqlx data goes stale.";
+    let text_c = "The release notes for the autumn cycle live in the wiki.";
+    let (a, b, c, d) = (
+        MemoryEntryId::new(),
+        MemoryEntryId::new(),
+        MemoryEntryId::new(),
+        MemoryEntryId::new(),
+    );
+    let memory = |id: MemoryEntryId, project, text: &str| ConceptPoint {
+        subject: Subject::Memory {
+            id,
+            kind: MemoryKind::Gotcha,
+            scope: MemoryScope::Project,
+            version: 1,
+            source: MemorySource::Person,
+            trusted: false,
+            subject: "subject".into(),
+            body: text.into(),
+        },
+        key: "htui".into(),
+        project_id: project,
+        updated_at: at,
+        document: None,
+        text: text.into(),
+    };
+    let item = ConceptPoint {
+        subject: Subject::Item {
+            id: ItemId(uuid::Uuid::now_v7()),
+            kind_id: ItemKindId(uuid::Uuid::now_v7()),
+            status: Status::Open,
+            resolution: None,
+        },
+        key: "MOD-1".into(),
+        project_id: ids::PROJECT_HTUI,
+        updated_at: at,
+        document: None,
+        text: text_a.into(),
+    };
+    store
+        .upsert(vec![
+            memory(a, ids::PROJECT_HTUI, text_a),
+            memory(b, ids::PROJECT_HTUI, text_b),
+            memory(c, ids::PROJECT_HTUI, text_c),
+            memory(d, ids::PROJECT_AGY, text_a),
+            item,
+        ])
+        .await
+        .expect("upsert");
+
+    let found = store
+        .memory_neighbours(a, &[ids::PROJECT_HTUI], 5)
+        .await
+        .expect("neighbours");
+    let order: Vec<_> = found.iter().map(|n| n.entry).collect();
+    assert_eq!(
+        order,
+        [b, c],
+        "B before C, never A, the item or D: {found:?}"
+    );
+    assert!(found.iter().all(|n| n.project_id == ids::PROJECT_HTUI));
+    let embedder = HashEmbedder::new(DENSE_DIM);
+    let vectors = embedder
+        .embed(vec![text_a.into(), text_b.into(), text_c.into()])
+        .await
+        .expect("embed");
+    for (hit, other) in found.iter().zip(&vectors[1..]) {
+        let want = cosine(&vectors[0], other);
+        assert!(
+            (hit.cosine - want).abs() < 1e-4,
+            "raw cosine {want}, not a fused rank: {found:?}"
+        );
+    }
+    assert!(found[0].cosine > found[1].cosine, "{found:?}");
+
+    // The agy project's point comes in when its project is asked for, and `limit` cuts.
+    let both = store
+        .memory_neighbours(a, &[ids::PROJECT_HTUI, ids::PROJECT_AGY], 5)
+        .await
+        .expect("neighbours");
+    assert!(both.iter().any(|n| n.entry == d), "{both:?}");
+    assert!(both.iter().all(|n| n.entry != a), "{both:?}");
+    let one = store
+        .memory_neighbours(a, &[ids::PROJECT_HTUI, ids::PROJECT_AGY], 1)
+        .await
+        .expect("neighbours");
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert!(
+        store
+            .memory_neighbours(a, &[], 5)
+            .await
+            .expect("neighbours")
+            .is_empty()
+    );
+    assert!(
+        store
+            .memory_neighbours(a, &[ids::PROJECT_HTUI], 0)
+            .await
+            .expect("neighbours")
+            .is_empty()
+    );
+    store.drop_collection().await.expect("drop");
+}
+
+/// MOD-167 M2 T3 S7: the store answers the identity of the embedder it indexes with, the value a
+/// neighbour check is recorded under.
+#[tokio::test]
+async fn memory_neighbours_embedder_is_the_stores_embedder_identity() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    assert_eq!(store.embedder(), HashEmbedder::new(DENSE_DIM).identity());
+    store.drop_collection().await.expect("drop");
+}
+
+/// MOD-167 M2 T3 S9: Qdrant refuses a by-id query for a point it does not hold, so an entry with no
+/// point fails its check (and is asked again at the next pass) rather than recording "nothing near".
+/// `MemVectorStore` answers empty instead; the indexer only asks for entries whose point exists.
+#[tokio::test]
+async fn memory_neighbours_of_an_entry_with_no_point_are_a_backend_error() {
+    let Some((_turn, store)) = throwaway().await else {
+        return;
+    };
+    let err = store
+        .memory_neighbours(MemoryEntryId::new(), &[ids::PROJECT_HTUI], 5)
+        .await
+        .expect_err("no point to query by");
+    assert!(
+        matches!(&err, StoreError::Backend(m) if m.starts_with("qdrant: neighbours:")),
+        "{err:?}"
     );
     store.drop_collection().await.expect("drop");
 }

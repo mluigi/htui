@@ -3775,6 +3775,17 @@ mod tests {
         async fn search(&self, query: &SearchQuery) -> Result<Vec<crate::vector::Hit>, StoreError> {
             self.inner.search(query).await
         }
+        fn embedder(&self) -> crate::embed::EmbedderIdentity {
+            self.inner.embedder()
+        }
+        async fn memory_neighbours(
+            &self,
+            entry: htui_core::model::MemoryEntryId,
+            projects: &[ProjectId],
+            limit: u64,
+        ) -> Result<Vec<crate::vector::Neighbour>, StoreError> {
+            self.inner.memory_neighbours(entry, projects, limit).await
+        }
     }
 
     /// What moved past `heads`, filed as the job files it (MOD-112 M3 D8).

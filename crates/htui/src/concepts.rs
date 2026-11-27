@@ -2981,6 +2981,19 @@ mod tests {
             async fn search(&self, query: &SearchQuery) -> Result<Vec<Hit>, StoreError> {
                 self.inner.search(query).await
             }
+
+            fn embedder(&self) -> htui_store::embed::EmbedderIdentity {
+                self.inner.embedder()
+            }
+
+            async fn memory_neighbours(
+                &self,
+                entry: htui_core::model::MemoryEntryId,
+                projects: &[ProjectId],
+                limit: u64,
+            ) -> Result<Vec<htui_store::vector::Neighbour>, StoreError> {
+                self.inner.memory_neighbours(entry, projects, limit).await
+            }
         }
 
         /// The job's index: one [`Counting`] per collection, every open recorded with its URL,
