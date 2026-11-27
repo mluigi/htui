@@ -39,7 +39,7 @@ always `gemini-4-neon-high` (4.6).
 (where the step says Sonnet 5, read `flash`). It still has no authority; a tie is asked in the conversation.
 
 **2 Route, 3 Execute, 3.5 Fact-check.** Unchanged. `plan` and `plan-prd` load from `.claude/skills` through
-`.agents/skills.json`; run them as written. A `code-architect` (4.1) is `invoke_subagent` of the converted
+`.agents/skills.json`; run them as written. A `code-architect` (step 3, when it runs) is `invoke_subagent` of the converted
 `code-architect` subagent (claude-sync plugin).
 
 **4 Implementation.**

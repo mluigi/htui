@@ -160,14 +160,22 @@ Apply `references/routing.md`. Print the verdict block (path, criteria fired, re
 | Path     | Chain                                                                                                                                                                                                                                                                                        |
 |----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **ANA**  | Research the question (graphify first for codebase questions; web where relevant) → write `docs/ANA-N.md` (prior art, options, verdict, phasing — mirror existing ANA docs) → no implementation. A concluding verdict that spawns `MOD-N` items opens them per `references/lifecycle.md` P0. Verdict recommended the **research** phase for ultracode (and the maintainer accepted) → run the survey as one Workflow-tool script (multi-modal sweep: per-repo/per-backend readers + web survey in parallel, every code-exploration prompt carrying the graphify-first rule); one agent still writes the ANA doc from the sweep's returns. |
-| **PRD**  | `plan-prd` (open questions surfaced to maintainer) → `plan` on the PRD → plan fact-check → implementation phase below.                                                                                                                                                |
-| **plan** | `plan` with the HANDOFF item text as input → plan fact-check → implementation phase below.                                                                                                                                                                                |
+| **PRD**  | `plan-prd` (open questions surfaced to maintainer) → `plan` on the PRD → (architect, rarely: see below) → plan fact-check → implementation phase below.                                                                                                                 |
+| **plan** | `plan` with the HANDOFF item text as input → (architect, rarely: see below) → plan fact-check → implementation phase below.                                                                                                                                              |
 
 The `plan` skill's own "WAIT for CONFIRM" is waived when it runs from here: say so in its prompt, and ask it for the
 `context` block of step 4.1 in every task section (the planner is the one agent that has already found the code).
 Every agent started by hand in steps 3 to 4 (planner, fact-check, architect, reviewer) gets the block of
 `references/agent-reading.md` in its prompt, verbatim. A plan that raises
 open questions of its own is the one reason for it to stop and ask the maintainer (as `plan-prd` already does).
+
+**`code-architect`, rarely, and before the fact-check.** The planner designs: its task sections carry the types and
+signatures (step 4.1), so an architect after it is a second design pass over the same ground. It runs only when the
+plan leaves a design open (a new public API or module seam whose types or signatures the task sections do not
+write, or options the plan lists without choosing), or when the maintainer asks for it. C2 firing alone does not
+start it. Its blueprint holds the design decisions and the deltas to the plan, not a second copy of the tasks: at
+most ~300 lines, every delta folded into the task sections it changes. It runs **before** step 3.5, so the
+fact-check covers its deltas too; an architect after the fact-check would hand implementers unchecked design.
 
 ### 3.5 Plan fact-check (PRD/plan paths, before implementation)
 
@@ -204,10 +212,7 @@ catches the defect. Review authority sits in one place, the review gate.
    `- **Files**` bullet with every owned path backticked: `scripts/lanes.py` reads both, and a task missing either is
    never run in parallel. When the work allows it, shape the tasks so that after the foundation they fall into two or
    more groups that share no file: that is what lets lanes run side by side. Shared decisions sit in one short section. A plan that lacks this is amended before sub-step 2, not
-   patched by an architect.
-   **`code-architect` runs only when C2 fired** (new public API, module seam or engine-structure decision) or the
-   maintainer asks for it. Its blueprint then holds the design decisions and the deltas to the plan, not a second
-   copy of the tasks: at most ~300 lines, and every delta is folded into the task sections it changes.
+   patched by an architect (the architect, when it runs at all, ran before the fact-check: step 3).
 2. **Settle the shape.** Apply the Shape table of `references/routing.md` to the fact-checked plan's real task
    count, file sets and crates, and print one line before any code is written:
    `Shape: inline (2 tasks, 4 files, htui-core)`, or the agents/workflow equivalent with the test that decided it.

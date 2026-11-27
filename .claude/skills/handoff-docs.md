@@ -27,8 +27,9 @@ confirm gates; nothing in this surface runs unattended, and nothing pushes witho
 /handoff-run <ID>|next  ->  `next`: selection block          [shown; maintainer breaks ties]
         |                   route verdict (ANA | PRD | plan)  [shown, taken as printed]
         |                   artifacts: docs/ANA-N.md  or  .claude/prds/*.prd.md + .claude/plans/*.plan.md
+        |                   (code-architect only when the plan leaves a design open)
         |                   plan fact-check (no CONFIRM gate)
-        |                   implementation: code-architect -> implementer fan-out -> reviewer gate
+        |                   implementation: implementer fan-out -> reviewer gate
         |                   close-out: HANDOFF line deleted, write-up file + index line, validator
         v
      item done
