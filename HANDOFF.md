@@ -1049,6 +1049,14 @@ items it follows are done.
   2026-10-15 requirements review it is **two-way by field ownership** (each field has an owning side),
   no longer a downstream mirror. Later tier; needs its own ANA first.
 
+- [ ] **CLEAN-14 - Shared add_repo test helper replaces the copied NewRepo literals** (from MOD-191 review,
+  low). `R-ENT-3`. About 20 `htui` tests build the same `create_repo(NewRepo { id: RepoId::new(), project_id, name,
+  remote_url: None, default_branch: Some("main"), is_primary, vcs: Vcs::Git })` literal (`tests/it`: `backlog`,
+  `chat`, `item_writes_pg`, `prompt_preview` (local `add_repo`), `runs_pg`, `skills`, `state_cli_pg` x3,
+  `worker_pg`, `worker_crash_pg`, `workspaces_tab`; unit tests in `item_writes` (`with_repos`), `item_form`,
+  `skills`, `memory` and others). Fold them into one `add_repo(&impl WriteStore, project, name, primary) -> RepoId`
+  in a `tests/it` common module and one in `crate::testkit` for unit tests; leave production `create_repo` calls
+  (`hierarchy`, `workspace_setup`) alone. Test-only, no behaviour change. Not blocked.
 
 ### Tooling findings
 
@@ -1114,5 +1122,5 @@ items it follows are done.
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
 | MOD-N   | 68 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-167 memory in Qdrant, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
-| CLEAN-N | 0 |
+| CLEAN-N | 1 (CLEAN-14 shared add_repo test helper) |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |
