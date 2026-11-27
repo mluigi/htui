@@ -2014,6 +2014,20 @@ class SplitVisTest(Tmp):
                 self.assertTrue(self.read("engine.rs").endswith("\nmod area;\n%s\n" % glob), self.read("engine.rs"))
                 shutil.rmtree(self.p("engine"))
 
+    def test_append_widens_a_narrower_glob(self):
+        path = self.write("engine.rs", "fn marker() {}\n\nfn a() {}\n\npub fn b() {}\n")
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "a")[0], 0)
+        self.assertTrue(self.read("engine.rs").endswith("\nmod area;\nuse area::*;\n"))
+        code, out, err = run("split", path, "--into", "area", "--vis", "--item", "b", "--append")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.read("engine.rs"), "fn marker() {}\n\nmod area;\npub use area::*;\n")
+
+    def test_append_keeps_a_wider_glob(self):
+        path = self.write("engine.rs", "fn marker() {}\n\npub fn a() {}\n\nfn b() {}\n")
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "a")[0], 0)
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "b", "--append")[0], 0)
+        self.assertEqual(self.read("engine.rs"), "fn marker() {}\n\nmod area;\npub use area::*;\n")
+
     def test_only_impls_moving_adds_no_glob(self):
         path = self.write("engine.rs", "struct S;\n\nimpl S {\n    fn m(&self) {}\n}\n")
         code, out, err = run("split", path, "--into", "area", "--vis", "--item", "impl S")
@@ -2423,6 +2437,18 @@ class M3VerifyTest(Tmp):
         code, out, err = run("split", self.p("engine.rs"), "--into", "area", "--vis", "--span", "production..helper", "--doc", "Area.")
         self.assertEqual(code, 0, err)
         return base
+
+    def test_passes_on_a_pub_in_glob_and_on_an_append_that_widened_the_glob(self):
+        self.write("src/a/b.rs", "fn marker() {}\n\npub(in crate::x) enum E {\n    V,\n}\n\nfn p() {}\n\npub fn q() {}\n")
+        base = self.commit_all()
+        path = self.p("src/a/b.rs")
+        self.assertEqual(run("split", path, "--into", "area", "--vis", "--item", "E")[0], 0)
+        self.assertIn("pub(in crate::x) use area::*;", self.read("src/a/b.rs"))
+        self.passes(base, "src/a/b.rs")
+        self.assertEqual(run("split", path, "--into", "more", "--vis", "--item", "p")[0], 0)
+        self.assertEqual(run("split", path, "--into", "more", "--vis", "--item", "q", "--append")[0], 0)
+        self.assertIn("pub use more::*;", self.read("src/a/b.rs"))
+        self.passes(base, "src/a/b.rs")
 
     def test_passes_on_an_inherent_split_as_written_and_after_rustfmt(self):
         base = self.inherent_split()

@@ -1954,6 +1954,11 @@ def add_mod_decl(text, path, topic, glob_line=None):
     chunk = "" if have_mod else "mod %s;%s" % (topic, eol)
     if glob_line and not have_glob:
         chunk += glob_line + eol
+    if glob_line and have_glob:
+        text = widen_glob(src, real, glob_re, glob_line, path)
+        if not chunk:
+            return text
+        return add_mod_decl(text, path, topic)
     if not chunk:
         return text
     nontest = [i for i in mods if not any(squash(c) == "cfg(test)" for c in i.cfgs)]
@@ -1964,6 +1969,28 @@ def add_mod_decl(text, path, topic, glob_line=None):
             head += eol
         return head + chunk + src.line_slice(last.last + 1, src.nlines)
     return insert_before_mod_group(text, path, chunk)
+
+
+def widen_glob(src, items, glob_re, glob_line, path):
+    """M3-D4 under --append: an existing `use topic::*;` narrower than `glob_line` takes `glob_line`'s visibility."""
+    m = _GLOB_USE.match(glob_line)
+    new_vis = re.sub(r"\s+", " ", m.group(1) or "").strip()
+    base_path = module_path_for(path)
+    for it in items:
+        if it.kind != "use" or not glob_re.fullmatch(it.name):
+            continue
+        for n in range(it.first, it.last + 1):
+            line = src.line_slice(n, n)
+            lm = _GLOB_USE.match(line.strip())
+            if not lm:
+                continue
+            old_vis = re.sub(r"\s+", " ", lm.group(1) or "").strip()
+            if widest_vis([old_vis, new_vis], base_path, path) == old_vis:
+                return src.text
+            indent = line[: len(line) - len(line.lstrip())]
+            ending = line[len(line.rstrip("\r\n")) :]
+            return src.line_slice(1, n - 1) + indent + glob_line + ending + src.line_slice(n + 1, src.nlines)
+    return src.text
 
 
 def merge_into_child(child, key, texts, eol):
@@ -3087,7 +3114,7 @@ def check_globs(after, new_mods, base_path):
         for u in lines:
             m = _GLOB_USE.match(u)
             if m:
-                globs[(mp, m.group(2))].append(re.sub(r"\s+", "", m.group(1) or ""))
+                globs[(mp, m.group(2))].append(re.sub(r"\s+", " ", m.group(1) or "").strip())
     problems = []
     for l in after.leaves:
         if l.block is not None or l.mod not in new_mods or l.is_test or l.kind not in _MOVABLE or not l.ident:
