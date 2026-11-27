@@ -9,8 +9,9 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    CloseOutChecklist, DocumentHead, DocumentId, Draft, IntegrateMode, Integration,
-    IntegrationState, Isolation, Item, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId,
+    CitationAction, CitationKind, CitationProposal, CloseOutChecklist, DocumentHead, DocumentId,
+    Draft, DraftRef, DraftStatus, IntegrateMode, Integration, IntegrationState, Isolation, Item,
+    ItemCitation, ItemId, LinkGraph, LinkKind, NewDocument, Repo, RepoId, RequirementId,
     Resolution, RunId, RunStepCommit, RunStepTree, RunSummary, Status, StatusRequestId, StepId,
     StepStatus, UserId, run_branch_name,
 };
@@ -61,6 +62,14 @@ pub struct Preview {
     /// [`DraftStore::item_pending_status_requests`](htui_core::store::DraftStore::item_pending_status_requests);
     /// `None` when no pending `closed` request exists.
     pub status_request: Option<ProposedStatus>,
+    /// MOD-136 M2 S5: the newest pending citation proposal of a coordinator's turn per
+    /// `(requirement, kind)` of a suspect citation in `checklist.suspect`, in that order, read
+    /// through
+    /// [`DraftStore::item_citation_proposals`](htui_core::store::DraftStore::item_citation_proposals)
+    /// (never the `ReadStore` checklist, `R-ID-6`). The checklist shows it beside the citation;
+    /// the citation's own choice stays `leave`: the person's re-confirm is the only write (D6).
+    /// Empty from [`preview`].
+    pub citation_proposals: Vec<ProposedCitation>,
 }
 
 /// MOD-154 D6: the newest pending `closed` status request carried on [`Preview`].
@@ -88,6 +97,67 @@ impl fmt::Debug for ProposedStatus {
             .field("reason_bytes", &self.reason.len())
             .finish()
     }
+}
+
+/// MOD-136 M2 S5: a coordinator's pending proposal about one suspect citation of the item, as
+/// the checklist shows it beside the citation.
+///
+/// Hand-written [`fmt::Debug`] prints every field but `rationale`, whose length it prints
+/// (`StoreReply` redaction invariant).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProposedCitation {
+    /// The cited requirement.
+    pub requirement: RequirementId,
+    /// The citation's kind.
+    pub kind: CitationKind,
+    /// Re-confirm it or amend the requirement.
+    pub action: CitationAction,
+    /// The requirement draft of an `amend`; `None` for a `reconfirm`.
+    pub draft: Option<DraftRef>,
+    /// The coordinator's reason, as the store trimmed it.
+    pub rationale: String,
+}
+
+impl fmt::Debug for ProposedCitation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposedCitation")
+            .field("requirement", &self.requirement)
+            .field("kind", &self.kind)
+            .field("action", &self.action)
+            .field("draft", &self.draft)
+            .field("rationale_bytes", &self.rationale.len())
+            .finish()
+    }
+}
+
+/// MOD-136 M2 S5: of `proposals`, the newest pending one (by `(created_at, id)`) of each
+/// `suspect` citation's `(requirement, kind)`, in `suspect`'s order. A proposal for a citation
+/// that is no longer suspect, or that is decided, is dropped.
+#[must_use]
+pub fn proposed_citations(
+    suspect: &[ItemCitation],
+    proposals: &[CitationProposal],
+) -> Vec<ProposedCitation> {
+    suspect
+        .iter()
+        .filter_map(|citation| {
+            proposals
+                .iter()
+                .filter(|proposal| {
+                    proposal.status == DraftStatus::Pending
+                        && proposal.requirement_id == citation.requirement.id
+                        && proposal.kind == citation.kind
+                })
+                .max_by_key(|proposal| (proposal.created_at, proposal.id))
+                .map(|proposal| ProposedCitation {
+                    requirement: proposal.requirement_id,
+                    kind: proposal.kind,
+                    action: proposal.action,
+                    draft: proposal.requirement_draft,
+                    rationale: proposal.rationale.clone(),
+                })
+        })
+        .collect()
 }
 
 /// MOD-154 D6: formats `step_id` against `summaries` in the Runs pane / waiting list label format
@@ -186,6 +256,7 @@ pub fn preview(
         checklist,
         follow_ups: Vec::new(),
         status_request: None,
+        citation_proposals: Vec::new(),
     }
 }
 
@@ -1336,6 +1407,7 @@ mod tests {
                 checklist: done.clone(),
                 follow_ups: Vec::new(),
                 status_request: None,
+                citation_proposals: Vec::new(),
             }
         );
         assert_eq!(first.rows, 2);
@@ -1438,6 +1510,7 @@ mod tests {
                 checklist: checklist(None),
                 follow_ups: Vec::new(),
                 status_request: None,
+                citation_proposals: Vec::new(),
             },
             "no link stands"
         );
@@ -1466,6 +1539,172 @@ mod tests {
             "reason_bytes: 22".to_owned(),
         ] {
             assert!(printed.contains(&shown), "`{shown}` missing: {printed}");
+        }
+    }
+
+    /// A suspect citation of the fixture requirement `requirement`, of `kind`.
+    fn suspect_citation(requirement: RequirementId, kind: CitationKind) -> ItemCitation {
+        let requirement = htui_core::fixtures::demo_data()
+            .requirements
+            .into_iter()
+            .find(|row| row.id == requirement)
+            .expect("the fixture holds the requirement");
+        ItemCitation {
+            requirement,
+            kind,
+            requirement_version: 0,
+            proposed_by_step_id: None,
+            suspect: true,
+        }
+    }
+
+    /// A proposal of `status` for `(requirement, kind)`, proposed at `hour` of day 2 with the
+    /// id `n`.
+    fn citation_proposal(
+        n: u128,
+        requirement: RequirementId,
+        kind: CitationKind,
+        hour: u32,
+        status: DraftStatus,
+    ) -> CitationProposal {
+        CitationProposal {
+            id: htui_core::model::CitationProposalId::from_uuid(Uuid::from_u128(0x400 + n)),
+            item_id: item().id,
+            requirement_id: requirement,
+            kind,
+            version_seen: 2,
+            action: CitationAction::Reconfirm,
+            requirement_draft: None,
+            rationale: format!("rationale {n}"),
+            run_id: run_id(1),
+            step_id: Some(step_id(1)),
+            status,
+            decided_by: None,
+            decided_at: None,
+            created_at: at(2, hour),
+        }
+    }
+
+    /// MOD-136 M2 S5: of several proposals the newest pending one of each suspect citation's
+    /// `(requirement, kind)` rides along, in the citations' order; the id breaks a tie in time;
+    /// a decided proposal, one for another kind of the requirement, one for a requirement that
+    /// is not suspect, and an amend's draft reference are each as the rule says.
+    #[test]
+    fn the_newest_pending_proposal_of_each_suspect_citation_rides_along() {
+        use htui_core::fixtures::ids;
+        let suspect = [
+            suspect_citation(ids::REQ_ENT_1, CitationKind::Addresses),
+            suspect_citation(ids::REQ_ENT_1, CitationKind::Reserves),
+            suspect_citation(ids::REQ_ENT_2, CitationKind::Addresses),
+        ];
+        let draft = DraftRef {
+            number: 7,
+            id: htui_core::model::DraftId::from_uuid(Uuid::from_u128(0x500)),
+        };
+        let proposals = [
+            citation_proposal(
+                1,
+                ids::REQ_ENT_1,
+                CitationKind::Addresses,
+                9,
+                DraftStatus::Pending,
+            ),
+            citation_proposal(
+                2,
+                ids::REQ_ENT_1,
+                CitationKind::Addresses,
+                11,
+                DraftStatus::Pending,
+            ),
+            // Newer than both, but decided: no longer a proposal.
+            citation_proposal(
+                3,
+                ids::REQ_ENT_1,
+                CitationKind::Addresses,
+                12,
+                DraftStatus::Rejected,
+            ),
+            // Proposals `4` and `5` share an instant: the larger id is the newer.
+            citation_proposal(
+                4,
+                ids::REQ_ENT_1,
+                CitationKind::Reserves,
+                10,
+                DraftStatus::Pending,
+            ),
+            CitationProposal {
+                action: CitationAction::Amend,
+                requirement_draft: Some(draft),
+                ..citation_proposal(
+                    5,
+                    ids::REQ_ENT_1,
+                    CitationKind::Reserves,
+                    10,
+                    DraftStatus::Pending,
+                )
+            },
+            // A citation the checklist does not list as suspect.
+            citation_proposal(
+                6,
+                ids::REQ_STO_1,
+                CitationKind::Addresses,
+                9,
+                DraftStatus::Pending,
+            ),
+        ];
+        assert_eq!(
+            proposed_citations(&suspect, &proposals),
+            [
+                ProposedCitation {
+                    requirement: ids::REQ_ENT_1,
+                    kind: CitationKind::Addresses,
+                    action: CitationAction::Reconfirm,
+                    draft: None,
+                    rationale: "rationale 2".to_owned(),
+                },
+                ProposedCitation {
+                    requirement: ids::REQ_ENT_1,
+                    kind: CitationKind::Reserves,
+                    action: CitationAction::Amend,
+                    draft: Some(draft),
+                    rationale: "rationale 5".to_owned(),
+                },
+            ],
+            "the newest pending of `(ENT-1, addresses)` and `(ENT-1, reserves)`, none for ENT-2 \
+             (no proposal) or STO-1 (not suspect)"
+        );
+        assert!(
+            proposed_citations(&[], &proposals).is_empty(),
+            "nothing suspect"
+        );
+        assert!(
+            proposed_citations(&suspect, &[]).is_empty(),
+            "nothing proposed"
+        );
+    }
+
+    /// MOD-136 M2 S5: `ProposedCitation`'s `Debug` prints the rationale's length, never its text.
+    #[test]
+    fn proposed_citation_debug_prints_rationale_bytes_and_not_text() {
+        let proposed = ProposedCitation {
+            requirement: htui_core::fixtures::ids::REQ_ENT_1,
+            kind: CitationKind::Addresses,
+            action: CitationAction::Reconfirm,
+            draft: None,
+            rationale: "secret-citation-rationale".to_owned(),
+        };
+        let printed = format!("{proposed:?}");
+        assert!(
+            !printed.contains("secret-citation-rationale"),
+            "rationale text leaked: {printed}"
+        );
+        for shown in [
+            "kind: Addresses",
+            "action: Reconfirm",
+            "draft: None",
+            "rationale_bytes: 25",
+        ] {
+            assert!(printed.contains(shown), "`{shown}` missing: {printed}");
         }
     }
 

@@ -552,6 +552,7 @@ pub(crate) mod tests {
             checklist,
             follow_ups: Vec::new(),
             status_request: None,
+            citation_proposals: Vec::new(),
         }
     }
 

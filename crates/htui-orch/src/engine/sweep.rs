@@ -633,7 +633,10 @@ where
     /// (MOD-150 M2 D7), and its close-out checklist (MOD-135 M2 D1), whose landed-aware proposal
     /// the Runs pane's picker starts on (MOD-38 plan D6, MOD-39 plan P13). The guard decides
     /// refusals only: its resolution is not read. MOD-135 M3 D1: the item's pending follow-up
-    /// drafts ride along, read after the checklist through `DraftStore::run_drafts`.
+    /// drafts ride along, read after the checklist through `DraftStore::run_drafts` and, for a
+    /// coordinator's, `DraftStore::follow_ups_for`. MOD-136 M2 S5: the pending citation proposals
+    /// of the item's suspect citations ride along too, read through
+    /// `DraftStore::item_citation_proposals`, the newest per `(requirement, kind)`.
     ///
     /// # Errors
     /// [`EngineError::RunStatus`] or [`EngineError::NotClosable`], and the store's own.
@@ -647,8 +650,17 @@ where
         let pending_requests =
             htui_core::store::DraftStore::item_pending_status_requests(self.parts.store, item)
                 .await?;
+        // ANA-36 rule 15: the new reads are boxed, so the one production caller and the tests
+        // that poll this on the test thread's stack grow no deeper.
+        let proposals = Box::pin(htui_core::store::DraftStore::item_citation_proposals(
+            self.parts.store,
+            item,
+        ))
+        .await?;
+        let citation_proposals = closeout::proposed_citations(&checklist.suspect, &proposals);
         let mut preview = closeout::Preview {
             follow_ups,
+            citation_proposals,
             ..closeout::preview(
                 &reads.item,
                 checklist,
@@ -685,7 +697,9 @@ where
 
     /// MOD-135 M3 D1: the item's pending follow-up drafts, by number: every run's
     /// [`DraftStore::run_drafts`](htui_core::store::DraftStore::run_drafts) (never a `ReadStore`
-    /// read, MOD-112 D8), kept `pending`, each with its target project's slug (the project id's
+    /// read, MOD-112 D8) and, MOD-136 M2 S5, the ones a coordinator's turn proposed for the item
+    /// ([`DraftStore::follow_ups_for`](htui_core::store::DraftStore::follow_ups_for)), kept
+    /// `pending` and listed once by id, each with its target project's slug (the project id's
     /// text when the project is gone) and its kind's prefix (`None` once the kind is deleted).
     /// The project and its kinds are read once per distinct target project.
     pub(super) async fn follow_ups(
@@ -701,7 +715,17 @@ where
                     .filter(|draft| draft.status == htui_core::model::DraftStatus::Pending),
             );
         }
+        drafts.extend(
+            Box::pin(htui_core::store::DraftStore::follow_ups_for(
+                self.parts.store,
+                reads.item.id,
+            ))
+            .await?
+            .into_iter()
+            .filter(|draft| draft.status == htui_core::model::DraftStatus::Pending),
+        );
         drafts.sort_by_key(|draft| draft.number);
+        drafts.dedup_by_key(|draft| draft.id);
         let mut targets: BTreeMap<ProjectId, (String, BTreeMap<ItemKindId, String>)> =
             BTreeMap::new();
         for draft in &drafts {
