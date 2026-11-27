@@ -163,7 +163,7 @@ Optional clarifications for the maintainer:
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Memory in the index and in search | Active project and workspace entries are indexed by the lease holder, rebuilt on a version change and removed when no longer active. `search_concepts` finds them with `types: ["memory"]` (and by default) and returns the whole entry. The TUI and CLI searches list them. The prompt's left-out line points at the tool when a Qdrant URL was configured at run start. | complete (2a8b3cd81..7e25a09d3) | `.claude/plans/mod-167-m1-memory-points.plan.md` |
-| 2 | Near-duplicate candidates | Each new entry version gets its top 5 nearest entries recorded, with their raw cosine, by the lease holder. The Memory pane's detail view lists them as candidates. MOD-169 can read the rows. Nothing acts on a score. | pending | — |
+| 2 | Near-duplicate candidates | Each new entry version gets its top 5 nearest entries recorded, with their raw cosine, by the lease holder. The Memory pane's detail view lists them as candidates. MOD-169 can read the rows. Nothing acts on a score. | in-progress | `.claude/plans/mod-167-m2-near-duplicate-candidates.plan.md` |
 
 ## Open Questions
 None. The framing, scope and evidence come from the item text, ANA-38, ANA-37 and the requirements. D1 to D7
@@ -180,4 +180,4 @@ above settle what those leave to the tree.
 | Recorded cosines are read as a verdict | Medium | Medium | The pane labels them candidates and shows the raw number; no code path writes state from them (D3) |
 
 ---
-*Status: DRAFT — requirements only. Milestone 1 planned in `.claude/plans/mod-167-m1-memory-points.plan.md`.*
+*Status: DRAFT — requirements only. Milestone 1 planned in `.claude/plans/mod-167-m1-memory-points.plan.md`, milestone 2 in `.claude/plans/mod-167-m2-near-duplicate-candidates.plan.md`.*
