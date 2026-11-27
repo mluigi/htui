@@ -2,7 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-136-coordinator-turns.prd.md`
 **Selected Milestone**: 1 - Coordinator runs and item-less scopes in the store
-**Status**: planned, fact-checked (2026-11-27)
+**Status**: complete (5315ae8c5..f500bd68d, 2026-11-27; review fix round F1 applied)
 **Complexity**: Large (one Postgres migration, no cache migration; six tasks over htui-core, htui-store,
 htui-agent, htui-worker, htui-orch, htui-mcp, htui)
 

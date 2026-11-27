@@ -323,6 +323,14 @@ items it follows are done.
   `docs/decisions/mod/mod-115.md`.
   ANA-36 §7.2 adds design input: share the read code with MOD-112's `item_read` (`htui_core::reads`, done); link requests go through
   MOD-155's pending state.
+  **Phase 1 landed (5315ae8c5..f500bd68d, 2026-11-27):** M1 store foundation per
+  `.claude/prds/mod-136-coordinator-turns.prd.md` (maintainer decisions D1-D9; `R-TUI-6` gained the turn sentence):
+  run kind `coordinator` and migration 0062 (item-less, one live turn per owner, `uq_run_coordinator_live`),
+  `WriteStore::start_coordinator_run`, graph-run readers and workspace run counts skip turns, a turn's permission
+  requests are item-less waiting rows (`coordinator_rows` in `htui waiting --json`, `version` stays 1),
+  `ToolScope.coordinator`, and the project-rung `coordinator` agent/model setting. Coordinator drafts moved to M2
+  (`propose_draft` refuses item-less runs). Migration 0062 renumbers if another branch lands one first. Owed on the
+  host: the full gate on the merged tree. Remaining: M2 MCP tools, M3 turn hosting, M4 workspace relay.
 - [ ] **MOD-148 - Per-type seeds and the type picker** (from ANA-35, `docs/ANA-35.md` §7.4, §7.2).
   `R-ENT-3`, `R-ENT-6`, `R-ORCH-8`, `R-TUI-8`. Per-type kinds, graphs, phases, `needs_repo`, default
   isolation (`settings.default_isolation`: `worktree` for software, `local` otherwise) and templates,
