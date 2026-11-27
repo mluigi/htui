@@ -358,6 +358,72 @@ async fn pg_store_memory_neighbour_conformance() {
     }
 }
 
+/// MOD-167 M2 F1 L3, Postgres only: a check recorded while its entry is being deleted. The record's
+/// `WHERE EXISTS` still sees the entry (the delete is not committed), and its foreign-key check
+/// then blocks on the delete's row lock; once the delete commits, the key is refused with `23503`
+/// on `fk_memory_neighbour_check_entry`. That is the entry gone a moment ago, not an error (plan
+/// S9): the record answers `Ok(())` and no row is left. The delete is held open until the record
+/// is seen waiting on the lock, so the order is fixed, not a race the test hopes to win.
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_recording_a_check_of_an_entry_deleted_meanwhile_records_nothing() {
+    use htui_core::fixtures::ids;
+    use htui_core::model::{
+        IndexedCollection, MemoryBody, MemoryEntryId, MemoryKind, MemoryNeighbourCheck,
+        MemorySubject, NewMemoryEntry, WorkspaceId,
+    };
+    use htui_core::scrub::MinimalScrubber;
+    use htui_core::store::{MemoryNeighbourStore as _, WriteStore as _};
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return; // `common` printed the skip line already (plan D13).
+    };
+    let pg = &db.store;
+    let scrubber = MinimalScrubber::new([]);
+    let entry = pg
+        .create_memory_entry(
+            ids::PROJECT_HTUI,
+            NewMemoryEntry {
+                id: MemoryEntryId::new(),
+                kind: MemoryKind::Fact,
+                subject: MemorySubject::new("Raced", &scrubber).expect("a plain subject"),
+                body: MemoryBody::new("Deleted under its check.", &scrubber).expect("a plain body"),
+                created_by: ids::USER,
+                box_id: None,
+            },
+        )
+        .await
+        .expect("the entry");
+    let check = MemoryNeighbourCheck {
+        entry: entry.id,
+        version: entry.version,
+        collection: IndexedCollection::Workspace(WorkspaceId::new()),
+        embedder: serde_json::json!({ "model": "model-a" }),
+        neighbours: Vec::new(),
+    };
+
+    let mut deleting = db.pool.begin().await.expect("begin");
+    sqlx::query("DELETE FROM memory_entry WHERE id = $1")
+        .bind(entry.id.as_uuid())
+        .execute(&mut *deleting)
+        .await
+        .expect("delete the entry, not yet committed");
+    let (recorded, ()) = tokio::join!(pg.record_memory_neighbours(&check), async {
+        lock_waiters_reach(&db, 1).await;
+        deleting.commit().await.expect("commit the delete");
+    });
+
+    recorded.expect("a record that loses the race to the entry's delete is not an error");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM memory_neighbour_check WHERE entry_id = $1")
+            .bind(entry.id.as_uuid())
+            .fetch_one(&db.pool)
+            .await
+            .expect("count the checks");
+    assert_eq!(rows, 0, "the refused record left no row");
+    db.drop_db().await;
+}
+
 /// MOD-112 M1-M2's workspace read suite (`WORKSPACE_READ_CASES`, M1 plan D2-D5, M2 D2) run
 /// against `PgStore`, one database per case: every case writes.
 #[tokio::test]

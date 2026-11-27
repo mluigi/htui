@@ -2993,7 +2993,7 @@ mod tests {
                 entry: htui_core::model::MemoryEntryId,
                 projects: &[ProjectId],
                 limit: u64,
-            ) -> Result<Vec<vector::Neighbour>, StoreError> {
+            ) -> Result<Option<Vec<vector::Neighbour>>, StoreError> {
                 self.inner.memory_neighbours(entry, projects, limit).await
             }
         }

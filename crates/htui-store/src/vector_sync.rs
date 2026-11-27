@@ -883,6 +883,11 @@ fn with_points(
 /// cosine. Nothing is asked for an empty `indexed`. A check is a candidate list for a person to
 /// judge: nothing here reads a cosine to write an entry (D3).
 ///
+/// A store that holds no point for an entry answers `None`; that entry is skipped with a warning,
+/// no row written, and the next pass looks for its missing check again, so one such entry never
+/// fails the pass nor keeps the entries after it, or the transcripts, from being handled. A score
+/// that is not finite is dropped from an answer before it is recorded.
+///
 /// # Errors
 /// A failed read of the checks, neighbour query or record: the pass fails, no row is written for
 /// the entry it failed on, and the next pass looks for the missing check again.
@@ -906,10 +911,20 @@ async fn check_memory_neighbours(
         if done.contains(&(entry, version)) {
             continue;
         }
-        let neighbours = store
+        let Some(found) = store
             .memory_neighbours(entry, &scope.project_ids, MEMORY_NEIGHBOURS)
             .await?
+        else {
+            tracing::warn!(
+                %entry,
+                collection = %collection.name(),
+                "the vector store holds no point for the entry; its near-duplicate check waits for the next pass"
+            );
+            continue;
+        };
+        let neighbours = found
             .into_iter()
+            .filter(|near| near.cosine.is_finite())
             .map(|near| MemoryNeighbourScore {
                 entry: near.entry,
                 cosine: near.cosine,
@@ -3901,6 +3916,10 @@ mod tests {
         neighbour_queries: AtomicUsize,
         /// `memory_neighbours` fails while this is set.
         neighbours_fail: AtomicBool,
+        /// `memory_neighbours` answers `None`, "no point", for these entries (MOD-167 M2 F1).
+        no_point: Mutex<BTreeSet<MemoryEntryId>>,
+        /// `memory_neighbours` turns its first neighbour's cosine into NaN while this is set.
+        nan_score: AtomicBool,
         /// What `embedder` answers, instead of the inner store's.
         embedder: Option<crate::embed::EmbedderIdentity>,
     }
@@ -3913,6 +3932,8 @@ mod tests {
                 indexed_of: Mutex::new(Vec::new()),
                 neighbour_queries: AtomicUsize::new(0),
                 neighbours_fail: AtomicBool::new(false),
+                no_point: Mutex::new(BTreeSet::new()),
+                nan_score: AtomicBool::new(false),
                 embedder: None,
             }
         }
@@ -3957,12 +3978,21 @@ mod tests {
             entry: MemoryEntryId,
             projects: &[ProjectId],
             limit: u64,
-        ) -> Result<Vec<crate::vector::Neighbour>, StoreError> {
+        ) -> Result<Option<Vec<crate::vector::Neighbour>>, StoreError> {
             self.neighbour_queries.fetch_add(1, Ordering::SeqCst);
             if self.neighbours_fail.load(Ordering::SeqCst) {
                 return Err(StoreError::Backend("the neighbour query failed".to_owned()));
             }
-            self.inner.memory_neighbours(entry, projects, limit).await
+            if self.no_point.lock().unwrap().contains(&entry) {
+                return Ok(None);
+            }
+            let mut found = self.inner.memory_neighbours(entry, projects, limit).await?;
+            if self.nan_score.load(Ordering::SeqCst)
+                && let Some(first) = found.as_mut().and_then(|list| list.first_mut())
+            {
+                first.cosine = f32::NAN;
+            }
+            Ok(found)
         }
     }
 
@@ -5046,6 +5076,94 @@ mod tests {
             checks_of(&read, &s, &identity, &both).await,
             BTreeSet::from([(one.id, one.version), (two.id, two.version)])
         );
+    }
+
+    /// MOD-167 M2 F1 L1, L2: a store that holds no point for a selected entry answers `None`, which
+    /// is a skip and not a failed pass: no row for that entry, every other entry checked, the
+    /// transcripts indexed, and the next pass asks for the missing check again.
+    #[tokio::test]
+    async fn an_entry_with_no_point_is_skipped_and_the_pass_goes_on() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let one = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "One", "First.").await;
+        let two = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        let three = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Three",
+            "Third.",
+        )
+        .await;
+        let all = [one.id, two.id, three.id];
+        let identity = MemVectorStore::embedder_identity();
+
+        let counting = Counting::over(&store);
+        counting.no_point.lock().unwrap().insert(two.id);
+        Indexer::sync(&read, &s, &counting, &Unguarded)
+            .await
+            .expect("a missing point does not fail the pass");
+        assert_eq!(counting.neighbour_queries.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            checks_of(&read, &s, &identity, &all).await,
+            BTreeSet::from([(one.id, one.version), (three.id, three.version)]),
+            "no row for the entry with no point"
+        );
+        assert_eq!(read.memory_neighbours(two.id).await.unwrap(), None);
+        assert!(
+            !of_type(&store, PointType::Transcript).is_empty(),
+            "the transcripts loop still ran"
+        );
+
+        // No check exists for it, so the next pass asks again and records it once a point is there.
+        counting.no_point.lock().unwrap().clear();
+        Indexer::sync(&read, &s, &counting, &Unguarded)
+            .await
+            .unwrap();
+        assert_eq!(counting.neighbour_queries.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            checks_of(&read, &s, &identity, &all).await,
+            BTreeSet::from([
+                (one.id, one.version),
+                (two.id, two.version),
+                (three.id, three.version)
+            ])
+        );
+    }
+
+    /// MOD-167 M2 F1 L1: a score that is not finite is dropped from the answer before it is
+    /// recorded (both stores refuse one as a constraint violation), and the rest is recorded.
+    #[tokio::test]
+    async fn a_non_finite_score_is_dropped_and_the_rest_recorded() {
+        let read = MemStore::demo();
+        let store = MemVectorStore::new();
+        let s = scope(vec![ids::PROJECT_HTUI]);
+        let one = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "One", "First.").await;
+        let two = add_memory(&read, ids::PROJECT_HTUI, MemoryKind::Fact, "Two", "Second.").await;
+        let three = add_memory(
+            &read,
+            ids::PROJECT_HTUI,
+            MemoryKind::Fact,
+            "Three",
+            "Third.",
+        )
+        .await;
+
+        let counting = Counting::over(&store);
+        counting.nan_score.store(true, Ordering::SeqCst);
+        Indexer::sync(&read, &s, &counting, &Unguarded)
+            .await
+            .expect("the non-finite score is dropped, not recorded");
+        for entry in [&one, &two, &three] {
+            let rows = read
+                .memory_neighbours(entry.id)
+                .await
+                .unwrap()
+                .expect("a checked entry");
+            assert_eq!(rows.len(), 1, "two neighbours, one dropped: {rows:?}");
+            assert!(rows.iter().all(|row| row.cosine.is_finite()), "{rows:?}");
+        }
     }
 
     /// S6: the incremental pass indexes a new entry, rebuilds an amended one and removes a retired

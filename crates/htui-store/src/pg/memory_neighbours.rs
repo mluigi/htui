@@ -111,9 +111,11 @@ impl MemoryNeighbourStore for PgStore {
     ) -> Result<Option<Vec<MemoryNeighbour>>> {
         // One statement, one snapshot: the entry's current `version`, the checks made at it (any
         // collection), their neighbours unpacked and joined to the entries still there, one row
-        // per neighbour at its highest cosine. A check that found nothing, or whose neighbours are
-        // all gone, still yields one all-NULL row: that row is what tells "checked" from "not
-        // checked", and it is dropped below. No row at all: the entry is unknown or unchecked.
+        // per neighbour at its highest cosine. The group with a NULL id holds the neighbours that
+        // are gone, whose `max(cosine)` it carries, or, for a check that found nothing, no
+        // neighbour at all; either way `row.id?` drops it below. A check always yields a row,
+        // and that is what tells "checked" from "not checked": one with no live neighbour answers
+        // `Some(vec![])`. No row at all: the entry is unknown or unchecked.
         let rows = sqlx::query!(
             r#"
             SELECT e.id          AS "id?: MemoryEntryId",

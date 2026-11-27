@@ -813,15 +813,16 @@ pub trait VectorStore {
     fn embedder(&self) -> EmbedderIdentity;
     /// The (at most `limit`) memory points of `projects` nearest to memory entry `entry`'s own
     /// point, highest raw cosine first, with no score floor (MOD-167 M2 S5). The entry's own point
-    /// is never listed. Empty for an empty `projects` or a `limit` of 0. An entry with no point
-    /// answers empty from `MemVectorStore` and a backend error from Qdrant, which refuses a by-id
-    /// query for a point it does not hold.
+    /// is never listed. `Some` of an empty list for an empty `projects` or a `limit` of 0, which
+    /// ask nothing. `None` when the store holds no point for the entry (MOD-167 M2 F1): that is
+    /// "cannot say", not "nothing near", and both stores answer it alike, so the caller skips the
+    /// entry and asks again at its next pass.
     async fn memory_neighbours(
         &self,
         entry: MemoryEntryId,
         projects: &[ProjectId],
         limit: u64,
-    ) -> Result<Vec<Neighbour>, StoreError>;
+    ) -> Result<Option<Vec<Neighbour>>, StoreError>;
 }
 
 fn backend(context: &str, e: impl std::fmt::Display) -> StoreError {
@@ -834,6 +835,17 @@ const REFUSING_GRPC_CODES: [i32; 2] = [7, 16];
 
 /// gRPC `ALREADY_EXISTS`: Qdrant's answer to creating a collection another call created first.
 const ALREADY_EXISTS_GRPC_CODE: i32 = 6;
+
+/// gRPC `NOT_FOUND`: Qdrant's answer to a by-id query for a point it does not hold (and, as the
+/// same status, to a query of a collection that is gone).
+const NOT_FOUND_GRPC_CODE: i32 = 5;
+
+/// Whether Qdrant answered `e` with gRPC `NOT_FOUND`, read from the status code and not the
+/// message text.
+fn is_not_found(e: &QdrantError) -> bool {
+    matches!(e, QdrantError::ResponseError { status }
+        if i32::from(status.code()) == NOT_FOUND_GRPC_CODE)
+}
 
 /// A failed call to Qdrant: [`QDRANT_REFUSED`] when Qdrant answered and refused the credentials,
 /// [`backend`]'s text otherwise.
@@ -2107,33 +2119,38 @@ impl<E: DenseEmbedder> VectorStore for QdrantStore<E> {
 
     /// MOD-167 M2 S5: a nearest query by the entry's own point, scored by Qdrant's cosine, so the
     /// score is the raw cosine and not a fused rank.
+    ///
+    /// Qdrant refuses a by-id query for a point it does not hold with gRPC `NOT_FOUND`; that one
+    /// status is `Ok(None)` (MOD-167 M2 F1), every other failure a backend error.
     async fn memory_neighbours(
         &self,
         entry: MemoryEntryId,
         projects: &[ProjectId],
         limit: u64,
-    ) -> Result<Vec<Neighbour>, StoreError> {
+    ) -> Result<Option<Vec<Neighbour>>, StoreError> {
         let Some(request) = neighbour_request(&self.collection, entry, projects, limit) else {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         };
-        let response = self
-            .client
-            .query(request)
-            .await
-            .map_err(|e| qdrant("neighbours", e))?;
-        Ok(response
-            .result
-            .iter()
-            .filter_map(|p| hit(&p.payload, p.score))
-            .filter_map(|h| match h.owner {
-                Owner::Memory(id) => Some(Neighbour {
-                    entry: id,
-                    project_id: h.project_id,
-                    cosine: h.score,
-                }),
-                _ => None,
-            })
-            .collect())
+        let response = match self.client.query(request).await {
+            Ok(response) => response,
+            Err(e) if is_not_found(&e) => return Ok(None),
+            Err(e) => return Err(qdrant("neighbours", e)),
+        };
+        Ok(Some(
+            response
+                .result
+                .iter()
+                .filter_map(|p| hit(&p.payload, p.score))
+                .filter_map(|h| match h.owner {
+                    Owner::Memory(id) => Some(Neighbour {
+                        entry: id,
+                        project_id: h.project_id,
+                        cosine: h.score,
+                    }),
+                    _ => None,
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -2335,14 +2352,14 @@ impl VectorStore for MemVectorStore {
         entry: MemoryEntryId,
         projects: &[ProjectId],
         limit: u64,
-    ) -> Result<Vec<Neighbour>, StoreError> {
+    ) -> Result<Option<Vec<Neighbour>>, StoreError> {
         if projects.is_empty() || limit == 0 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let own = memory_point_id(entry);
         let map = self.points.lock().expect("poisoned");
         let Some(point) = map.get(&own) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let asked = term_counts(&point.text);
         let mut found: Vec<Neighbour> = map
@@ -2363,7 +2380,7 @@ impl VectorStore for MemVectorStore {
                 .then_with(|| a.entry.0.cmp(&b.entry.0))
         });
         found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(found)
+        Ok(Some(found))
     }
 }
 
@@ -4183,7 +4200,8 @@ mod tests {
         let found = store
             .memory_neighbours(mem_id(21), &[project(2)], 10)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the entry has a point");
         let ids: Vec<_> = found.iter().map(|n| n.entry).collect();
         assert_eq!(ids, [mem_id(22), mem_id(23), mem_id(24)], "{found:?}");
         assert!(
@@ -4199,7 +4217,8 @@ mod tests {
         let both = store
             .memory_neighbours(mem_id(21), &[project(2), project(3)], 10)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the entry has a point");
         assert!(both.iter().any(|n| n.entry == mem_id(25)), "{both:?}");
         assert!(both.iter().all(|n| n.entry != mem_id(21)), "{both:?}");
     }
@@ -4223,7 +4242,8 @@ mod tests {
         let all = store
             .memory_neighbours(mem_id(21), &[project(2)], 10)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the entry has a point");
         let ids: Vec<_> = all.iter().map(|n| n.entry).collect();
         assert_eq!(
             ids,
@@ -4238,27 +4258,26 @@ mod tests {
         let cut = store
             .memory_neighbours(mem_id(21), &[project(2)], 2)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the entry has a point");
         assert_eq!(cut, all[..2], "the first two of the full answer");
-        assert!(
+        assert_eq!(
             store
                 .memory_neighbours(mem_id(21), &[project(2)], 0)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Some(Vec::new())
         );
-        assert!(
-            store
-                .memory_neighbours(mem_id(21), &[], 10)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            store.memory_neighbours(mem_id(21), &[], 10).await.unwrap(),
+            Some(Vec::new())
         );
     }
 
-    /// MOD-167 M2 T3: an entry with no point has no neighbours, whatever else the store holds.
+    /// MOD-167 M2 F1 L1, L2: an entry with no point answers `None`, "the store holds no point",
+    /// never an empty list that reads as "checked, nothing near", whatever else the store holds.
     #[tokio::test]
-    async fn mem_neighbours_of_an_entry_with_no_point_are_empty() {
+    async fn mem_neighbours_of_an_entry_with_no_point_are_none() {
         let store = MemVectorStore::new();
         store
             .upsert(vec![memory_in(22, 2, GOTCHA_TEXT)])
@@ -4268,7 +4287,7 @@ mod tests {
             .memory_neighbours(mem_id(21), &[project(2)], 10)
             .await
             .unwrap();
-        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(found, None);
     }
 
     /// MOD-167 M2 T3, S7: the fake's identity is fixed, and is not the hash embedder's.

@@ -1917,7 +1917,8 @@ async fn memory_neighbours_rank_by_raw_cosine_and_leave_out_the_entry() {
     let found = store
         .memory_neighbours(a, &[ids::PROJECT_HTUI], 5)
         .await
-        .expect("neighbours");
+        .expect("neighbours")
+        .expect("the entry has a point");
     let order: Vec<_> = found.iter().map(|n| n.entry).collect();
     assert_eq!(
         order,
@@ -1943,27 +1944,29 @@ async fn memory_neighbours_rank_by_raw_cosine_and_leave_out_the_entry() {
     let both = store
         .memory_neighbours(a, &[ids::PROJECT_HTUI, ids::PROJECT_AGY], 5)
         .await
-        .expect("neighbours");
+        .expect("neighbours")
+        .expect("the entry has a point");
     assert!(both.iter().any(|n| n.entry == d), "{both:?}");
     assert!(both.iter().all(|n| n.entry != a), "{both:?}");
     let one = store
         .memory_neighbours(a, &[ids::PROJECT_HTUI, ids::PROJECT_AGY], 1)
         .await
-        .expect("neighbours");
+        .expect("neighbours")
+        .expect("the entry has a point");
     assert_eq!(one.len(), 1, "{one:?}");
-    assert!(
+    assert_eq!(
         store
             .memory_neighbours(a, &[], 5)
             .await
-            .expect("neighbours")
-            .is_empty()
+            .expect("neighbours"),
+        Some(Vec::new())
     );
-    assert!(
+    assert_eq!(
         store
             .memory_neighbours(a, &[ids::PROJECT_HTUI], 0)
             .await
-            .expect("neighbours")
-            .is_empty()
+            .expect("neighbours"),
+        Some(Vec::new())
     );
     store.drop_collection().await.expect("drop");
 }
@@ -1979,21 +1982,19 @@ async fn memory_neighbours_embedder_is_the_stores_embedder_identity() {
     store.drop_collection().await.expect("drop");
 }
 
-/// MOD-167 M2 T3 S9: Qdrant refuses a by-id query for a point it does not hold, so an entry with no
-/// point fails its check (and is asked again at the next pass) rather than recording "nothing near".
-/// `MemVectorStore` answers empty instead; the indexer only asks for entries whose point exists.
+/// MOD-167 M2 F1 L1, L2: Qdrant refuses a by-id query for a point it does not hold with gRPC
+/// `NOT_FOUND`, and the store maps that one status to `Ok(None)`, "no point for this entry", as
+/// `MemVectorStore` does, so the indexer skips the entry (and asks again at the next pass) instead
+/// of failing the pass or recording "nothing near".
 #[tokio::test]
-async fn memory_neighbours_of_an_entry_with_no_point_are_a_backend_error() {
+async fn memory_neighbours_of_an_entry_with_no_point_answer_none() {
     let Some((_turn, store)) = throwaway().await else {
         return;
     };
-    let err = store
+    let answer = store
         .memory_neighbours(MemoryEntryId::new(), &[ids::PROJECT_HTUI], 5)
         .await
-        .expect_err("no point to query by");
-    assert!(
-        matches!(&err, StoreError::Backend(m) if m.starts_with("qdrant: neighbours:")),
-        "{err:?}"
-    );
+        .expect("a missing point is an answer, not an error");
+    assert_eq!(answer, None);
     store.drop_collection().await.expect("drop");
 }
