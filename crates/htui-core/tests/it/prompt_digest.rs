@@ -1692,30 +1692,69 @@ fn a_trim_record_is_never_serialised_outside_to_value() {
 fn the_engine_scrubs_the_record_with_the_scrubber_it_holds() {
     // MOD-32, review finding. The signature change forces *a* `&dyn Scrubber`, not *the* one the
     // run holds. Swapping `self.parts.scrubber` for a locally built `MinimalScrubber::new([])` at
-    // any of the four sites (MOD-139 M2 added the part's, `part_live`) compiles, passes every behavioural case in this file, and silently
+    // any of the five sites (MOD-139 M2 added the part's, `part_live`; MOD-44 M2 T8 the run-end
+    // turn's, `run_end_turn`) compiles, passes every behavioural case in this file, and silently
     // disables the masking half on every path where the scrubber is populated — which is what
     // happens the moment the run engine's empty secret list (`run_worker.rs:1253`) is fixed. So the
     // argument is pinned here, not just the call.
-    let engine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/htui-orch/src/engine.rs");
-    let source = std::fs::read_to_string(&engine).expect("the engine is a readable source file");
-
-    assert_eq!(
-        source.matches("to_value(self.parts.scrubber").count(),
-        4,
-        "the four `set_step_prompt` sites pass the scrubber the run holds; one is added or removed \
-         here, and `set_step_prompt`'s production caller list has to stay in step with it"
-    );
-    for (number, line) in source.lines().enumerate() {
-        // The record's method call; `serde_json::to_value(` (MOD-139's `base_refs`) is no record.
-        if line.contains(".to_value(") && !line.contains(".to_value(self.parts.scrubber") {
-            panic!(
-                "engine.rs:{}: a `.to_value(` that does not pass `self.parts.scrubber`: {}",
-                number + 1,
-                line.trim()
-            );
+    //
+    // CLEAN-13 M3 D12: `engine.rs` no longer holds them all. The engine's methods live in
+    // `engine.rs` and in the files of `engine/` (the walk, the fan-out, the judge, the run-end
+    // capture), so the source is `engine.rs` plus every `.rs` under `engine/` except its `tests/`
+    // subtree, in path order, and each line is reported as `<path under src/>:<line>`.
+    fn rs_files_under(
+        dir: &std::path::Path,
+        skip: &std::path::Path,
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("an engine directory is readable")
+            .map(|entry| entry.expect("a directory entry is readable").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                if path != skip {
+                    rs_files_under(&path, skip, out);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
         }
     }
+
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/htui-orch/src");
+    let engine_dir = src.join("engine");
+    let mut files = vec![src.join("engine.rs")];
+    rs_files_under(&engine_dir, &engine_dir.join("tests"), &mut files);
+
+    let mut sites = 0;
+    for file in &files {
+        let source =
+            std::fs::read_to_string(file).expect("an engine file is a readable source file");
+        let name = file
+            .strip_prefix(&src)
+            .expect("an engine file sits under src/")
+            .display();
+        sites += source.matches("to_value(self.parts.scrubber").count();
+        for (number, line) in source.lines().enumerate() {
+            // The record's method call; `serde_json::to_value(` (MOD-139's `base_refs`) is no record.
+            if line.contains(".to_value(") && !line.contains(".to_value(self.parts.scrubber") {
+                panic!(
+                    "{name}:{}: a `.to_value(` that does not pass `self.parts.scrubber`: {}",
+                    number + 1,
+                    line.trim()
+                );
+            }
+        }
+    }
+    assert_eq!(
+        sites, 5,
+        "the five `set_step_prompt` sites (`walk_live_step` in `engine/walk.rs`, `candidate_live` \
+         and `part_live` in `engine/fanout.rs`, `judge_sessions` in `engine/judge.rs`, \
+         `run_end_turn` in `engine/capture.rs`) pass the scrubber the run holds; one is added or \
+         removed here, and `set_step_prompt`'s production caller list has to stay in step with it"
+    );
 }
 
 #[test]
