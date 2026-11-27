@@ -193,7 +193,7 @@ General rules:
 | `box.hostname` | string | The `box` row's hostname when the box is registered; otherwise this machine's current hostname. |
 | `box.registered` | boolean | Whether the store holds a `box` row with this id. `false` when the TUI or `htui worker` has never connected from this machine to this database. |
 | `working` | integer | Active runs in the scope that own no waiting row. Chat runs count too. The top bar's first count. |
-| `waiting` | integer | How many rows wait on a person: the length of `htui waiting`'s `rows`. The top bar's second count. |
+| `waiting` | integer | How many rows wait on a person: the length of `htui waiting`'s `rows` and `coordinator_rows` together. The top bar's second count. |
 | `permissions_known` | boolean | Whether the open permission requests could be listed. When `false`, permission rows are missing from the count, because that read failed with something other than an unreachable store. |
 
 A store with no workspace answers `"workspace": null`, `"projects": []` and zero counts.
@@ -246,7 +246,8 @@ A store with no workspace answers `"workspace": null`, `"projects": []` and zero
 ```
 
 `workspace`, `projects`, `working` and `permissions_known` mean what they mean in
-[`status`](#status). There is no `box` and no `waiting` count: the count is the length of `rows`.
+[`status`](#status). There is no `box` and no `waiting` count: the count is the length of `rows` and
+`coordinator_rows` together.
 
 `rows` holds one object per row of the TUI's waiting-on-you overlay. The rows are computed by the
 TUI's own code, over the same reads, so they match what the overlay shows for the same scope. They
@@ -273,6 +274,28 @@ not in `projects`. With `--project` or `--cwd` the rows cover that one project o
 | `text` | string | The reason's text: the gate note or judge note, the tool a permission asks for, the Unblock sentence, a landing row's refused repos, a collect row's repo states, a draft row's `draft:7 · <project> · <KIND> · <title>`, or a requirement draft row's `draft:9 · <owner> · <what> · <why's first line>`. |
 | `since` | timestamp | When the row began waiting. See below. |
 | `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
+
+**Coordinator rows.** A coordinator's turn (a project's, or a workspace's) has no item, so its
+pending permission request is not in `rows`: it is in `coordinator_rows`, a top-level array in the
+overlay's order, which is **absent** when there is no such row. An answer without one is byte for byte what it was, and `version` stays `1`. The
+overlay lists the same row first in its project, keyed `<slug> coordinator` (`api coordinator`,
+`@platform coordinator` for a workspace's). Without `--project` or `--cwd` the rows also cover the
+workspace's own coordinator; with either, that one project's only.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `project` | string | The slug of the coordinator's project, such as `api`; `@<workspace>` for a workspace's coordinator, such as `@platform`. |
+| `coordinator` | string | The owner's slug, as `project` reads it: `api`, or `@platform`. |
+| `reason` | string | Why the row waits: `permission`, the one reason a coordinator row has. |
+| `run_id` | uuid | The turn's run. |
+| `step_id` | uuid or `null` | The step the row is about. |
+| `step` | string or `null` | The step as the Runs pane labels it, `coordinator 0.1`. |
+| `text` | string | The tool the request asks for. |
+| `since` | timestamp | The request's `created_at`. |
+| `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
+
+There is no `item_key`, `qualified_key` or `item_id`: the row names no item. A reader of `rows` sees
+only item rows, as before.
 
 The `reason` values:
 
@@ -707,7 +730,9 @@ nothing there, and its sentence goes to standard error as `htui: <sentence>`.
 
   `no workspace` and `no box` stand in for a missing workspace or `box.toml`.
 - **`htui waiting`** prints one line per row: item key, reason (`judge failed` with a space, as in
-  the overlay), step, age (`42s`, `5m`, `3h`, `2d`) and text. No rows prints nothing. The key is
+  the overlay), step, age (`42s`, `5m`, `3h`, `2d`) and text. No rows prints nothing. A coordinator
+  turn's row is in the same table, in the overlay's order, its key `<slug> coordinator`
+  (`api coordinator`). The key is
   printed `slug:KEY` (`htui:FEAT-2`, `@platform:WS-1`) when another project of the answer has a
   kind with the same prefix, and bare otherwise, as in the overlay. The key column is as wide as
   the longest key. A `draft` row's key and step are the proposing item's and step's, and its text

@@ -4,7 +4,8 @@
 //! the Runs pane stays the one place that answers (PRD scope). A `close-out` row opens its
 //! checklist (MOD-135 M2 D7). A `draft` row's `Enter` reveals the draft instead, which the
 //! Backlog opens as a prefilled item form (MOD-112 M5 D12), or, for a requirement draft, the
-//! Workspaces tab opens as its review form (MOD-118 M4 D12).
+//! Workspaces tab opens as its review form (MOD-118 M4 D12). A coordinator turn's row has no
+//! item: its `Enter` reveals the turn on the Chat tab (MOD-136 S9).
 //!
 //! Drawn on the MOD-115 kit: [`Modal`] is the frame, `kit::list` the rows (the `▌` gutter and the
 //! selection band mark the cursor), `kit::empty` the empty state, and the key hint sits on the
@@ -13,7 +14,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 
-use htui_core::model::{ItemId, RunId, Scope, StepId};
+use htui_core::model::{ItemId, RunId, Scope, StepId, WaitingSubject};
 use htui_worker::{WaitingReason, WaitingRow, WaitingView};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -72,11 +73,13 @@ const NO_STEP: &str = "\u{2014}";
 
 /// A row's identity across ticks (MOD-69 review M2): the list is re-read and re-sorted on every
 /// tick, so an index alone would slide to another row when one sorts above it.
-type RowId = (ItemId, Option<RunId>, Option<StepId>, WaitingReason);
+///
+/// A coordinator row has no item (MOD-136 S9), so its identity is its run and step.
+type RowId = (Option<ItemId>, Option<RunId>, Option<StepId>, WaitingReason);
 
 /// `row`'s [`RowId`].
 const fn id_of(row: &WaitingRow) -> RowId {
-    (row.item, row.run, row.step, row.reason)
+    (row.item(), row.run, row.step, row.reason)
 }
 
 /// Lists what waits on a person and reveals the selected row's step.
@@ -136,12 +139,30 @@ impl WaitingList {
         let Some(row) = self.at(rows).and_then(|at| rows.get(at)) else {
             return;
         };
+        // MOD-136 S9: a coordinator row has no item; it reveals its turn on the Chat tab. A turn
+        // row without a run (none is built) reveals nothing and leaves the list open.
+        let (item, item_key) = match &row.subject {
+            WaitingSubject::Coordinator(owner) => {
+                let Some(run) = row.run else {
+                    return;
+                };
+                ctx.emit(Action::Overlay(OverlayAction::Close));
+                ctx.emit(Action::Reveal(RevealTarget::Coordinator {
+                    owner: *owner,
+                    run,
+                    step: row.step,
+                    key: row.display_key.clone(),
+                }));
+                return;
+            }
+            WaitingSubject::Item { item, item_key, .. } => (*item, item_key),
+        };
         ctx.emit(Action::Overlay(OverlayAction::Close));
         // MOD-112 M5 D12: a draft row opens the Backlog's form on the draft, not its step.
         let target = match row.reason {
             WaitingReason::Draft(draft) => RevealTarget::Draft {
                 draft,
-                item: row.item,
+                item,
                 key: draft.to_string(),
             },
             // MOD-118 M4 D12: a requirement draft opens in the Workspaces tab, not the Backlog.
@@ -150,13 +171,13 @@ impl WaitingList {
                 key: draft.to_string(),
             },
             WaitingReason::CloseOut => RevealTarget::CloseOut {
-                item: row.item,
-                key: row.item_key.clone(),
+                item,
+                key: item_key.clone(),
             },
             WaitingReason::StatusRequest(id) => RevealTarget::StatusRequest {
                 id,
-                item: row.item,
-                key: row.item_key.clone(),
+                item,
+                key: item_key.clone(),
             },
             WaitingReason::Gate
             | WaitingReason::JudgeFailed
@@ -166,8 +187,8 @@ impl WaitingList {
             | WaitingReason::Collect
             | WaitingReason::Interrupted
             | WaitingReason::Permission => RevealTarget::Step {
-                item: row.item,
-                key: row.item_key.clone(),
+                item,
+                key: item_key.clone(),
                 run: row.run,
                 step: row.step,
             },
@@ -444,7 +465,9 @@ mod tests {
     use chrono::DateTime;
     use crossterm::event::{KeyCode, KeyModifiers};
     use htui_core::fixtures::ids;
-    use htui_core::model::{DraftId, DraftRef, ItemId, ProjectRef, RunId, StepId, WorkspaceId};
+    use htui_core::model::{
+        CoordinatorOwner, DraftId, DraftRef, ItemId, ProjectRef, RunId, StepId, WorkspaceId,
+    };
     use htui_worker::WaitingReason;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -515,10 +538,20 @@ mod tests {
         }
     }
 
-    fn gate(key: &str, item: ItemId) -> WaitingRow {
-        WaitingRow {
+    /// The subject of an item row `key`, its sort parts read off the key (`FEAT-2`).
+    fn subject(key: &str, item: ItemId) -> WaitingSubject {
+        let (prefix, number) = key.rsplit_once('-').unwrap_or((key, "0"));
+        WaitingSubject::Item {
             item,
             item_key: key.to_owned(),
+            key_prefix: prefix.to_owned(),
+            key_number: number.parse().unwrap_or_default(),
+        }
+    }
+
+    fn gate(key: &str, item: ItemId) -> WaitingRow {
+        WaitingRow {
+            subject: subject(key, item),
             project: ids::PROJECT_HTUI,
             display_key: key.to_owned(),
             run: Some(RunId::new()),
@@ -540,8 +573,7 @@ mod tests {
 
     fn reopen(key: &str, item: ItemId) -> WaitingRow {
         WaitingRow {
-            item,
-            item_key: key.to_owned(),
+            subject: subject(key, item),
             project: ids::PROJECT_HTUI,
             display_key: key.to_owned(),
             run: None,
@@ -582,8 +614,8 @@ mod tests {
     /// `emitted` is exactly `Close`, then the reveal of `row`'s step (the `ConceptsSearch` order).
     fn assert_closes_then_reveals(emitted: &[Action], row: &WaitingRow) {
         let expected = RevealTarget::Step {
-            item: row.item,
-            key: row.item_key.clone(),
+            item: row.item().expect("an item row"),
+            key: row.item_key().to_owned(),
             run: row.run,
             step: row.step,
         };
@@ -1014,7 +1046,7 @@ mod tests {
                     *target,
                     RevealTarget::Draft {
                         draft: proposed,
-                        item: row.item,
+                        item: row.item().expect("an item row"),
                         key: "draft:7".to_owned(),
                     }
                 );
@@ -1152,7 +1184,7 @@ mod tests {
                     *target,
                     RevealTarget::StatusRequest {
                         id,
-                        item: row.item,
+                        item: row.item().expect("an item row"),
                         key: "ANA-2".to_owned(),
                     }
                 );
@@ -1218,6 +1250,99 @@ mod tests {
         bench.code(&mut list, KeyCode::Down);
         bench.code(&mut list, KeyCode::Enter);
         assert_closes_then_reveals(&bench.emit.take(), &rows[1]);
+    }
+
+    /// A coordinator turn's permission row (MOD-136 S9): no item, keyed `htui coordinator`.
+    fn coordinator() -> WaitingRow {
+        WaitingRow {
+            subject: WaitingSubject::Coordinator(CoordinatorOwner::Project(ids::PROJECT_HTUI)),
+            project: ids::PROJECT_HTUI,
+            display_key: "htui coordinator".to_owned(),
+            run: Some(RunId::new()),
+            step: Some(StepId::new()),
+            step_label: "coordinator 0.1".to_owned(),
+            reason: WaitingReason::Permission,
+            text: "edit: src/lib.rs".to_owned(),
+            since: DateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// MOD-136 S9: a coordinator row's key column is its display key, `<slug> coordinator`,
+    /// widened to the longest like any other. Snapshot.
+    #[test]
+    fn a_coordinator_row_draws_its_display_key() {
+        let bench = Bench::over(Some(view(vec![
+            coordinator(),
+            gate("ANA-2", ids::HTUI_ANA_2),
+            reopen("FEAT-2", ids::HTUI_FEAT_2),
+        ])));
+        let rendered = bench.render(&WaitingList::new());
+        assert!(rendered.contains("htui coordinator"), "{rendered}");
+        insta::assert_snapshot!("coordinator_row", rendered);
+    }
+
+    /// MOD-136 S9: `Enter` on a coordinator row closes the list, then reveals the turn on the
+    /// Chat tab: its owner, run and step, keyed by the display key.
+    #[test]
+    fn enter_on_a_coordinator_row_closes_then_reveals_the_coordinator() {
+        let row = coordinator();
+        let bench = Bench::over(Some(view(vec![
+            row.clone(),
+            gate("ANA-2", ids::HTUI_ANA_2),
+        ])));
+        let mut list = WaitingList::new();
+        assert_eq!(bench.code(&mut list, KeyCode::Enter), Handled::Consumed);
+        match bench.emit.take().as_slice() {
+            [
+                Action::Overlay(OverlayAction::Close),
+                Action::Reveal(target),
+            ] => {
+                assert_eq!(
+                    *target,
+                    RevealTarget::Coordinator {
+                        owner: CoordinatorOwner::Project(ids::PROJECT_HTUI),
+                        run: row.run.expect("a run"),
+                        step: row.step,
+                        key: "htui coordinator".to_owned(),
+                    }
+                );
+                assert_eq!(target.key(), "htui coordinator");
+            }
+            other => panic!("expected Close then Reveal: {other:?}"),
+        }
+    }
+
+    /// MOD-136 S9: the anchor keeps a coordinator row (no item) across a re-sort, as it keeps an
+    /// item's, and a second key still reaches the rows around it.
+    #[test]
+    fn the_cursor_keeps_a_coordinator_row_across_a_re_sort() {
+        let row = coordinator();
+        let mut bench = Bench::over(Some(view(vec![
+            gate("ANA-2", ids::HTUI_ANA_2),
+            row.clone(),
+        ])));
+        let mut list = WaitingList::new();
+        bench.code(&mut list, KeyCode::Char('j'));
+
+        let resorted = vec![
+            gate("ANA-1", ItemId::new()),
+            gate("ANA-2", ids::HTUI_ANA_2),
+            row.clone(),
+        ];
+        bench.top_bar.waiting = Some(view(resorted.clone()));
+        assert_eq!(list.at(&resorted), Some(2), "the anchor re-found the row");
+        let rendered = bench.render(&list);
+        assert!(
+            rendered.contains("\u{258c} htui coordinator "),
+            "{rendered}"
+        );
+        bench.code(&mut list, KeyCode::Enter);
+        match bench.emit.take().as_slice() {
+            [_, Action::Reveal(RevealTarget::Coordinator { run, .. })] => {
+                assert_eq!(Some(*run), row.run);
+            }
+            other => panic!("expected the coordinator reveal: {other:?}"),
+        }
     }
 
     /// MOD-147 D11: the key column draws each row's display key, widened to the longest.

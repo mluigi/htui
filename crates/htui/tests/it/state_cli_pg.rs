@@ -292,7 +292,7 @@ async fn waiting_matches_the_tuis_classifier() {
         .map(|row| {
             (
                 row.reason,
-                row.item_id,
+                Some(row.item_id),
                 row.run_id,
                 row.step_id,
                 row.since.clone(),
@@ -305,7 +305,7 @@ async fn waiting_matches_the_tuis_classifier() {
         .map(|row| {
             (
                 state_cmd::ReasonDoc::from(row.reason),
-                row.item,
+                row.item(),
                 row.run,
                 row.step,
                 rfc3339(row.since),

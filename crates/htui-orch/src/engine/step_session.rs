@@ -1730,6 +1730,7 @@ where
             transport,
             // MOD-127 M3 D11, D13: `toolbox_add` is offered to no item step until MOD-121.
             toolbox_writes: false,
+            coordinator: None,
         };
         let shell = there.map(|there| {
             Arc::new(crate::verify::PlacedShell::new(Arc::clone(

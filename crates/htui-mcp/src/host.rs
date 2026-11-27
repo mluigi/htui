@@ -700,6 +700,7 @@ pub(crate) mod tests {
             extra_dirs: Vec::new(),
             transport,
             toolbox_writes: false,
+            coordinator: None,
         }
     }
 

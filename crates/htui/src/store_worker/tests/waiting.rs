@@ -1,6 +1,18 @@
 //! The waiting-list read: the demo platform, pending drafts and status requests, permission reads and the relay.
 
 use super::*;
+use htui_core::model::WaitingSubject;
+
+/// The subject of an item row `key` (`FEAT-1`): its sort parts read off the key.
+fn subject(item: ItemId, key: &str) -> WaitingSubject {
+    let (prefix, number) = key.rsplit_once('-').expect("a PREFIX-N key");
+    WaitingSubject::Item {
+        item,
+        item_key: key.to_owned(),
+        key_prefix: prefix.to_owned(),
+        key_number: number.parse().expect("a numbered key"),
+    }
+}
 
 /// MOD-69 plan D6, blueprint H-5, MOD-144: over the demo's Platform scope three runs are
 /// active: `RUN_2` (FEAT-3, queued) and `RUN_4` (FEAT-1, running) own no row, and `RUN_5`
@@ -29,8 +41,7 @@ async fn serve_waiting_reads_the_demo_platform() {
             .updated_at
     };
     let close_out = |item, project, display_key: &str, run| WaitingRow {
-        item,
-        item_key: "ANA-1".into(),
+        subject: subject(item, "ANA-1"),
         project,
         display_key: display_key.into(),
         run: Some(run),
@@ -69,8 +80,7 @@ async fn serve_waiting_reads_the_demo_platform() {
         vec![
             close_out(ids::HTUI_ANA_1, ids::PROJECT_HTUI, "htui:ANA-1", ids::RUN_3),
             WaitingRow {
-                item: ids::HTUI_FEAT_2,
-                item_key: "FEAT-2".into(),
+                subject: subject(ids::HTUI_FEAT_2, "FEAT-2"),
                 project: ids::PROJECT_HTUI,
                 // MOD-147 D11: Platform's members are seeded alike, so every prefix is shared.
                 display_key: "htui:FEAT-2".into(),
@@ -82,8 +92,7 @@ async fn serve_waiting_reads_the_demo_platform() {
                 since: feat_2.updated_at,
             },
             WaitingRow {
-                item: ids::HTUI_TOOL_1,
-                item_key: "TOOL-1".into(),
+                subject: subject(ids::HTUI_TOOL_1, "TOOL-1"),
                 project: ids::PROJECT_HTUI,
                 display_key: "htui:TOOL-1".into(),
                 run: Some(ids::RUN_5),
@@ -127,11 +136,11 @@ async fn serve_waiting_lists_the_scope_rows_items_first() {
     };
     assert_eq!(answered, asked, "the reply names the asked scope");
     let first = &view.rows[0];
-    assert_eq!(first.item, item);
+    assert_eq!(first.item(), Some(item));
     assert_eq!(first.step, Some(step));
     assert_eq!(first.reason, WaitingReason::Gate);
     assert_eq!(first.project, ids::PROJECT_SCOPE_PLATFORM);
-    assert_eq!(first.item_key, "WS-1");
+    assert_eq!(first.item_key(), "WS-1");
     assert_eq!(first.display_key, "WS-1");
     let keys: Vec<&str> = view
         .rows
@@ -334,8 +343,7 @@ async fn serve_waiting_lists_a_pending_draft() {
     assert_eq!(
         drafted,
         [&WaitingRow {
-            item: ids::HTUI_FEAT_1,
-            item_key: "FEAT-1".into(),
+            subject: subject(ids::HTUI_FEAT_1, "FEAT-1"),
             project: ids::PROJECT_HTUI,
             display_key: "htui:FEAT-1".into(),
             run: Some(ids::RUN_4),
@@ -501,8 +509,7 @@ async fn serve_waiting_lists_a_pending_status_request() {
     assert_eq!(
         requested,
         [&WaitingRow {
-            item: ids::HTUI_FEAT_1,
-            item_key: "FEAT-1".into(),
+            subject: subject(ids::HTUI_FEAT_1, "FEAT-1"),
             project: ids::PROJECT_HTUI,
             display_key: "htui:FEAT-1".into(),
             run: Some(ids::RUN_4),

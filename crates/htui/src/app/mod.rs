@@ -52,7 +52,7 @@ use crate::ui::tabs::{BacklogTab, ChatTab, LogsTab, SettingsTab, SkillsTab, Work
 ///    itself (`backlog.replay`, MOD-67 M5 D6).
 /// 6. The Backlog and Workspaces tabs are named as the tabs that reveal items and requirements
 ///    (MOD-64 D235; MOD-118 M1 D13: a requirement lands on the Workspaces tab's requirements
-///    sub-tab).
+///    sub-tab), and the Chat tab the one that reveals a coordinator turn (MOD-136 S9).
 /// 7. The concepts search's factory goes in and global `Ctrl+F` is offered as [`Act::Find`] to
 ///    open it (MOD-64 D236), a chord so no tab's letters and no text field's input can take it.
 /// 8. The waiting list's factory goes in and global `Ctrl+W` is offered as [`Act::Waiting`] to
@@ -158,10 +158,47 @@ pub fn register_all(app: &mut App) {
     app.reveal_tabs = vec![
         (RevealKind::Item, BacklogTab::ID),
         (RevealKind::Requirement, WorkspacesTab::ID),
+        // MOD-136 S9: a coordinator row's `Enter` lands on the Chat tab.
+        (RevealKind::Coordinator, ChatTab::ID),
     ];
     // MOD-158 D10 (blueprint P-6): `App::start` asks whether this box's keyring holds the old
     // Qdrant URL, so the status line can say once that Settings > Qdrant offers it.
     app.qdrant_offer_check = true;
     // MOD-116 M1 D11: a restart still opens on the Backlog, with no history place recorded.
     app.land_on(BacklogTab::ID);
+}
+
+#[cfg(test)]
+mod tests {
+    use htui_core::model::{CoordinatorOwner, ProjectId, RunId};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// MOD-136 S9: a coordinator row's reveal is registered to the Chat tab, which the shell
+    /// focuses (the tab's own notice is its test's).
+    #[test]
+    fn a_coordinator_reveal_focuses_the_chat_tab() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(tx);
+        register_all(&mut app);
+        assert!(
+            app.reveal_tabs
+                .contains(&(RevealKind::Coordinator, ChatTab::ID))
+        );
+        assert_ne!(
+            app.tabs.active_id(),
+            Some(ChatTab::ID),
+            "it lands on the Backlog"
+        );
+
+        app.update(Action::Reveal(RevealTarget::Coordinator {
+            owner: CoordinatorOwner::Project(ProjectId::new()),
+            run: RunId::new(),
+            step: None,
+            key: "api coordinator".to_owned(),
+        }));
+
+        assert_eq!(app.tabs.active_id(), Some(ChatTab::ID));
+    }
 }

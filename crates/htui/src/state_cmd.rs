@@ -14,7 +14,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use htui_core::model::{
     BoxId, DraftId, ItemId, KeyQualifier, ProjectId, ProjectRef, RunId, Scope, StatusRequestId,
-    StepId, WorkspaceId, WorkspaceSummary, workspace_folder,
+    StepId, WaitingSubject, WorkspaceId, WorkspaceSummary, workspace_folder,
 };
 use htui_core::store::{DraftStore, ReadStore as _, StoreError, WriteStore as _};
 use htui_store::pg::CONNECT_TIMEOUT;
@@ -908,8 +908,13 @@ pub struct WaitingBody {
     pub working: usize,
     /// Whether the open permission requests were listed.
     pub permissions_known: bool,
-    /// The rows, in the overlay's order.
+    /// The item rows, in the overlay's order.
     pub rows: Vec<WaitingRowDoc>,
+    /// The coordinator turns' rows (MOD-136 S9), in the overlay's order. Apart from `rows` so an
+    /// item row keeps its bytes, and absent when there is none, so an answer without one keeps
+    /// its bytes too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub coordinator_rows: Vec<WaitingCoordinatorRowDoc>,
 }
 
 /// Why a row waits: [`WaitingReason`], snake case.
@@ -1023,6 +1028,39 @@ pub struct WaitingRowDoc {
     pub since: String,
     /// Seconds since `since` on this process's clock, floored at 0 (D-D).
     pub age_seconds: u64,
+    /// The row's place in the whole list, which the human form prints in order.
+    #[serde(skip)]
+    pub position: usize,
+}
+
+/// One coordinator turn's waiting row (MOD-136 S9): a permission request of a coordinator turn,
+/// which has no item. Listed in `coordinator_rows`, never in `rows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaitingCoordinatorRowDoc {
+    /// The slug of the coordinator's project: `@<workspace>` for a workspace's coordinator.
+    pub project: String,
+    /// The owner's slug, as `project` reads it: `api`, or `@platform` for a workspace's.
+    pub coordinator: String,
+    /// Why it waits.
+    pub reason: ReasonDoc,
+    /// The turn's run.
+    pub run_id: Option<RunId>,
+    /// The step; `null` when the row focuses a run or nothing.
+    pub step_id: Option<StepId>,
+    /// The step as the Runs pane reads it (`coordinator 0.1`); `null` when there is none.
+    pub step: Option<String>,
+    /// The reason's text.
+    pub text: String,
+    /// When the row began waiting, RFC 3339 UTC, whole seconds.
+    pub since: String,
+    /// Seconds since `since` on this process's clock, floored at 0.
+    pub age_seconds: u64,
+    /// The human form's key: `<slug> coordinator`.
+    #[serde(skip)]
+    pub display_key: String,
+    /// The row's place in the whole list, which the human form prints in order.
+    #[serde(skip)]
+    pub position: usize,
 }
 
 /// `--search-items`' body.
@@ -1355,12 +1393,51 @@ fn waiting_body(
         rows: view
             .rows
             .iter()
-            .map(|row| row_doc(row, now, keys))
+            .enumerate()
+            .filter_map(|(position, row)| {
+                row_doc(row, now, keys).map(|doc| WaitingRowDoc { position, ..doc })
+            })
+            .collect(),
+        coordinator_rows: view
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(position, row)| {
+                coordinator_row_doc(row, now, keys)
+                    .map(|doc| WaitingCoordinatorRowDoc { position, ..doc })
+            })
             .collect(),
     }
 }
 
-fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> WaitingRowDoc {
+/// A coordinator row's document (MOD-136 S9); `None` for an item row, which [`row_doc`] answers.
+fn coordinator_row_doc(
+    row: &WaitingRow,
+    now: DateTime<Utc>,
+    keys: &KeyQualifier,
+) -> Option<WaitingCoordinatorRowDoc> {
+    let WaitingSubject::Coordinator(owner) = &row.subject else {
+        return None;
+    };
+    Some(WaitingCoordinatorRowDoc {
+        project: keys.slug(row.project).unwrap_or_default().to_owned(),
+        coordinator: keys.slug(owner.project()).unwrap_or_default().to_owned(),
+        reason: row.reason.into(),
+        run_id: row.run,
+        step_id: row.step,
+        step: (!row.step_label.is_empty()).then(|| row.step_label.clone()),
+        text: row.text.clone(),
+        since: rfc3339(row.since),
+        age_seconds: age_seconds(now, row.since),
+        display_key: row.display_key.clone(),
+        position: 0,
+    })
+}
+
+/// An item row's document; `None` for a coordinator row, which has no item
+/// ([`coordinator_row_doc`] answers it).
+fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Option<WaitingRowDoc> {
+    let item = row.item()?;
     let (draft, draft_of) = match row.reason {
         WaitingReason::Draft(draft) => (Some(draft), None),
         WaitingReason::RequirementDraft(draft) => (Some(draft), Some("requirement")),
@@ -1370,13 +1447,13 @@ fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Waiting
         WaitingReason::StatusRequest(id) => Some(id),
         _ => None,
     };
-    WaitingRowDoc {
+    Some(WaitingRowDoc {
         reason: row.reason.into(),
-        item_key: row.item_key.clone(),
+        item_key: row.item_key().to_owned(),
         project: keys.slug(row.project).unwrap_or_default().to_owned(),
-        qualified_key: keys.qualified(row.project, &row.item_key),
+        qualified_key: keys.qualified(row.project, row.item_key()),
         display_key: row.display_key.clone(),
-        item_id: row.item,
+        item_id: item,
         run_id: row.run,
         step_id: row.step,
         step: (!row.step_label.is_empty()).then(|| row.step_label.clone()),
@@ -1387,7 +1464,8 @@ fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Waiting
         text: row.text.clone(),
         since: rfc3339(row.since),
         age_seconds: age_seconds(now, row.since),
-    }
+        position: 0,
+    })
 }
 
 /// Stored text stripped of control characters (`format_hit`'s rule): a gate note must not drive the
@@ -1413,25 +1491,52 @@ fn human_status(body: &StatusBody) -> String {
 }
 
 /// One line per row: key, reason, step, age, text. No rows, no text. The key is the display key
-/// (MOD-147 D11), its column as wide as the longest (ten at least).
+/// (MOD-147 D11), its column as wide as the longest (ten at least). A coordinator turn's row
+/// (MOD-136 S9) is in the same table, in the overlay's order, its key `<slug> coordinator`.
 fn human_waiting(body: &WaitingBody) -> String {
-    let width = body
+    /// A line's parts: position, key, reason, step, age, text.
+    type Line<'a> = (usize, &'a str, ReasonDoc, &'a str, u64, &'a str);
+    let mut lines: Vec<Line<'_>> = body
         .rows
         .iter()
-        .map(|row| clean(&row.display_key).chars().count())
+        .map(|row| {
+            (
+                row.position,
+                row.display_key.as_str(),
+                row.reason,
+                row.step.as_deref().unwrap_or_default(),
+                row.age_seconds,
+                row.text.as_str(),
+            )
+        })
+        .chain(body.coordinator_rows.iter().map(|row| {
+            (
+                row.position,
+                row.display_key.as_str(),
+                row.reason,
+                row.step.as_deref().unwrap_or_default(),
+                row.age_seconds,
+                row.text.as_str(),
+            )
+        }))
+        .collect();
+    lines.sort_by_key(|line| line.0);
+    let width = lines
+        .iter()
+        .map(|line| clean(line.1).chars().count())
         .max()
         .unwrap_or(0)
         .max(10);
-    body.rows
-        .iter()
-        .map(|row| {
+    lines
+        .into_iter()
+        .map(|(_, key, reason, step, age, text)| {
             format!(
                 "{:<width$} {:<12} {:<16} {:>4}  {}\n",
-                clean(&row.display_key),
-                row.reason.label(),
-                clean(row.step.as_deref().unwrap_or_default()),
-                age_text(row.age_seconds),
-                clean(&row.text)
+                clean(key),
+                reason.label(),
+                clean(step),
+                age_text(age),
+                clean(text)
             )
         })
         .collect()
@@ -1441,7 +1546,7 @@ fn human_waiting(body: &WaitingBody) -> String {
 mod tests {
     use super::*;
     use htui_core::fixtures::demo_at;
-    use htui_core::model::{DocumentId, DraftRef, Resolution};
+    use htui_core::model::{CoordinatorOwner, DocumentId, DraftRef, Resolution};
     use htui_store::vector::{EMBEDDER_MISMATCH, Owner, PointType, QDRANT_REFUSED};
     use uuid::Uuid;
 
@@ -1530,9 +1635,14 @@ mod tests {
         text: &str,
         since: DateTime<Utc>,
     ) -> WaitingRow {
+        let (prefix, number) = key.rsplit_once('-').unwrap_or((key, "0"));
         WaitingRow {
-            item: ItemId::from_uuid(Uuid::from_u128(0x100 + n)),
-            item_key: key.into(),
+            subject: WaitingSubject::Item {
+                item: ItemId::from_uuid(Uuid::from_u128(0x100 + n)),
+                item_key: key.into(),
+                key_prefix: prefix.into(),
+                key_number: number.parse().unwrap_or_default(),
+            },
             project: project(0x10),
             display_key: key.into(),
             run: with_run.then(|| RunId::from_uuid(Uuid::from_u128(0x200 + n))),
@@ -2335,6 +2445,137 @@ mod tests {
         );
     }
 
+    /// A coordinator turn's permission row (MOD-136 S9) over `owner`, whose slug `keys` names.
+    fn coordinator_row(
+        n: u128,
+        owner: CoordinatorOwner,
+        display_key: &str,
+        since: DateTime<Utc>,
+    ) -> WaitingRow {
+        WaitingRow {
+            subject: WaitingSubject::Coordinator(owner),
+            project: owner.project(),
+            display_key: display_key.into(),
+            run: Some(RunId::from_uuid(Uuid::from_u128(0x200 + n))),
+            step: Some(StepId::from_uuid(Uuid::from_u128(0x300 + n))),
+            step_label: "coordinator 0.1".into(),
+            reason: WaitingReason::Permission,
+            text: "Bash: git status".into(),
+            since,
+        }
+    }
+
+    /// [`keys`] with the `htui` project called `api` and the workspace's scope row `@platform`.
+    fn coordinator_keys() -> KeyQualifier {
+        KeyQualifier::new([
+            (project(0x10), "api".to_owned(), vec!["MOD".to_owned()]),
+            (project(0x11), "agy".to_owned(), Vec::new()),
+            (project(0x12), "@platform".to_owned(), Vec::new()),
+        ])
+    }
+
+    /// MOD-136 S9: a coordinator row is in `coordinator_rows`, not in `rows`, so every item row
+    /// keeps its bytes (it names an item, a coordinator row names its owner); an answer without
+    /// one has no `coordinator_rows` key and `version` stays 1.
+    #[test]
+    fn a_coordinator_row_is_listed_apart_from_the_item_rows() {
+        let workspaces = [workspace()];
+        let target = first_workspace(&workspaces);
+        let keys = coordinator_keys();
+        let project_owner = CoordinatorOwner::Project(project(0x10));
+        let workspace_owner = CoordinatorOwner::Workspace {
+            workspace: WorkspaceId::from_uuid(Uuid::from_u128(0x1)),
+            scope_row: project(0x12),
+        };
+        let mut rows = vec![
+            coordinator_row(10, workspace_owner, "@platform coordinator", demo_at(2, 22)),
+            coordinator_row(11, project_owner, "api coordinator", demo_at(2, 23)),
+        ];
+        rows.extend(nine_rows());
+        let answer = Answer {
+            kind: Kind::Waiting,
+            outcome: Outcome::Waiting(waiting_body(&target, &view(rows), now(), &keys)),
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&pretty(&answer)).expect("the answer is JSON");
+
+        assert_eq!(json["version"], 1);
+        assert_eq!(
+            json["coordinator_rows"],
+            serde_json::json!([
+                {
+                    "project": "@platform",
+                    "coordinator": "@platform",
+                    "reason": "permission",
+                    "run_id": RunId::from_uuid(Uuid::from_u128(0x20a)),
+                    "step_id": StepId::from_uuid(Uuid::from_u128(0x30a)),
+                    "step": "coordinator 0.1",
+                    "text": "Bash: git status",
+                    "since": "2026-09-03T22:00:00Z",
+                    "age_seconds": 3_600 * 2,
+                },
+                {
+                    "project": "api",
+                    "coordinator": "api",
+                    "reason": "permission",
+                    "run_id": RunId::from_uuid(Uuid::from_u128(0x20b)),
+                    "step_id": StepId::from_uuid(Uuid::from_u128(0x30b)),
+                    "step": "coordinator 0.1",
+                    "text": "Bash: git status",
+                    "since": "2026-09-03T23:00:00Z",
+                    "age_seconds": 3_600,
+                },
+            ])
+        );
+        let item_rows = json["rows"].as_array().expect("rows");
+        assert_eq!(item_rows.len(), nine_rows().len(), "item rows only");
+        for item in item_rows {
+            assert!(item.get("coordinator").is_none(), "{item}");
+            assert!(item.get("item_id").is_some(), "{item}");
+        }
+
+        let plain = serde_json::to_value(waiting_body(&target, &view(nine_rows()), now(), &keys))
+            .expect("serialises");
+        assert!(plain.get("coordinator_rows").is_none(), "{plain}");
+    }
+
+    /// MOD-136 S9: the human form prints a coordinator row in the same table, in the list's
+    /// order, its key column the display key.
+    #[test]
+    fn human_waiting_prints_a_coordinator_row_in_list_order() {
+        let workspaces = [workspace()];
+        let target = first_workspace(&workspaces);
+        let owner = CoordinatorOwner::Project(project(0x10));
+        let coordinator = coordinator_row(10, owner, "api coordinator", demo_at(2, 23));
+        let gate = nine_rows().remove(0);
+
+        for coordinator_first in [true, false] {
+            let rows = if coordinator_first {
+                vec![coordinator.clone(), gate.clone()]
+            } else {
+                vec![gate.clone(), coordinator.clone()]
+            };
+            let text = human_waiting(&waiting_body(
+                &target,
+                &view(rows),
+                now(),
+                &coordinator_keys(),
+            ));
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 2, "{text}");
+            let (first, second) = if coordinator_first { (0, 1) } else { (1, 0) };
+            assert!(
+                lines[first].starts_with("api coordinator permission "),
+                "{text}"
+            );
+            assert!(lines[first].contains("coordinator 0.1"), "{text}");
+            assert!(
+                lines[second].starts_with(&format!("{:<15} gate ", "MOD-4")),
+                "the key column is as wide as the longest: {text}"
+            );
+        }
+    }
+
     /// MOD-147 D11: a `--json` row names its project's slug and its always-qualified key; the
     /// display key is the human form's alone.
     #[test]
@@ -2359,7 +2600,7 @@ mod tests {
                 demo_at(2, 6),
             )
         };
-        let doc = row_doc(&shared, now(), &keys);
+        let doc = row_doc(&shared, now(), &keys).expect("an item row");
         assert_eq!(
             (
                 doc.item_key.as_str(),
@@ -2381,7 +2622,7 @@ mod tests {
                 demo_at(2, 6),
             )
         };
-        let doc = row_doc(&lone, now(), &keys);
+        let doc = row_doc(&lone, now(), &keys).expect("an item row");
         assert_eq!(doc.display_key, "TOOL-1", "a lone prefix prints bare");
         assert_eq!(doc.qualified_key, "htui:TOOL-1", "and still qualifies");
         let json = serde_json::to_value(&doc).expect("a row serialises");

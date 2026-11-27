@@ -773,15 +773,16 @@ impl WaitingReason {
 /// (MOD-69 plan D6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingRow {
-    /// The item, which `Enter` reveals.
-    pub item: ItemId,
-    /// `item.key`.
-    pub item_key: String,
-    /// The item's project (MOD-147 D10): a scope row's for a workspace item.
+    /// What the row is about (MOD-136 S9): an item, which `Enter` reveals, or a coordinator turn,
+    /// which has no item. Read through [`Self::item`] and [`Self::item_key`].
+    pub subject: WaitingSubject,
+    /// The item's project (MOD-147 D10): a scope row's for a workspace item. A coordinator row's
+    /// is the run's project: the project's own, or the workspace's scope row.
     pub project: ProjectId,
     /// `item_key` as this answer prints it (D11): `slug:KEY` when another project of the scope uses
-    /// the prefix, else bare. The overlay and `htui waiting` draw it; `Enter` still reveals by
-    /// `item`.
+    /// the prefix, else bare. A coordinator row's is `<slug> coordinator`
+    /// ([`KeyQualifier::coordinator`]). The overlay and `htui waiting` draw it; `Enter` still
+    /// reveals by `subject`.
     pub display_key: String,
     /// The run the row is about; `None` for a Reopen row. A `landing` or `close-out` row's run is
     /// the item's `done` latest graph run.
@@ -805,11 +806,26 @@ pub struct WaitingRow {
     pub since: DateTime<Utc>,
 }
 
+impl WaitingRow {
+    /// The row's item, which `Enter` reveals; `None` for a coordinator row (MOD-136 S9).
+    #[must_use]
+    pub const fn item(&self) -> Option<ItemId> {
+        self.subject.item()
+    }
+
+    /// `item.key`; empty for a coordinator row.
+    #[must_use]
+    pub fn item_key(&self) -> &str {
+        self.subject.item_key()
+    }
+}
+
 /// The waiting-on-you list and the top bar's two counts (MOD-69 plan D5, D6).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WaitingView {
     /// Active runs in scope that own no row. Chat runs count too (review L6): `active_runs`
-    /// counts every active run of the scope, and a chat run never owns a row.
+    /// counts every active run of the scope, and a chat run never owns a row. A coordinator turn
+    /// is not an active run (MOD-136 S5: `active_runs` leaves it out), and its row owns no run.
     pub working: usize,
     /// Every row, in plan D9's order.
     pub rows: Vec<WaitingRow>,
@@ -921,7 +937,11 @@ fn collect_clause(collect: &WaitingCollect) -> String {
 /// [`WaitingRow::display_key`] (MOD-147 D11). `drafts` are the pending drafts of the scope
 /// (MOD-112 M5 D11) and its pending requirement drafts (MOD-118 M4 D11), one
 /// [`WaitingReason::Draft`] or [`WaitingReason::RequirementDraft`] row each on its proposing step
-/// by the draft's [`DraftSubject`]; empty offline, where drafts are not mirrored.
+/// by the draft's [`DraftSubject`]; empty offline, where drafts are not mirrored. A coordinator
+/// turn's permission request (MOD-136 S8) is a `Permission` row of the
+/// [`WaitingSubject::Coordinator`] subject, keyed by [`KeyQualifier::coordinator`] and sorted
+/// first in its project; it owns no run, so `active` (item work, S5) is not reduced by it. A
+/// coordinator draft has no row until M2.
 #[must_use]
 pub fn waiting(
     scope: &Scope,
@@ -956,7 +976,7 @@ pub fn waiting(
                 project: project_at(item.project_id),
                 key_prefix: item.key_prefix.as_str(),
                 key_number: item.key_number,
-                item: item.id,
+                item: Some(item.id),
                 run_missing: run.is_none(),
                 run,
                 step_missing: step.is_none(),
@@ -964,8 +984,12 @@ pub fn waiting(
                 reason,
             };
             let row = WaitingRow {
-                item: item.id,
-                item_key: item.key.clone(),
+                subject: WaitingSubject::Item {
+                    item: item.id,
+                    item_key: item.key.clone(),
+                    key_prefix: item.key_prefix.clone(),
+                    key_number: item.key_number,
+                },
                 project: item.project_id,
                 display_key: keys.display(item.project_id, &item.key),
                 run: run.map(|(_, id)| id),
@@ -1159,15 +1183,21 @@ pub fn waiting(
     }
 
     for p in permissions.unwrap_or_default() {
-        // A coordinator turn's request is a `coordinator` row (MOD-136 T4), not an item's.
-        let WaitingSubject::Item {
-            item,
-            item_key,
-            key_prefix,
-            key_number,
-        } = &p.subject
-        else {
-            continue;
+        // A coordinator turn's request (MOD-136 S9) has no item: empty key parts and `item: None`
+        // sort it first in its project, and its key is `<slug> coordinator`.
+        let (key_prefix, key_number, item, display_key) = match &p.subject {
+            WaitingSubject::Item {
+                item,
+                item_key,
+                key_prefix,
+                key_number,
+            } => (
+                key_prefix.as_str(),
+                *key_number,
+                Some(*item),
+                keys.display(p.project, item_key),
+            ),
+            WaitingSubject::Coordinator(_) => ("", 0, None, keys.coordinator(p.project)),
         };
         let text = p
             .permission
@@ -1177,9 +1207,9 @@ pub fn waiting(
             .unwrap_or_else(|| PERMISSION_TEXT.to_owned());
         let key = RowKey {
             project: project_at(p.project),
-            key_prefix: key_prefix.as_str(),
-            key_number: *key_number,
-            item: *item,
+            key_prefix,
+            key_number,
+            item,
             run_missing: false,
             run: Some((p.run_queued_at, p.permission.run_id)),
             step_missing: false,
@@ -1187,10 +1217,9 @@ pub fn waiting(
             reason: WaitingReason::Permission,
         };
         let row = WaitingRow {
-            item: *item,
-            item_key: item_key.clone(),
+            subject: p.subject.clone(),
             project: p.project,
-            display_key: keys.display(p.project, item_key),
+            display_key,
             run: Some(p.permission.run_id),
             step: Some(p.permission.run_step_id),
             step_label: slot_label(
@@ -1218,7 +1247,7 @@ pub fn waiting(
             project: project_at(d.project),
             key_prefix: d.key_prefix.as_str(),
             key_number: d.key_number,
-            item: d.item,
+            item: Some(d.item),
             run_missing: false,
             run: Some((d.run_queued_at, d.run_id)),
             step_missing: false,
@@ -1226,8 +1255,12 @@ pub fn waiting(
             reason,
         };
         let row = WaitingRow {
-            item: d.item,
-            item_key: d.item_key.clone(),
+            subject: WaitingSubject::Item {
+                item: d.item,
+                item_key: d.item_key.clone(),
+                key_prefix: d.key_prefix.clone(),
+                key_number: d.key_number,
+            },
             project: d.project,
             display_key: keys.display(d.project, &d.item_key),
             run: Some(d.run_id),
@@ -1263,7 +1296,7 @@ pub fn waiting(
             project: project_at(sr.project),
             key_prefix: sr.key_prefix.as_str(),
             key_number: sr.key_number,
-            item: sr.item,
+            item: Some(sr.item),
             run_missing: false,
             run: Some((sr.run_queued_at, sr.run_id)),
             step_missing: step_tuple.is_none(),
@@ -1271,8 +1304,12 @@ pub fn waiting(
             reason,
         };
         let row = WaitingRow {
-            item: sr.item,
-            item_key: sr.item_key.clone(),
+            subject: WaitingSubject::Item {
+                item: sr.item,
+                item_key: sr.item_key.clone(),
+                key_prefix: sr.key_prefix.clone(),
+                key_number: sr.key_number,
+            },
             project: sr.project,
             display_key: keys.display(sr.project, &sr.item_key),
             run: Some(sr.run_id),
@@ -1293,9 +1330,11 @@ pub fn waiting(
     // absorbs the race between `active_runs` and the candidate read. A `landing` or `close-out`
     // row's run is `done`, never one of the active runs counted (MOD-133 M2 E4, MOD-135 S2). A
     // `draft` or `status_request` row does not own its run either: an agent still running after
-    // it proposed is working (MOD-112 M5 D11, MOD-154 D7).
+    // it proposed is working (MOD-112 M5 D11, MOD-154 D7). A coordinator row owns none: its run
+    // is no active run (MOD-136 S5, S9).
     let owning = rows
         .iter()
+        .filter(|row| row.item().is_some())
         .filter(|row| {
             !matches!(
                 row.reason,
@@ -1364,7 +1403,8 @@ struct RowKey<'a> {
     key_prefix: &'a str,
     /// By number, so `FEAT-2` sorts before `FEAT-10`.
     key_number: i32,
-    item: ItemId,
+    /// `None` (a coordinator row, MOD-136 S9) sorts before every item; its key parts are empty too.
+    item: Option<ItemId>,
     /// `false` first: rows with a run before the item's Reopen row.
     run_missing: bool,
     /// `(queued_at, id)` ascending: plan D9's run creation.
@@ -1553,12 +1593,12 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use htui_core::fixtures::{demo_at, demo_data, ids};
     use htui_core::model::{
-        BoxId, COLLECT_KEY, COLLECT_POSITION, CloseOutWaiting, CollectState, GateOutcome,
-        GraphSnapshot, IntegrateMode, Item, ItemId, ItemState, KeyQualifier, PermissionId,
-        PermissionStatus, ProjectId, RefusedLanding, RelaySessionId, RepoId, Run, RunCollect,
-        RunId, RunMode, RunStatus, RunStep, Scope, Status, StepId, StepPermission, StepRole,
-        StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission, WaitingSubject,
-        latest_graph_run,
+        BoxId, COLLECT_KEY, COLLECT_POSITION, CloseOutWaiting, CollectState, CoordinatorOwner,
+        GateOutcome, GraphSnapshot, IntegrateMode, Item, ItemId, ItemState, KeyQualifier,
+        PermissionId, PermissionStatus, ProjectId, RefusedLanding, RelaySessionId, RepoId, Run,
+        RunCollect, RunId, RunMode, RunStatus, RunStep, Scope, Status, StepId, StepPermission,
+        StepRole, StepStatus, TargetId, WaitingCandidate, WaitingCollect, WaitingPermission,
+        WaitingSubject, latest_graph_run,
     };
     use htui_core::model::{
         DraftId, DraftRef, DraftSubject, RequirementDraftOp, Resolution, StatusRequestId,
@@ -1900,6 +1940,16 @@ mod tests {
         serde_json::to_value(graph).expect("it encodes")
     }
 
+    /// `item`'s subject, as a row over it reads it (MOD-136 S7).
+    fn item_subject(item: &Item) -> WaitingSubject {
+        WaitingSubject::Item {
+            item: item.id,
+            item_key: item.key.clone(),
+            key_prefix: item.key_prefix.clone(),
+            key_number: item.key_number,
+        }
+    }
+
     /// The demo `FEAT-2` row as `prefix-number` of `project`, at `status`, with an id of its own.
     fn item(prefix: &str, number: i32, project: ProjectId, status: Status) -> Item {
         let mut item = demo_data()
@@ -2071,8 +2121,7 @@ mod tests {
         text: &str,
     ) -> WaitingRow {
         WaitingRow {
-            item: candidate.item.id,
-            item_key: candidate.item.key.clone(),
+            subject: item_subject(&candidate.item),
             project: candidate.item.project_id,
             display_key: candidate.item.key.clone(),
             run,
@@ -2698,7 +2747,7 @@ mod tests {
             );
             view.rows
                 .into_iter()
-                .map(|row| (row.item_key, row.run, row.reason))
+                .map(|row| (row.item_key().to_owned(), row.run, row.reason))
                 .collect::<Vec<_>>()
         };
         let expected = |reason| {
@@ -3403,8 +3452,7 @@ mod tests {
             &KeyQualifier::default(),
         );
         let expected = |text: &str, since: DateTime<Utc>| WaitingRow {
-            item: item.id,
-            item_key: "FEAT-1".to_owned(),
+            subject: item_subject(&item),
             project: ids::PROJECT_HTUI,
             display_key: "FEAT-1".to_owned(),
             run: Some(run.id),
@@ -3520,8 +3568,7 @@ mod tests {
         assert_eq!(
             view.rows,
             [WaitingRow {
-                item: item.id,
-                item_key: "FEAT-1".to_owned(),
+                subject: item_subject(&item),
                 project: ids::PROJECT_HTUI,
                 display_key: "FEAT-1".to_owned(),
                 run: Some(run.id),
@@ -3671,8 +3718,7 @@ mod tests {
         assert_eq!(
             view.rows,
             [WaitingRow {
-                item: item.id,
-                item_key: "FEAT-1".to_owned(),
+                subject: item_subject(&item),
                 project: ids::PROJECT_HTUI,
                 display_key: "FEAT-1".to_owned(),
                 run: Some(run.id),
@@ -3892,14 +3938,14 @@ mod tests {
             .rows
             .iter()
             .map(|row| {
-                let project = if row.item == agy.id {
+                let project = if row.item() == Some(agy.id) {
                     ids::PROJECT_AGY
                 } else {
                     ids::PROJECT_HTUI
                 };
                 (
                     project,
-                    row.item_key.as_str(),
+                    row.item_key(),
                     row.run,
                     row.step_label.as_str(),
                     row.reason,
@@ -3997,7 +4043,7 @@ mod tests {
             .map(|row| {
                 (
                     row.project,
-                    row.item_key.as_str(),
+                    row.item_key(),
                     row.display_key.as_str(),
                     row.reason,
                 )
@@ -4011,6 +4057,193 @@ mod tests {
                 (api, "TOOL-1", "TOOL-1", WaitingReason::Unblock),
                 (web, "FEAT-1", "web:FEAT-1", WaitingReason::Unblock),
             ]
+        );
+    }
+
+    /// A coordinator turn's open permission over `step` of `run` (MOD-136 S8): its subject is the
+    /// owner's, its phase the coordinator's.
+    fn coordinator_permission(
+        owner: CoordinatorOwner,
+        run: &Run,
+        step: &RunStep,
+        summary: &str,
+        created_minute: i64,
+    ) -> WaitingPermission {
+        let anchor = item("FEAT", 1, owner.project(), Status::Open);
+        WaitingPermission {
+            subject: WaitingSubject::Coordinator(owner),
+            project: owner.project(),
+            phase_name: "coordinator".to_owned(),
+            ..permission(&anchor, run, step, Some(summary), created_minute)
+        }
+    }
+
+    /// A coordinator turn's run: item-less, running.
+    fn coordinator_run(n: u128, owner: CoordinatorOwner, hour: i64) -> Run {
+        let anchor = item("FEAT", 1, owner.project(), Status::Open);
+        let mut run = run(n, &anchor, RunStatus::Running, None, hour);
+        run.item_id = None;
+        run
+    }
+
+    /// MOD-136 S9: a coordinator permission is a `Permission` row of the `Coordinator` subject, keyed
+    /// `<slug> coordinator`, labelled by its run's step as any permission is.
+    #[test]
+    fn a_coordinator_permission_is_a_coordinator_row() {
+        let api = ids::PROJECT_HTUI;
+        let owner = CoordinatorOwner::Project(api);
+        let run = coordinator_run(1, owner, 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let perms = [coordinator_permission(owner, &run, &live, "edit: a", 0)];
+        let keys = KeyQualifier::new([(api, "api".to_owned(), vec!["FEAT".to_owned()])]);
+
+        let view = waiting(&scope(&[api]), 0, &[], Some(&perms), &[], &[], &keys);
+
+        assert_eq!(
+            view.rows,
+            [WaitingRow {
+                subject: WaitingSubject::Coordinator(owner),
+                project: api,
+                display_key: "api coordinator".to_owned(),
+                run: Some(run.id),
+                step: Some(live.id),
+                step_label: "coordinator 0.1".to_owned(),
+                reason: WaitingReason::Permission,
+                text: "edit: a".to_owned(),
+                since: perms[0].permission.created_at,
+            }]
+        );
+        assert_eq!(view.rows[0].item(), None);
+        assert_eq!(view.rows[0].item_key(), "");
+        assert_eq!(view.waiting(), 1, "a coordinator row waits on a person");
+    }
+
+    /// MOD-136 S9: a workspace coordinator's key names the scope row's slug, and its row sits in
+    /// the scope row's project.
+    #[test]
+    fn a_workspace_coordinator_row_reads_at_platform_coordinator() {
+        let scope_row = ProjectId::from_uuid(Uuid::from_u128(0x5c0));
+        let owner = CoordinatorOwner::Workspace {
+            workspace: ids::WORKSPACE_PLATFORM,
+            scope_row,
+        };
+        let run = coordinator_run(1, owner, 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let perms = [coordinator_permission(owner, &run, &live, "edit: a", 0)];
+        let keys = KeyQualifier::new([(scope_row, "@platform".to_owned(), Vec::new())]);
+
+        let view = waiting(
+            &scope(&[ids::PROJECT_HTUI, scope_row]),
+            0,
+            &[],
+            Some(&perms),
+            &[],
+            &[],
+            &keys,
+        );
+
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].display_key, "@platform coordinator");
+        assert_eq!(view.rows[0].project, scope_row);
+        assert_eq!(
+            view.rows[0].subject,
+            WaitingSubject::Coordinator(owner),
+            "the subject names the owner, scope row and workspace"
+        );
+    }
+
+    /// MOD-136 S9: a coordinator row sorts first in its project, before the item rows whatever
+    /// its run's age, and by run, step and reason among its own; `working` is unchanged by it
+    /// (S5: `active` counts item work only, and a coordinator row owns no run).
+    #[test]
+    fn a_coordinator_row_sorts_first_in_its_project_and_does_not_move_working() {
+        let api = ids::PROJECT_HTUI;
+        let owner = CoordinatorOwner::Project(api);
+        let blocked = item("FEAT", 1, api, Status::Blocked);
+        let tool = item("TOOL", 1, api, Status::Blocked);
+        let tool_run = run(5, &tool, RunStatus::Running, Some(snapshot(1)), 3);
+        let tool_step = step(5, &tool_run, (0, 1, 0), StepStatus::Running);
+        // The coordinator's run is the newest, its permission the latest: only its subject
+        // puts it first.
+        let coord_run = coordinator_run(9, owner, 20);
+        let coord_step = step(9, &coord_run, (0, 1, 0), StepStatus::Running);
+        let perms = [
+            permission(&tool, &tool_run, &tool_step, Some("edit: b"), 1),
+            coordinator_permission(owner, &coord_run, &coord_step, "edit: a", 30),
+        ];
+        let candidates = [candidate(&blocked, Vec::new())];
+
+        let view = waiting(
+            &scope(&[api]),
+            2,
+            &candidates,
+            Some(&perms),
+            &[],
+            &[],
+            &KeyQualifier::default(),
+        );
+
+        let order: Vec<(Option<ItemId>, &str, WaitingReason)> = view
+            .rows
+            .iter()
+            .map(|row| (row.item(), row.item_key(), row.reason))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (None, "", WaitingReason::Permission),
+                (Some(blocked.id), "FEAT-1", WaitingReason::Unblock),
+                (Some(tool.id), "TOOL-1", WaitingReason::Permission),
+            ]
+        );
+        // Two active runs: the item run's permission owns one; the coordinator's owns none, so the
+        // other is still working.
+        assert_eq!(view.working, 1, "a coordinator row owns no run");
+        assert_eq!(view.waiting(), 3);
+
+        let without = waiting(
+            &scope(&[api]),
+            2,
+            &candidates,
+            Some(&perms[..1]),
+            &[],
+            &[],
+            &KeyQualifier::default(),
+        );
+        assert_eq!(
+            without.working, view.working,
+            "a coordinator row adds nothing"
+        );
+        assert_eq!(
+            view.rows[1..],
+            without.rows[..],
+            "the item rows do not move"
+        );
+    }
+
+    /// MOD-136 S7: no coordinator draft row exists in M1; a coordinator permission is the one row.
+    #[test]
+    fn a_coordinator_turn_lists_no_draft_row() {
+        let api = ids::PROJECT_HTUI;
+        let owner = CoordinatorOwner::Project(api);
+        let run = coordinator_run(1, owner, 1);
+        let live = step(1, &run, (0, 1, 0), StepStatus::Running);
+        let perms = [coordinator_permission(owner, &run, &live, "edit: a", 0)];
+        let view = waiting(
+            &scope(&[api]),
+            0,
+            &[],
+            Some(&perms),
+            &[],
+            &[],
+            &KeyQualifier::default(),
+        );
+        assert!(
+            view.rows
+                .iter()
+                .all(|row| row.reason == WaitingReason::Permission),
+            "{:?}",
+            view.rows
         );
     }
 
@@ -4257,8 +4490,7 @@ mod tests {
             view.rows,
             [
                 WaitingRow {
-                    item: item.id,
-                    item_key: "FEAT-1".to_owned(),
+                    subject: item_subject(&item),
                     project: ids::PROJECT_HTUI,
                     display_key: "FEAT-1".to_owned(),
                     run: Some(run.id),
@@ -4269,8 +4501,7 @@ mod tests {
                     since: with_res.created_at,
                 },
                 WaitingRow {
-                    item: item.id,
-                    item_key: "FEAT-1".to_owned(),
+                    subject: item_subject(&item),
                     project: ids::PROJECT_HTUI,
                     display_key: "FEAT-1".to_owned(),
                     run: Some(run.id),

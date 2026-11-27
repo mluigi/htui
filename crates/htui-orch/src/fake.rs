@@ -7222,6 +7222,7 @@ mod tests {
                 extra_dirs: Vec::new(),
                 transport: htui_core::model::Transport::Acp,
                 toolbox_writes: false,
+                coordinator: None,
             })
             .expect("a lease");
         let relayed = host.relayed(&lease.spec, "/opt/htui/bin/htui", "/opt/htui/mcp.sock");
@@ -7286,6 +7287,7 @@ mod tests {
             extra_dirs: Vec::new(),
             transport: htui_core::model::Transport::Acp,
             toolbox_writes: false,
+            coordinator: None,
         };
         let host = FakeToolHost::default();
         let _local = host.open_placed(scope.clone(), None).expect("a lease");

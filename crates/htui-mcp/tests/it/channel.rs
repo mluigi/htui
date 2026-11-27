@@ -46,6 +46,7 @@ fn scope(transport: Transport) -> ToolScope {
         extra_dirs: Vec::new(),
         transport,
         toolbox_writes: false,
+        coordinator: None,
     }
 }
 

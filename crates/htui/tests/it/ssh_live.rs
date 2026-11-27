@@ -589,6 +589,7 @@ mod sessions {
             extra_dirs: Vec::new(),
             transport: Transport::Acp,
             toolbox_writes: false,
+            coordinator: None,
         }
     }
 

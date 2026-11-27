@@ -758,6 +758,7 @@ mod tests {
                 extra_dirs: Vec::<PathBuf>::new(),
                 transport: Transport::Acp,
                 toolbox_writes: false,
+                coordinator: None,
             },
             store: store.clone(),
             ask: None,
