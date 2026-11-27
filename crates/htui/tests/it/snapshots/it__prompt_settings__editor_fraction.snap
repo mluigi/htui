@@ -1,5 +1,5 @@
 ---
-source: crates/htui/tests/prompt_settings.rs
+source: crates/htui/tests/it/prompt_settings.rs
 expression: frame
 ---
  app
@@ -25,6 +25,7 @@ expression: frame
    allow_env_files                unset | off (default) on/off
    box_hostname                   unset | on (default) on/off
    collect_confirm_paths          none
+   coordinator                    not set
    integrate                      local (default)
    memory_capture                 unset | on (default) on/off
    memory_suspect_retire_days     unset | 14 (default) days
