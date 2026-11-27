@@ -60,9 +60,14 @@ under the lease, queries or records (D6).
   - The incremental pass covers the listed entries.
   - The check runs after every project's rows (a refill finds complete neighbourhoods), before the
     transcripts loop, and never after an abandon.
-- **S5 Query**. The query is by the entry's own point (`Query::new_nearest(VectorInput::new_id(memory_point_id(entry)))`,
+- **S5 Query**. The query is by the entry's own point (`Query::new_nearest(VectorInput::new_id(memory_point_id(entry).to_string()))`,
   `using(DENSE)`), scored by Qdrant's `Distance::Cosine`, with no prefetch, fusion or sparse arm.
-  - Filter `must`: `type = memory`, `project_id ∈ projects`. `must_not`: `has_id(memory_point_id(entry))`.
+  - Point ids go as strings: qdrant-client's `uuid` feature is off here (the workspace dependency takes
+    default features only), so there is no `From<Uuid> for PointId`; `upsert` sends `point.id().to_string()`
+    the same way (fact-check claim 1).
+  - Filter `must`: `type = memory`, `project_id ∈ projects`. `must_not`:
+    `Condition::has_id([memory_point_id(entry).to_string()])`. Qdrant leaves the query point out of a
+    by-id query by itself (verified on the sandbox's 1.19.1), so the `must_not` is a second guard.
   - `limit = MEMORY_NEIGHBOURS = 5` (`vector_sync.rs`, a `pub const` MOD-169 tunes), with no score floor
     (D4).
   - `projects` is the pass's `scope.project_ids`: the workspace's scope row and members.
@@ -154,9 +159,11 @@ T3 and T4 share `vector_sync.rs`, `concepts.rs` and `qdrant_live.rs`, so T4 depe
     - Module doc in `index_changes.rs`'s style: two implementors plus `Backend`, not mirrored, the lease
       holder writes (S3).
   - **MemStore**:
-    - a `State` field `memory_neighbour_checks: BTreeMap<(MemoryEntryId, i32, IndexedCollection),
-      (serde_json::Value, Vec<MemoryNeighbourScore>)>` (`mem.rs`), initialised in `from_demo`
-      (`mem/handle.rs`);
+    - a `State` field `memory_neighbour_checks: BTreeMap<(MemoryEntryId, i32, String),
+      (serde_json::Value, Vec<MemoryNeighbourScore>)>` (`mem.rs`), keyed by `IndexedCollection::name()`
+      as `State.indexer_leases: HashMap<String, MemIndexerLease>` is (`IndexedCollection` derives no
+      `Ord`, so it cannot sit in a `BTreeMap` key; found at the fact-check), initialised in `from_demo`
+      (`mem/handle.rs`, the one place `State { .. }` is built);
     - `mod memory_neighbours;` in `mem.rs`, with the `State` helpers and `impl MemoryNeighbourStore for
       MemStore` in `mem/memory_neighbours.rs` (`self.read`/`self.write`, as `IndexChangesStore`'s impl);
     - `State::remove_project` retains the map by `gone.memory_entries` (the `ON DELETE CASCADE`).
@@ -179,6 +186,12 @@ T3 and T4 share `vector_sync.rs`, `concepts.rs` and `qdrant_live.rs`, so T4 depe
     7. `a_non_finite_cosine_is_refused` (NaN and infinity; nothing recorded).
     8. `checks_and_neighbours_go_with_their_entrys_project`: after `delete_project(PROJECT_HTUI)`, the
        HTUI entry's checks answer empty and an AGY entry's list drops its HTUI neighbour.
+  - Doc-comment scanner (fact-check claim 8): `every_cross_referenced_test_name_exists` reads
+    `conformance.rs`, everything under `conformance/`, `mem.rs` and everything under `mem/`. In their doc
+    comments a backticked snake_case token with four or more underscores must be a fn defined in those
+    files, and a backticked `<file>.rs::<name>` may name only `conformance`, `mem`, `pg_criteria` or
+    `box_identity`. So the new docs never backtick a Postgres test (`pg_store_memory_neighbour_conformance`
+    is in `htui-store`): name it in words. A new case file needs no table entry.
   - `mem_store.rs`: `mem_store_memory_neighbour_conformance` runs `run_all_memory_neighbours`, and
     `demo_store_loads_the_fixture` pins `MEMORY_NEIGHBOUR_CASES.len() == 8` ("MOD-167 M2's eight
     neighbour-check cases").
@@ -239,19 +252,26 @@ crates/htui-core/tests/it/mem_store.rs :: L40-60, demo_store_loads_the_fixture
     `Offline` answers `orchestration_offline()` (S11). The doc mirrors `IndexChangesStore for Backend`'s.
   - **Pins that move with a 61st migration** (each message names "sixty-one … through MOD-167 M2's
     0061_memory_neighbours.sql"):
-    - `tests/it/connect.rs`: `Pending(60)` and its message (~L140-141); `pending, 60` and its message
-      (~L154-157); `Pending(60)` (~L241-243).
+    - `tests/it/connect.rs`: `Pending(60)` and its message (L140-141); `pending, 60` and its message
+      (L155-157); `Pending(60)` and its message (L241-243).
     - `tests/it/migrations.rs`:
-      - `TABLES` gains `memory_neighbour_check` with a `// 0061_memory_neighbours.sql (MOD-167 M2)`
-        comment, and its doc (L24-48) says 76;
-      - the applied list gains `61`, and its message ends with MOD-167 M2's `0061_memory_neighbours.sql`
-        (~L196-206);
-      - `TABLES.len()` goes 75 → 76, and both messages name the new table (~L220-260);
-      - `Pending(60)` (~L4875-4876); `Pending(60)` and `MigrationsPending(60)` twice (~L4976-4986,
-        L5008-5009); `count(_sqlx_migrations) == 60` (~L5161-5162);
-      - comment pins `MOD167_COLUMN_COMMENTS` (`embedder`, `neighbours`) and `MOD167_TABLE_COMMENT`, in
-        the `MOD163_*` style. They are chained into `the_ana_column_comments_are_present_and_verbatim`:
-        its three column chains (~L1827, L1921, L1956) and its table-comment list (~L1877).
+      - `TABLES` gains `memory_neighbour_check` after `status_request` (L151-152) with a
+        `// 0061_memory_neighbours.sql (MOD-167 M2)` comment, and its doc (L24-48, `The 75 tables` at
+        L25) says 76;
+      - the applied list gains `61` (it ends `59, 60` at L176), and its message (L178-205) ends with
+        MOD-167 M2's `0061_memory_neighbours.sql`;
+      - `TABLES.len()` goes 75 → 76 (L222-223), and both messages name the new table (L224-247 and
+        `TABLES.len() + 1`, L251-277, whose message says `the 75 tables`);
+      - `Pending(60)` and its message (L4875-4876); `Pending(60)` (L4976-4977) and `MigrationsPending(60)`
+        twice (L4985-4986, L5008-5009); `count(_sqlx_migrations)` `60` (L5160, message L5161);
+      - comment pins `MOD167_COLUMN_COMMENTS` (`embedder`, `neighbours`) and `MOD167_TABLE_COMMENTS:
+        [(&str, &str); 1]`, in the `MOD163_*` style (`MOD163_TABLE_COMMENTS` is `[(&str, &str); 2]`,
+        L1136). They are chained into `the_ana_column_comments_are_present_and_verbatim`: its three
+        column chains (L1827, L1921, L1956, each followed by its `MOD166_*` chains: put the new one
+        last) and its table-comment list (L1877).
+    - No other test pins the count or names `0060_repo_kinds.sql` as the last (`read_only_pg.rs` reads
+      `embedded_migrations()`; no `cache.rs` or `htui` test pins 60), and `cache_meta.schema_version` is
+      `PgStore::schema_version()`, the highest migration version, so it needs no edit (claim 3).
     - `pg_criteria.rs` `every_cascade_table_loses_exactly_what_the_report_names` is not touched: it counts
       only its listed tables (fact-check claim 4).
 - **Tests first**:
@@ -356,7 +376,11 @@ crates/htui-store/tests/it/qdrant_live.rs :: L1-100, an_active_memory_entry_is_f
   - **`pub const MEMORY_NEIGHBOURS: u64 = 5`** (D4), its doc naming MOD-169.
   - **`sync_memory` and `sync_listed_memory`** gain `indexed: &mut Vec<(MemoryEntryId, i32)>`, filled with
     S4's set: every in-step entry not `refused`, and every built entry whose point exists. On a `None`
-    listing, or a gone project row, they push nothing.
+    listing, or a gone project row, they push nothing. `sync_listed_memory` computes no `refused` set (an
+    in-step listed entry still holds its point until the next full reconcile), so it pushes every in-step
+    listed entry. `sync_listed_rows` (called by `sync_changes` only; it calls `sync_listed_memory`) takes
+    the `indexed` vector and passes it on. `built_memory` answers points only, so each caller pairs a
+    built entry with its point by `ConceptPoint::id()` against `memory_point_id(entry.id)` (claim 12).
   - **`check_memory_neighbours(read: &impl MemoryNeighbourStore, scope: &Scope, indexed: &[(MemoryEntryId,
     i32)], store: &impl VectorStore) -> Result<(), StoreError>`**:
     - Return at once on an empty `indexed`, with no read.
@@ -367,11 +391,15 @@ crates/htui-store/tests/it/qdrant_live.rs :: L1-100, an_active_memory_entry_is_f
     rows and deletes) and before the transcripts loop. An abandon returns before it, as now.
   - **`Indexer::sync_changes`**: gather from `sync_listed_rows`' memory half over the projects, and check
     after the loop unless abandoned.
-  - **Bounds**: `read: &(impl ReadStore + IndexChangesStore + MemoryNeighbourStore)` on both, and on the
-    helpers that pass `read` down.
+  - **Bounds**: `read: &(impl ReadStore + IndexChangesStore + MemoryNeighbourStore)` on `Indexer::sync`
+    and `Indexer::sync_changes` only. No helper that receives `read` needs it (`sync_listed_rows` and
+    `Doomed::delete` keep their bounds); `check_memory_neighbours` takes `&impl MemoryNeighbourStore`.
   - **`htui/src/concepts.rs`**: `IndexSource` gains the supertrait `MemoryNeighbourStore` (PgStore and
-    MemStore already implement it, T1/T2); `index_under_leases`' `S` bound gains it. `ConceptIndex::sync`
-    implementations read through `Backend` (T2), so `concepts_worker.rs` is untouched.
+    MemStore already implement it, T1/T2), which covers `reconcile`, `incremental`, `index_beat` and
+    `index_job` (all `S: IndexSource + IndexerLeaseStore`); `index_under_leases` does not use `IndexSource`
+    (`S: ReadStore + IndexChangesStore + IndexerLeaseStore`), so its `S` bound gains it by name.
+    `ConceptIndex::sync` implementations (`QdrantIndex::sync`, `MemIndex::sync`, `MemIndex::seed`) read
+    through `Backend` (T2), so `concepts_worker.rs` is untouched.
   - **Test wrapper `Unlisted`** (`vector_sync.rs` ~L2300, L2539): forwards `MemoryNeighbourStore` to
     `inner`.
   - **Docs**:
@@ -431,7 +459,7 @@ docs/htui-worker.md :: L725-775
     - after `freshness`, the `nearest entries` section per S10 (`NEAREST_LABEL`, `NOT_CHECKED = "not
       checked yet"`);
     - `pending(read)` before an answer;
-    - the module doc says seven sections.
+    - `detail_lines`' doc (L67, "six sections, in D9's order") says seven; the module doc names no count.
     - No key, no action and no request is added: the section is read-only, and `keys.toml` is untouched.
 - **Tests first**:
   - `memory.rs` unit test `detail_answers_the_nearest_entries_or_none_before_a_check`. On a MemStore, the
@@ -445,7 +473,9 @@ docs/htui-worker.md :: L725-775
   - `settings_memory.rs`:
     - `run_detail()` gains two neighbours, one retired;
     - `enter_opens_the_detail_and_reads_it`'s `detail_run` snapshot moves to show the section and its
-      label;
+      label. The snapshot is a 32-row frame with 3 spare rows above the footer, and the section adds
+      5 (the blank `Sheet::heading` puts before it, the heading, the label, two rows), so the last two
+      `revisions` rows fall out of the frame: expected, review the diff for that alone (claim 7);
     - a new case: a reply with `neighbours: None` shows `not checked yet`;
     - `long_detail` keeps `..run_detail()`.
 
@@ -477,9 +507,9 @@ The full gate is the maintainer's, on the host, at merge (item runs never run it
 | Another branch lands migration `0061` first | Medium | S12: renumber at collect; T2's pin list names every file and line to move again |
 | A migration pin missed (the count lives in seven places plus `TABLES`) | Medium | T2 lists each; `migrations::` and `connect::` run in its check |
 | The first reconcile after the upgrade queries Qdrant once per active entry | High (by design) | Bounded by the active entries (hundreds); it runs in the lease holder, never in a run (D6); later passes check only new versions |
-| A neighbour query by id for a point that is not there fails in Qdrant | Low | S4 checks only entries whose point holds their version after the pass; a failure fails the pass and is retried (S9) |
+| A neighbour query by id for a point that is not there fails in Qdrant (verified: `Not found: No point with id <id> found`, gRPC `NotFound`) | Low | S4 checks only entries whose point holds their version after the pass; a failure fails the pass and is retried (S9) |
 | A cosine read as a verdict | Medium | S10 labels it; S3/D3: no writer reads it; T4 test 8 |
-| `Scope.workspace_id` differs from the collection a caller opened | Low | Fact-check claim 9; every caller builds `IndexedCollection::Workspace(scope.workspace_id)` |
+| `Scope.workspace_id` differs from the collection a caller opened | Low | Fact-check claim 9; every production caller builds `IndexedCollection::Workspace(scope.workspace_id)`. `MemIndex::seed` (tests only) takes any collection: its checks are still keyed by the scope's workspace, which only a test sees |
 | Union of checks across embedders mixes cosines of two models | Low | A rebuilt collection re-checks and replaces (S2); a workspace has one collection, so mixing needs two collections on different models at once |
 | `MemVectorStore`'s term-bag cosine diverges from Qdrant | Low | It proves scoping, order and self-exclusion only; the raw-cosine premise is T3's live test |
 
@@ -490,8 +520,33 @@ The full gate is the maintainer's, on the host, at merge (item runs never run it
 - [ ] One migration (`0061`, not mirrored), no `PAYLOAD_SCHEMA` bump, no key added, no state written from a score
 
 ## Verified claims
+Checked on 2026-11-27 against branch `hr/MOD-167` at `cf4fde92b`, the sandbox's Postgres 18.7 (:5439) and
+Qdrant 1.19.1 (REST :6333, gRPC :6334); every scratch object was deleted.
+
 | Claim | Verdict | Evidence |
 |---|---|---|
+| 1. Nearest by point id, `using(DENSE)`, raw cosine; query point left out; missing id | partly → amended | `Query::new_nearest(impl Into<VectorInput>)` and `VectorInput::new_id(impl Into<PointId>)` exist in qdrant-client 1.19.0 (`builders/query.rs` L37, `builders/vector_input.rs` L6); `using(DENSE)` is what `search_request` does. Live, `POST /collections/<c>/points/query` on a scratch 4-dim cosine collection (named `dense`, `sparse`): `[3,0,0,0]` against `[3,1,0,0]` scored 0.94868326 = 3/sqrt(10), so the score is the raw cosine of the stored vectors; an orthogonal point came back at 0.0 (no floor); the query point is absent with or without `must_not has_id`, while a second point with an identical vector (type `item`) came back at 1.0; an unknown id fails with `Not found: No point with id <id> found`; no `using` on a named-vector collection fails (`Not existing vector name`). The gRPC `QueryPoints` is the same core call; the Rust client was not run. **Amended**: `From<Uuid> for PointId` sits behind qdrant-client's `uuid` feature, which is not a default and is not set on the workspace dependency (`qdrant-client = "1.19.0"`), so S5 now passes `memory_point_id(entry).to_string()` to `new_id` and `has_id`, as `upsert` does for `PointStruct::new`. The `must_not` stays as a second guard. |
+| 2. `VectorStore` implementors are the four named | true | Workspace text search `VectorStore for`: `vector.rs` L1958 (`QdrantStore<E>`), L2105 (`MemVectorStore`), `vector_sync.rs` L3753 (`Counting`), `concepts.rs` L2932 (`Counting`); none in htui-bench, -mcp, -worker, -orch, -agent, -secrets. `Broken` (`vector.rs` L3674) implements `DenseEmbedder` only. |
+| 3. The migration count pins | partly → amended | Pins: `connect.rs` L140-141, `pending, 60` L155 and message L156-157 (the claim's L154 is the `MigrationsPending(_, pending)` line), L241-243; `migrations.rs` applied list ends `59, 60` at L176 with its message at L178-205 (the claim's L196-206 covered the message tail only), `TABLES.len()` 75 at L222-223 and `TABLES.len() + 1` at L251 with messages to L277, L4875-4876, L4976-4977, L4985-4986, L5008-5009, `60` at L5160 and message L5161. Searches for `Pending(60)`, `MigrationsPending(`, `0060_repo_kinds`, `sixty`, `0060` and `60` over `read_only_pg.rs`, `cache.rs` and `crates/htui/tests` find no other pin (`read_only_pg.rs` L173 uses `embedded`; the `cache.rs` L5577 hit is a doc comment). `PgStore::schema_version()` is the highest migration version, so it reads 61 unaided. T2's pin list now carries the exact lines. |
+| 4. `pg_criteria.rs` counts only its listed tables; `DeleteReach` needs no field | true | `every_cascade_table_loses_exactly_what_the_report_names` zips `TABLES: [&str; 33]` (L4120) with the 33 destructured `DeleteReach` fields; the new table is not in it. No test enumerates foreign keys (`delete_rule`, `confdeltype`, `referential_constraints`: no hits; the `pg_constraint` and `information_schema` uses are per-migration checks). `memory_entry.project_id` is `ON DELETE CASCADE` (`0022_memory.sql`) and no Rust code issues `DELETE FROM memory_entry`, so rows of a table cascading from `memory_entry` go with the project. |
+| 5. Only `MemStore`, `PgStore`, `Backend`, `Unlisted` reach `Indexer::sync`/`sync_changes`; `IndexSource` is `PgStore` and `MemStore` only | true | `ReadStore + IndexChangesStore` implementors: `MemStore` (`mem.rs` L838, L1171), `PgStore` (`pg/read.rs` L112, `pg/index_changes.rs` L40), `Backend` (`backend.rs` L1253, L1189), `Unlisted` (`vector_sync.rs` L2345, L2539); every `late` and `unlisted` reader in the `vector_sync.rs` tests is an `Unlisted`. `IndexSource` impls: `concepts.rs` L550 (`PgStore`), L564 (`MemStore`). Production callers: `index_under_leases` L441 (PgStore from `index_items`), `reconcile` L1174 and `incremental` L1266 (`S: IndexSource`), `QdrantIndex::sync` L1121, `MemIndex::sync` L1452, `MemIndex::seed` L1385 (all `Backend`); tests use `MemStore` or `PgStore` (`qdrant_live.rs`, `qdrant_worker.rs` L547, `state_cli_pg.rs` L1385). No caller in the other crates. T4 now says `index_under_leases` has its own bound (not `IndexSource`) and names what the supertrait covers. |
+| 6. `MemoryDetail` is built only in `serve`, `run_detail`, `long_detail` | true | Literals: `memory.rs` L391, `settings_memory.rs` L1648 and L2245 (`..run_detail()`). `MemoryDetail::default()` is used at `settings_memory.rs` L1738, L1801, L2200; the struct derives `Debug, Clone, Default, PartialEq` (no `Eq`), so the new `Option<Vec<MemoryNeighbour>>` with an `f32` fits and those frames will read `not checked yet`. Nothing destructures it. |
+| 7. Only `it__settings_memory__detail_run.snap` renders the detail | true | `git grep "why this is here" -- '*.snap'` lists that file alone (`all`, `list`, `source` snaps lack it). Consequence added to T5: the snapshot is a 32-row frame with 3 spare rows and the section adds 5, so its last two `revisions` rows fall out of the frame. The `j`/`k` scroll test is length-independent; `VK-12` assertions match the header lines. |
+| 8. `every_cross_referenced_test_name_exists` reads every `.rs` under `store/conformance/` and `store/mem/` | true | `conformance.rs` L1415: `module_text(stem)` reads `store/<stem>.rs` and every `.rs` under `store/<stem>/` recursively, for `conformance` and `mem`. The same test also checks doc-comment backticks, which T1 now records so the new docs do not trip it (no backticked Postgres test name). |
+| 9. Every production call opens `Workspace(scope.workspace_id)` | true | `index_under_leases` L417, `index_beat` L829 (its `collection` feeds `reconcile` and `incremental`), `index_under_lease` (`concepts_worker.rs` L1498, feeds `QdrantIndex::sync` and `MemIndex::sync`). `MemIndex::seed` is not production (every caller is a test) and takes the collection as a parameter; the Risks row says so. |
+| 10. MemStore removes memory entries only in `State::remove_project` | true | `State.memory_entries` (`mem.rs` L554) is inserted at `mem/memory.rs` L337, edited at L388 and L921, read at `index_activity.rs` L71; the only `retain` is `reach.rs` L768-769, inside `remove_project`. Found beside it: `IndexedCollection` derives no `Ord` (`Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize`), so see the extra row A1. |
+| 11. An `f32` cosine round-trips through `serde_json` and `jsonb_to_recordset(..) AS n(.., cosine real)` | true | Probe on Postgres 18.7, one `SELECT`, no schema change: 149,868 `f32` values (random in [-1, 1], near 1, and random bit patterns), each sent as the shortest `f64` text of the exact value (what `to_value` of an `f32` writes) and as the shortest `f32` text (what `to_string` writes); `float4send(cosine)` equalled the source bits in all of them on both routes (0 mismatches), and parsing either text as `f64` then casting to `f32` (serde_json's read path) gave 0 failures. |
+| 12. An in-step memory entry still has its point after the rows loop | true | `sync_memory` takes an in-step entry out of `held`, so its id never reaches `doomed.memory` (which holds only entries missing from the active listing); `doomed.stale` gets only the points of `refused` entries and a built entry's off-ID points (`built_memory` keeps the entry's own id); `Doomed::delete` removes `stale` plus confirmed orphans. `QdrantStore::upsert` sends `.wait(true)`, so a built point is queryable when the rows loop returns. `sync_listed_memory` has no `refused` set: T4 now says it pushes every in-step listed entry. |
+| 13. `HashEmbedder` vectors are L2-normalised; near-identical texts score near 1, within [-1, 1] | true | `HashEmbedder::vector` (`embed.rs` L327-344) counts hashed words into a `dim` vector and divides by its norm when above 0; components are non-negative, so cosines fall in [0, 1]. Only a text with no alphanumeric word gives the zero vector, and a memory entry's subject and body are non-empty. `EmbedderIdentity::hash(dim)` is `{model "hash", pooling "none", normalisation "l2"}`. Qdrant returned exactly 1.0 for an identical vector in the probe; T4's `1.0001` ceiling is slack. |
+| 14. The detail read is refused offline before it is sent | true | The `StoreRequest::MemoryDetail` arm of `serve` (`memory.rs` L389-407) calls `write_access(backend)?` first: `backend.writer()` is `None` offline and answers `StoreError::Unreachable(DATABASE_UNREACHABLE)` ("before anything is sent", `memory.rs` L726-730). T5 adds `backend.memory_neighbours(*id)` after it, so `Backend::Offline`'s answer never reaches the pane. |
+| 15. No `.rs`/`.json` edit contains the literal "zeta" | true | The task sections prescribe no text of it; the plan names it only in S13 and in this claim, in a `.md` outside `crates/`. The amendments add none. |
+| A1. T1's `BTreeMap<(MemoryEntryId, i32, IndexedCollection), ..>` compiles | false → amended | `IndexedCollection` (`model/indexer.rs` L40) derives no `Ord` or `PartialOrd`. T1 now keys by `IndexedCollection::name()` (a `String`), as `State.indexer_leases: HashMap<String, MemIndexerLease>` (`mem.rs` L572) is keyed. `MemoryEntryId` is `Ord` (used in `BTreeSet<MemoryEntryId>` and `BTreeMap<(MemoryEntryId, i32), ..>`). |
+| A2. T2's comment pins: `MOD167_TABLE_COMMENT` in the `MOD163_*` style, chained at L1827, L1921, L1956, L1877 | partly → amended | The chain lines are right. The table pins are an array, `MOD163_TABLE_COMMENTS: [(&str, &str); 2]` (L1136), so T2 names `MOD167_TABLE_COMMENTS: [(&str, &str); 1]`; each column chain is followed by `MOD166_*` chains (L1832-1833, L1926-1927, L1961-1962), so the new one goes last. |
+| A3. T4: `+ MemoryNeighbourStore` goes "on the helpers that pass `read` down" | partly → amended | Only `Indexer::sync` and `Indexer::sync_changes` need it; `sync_listed_rows` (`read: &impl ReadStore`) and `Doomed::delete` do not, and `check_memory_neighbours` takes `&impl MemoryNeighbourStore`. `sync_listed_rows` (called by `sync_changes` only, it calls `sync_listed_memory` at L567) must thread `indexed`; T4 says so. |
+| A4. T5: "the module doc says seven sections" | false → amended | `memory_detail.rs`'s module doc names no count; "six sections, in D9's order" is `detail_lines`' doc comment (L67). T5 points at it. |
+| A5. Named symbols, files and line ranges in the contexts | true | Found: `IndexChangesStore` (+ `mod index_changes;` `store/mod.rs` L13, `pub use` L53, `pg/mod.rs` L14), `INDEX_CHANGES_CASES` (L1153) with seven current lists in `case_names_are_unique`, `mem_store.rs` L204 and `pg_conformance.rs` L308-324 pins, `State.remove_project` (`reach.rs` L740-790), `delete_project_leaves_no_row_in_any_map` (L13; entry maps L176-196, asserts L485-510), `from_demo` (`handle.rs` L133, the only `State` literal), `orchestration_offline` (`backend.rs` L1093), `the_change_read_forwards_in_memory_and_is_refused_offline` (L1852), `Counting` (`vector_sync.rs` L3733), `add_memory` (L3926), `memory_point_of` (L3977), `seeded` (`memory.rs` L914), `throwaway` (`qdrant_live.rs` L66), `testkit::qdrant_turn`, `docs/hr-sandbox.md` L328-345, `docs/htui-worker.md` L720-780 (memory paragraphs L743-750, L768-770). |
+
+File intersection (plan independence): T1 and T3 share no file (T1: `htui-core` model, store, mem, conformance, `mem_store.rs`; T3: `vector.rs`, `vector_sync.rs`, `concepts.rs`, `qdrant_live.rs`). T4 and T5 share no file (T4: `vector_sync.rs`, `concepts.rs`, `qdrant_live.rs`, `docs/htui-worker.md`; T5: `memory.rs`, `memory_detail.rs`, `settings_memory.rs`, the `detail_run` snapshot). T2 shares no file with T3 either. The designed overlaps are T3-T4 only.
 
 Claims for the fact-check step:
 1. qdrant-client 1.19 builds a nearest query by point id (`Query::new_nearest(VectorInput::new_id(..))`)
