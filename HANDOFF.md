@@ -1031,7 +1031,17 @@ items it follows are done.
   `<stem>/tests/` by topic, byte for byte; `verify` proves each (items identical per module, tests one to one,
   cargo list equal). Maintainer, 2026-11-26: every file this item touches ends at **≤ 3K lines**, production code
   included, and **M3 (impl blocks) runs before M2 (conformance)**. Plan:
-  `.claude/plans/clean-13-split-giant-files.plan.md` (M3 and M2 outlined; plan M3 to the cap next).
+  `.claude/plans/clean-13-split-giant-files.plan.md`.
+  **Phase 3 landed (`ece492067`..`278fa6048`, 2026-11-27):** move (3) done, every touched file ≤ 3K lines. The splitter
+  gained `outline --impl`, `split --vis`/`--impl` and `delegate` (a trait member keeps a generated
+  `fn m(..) -> impl Future<..> { self.m_impl(..) }`, no extra awaited layer), and `verify` pairs members, delegates,
+  visibility scopes and globs. `engine.rs` 13.6K to 2.3K (6 children), `mem.rs` 17.7K to 1.3K (13), `pg/write.rs`
+  17.9K to 2.2K (12; 198 of 218 `WriteStore` members delegated), `agent_worker.rs` 8.7K to 2.1K (6),
+  `store_worker.rs` 5.9K to 1.4K (3); `verify` passes on all five; the scrubber pin reads `engine/**` (5 sites).
+  T9 landed as six area commits plus a proof commit, not one. Three `htui` tests fail on the base too
+  (`item_form::a_bad_path_is_refused_by_name_before_anything_is_sent`, `backlog::an_unknown_repo_in_touched_paths_is_refused_by_name`,
+  `item_writes_pg::a_spec_refusal_writes_nothing_on_postgres`: the refusal now says the project has no repos instead of
+  naming the path). Next: plan M2 (conformance suites) to the cap.
 - [ ] **MOD-175 - Qdrant collection admin calls get a longer client deadline than searches** (from TOOL-16).
   `R-STO-8`. `vector.rs::client_config` sets no timeout, so every call carries qdrant-client's default 5 s.
   Creating a collection and its five payload indexes (`ensure_collection`, reached from

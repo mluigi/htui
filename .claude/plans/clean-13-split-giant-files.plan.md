@@ -1,10 +1,9 @@
 # Plan: CLEAN-13 — Split the giant, most-changed Rust files into logical modules
 
 **Source**: `HANDOFF.md` CLEAN-13 (no PRD: a refactor, no requirement to cite)
-**Selected Milestone**: M3 (production code by area, every touched file ≤ 3K lines) fully detailed; M1 done; M2 outlined
+**Selected Milestone**: M3 (production code by area, every touched file ≤ 3K lines) fully detailed and done; M1 done; M2 outlined
 **Complexity**: Large (≈52K lines moved in M1, ≈54K production lines move in M3), but every move is mechanical
-**Status**: M1 landed (`a4ce0117`..`58d6f980`, reviewed, fix round applied). M3 planned at `bc0f9900f` (T6–T11,
-section "M3" below); next: run M3, then plan M2. M1 was planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1);
+**Status**: M1 landed (`a4ce0117`..`58d6f980`); M3 landed (`ece492067`..`278fa6048`, reviewed, fix round F3/F4 applied); next: plan M2 to the 3K cap. M1 was planned against `f63ebb04` on `hr/CLEAN-13` (HR_SANDBOX=1);
 the M1 facts below were read through Gortex and `git show`/`git grep` on that commit, M3's on `bc0f9900f`.
 
 ## Maintainer decisions (2026-11-26, during M1)
@@ -1045,10 +1044,10 @@ crates/htui/src/store_worker.rs :: L170-185, L2025-2035, L5935-5942
 
 ## Acceptance (M3)
 
-- [ ] T6: unit tests and `selfcheck` (impl bodies included) pass; the T6 dry-run delegates print and write nothing
-- [ ] T7–T11: `verify --base HEAD` passes per file (items and members identical per module, scopes unchanged,
+- [x] T6: unit tests and `selfcheck` (impl bodies included) pass; the T6 dry-run delegates print and write nothing
+- [x] T7–T11: `verify --base HEAD` passes per file (items and members identical per module, scopes unchanged,
       delegates generated, globs wide enough), the crate's tests, clippy, fmt and doc are clean, scanner tests pass
-- [ ] Every file T7–T11 touch or create is ≤ 3K lines (`git grep -c '' -- <files>`); `pg/read.rs` is unchanged
+- [x] Every file T7–T11 touch or create is ≤ 3K lines (`git grep -c '' -- <files>`); `pg/read.rs` is unchanged
 - [ ] One commit per source file, each body carrying its verify summary; nothing typed by hand beyond M3-D10
 
 ## Validation (M3)
