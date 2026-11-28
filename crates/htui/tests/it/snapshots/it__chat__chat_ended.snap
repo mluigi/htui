@@ -1,5 +1,5 @@
 ---
-source: crates/htui/tests/chat.rs
+source: crates/htui/tests/it/chat.rs
 expression: harness.render()
 ---
 Graphics   ¹Chat                0 working · 0 waiting · memory · DESKTOP-HTUI ·  F9  about   ?  keys
@@ -31,4 +31,4 @@ Graphics   ¹Chat                0 working · 0 waiting · memory · DESKTOP-HTU
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-╰─this chat has ended · i compose──────────────────────────────────────────────────────────────────╯
+╰─this chat has ended · i compose · c coordinator──────────────────────────────────────────────────╯

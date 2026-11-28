@@ -51,7 +51,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use crate::app::{Ctx, Handled, RevealTarget};
 use crate::keys::{Act, Context, Hint, HintSpec, KeyChord, Keys, Stack, is_plain, views};
 use crate::run_worker::{OrchReply, Via};
-use crate::store_worker::{ChatFrame, StoreReply, StoreRequest};
+use crate::store_worker::{ChatFrame, CoordinatorTarget, StoreReply, StoreRequest, TurnVia};
 use crate::ui::cells::{self, cell_width};
 use crate::ui::kit::chips::key_line;
 use crate::ui::kit::empty::{self, NextStep};
@@ -105,6 +105,7 @@ const PARKED_HINT: HintSpec = &[
 const ENDED_HINT: HintSpec = &[
     Hint::Text("this chat has ended"),
     Hint::One(Act::ChatCompose, "compose"),
+    Hint::One(Act::ChatCoordinator, "coordinator"),
 ];
 
 /// A live chat (`CHAT_LIVE`), before the doubled end key.
@@ -120,6 +121,7 @@ const LIVE_HINT_TAIL: HintSpec = &[
 const IDLE_HINT: HintSpec = &[
     Hint::One(Act::ChatCompose, "compose the first prompt"),
     Hint::One(Act::ChatNextAgent, "next agent"),
+    Hint::One(Act::ChatCoordinator, "coordinator"),
 ];
 
 /// The empty Chat when no agent is enabled, and its next step.
@@ -159,6 +161,23 @@ pub struct ChatSessionState {
     pub prompts: bool,
     /// How the session ended, once it has.
     pub ended: Option<htui_agent::event::StopReason>,
+}
+
+/// The rule line a coordinator conversation puts between two turns.
+const NEXT_TURN: &str = "next turn";
+
+/// The Chat tab's coordinator conversation (MOD-136 M3 D7): who it talks to and the turn on
+/// screen. The tab holds one session, so entering the mode is declined while a plain chat is live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorView {
+    /// Whom the next message goes to: the scope's, or the owner once a reply (or a reveal) named it.
+    pub target: CoordinatorTarget,
+    /// The display key, `api coordinator`; "coordinator" until the first reply names it.
+    pub key: String,
+    /// The turn on screen, streamed here or followed.
+    pub step: Option<StepId>,
+    /// Whether `step` is a turn another process hosts, read by `StepEvents` and its tail.
+    pub following: bool,
 }
 
 /// The graph step the live chat drives, when it was opened by a promotion (MOD-4 plan D165)
@@ -311,6 +330,10 @@ pub struct ChatTab {
     replay: Option<ReplayState>,
     /// The promoted step the chat drives, or `None` for a chat the tab started itself (D165).
     promoted: Option<PromotedHeader>,
+    /// The coordinator conversation the tab is in, or `None` for an agent chat (D7).
+    coordinator: Option<CoordinatorView>,
+    /// The `seq` of every row of a followed coordinator turn already on screen.
+    followed_seqs: std::collections::BTreeSet<i32>,
 }
 
 impl Default for ChatTab {
@@ -337,6 +360,8 @@ impl ChatTab {
             cancel_armed: false,
             refusal: None,
             replay: None,
+            coordinator: None,
+            followed_seqs: std::collections::BTreeSet::new(),
             promoted: None,
         }
     }
@@ -357,6 +382,12 @@ impl ChatTab {
     #[must_use]
     pub const fn replay(&self) -> Option<&ReplayState> {
         self.replay.as_ref()
+    }
+
+    /// The coordinator conversation the tab is in (MOD-136 M3 D7), for assertions.
+    #[must_use]
+    pub const fn coordinator(&self) -> Option<&CoordinatorView> {
+        self.coordinator.as_ref()
     }
 
     /// The promoted step the chat drives, for assertions.
@@ -453,8 +484,97 @@ impl ChatTab {
         }
     }
 
+    /// Whether an agent chat (not a coordinator conversation) is starting or live: the tab holds
+    /// one session, so the coordinator mode is not entered over it.
+    fn agent_chat_is_live(&self) -> bool {
+        self.coordinator.is_none()
+            && (self.pending_start
+                || self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.ended.is_none()))
+    }
+
+    /// Whether a turn of this tab's coordinator conversation is streaming here.
+    fn turn_is_live(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.ended.is_none())
+    }
+
+    /// Clears whatever conversation is on screen, for the next one to start on a clean tab.
+    fn clear_conversation(&mut self) {
+        self.transcript = Transcript::new();
+        self.session = None;
+        self.promoted = None;
+        self.pending_start = false;
+        self.followed = None;
+        self.cancel_armed = false;
+        self.replay = None;
+        self.followed_seqs.clear();
+    }
+
+    /// Enters the coordinator mode for `target` over a clean tab and opens the composer (D7).
+    fn enter_coordinator(&mut self, target: CoordinatorTarget, key: String) {
+        self.clear_conversation();
+        self.coordinator = Some(CoordinatorView {
+            target,
+            key,
+            step: None,
+            following: false,
+        });
+        self.composer.enter();
+    }
+
+    /// Puts the rule that tells a coordinator's next turn from the one above it.
+    fn rule_between_turns(&mut self) {
+        if self.transcript.is_empty() {
+            return;
+        }
+        self.transcript.apply(&DriverEnvelope {
+            event: DriverEvent::Other(htui_agent::event::OtherEvent {
+                update: NEXT_TURN.to_owned(),
+                body: serde_json::Value::Null,
+            }),
+            raw: None,
+            at: chrono::Utc::now(),
+        });
+    }
+
+    /// Whether the coordinator mode is following `step`'s rows from the store.
+    fn follows(&self, step: StepId) -> bool {
+        self.coordinator
+            .as_ref()
+            .is_some_and(|view| view.following && view.step == Some(step))
+    }
+
+    /// Appends the rows of a followed coordinator turn not yet on screen, in `seq` order.
+    fn apply_followed(&mut self, rows: &[SessionEvent]) {
+        let mut fresh: Vec<&SessionEvent> = rows
+            .iter()
+            .filter(|row| !self.followed_seqs.contains(&row.seq))
+            .collect();
+        fresh.sort_by_key(|row| row.seq);
+        for row in fresh {
+            if self.followed_seqs.insert(row.seq) {
+                self.transcript
+                    .apply(&htui_agent::replay::envelope_or_other(row));
+            }
+        }
+    }
+
     /// Sends what the composer submitted: the first text starts a chat, later ones are follow-ups.
     fn submit(&mut self, text: String, ctx: &mut Ctx<'_>) {
+        // A coordinator conversation: a message always opens a turn (R-TUI-6), so every submit is
+        // one `CoordinatorSend`, whether a turn is live, ended or followed from elsewhere.
+        if let Some(view) = &self.coordinator {
+            self.refusal = None;
+            ctx.request(StoreRequest::CoordinatorSend {
+                target: view.target,
+                text,
+            });
+            return;
+        }
         // A session that has **ended** is history: its step accepts no more turns, so the next
         // prompt opens a new chat rather than being refused by a step nobody is listening on.
         let live = self
@@ -500,6 +620,19 @@ impl ChatTab {
         let Some(option) = PermissionStrip::pick(row, digit) else {
             return Handled::Pass;
         };
+        // A coordinator's request is answered by the host, which finds the store's row of the
+        // step's one open request: a chat frame does not carry the store's id (S8, claim 19).
+        if let Some(view) = &self.coordinator {
+            if let CoordinatorTarget::Owner(owner) = view.target {
+                ctx.request(StoreRequest::CoordinatorAnswer {
+                    owner,
+                    step_id: session.step_id,
+                    option_id: option.id,
+                });
+                return Handled::Consumed;
+            }
+            return Handled::Pass;
+        }
         ctx.request(StoreRequest::ChatAnswer {
             step_id: session.step_id,
             request_id: request_id.clone(),
@@ -520,8 +653,11 @@ impl ChatTab {
             .as_ref()
             .and_then(|state| state.session_ref.as_ref())
             .map_or(NONE.to_owned(), |reference| reference.as_str().to_owned());
-        let (lead, middle) = match &self.promoted {
-            Some(promoted) => {
+        let (lead, middle) = match (&self.coordinator, &self.promoted) {
+            // The coordinator's agent and model are the project's setting, which the tab does not
+            // read: the header names what it knows (D7).
+            (Some(view), _) => (view.key.clone(), String::new()),
+            (None, Some(promoted)) => {
                 let via = match promoted.via {
                     Via::Resumed => "resumed",
                     Via::Handoff => "handoff",
@@ -532,7 +668,7 @@ impl ChatTab {
                     format!(" · {via} · {} · {model}", promoted.agent),
                 )
             }
-            None => {
+            (None, None) => {
                 let agent = self
                     .agent()
                     .map_or(NONE.to_owned(), |summary| summary.agent.name.clone());
@@ -560,6 +696,10 @@ impl ChatTab {
     /// although its caps stay the row's (all-false for a CLI row, which the interlock reads), so it
     /// is not bannered as unable to.
     fn caps_banner(&self) -> Option<String> {
+        // A coordinator turn's capabilities are the host's: nothing here for the tab to say.
+        if self.coordinator.is_some() {
+            return None;
+        }
         let state = self.session.as_ref()?;
         let caps = state.caps;
         let mut missing: Vec<&str> = Vec::new();
@@ -639,14 +779,32 @@ impl Tab for ChatTab {
         vec![StoreRequest::Agents]
     }
 
-    /// MOD-136 S9: a coordinator row's reveal (the shell has focused this tab). M1 holds no
-    /// coordinator conversation (M3 binds the row to it, D7), so the tab says so, naming the
-    /// row's key, and leaves whatever it shows alone. Any other target is not this tab's.
+    /// MOD-136 S9: a coordinator row's reveal (the shell has focused this tab). M3 binds it to
+    /// the conversation (D7): the tab enters the coordinator mode for the row's owner and opens
+    /// the composer, sending nothing until a message is submitted. An agent chat that is live is
+    /// not replaced: the tab says so. Any other target is not this tab's.
     fn reveal(&mut self, target: &RevealTarget, _ctx: &mut Ctx<'_>) -> bool {
-        let RevealTarget::Coordinator { key, .. } = target else {
+        let RevealTarget::Coordinator { owner, key, .. } = target else {
             return false;
         };
-        self.refusal = Some(format!("{key}: no coordinator conversation is open here"));
+        if self.agent_chat_is_live() {
+            self.refusal = Some(format!(
+                "{key}: end this chat first: the tab holds one conversation"
+            ));
+            return true;
+        }
+        let target = CoordinatorTarget::Owner(*owner);
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(|view| view.target == target)
+        {
+            self.refusal = None;
+            self.replay = None;
+            self.composer.enter();
+        } else {
+            self.enter_coordinator(target, key.clone());
+        }
         true
     }
 
@@ -742,6 +900,38 @@ impl Tab for ChatTab {
                 self.composer.enter();
                 Handled::Consumed
             }
+            // MOD-136 M3 D7: the scope's coordinator. An agent chat that is live keeps the tab.
+            Some(Act::ChatCoordinator) => {
+                if self.coordinator.is_some() {
+                    self.composer.enter();
+                } else if self.agent_chat_is_live() {
+                    self.refusal =
+                        Some("end this chat first: the tab holds one conversation".to_owned());
+                } else {
+                    let project = match ctx.scope.project_ids.as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
+                    };
+                    self.enter_coordinator(
+                        CoordinatorTarget::Scope {
+                            workspace: ctx.scope.workspace_id,
+                            project,
+                        },
+                        "coordinator".to_owned(),
+                    );
+                }
+                Handled::Consumed
+            }
+            // The agent cycle leaves the coordinator mode once no turn of it is streaming (one
+            // session per tab).
+            Some(Act::ChatNextAgent) if self.coordinator.is_some() && !self.turn_is_live() => {
+                self.coordinator = None;
+                self.clear_conversation();
+                if !self.agents.is_empty() {
+                    self.agent_index = (self.agent_index + 1) % self.agents.len();
+                }
+                Handled::Consumed
+            }
             // Declined with a session or no agent: `chat.next_agent` is no transcript act, so the
             // arm below passes it.
             Some(Act::ChatNextAgent) if self.session.is_none() && !self.agents.is_empty() => {
@@ -815,6 +1005,8 @@ impl Tab for ChatTab {
                     ctx.request(StoreRequest::ChatFollow { step_id: *step_id });
                 }
                 self.followed = None;
+                // An agent chat is the tab's one conversation now.
+                self.coordinator = None;
                 // A chat the tab started itself, after a promoted one has ended, is not the
                 // promoted step's: its header goes back to naming the agent picker.
                 if self
@@ -831,6 +1023,76 @@ impl Tab for ChatTab {
                     prompts: *prompts,
                     ended: None,
                 });
+            }
+            // MOD-136 M3 D7: a message reached a coordinator turn. The owner the host resolved is what
+            // the conversation names from now on. An opened turn streams here (its frames follow at
+            // this request's address); a follow-up of a turn this tab streams moves the frames to
+            // this request's address (`ChatFollow`, a later `coordinator_send` would make the old
+            // address stale), and one of a turn hosted elsewhere is read from the store (MOD-43).
+            StoreReply::CoordinatorTurn {
+                owner,
+                key,
+                step,
+                via,
+                ..
+            } => {
+                self.refusal = None;
+                self.cancel_armed = false;
+                let streamed = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.step_id == *step && session.ended.is_none());
+                let (target, following) = (CoordinatorTarget::Owner(*owner), self.follows(*step));
+                let view = self.coordinator.get_or_insert_with(|| CoordinatorView {
+                    target,
+                    key: key.clone(),
+                    step: None,
+                    following: false,
+                });
+                view.target = target;
+                view.key.clone_from(key);
+                match via {
+                    TurnVia::Opened => {
+                        view.step = Some(*step);
+                        view.following = false;
+                        self.followed_seqs.clear();
+                        self.rule_between_turns();
+                        self.session = Some(ChatSessionState {
+                            step_id: *step,
+                            session_ref: None,
+                            caps: DriverCaps::default(),
+                            prompts: true,
+                            ended: None,
+                        });
+                    }
+                    TurnVia::FollowUp if streamed => {
+                        ctx.request(StoreRequest::ChatFollow { step_id: *step });
+                    }
+                    TurnVia::FollowUp if following => {}
+                    TurnVia::FollowUp => {
+                        view.step = Some(*step);
+                        view.following = true;
+                        self.followed_seqs.clear();
+                        self.session = None;
+                        self.rule_between_turns();
+                        ctx.request(StoreRequest::StepEvents(*step));
+                    }
+                }
+            }
+            // A followed coordinator turn is rendered in the live view, not as a replay: the
+            // composer stays usable (each submit is a `CoordinatorSend`).
+            StoreReply::StepEvents { step_id, events } if self.follows(*step_id) => {
+                self.apply_followed(events.as_deref().unwrap_or_default());
+            }
+            StoreReply::StepTail {
+                step_id,
+                events,
+                live,
+            } if self.follows(*step_id) => {
+                self.apply_followed(events);
+                if !*live && let Some(view) = self.coordinator.as_mut() {
+                    view.following = false;
+                }
             }
             // The reply is addressed to this tab even though the Runs pane pressed the key
             // (D39): the shell stamped the request with the Chat tab's origin, so replay arrives
@@ -907,6 +1169,8 @@ impl Tab for ChatTab {
                     model: model.clone(),
                     via: *via,
                 });
+                self.coordinator = None;
+                self.followed_seqs.clear();
                 self.transcript = Transcript::new();
                 self.session = None;
                 self.pending_start = true;
@@ -920,7 +1184,9 @@ impl Tab for ChatTab {
                 self.followed = Some(*step);
             }
             StoreReply::Failed { request, message }
-                if request.starts_with("chat_") || *request == PROMOTE_STEP =>
+                if request.starts_with("chat_")
+                    || request.starts_with("coordinator_")
+                    || *request == PROMOTE_STEP =>
             {
                 self.pending_start = false;
                 self.refusal = Some(message.clone());
@@ -931,6 +1197,9 @@ impl Tab for ChatTab {
             StoreReply::Failed { request, .. } if *request == STEP_EVENTS => {
                 if let Some(replay) = self.replay.as_mut() {
                     replay.following = false;
+                }
+                if let Some(view) = self.coordinator.as_mut() {
+                    view.following = false;
                 }
             }
             _ => {}
@@ -1083,7 +1352,8 @@ mod tests {
     use htui_agent::event::{DriverEnvelope, DriverEvent, TextChunk};
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        EventKind, EventRole, ProjectRef, Scope, SessionEvent, StepId, WorkspaceId,
+        CoordinatorOwner, EventKind, EventRole, ProjectRef, Scope, SessionEvent, StepId,
+        WorkspaceId,
     };
     use ratatui::style::{Color, Modifier};
     use serde_json::json;
@@ -1255,6 +1525,7 @@ mod tests {
             key(KeyCode::Char('2')),
             key(KeyCode::Char('9')),
             key(KeyCode::Char('a')),
+            key(KeyCode::Char('c')),
         ];
         for pressed in keys {
             assert_eq!(
@@ -2103,43 +2374,296 @@ mod tests {
         );
     }
 
-    /// MOD-136 S9, M1: a coordinator row's `Enter` lands on the Chat tab, which holds no
-    /// coordinator conversation yet and says so, naming the row's key. It takes the target
-    /// (`true`), starts nothing and leaves a live conversation alone.
+    fn api() -> CoordinatorOwner {
+        CoordinatorOwner::Project(ids::PROJECT_HTUI)
+    }
+
+    /// Types `text` into the open composer and submits it.
+    fn say(tab: &mut ChatTab, shell: &Shell, text: &str) {
+        for ch in text.chars() {
+            tab.on_key(key(KeyCode::Char(ch)), &mut shell.ctx());
+        }
+        tab.on_key(key(KeyCode::Enter), &mut shell.ctx());
+    }
+
+    fn coordinator_reply(step: StepId, via: TurnVia) -> StoreReply {
+        StoreReply::CoordinatorTurn {
+            owner: api(),
+            key: "api coordinator".to_owned(),
+            run: htui_core::model::RunId::new(),
+            step,
+            via,
+        }
+    }
+
+    fn chunk_frame(text: &str, message_id: &str) -> StoreReply {
+        StoreReply::Chat(ChatFrame::Event(Box::new(DriverEnvelope {
+            event: DriverEvent::AssistantChunk(TextChunk {
+                text: text.to_owned(),
+                message_id: Some(message_id.to_owned()),
+            }),
+            raw: None,
+            at: Utc.timestamp_opt(0, 0).single().expect("epoch is a time"),
+        })))
+    }
+
+    /// A tab in coordinator mode whose turn the host opened: what the digits and `Esc Esc` act on.
+    fn coordinating(shell: &Shell) -> (ChatTab, StepId) {
+        let mut tab = ChatTab::new();
+        tab.on_key(key(KeyCode::Char('c')), &mut shell.ctx());
+        say(&mut tab, shell, "hi");
+        let step = StepId::new();
+        tab.on_reply(&coordinator_reply(step, TurnVia::Opened), &mut shell.ctx());
+        drop(shell.emit.take());
+        (tab, step)
+    }
+
+    /// MOD-136 M3 T6 (D7): `c` enters coordinator mode and opens the composer; nothing is sent
+    /// until the submit, which names the scope's one project, or none for a wider scope.
     #[test]
-    fn a_coordinator_reveal_says_no_conversation_is_open() {
+    fn the_coordinator_key_sends_the_scope_target_on_submit() {
+        let project = ids::PROJECT_HTUI;
+        for (project_ids, wanted) in [
+            (vec![project], Some(project)),
+            (Vec::new(), None),
+            (vec![project, htui_core::model::ProjectId::new()], None),
+        ] {
+            let mut shell = Shell::new();
+            shell.scope.project_ids = project_ids;
+            let mut tab = ChatTab::new();
+            assert_eq!(
+                tab.on_key(key(KeyCode::Char('c')), &mut shell.ctx()),
+                Handled::Consumed
+            );
+            assert!(tab.composer.is_active(), "`c` opens the composer");
+            assert!(shell.emit.is_empty(), "and sends nothing yet");
+            say(&mut tab, &shell, "hi");
+            let workspace_id = shell.scope.workspace_id;
+            match shell.emit.take().as_slice() {
+                [Action::Store(StoreRequest::CoordinatorSend { target, text })] => {
+                    assert_eq!(text, "hi");
+                    assert_eq!(
+                        *target,
+                        CoordinatorTarget::Scope {
+                            workspace: workspace_id,
+                            project: wanted
+                        }
+                    );
+                }
+                other => panic!("one coordinator_send expected, got {other:?}"),
+            }
+        }
+    }
+
+    /// MOD-136 M3 T6: a coordinator row's reveal enters the mode for that owner, and the next
+    /// submit sends it. It takes the target, starts nothing and sends nothing by itself.
+    #[test]
+    fn a_coordinator_reveal_opens_its_conversation() {
         let shell = Shell::new();
         let target = RevealTarget::Coordinator {
-            owner: htui_core::model::CoordinatorOwner::Project(htui_core::model::ProjectId::new()),
+            owner: api(),
             run: htui_core::model::RunId::new(),
             step: None,
             key: "api coordinator".to_owned(),
         };
-
-        let mut idle = ChatTab::new();
-        assert!(idle.reveal(&target, &mut shell.ctx()));
-        assert_eq!(
-            idle.refusal.as_deref(),
-            Some("api coordinator: no coordinator conversation is open here")
-        );
+        let mut tab = ChatTab::new();
+        assert!(tab.reveal(&target, &mut shell.ctx()));
+        assert!(tab.composer.is_active(), "the composer is open");
+        assert!(shell.emit.is_empty(), "nothing is sent by the reveal");
         assert!(
-            idle.session().is_none() && !idle.pending_start,
+            tab.refusal.is_none() && !tab.pending_start,
             "nothing starts"
         );
+        assert!(
+            tab.header(&shell.ctx(), 80).starts_with("api coordinator"),
+            "{}",
+            tab.header(&shell.ctx(), 80)
+        );
+        say(&mut tab, &shell, "hello");
+        assert!(matches!(
+            shell.emit.take().as_slice(),
+            [Action::Store(StoreRequest::CoordinatorSend {
+                target: CoordinatorTarget::Owner(owner),
+                text,
+            })] if *owner == api() && text == "hello"
+        ));
+    }
 
-        let mut talking = live(&shell);
-        let step = talking.session().expect("a session").step_id;
-        assert!(talking.reveal(&target, &mut shell.ctx()));
+    /// An opened turn's frames render under the coordinator header, a second turn is told from
+    /// the first by a rule, and the first reply's owner is what the next message names.
+    #[test]
+    fn an_opened_turn_streams_under_the_coordinator_header() {
+        let shell = Shell::new();
+        let (mut tab, step) = coordinating(&shell);
+        assert_eq!(tab.session().map(|session| session.step_id), Some(step));
+        tab.on_reply(&chunk_frame("looking", "m1"), &mut shell.ctx());
         assert_eq!(
-            talking.session().map(|session| session.step_id),
-            Some(step),
-            "the live conversation stays"
+            tab.transcript.rows(),
+            &[TranscriptRow::Assistant {
+                text: "looking".to_owned(),
+                message_id: Some("m1".to_owned()),
+            }]
+        );
+        assert!(
+            tab.header(&shell.ctx(), 80)
+                .starts_with("api coordinator · session"),
+            "{}",
+            tab.header(&shell.ctx(), 80)
+        );
+        tab.on_reply(
+            &StoreReply::Chat(ChatFrame::Ended {
+                stop_reason: htui_agent::event::StopReason::EndTurn,
+            }),
+            &mut shell.ctx(),
+        );
+        // The composer stays usable after the turn ends, and names the resolved owner.
+        tab.on_key(key(KeyCode::Char('i')), &mut shell.ctx());
+        say(&mut tab, &shell, "again");
+        assert!(matches!(
+            shell.emit.take().as_slice(),
+            [Action::Store(StoreRequest::CoordinatorSend {
+                target: CoordinatorTarget::Owner(owner),
+                ..
+            })] if *owner == api()
+        ));
+        tab.on_reply(
+            &coordinator_reply(StepId::new(), TurnVia::Opened),
+            &mut shell.ctx(),
+        );
+        assert_eq!(tab.transcript.len(), 2, "the first turn stays, then a rule");
+        assert!(matches!(
+            tab.transcript.rows().last(),
+            Some(TranscriptRow::Other { update }) if update == "next turn"
+        ));
+    }
+
+    /// A follow-up of a turn this tab is not streaming reads its tail (one `StepEvents`) and
+    /// renders it in the live view; the composer stays usable and the mode is kept.
+    #[test]
+    fn a_follow_up_of_another_turn_follows_its_tail() {
+        let shell = Shell::new();
+        let mut tab = ChatTab::new();
+        tab.on_key(key(KeyCode::Char('c')), &mut shell.ctx());
+        say(&mut tab, &shell, "hi");
+        drop(shell.emit.take());
+        let step = StepId::new();
+        tab.on_reply(
+            &coordinator_reply(step, TurnVia::FollowUp),
+            &mut shell.ctx(),
+        );
+        assert!(matches!(
+            shell.emit.take().as_slice(),
+            [Action::Store(StoreRequest::StepEvents(seen))] if *seen == step
+        ));
+        let mut one = text(0, "from elsewhere");
+        one.run_step_id = step;
+        tab.on_reply(
+            &StoreReply::StepEvents {
+                step_id: step,
+                events: Some(vec![one]),
+            },
+            &mut shell.ctx(),
+        );
+        assert!(tab.replay().is_none(), "the live view stays");
+        assert_eq!(tab.transcript.len(), 1);
+        let mut two = text(1, "and more");
+        two.run_step_id = step;
+        tail(&mut tab, &shell, step, vec![two], true);
+        assert_eq!(tab.transcript.len(), 2, "the tail merges in");
+        tab.on_key(key(KeyCode::Char('i')), &mut shell.ctx());
+        assert!(tab.composer.is_active(), "the composer is usable");
+        say(&mut tab, &shell, "more");
+        assert!(matches!(
+            shell.emit.take().as_slice(),
+            [Action::Store(StoreRequest::CoordinatorSend {
+                target: CoordinatorTarget::Owner(_),
+                ..
+            })]
+        ));
+    }
+
+    /// A follow-up of the turn this tab streams moves its frames to the new request's address
+    /// (`ChatFollow`): a later `coordinator_send` would otherwise make them stale.
+    #[test]
+    fn a_follow_up_of_the_streamed_turn_follows_the_chat() {
+        let shell = Shell::new();
+        let (mut tab, step) = coordinating(&shell);
+        tab.on_reply(
+            &coordinator_reply(step, TurnVia::FollowUp),
+            &mut shell.ctx(),
+        );
+        assert!(matches!(
+            shell.emit.take().as_slice(),
+            [Action::Store(StoreRequest::ChatFollow { step_id })] if *step_id == step
+        ));
+    }
+
+    /// A digit on a parked request answers through the coordinator's own request (a chat frame
+    /// has no store `PermissionId`), and `Esc Esc` cancels the streamed turn.
+    #[test]
+    fn a_digit_answers_through_the_coordinator_and_esc_esc_cancels() {
+        use htui_agent::driver::PermissionRequestId;
+        use htui_agent::event::{PermissionOption, PermissionOptionKind, PermissionRequestEvent};
+        let shell = Shell::new();
+        let (mut tab, step) = coordinating(&shell);
+        tab.on_reply(
+            &StoreReply::Chat(ChatFrame::Event(Box::new(DriverEnvelope {
+                event: DriverEvent::PermissionRequest(PermissionRequestEvent {
+                    request_id: PermissionRequestId::new("req-1"),
+                    tool_call_id: Some("call-1".to_owned()),
+                    options: vec![PermissionOption {
+                        id: "allow".to_owned(),
+                        label: "Allow".to_owned(),
+                        kind: PermissionOptionKind::AllowOnce,
+                    }],
+                }),
+                raw: None,
+                at: Utc.timestamp_opt(0, 0).single().expect("epoch is a time"),
+            }))),
+            &mut shell.ctx(),
+        );
+        assert!(tab.transcript.parked().is_some());
+        assert_eq!(
+            tab.on_key(key(KeyCode::Char('1')), &mut shell.ctx()),
+            Handled::Consumed
+        );
+        assert!(matches!(
+            shell.emit.take().as_slice(),
+            [Action::Store(StoreRequest::CoordinatorAnswer { owner, step_id, option_id })]
+                if *owner == api() && *step_id == step && option_id == "allow"
+        ));
+        let mut idle = coordinating(&shell).0;
+        idle.on_key(key(KeyCode::Esc), &mut shell.ctx());
+        assert!(shell.emit.is_empty());
+        let streamed = idle.session().expect("a turn").step_id;
+        idle.on_key(key(KeyCode::Esc), &mut shell.ctx());
+        assert!(matches!(
+            shell.emit.take().as_slice(),
+            [Action::Store(StoreRequest::ChatCancel { step_id })] if *step_id == streamed
+        ));
+    }
+
+    /// `chat.next_agent` leaves coordinator mode once no turn is live (one session per tab); a
+    /// refused `coordinator_send` is shown.
+    #[test]
+    fn next_agent_leaves_coordinator_mode_and_a_refusal_is_shown() {
+        let shell = Shell::new();
+        let mut tab = ChatTab::new();
+        tab.on_key(key(KeyCode::Char('c')), &mut shell.ctx());
+        say(&mut tab, &shell, "hi");
+        tab.on_reply(
+            &StoreReply::Failed {
+                request: "coordinator_send",
+                message: "api has no coordinator agent: Settings sets one".to_owned(),
+            },
+            &mut shell.ctx(),
         );
         assert_eq!(
-            talking.hint_text(shell.ctx().keys()),
-            "api coordinator: no coordinator conversation is open here",
-            "and the notice shows over its hint line"
+            tab.refusal.as_deref(),
+            Some("api has no coordinator agent: Settings sets one")
         );
+        tab.on_key(key(KeyCode::Char('a')), &mut shell.ctx());
+        assert!(tab.coordinator().is_none(), "`a` leaves coordinator mode");
     }
 
     /// MOD-4 plan D165: a promotion clears the finished conversation and waits for the promoted

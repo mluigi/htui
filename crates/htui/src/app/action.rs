@@ -237,8 +237,9 @@ pub enum RevealTarget {
         /// The item's key, e.g. `FEAT-1`.
         key: String,
     },
-    /// MOD-136 S9: a coordinator turn, which has no item: the Chat tab's. In M1 the tab holds no
-    /// coordinator conversation and says so (M3 binds it to the conversation, D7).
+    /// MOD-136 S9: a coordinator turn, which has no item: the Chat tab's. Since M3 (D7) the tab
+    /// opens the owner's coordinator conversation: its composer is open and the next message goes
+    /// to that owner.
     Coordinator {
         /// Whose coordinator: a project's, or a workspace's scope row's.
         owner: CoordinatorOwner,

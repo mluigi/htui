@@ -1,0 +1,5 @@
+---
+source: crates/htui/src/ui/tabs/backlog/detail/runs.rs
+expression: "Keys::compiled().hint(pane.stack(), pane.hint_spec())"
+---
+j/k row · ←/→ pick · y next · t ask

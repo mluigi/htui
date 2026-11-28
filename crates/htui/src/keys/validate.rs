@@ -1565,7 +1565,7 @@ mod tests {
         );
         assert_eq!(
             errors(
-                "version = 2\n[choice]\ntoggle = [\"t\"]\n[backlog.filter_form]\nclear = [\"space\"]\n"
+                "version = 2\n[choice]\ntoggle = [\"z\"]\n[backlog.filter_form]\nclear = [\"space\"]\n"
             ),
             []
         );

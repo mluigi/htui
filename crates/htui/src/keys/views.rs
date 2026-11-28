@@ -1243,7 +1243,7 @@ pub const RUNS_BROWSE: Stack<'static> = Stack::new(&[
 /// shape with the choice: `j`/`k` move between the resolution and the suspect citations, the
 /// choice keys pick the resolution or flip a citation.
 pub const RUNS_CONFIRM: Stack<'static> = Stack::new(&[
-    Layer::view(Context::BacklogRuns, &[]),
+    Layer::view(Context::BacklogRuns, &[Act::RunsAskCoordinator]),
     CHOICE,
     CONFIRM,
     LIST,
@@ -1451,6 +1451,7 @@ pub const CHAT_LIVE: Stack<'static> = Stack::new(&[
         &[
             Act::ChatCompose,
             Act::ChatNextAgent,
+            Act::ChatCoordinator,
             Act::ChatEnd,
             Act::ChatThoughts,
             Act::ChatTop,

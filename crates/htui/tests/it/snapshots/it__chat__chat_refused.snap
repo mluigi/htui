@@ -1,5 +1,5 @@
 ---
-source: crates/htui/tests/chat.rs
+source: crates/htui/tests/it/chat.rs
 expression: harness.render()
 ---
 Graphics   ¹Chat                                        chat_start: no agent runtime in this harness
@@ -31,4 +31,4 @@ Graphics   ¹Chat                                        chat_start: no agent ru
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
-╰─i compose the first prompt · a next agent────────────────────────────────────────────────────────╯
+╰─i compose the first prompt · a next agent · c coordinator────────────────────────────────────────╯

@@ -16,7 +16,7 @@ Platform   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs     
 │  TOOL-1   ⚠ needs you  CI matrix for the three OSes ││  │ integration: nothing to land        │  │
 │ ▾ agy (3)                                           ││  │ suspect citations:                  │  │
 │  ANA-1    ● done       Prompt assembly survey       ││  │ R-ENT-1 addresses v1→v2: leave      │  │
-│  FEAT-1   ○ open       ACP transport upgrade        ││  ╰ j/k row · ←/→ pick · y next ────────╯  │
+│  FEAT-1   ○ open       ACP transport upgrade        ││  ╰ j/k row · ←/→ pick · y next · t ask ╯  │
 │  FIX-1    ○ open       Session leak on cancel       ││                                           │
 │                                                     ││                                           │
 │                                                     ││                                           │

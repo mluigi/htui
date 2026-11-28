@@ -2185,7 +2185,7 @@ async fn a_rebound_field_cancel_leaves_the_composer_and_is_named() {
     );
     assert_eq!(
         hint_row(&frame),
-        "i compose the first prompt · a next agent",
+        "i compose the first prompt · a next agent · c coordinator",
         "{frame}"
     );
 }
@@ -2251,7 +2251,7 @@ async fn the_live_chat_box_lists_chat_list_and_global() {
     assert!(harness.app().help_visible, "`?` opens the box");
     let frame = harness.render();
     for line in [
-        "Chat: i/Enter compose · a next agent · Esc end chat (twice) · t thoughts · g top · G \
+        "Chat: i/Enter compose · a next agent · c coordinator · Esc end chat (twice) · t thoughts · g top · G \
          bottom",
         "List: j/Down down · k/Up up",
         "Global: ",
@@ -2345,7 +2345,7 @@ async fn a_chord_does_not_disarm_esc_esc() {
     let frame = harness.render();
     assert_eq!(
         hint_row(&frame),
-        "this chat has ended · i compose",
+        "this chat has ended · i compose · c coordinator",
         "`alt-x` did not disarm, so the second `Esc` ended the chat: {frame}"
     );
 }
@@ -2391,7 +2391,7 @@ async fn a_rebound_end_key_arms_and_ends_the_chat() {
     let frame = harness.render();
     assert_eq!(
         hint_row(&frame),
-        "this chat has ended · i compose",
+        "this chat has ended · i compose · c coordinator",
         "the second `ctrl-e` ended the chat: {frame}"
     );
 }

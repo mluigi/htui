@@ -1645,8 +1645,8 @@ quit = ["x", "shift-a"]
             errors("[chat]\nfilter = \"/\"\n"),
             one(
                 2,
-                "[chat] filter: no such action; [chat] has compose, next_agent, end, thoughts, \
-                 top, bottom, and may override down, up, back"
+                "[chat] filter: no such action; [chat] has compose, next_agent, coordinator, end, \
+                 thoughts, top, bottom, and may override down, up, back"
             )
         );
     }
