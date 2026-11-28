@@ -17,7 +17,7 @@ Platform   ¹Backlog            2 working · 5 waiting · memory · DESKTOP-HTUI
 │ ▾ agy (3)                                           ││  │ R-ENT-1 addresses v1→v2: leave      │  │
 │  ANA-1    ● done       Prompt assembly survey       ││  │ follow-ups:                         │  │
 │  FEAT-1   ○ open       ACP transport upgrade        ││  │▌draft:1: accept · htui · FEAT · Re… │  │
-│  FIX-1    ○ open       Session leak on cancel       ││  ╰ j/k row · ←/→ pick · y next ────────╯  │
+│  FIX-1    ○ open       Session leak on cancel       ││  ╰ j/k row · ←/→ pick · y next · t ask ╯  │
 │                                                     ││                                           │
 │                                                     ││                                           │
 │                                                     ││                                           │

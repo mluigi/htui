@@ -65,17 +65,21 @@ pub(super) const PROPOSED: &str = " (proposed)";
 /// `leave`; the proposal is only read.
 pub(super) const PROPOSED_CITATION: &str = " \u{b7} proposed: ";
 
+/// The notice line after the ask key (MOD-136 M3 D2's re-ask), until the next read of the runs.
+pub(super) const ASKED: &str = "asked the coordinator";
+
 /// The indent of a proposal's rationale under its citation's row.
 const RATIONALE_INDENT: &str = "    ";
 
-/// The checklist's keys with suspect citations: the rows, the pick, then `y`
-/// (`j/k row · ←/→ pick · y next` under the defaults, 27 cells, which a question's border holds
-/// at the pane's 43 columns); the `?` box lists every key. With no citation the pane's
+/// The checklist's keys with suspect citations: the rows, the pick, `y`, then the coordinator
+/// re-ask (`j/k row · ←/→ pick · y next · t ask` under the defaults, 35 cells, which a question's
+/// border holds at the pane's 43 columns); the `?` box lists every key. With no citation the pane's
 /// `WARN_HINT` names the resolution keys instead.
 pub(super) const CHECKLIST_HINT: HintSpec = &[
     Hint::Pair(Act::ListDown, Act::ListUp, "row"),
     Hint::Glyphs(Act::ChoicePrev, Act::ChoiceNext, "pick"),
     Hint::One(Act::ConfirmYes, "next"),
+    Hint::One(Act::RunsAskCoordinator, "ask"),
 ];
 
 /// The widest the content grows, in cells: a question's (`Ask`) width.
@@ -110,6 +114,9 @@ pub(super) struct Checklist {
     accepted: Vec<bool>,
     /// Per follow-up draft, in `preview.follow_ups` order: `true` = accept.
     follow: Vec<bool>,
+    /// The notice line under the rows (MOD-136 M3 D2): [`ASKED`] until the next read of the runs,
+    /// or the sentence a refused ask came back with, which stays (`true` = a refusal).
+    notice: Option<(String, bool)>,
 }
 
 impl Checklist {
@@ -123,6 +130,25 @@ impl Checklist {
             cursor: 0,
             accepted,
             follow,
+            notice: None,
+        }
+    }
+
+    /// The re-ask went out: say so until the runs are read again.
+    pub(super) fn asked(&mut self) {
+        self.notice = Some((ASKED.to_owned(), false));
+    }
+
+    /// The re-ask was refused with `sentence`: it replaces the notice and stays.
+    pub(super) fn refused(&mut self, sentence: &str) {
+        self.notice = Some((sentence.to_owned(), true));
+    }
+
+    /// The runs were read again: a notice that only says the ask went out is done; a refusal
+    /// stays.
+    pub(super) fn read(&mut self) {
+        if self.notice.as_ref().is_some_and(|(_, refusal)| !refusal) {
+            self.notice = None;
         }
     }
 
@@ -409,6 +435,10 @@ impl Checklist {
                 ),
                 None,
             ));
+        }
+        if let Some((text, refusal)) = &self.notice {
+            let style = if *refusal { theme.warning } else { theme.dim };
+            lines.push((styled(text.clone(), style), None));
         }
         lines
     }

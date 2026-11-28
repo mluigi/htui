@@ -800,6 +800,9 @@ pub enum Act {
     RunsStartOn,
     /// `backlog.runs.close_out`: close the item out.
     RunsCloseOut,
+    /// `backlog.runs.ask_coordinator`: ask the project's coordinator about the checklist
+    /// (MOD-136 M3 D2).
+    RunsAskCoordinator,
     /// `backlog.runs.follow_up`: send a follow-up.
     RunsFollowUp,
     /// `backlog.runs.toggle_view`: toggle between the run list and the flow.
@@ -2496,6 +2499,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
         &["C"],
         "close out",
     ),
+    // runs.rs: the checklist's key (MOD-136 M3 D2's re-ask).
+    row(
+        Act::RunsAskCoordinator,
+        BacklogRuns,
+        "ask_coordinator",
+        &["t"],
+        "ask coordinator",
+    ),
     // runs.rs:819.
     row(
         Act::RunsFollowUp,
@@ -3633,6 +3644,7 @@ mod tests {
         Act::TargetsCancel,
         Act::HierarchyArchive,
         Act::ChatCoordinator,
+        Act::RunsAskCoordinator,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3940,6 +3952,7 @@ mod tests {
             Act::TargetsCancel => 298,
             Act::HierarchyArchive => 299,
             Act::ChatCoordinator => 300,
+            Act::RunsAskCoordinator => 301,
         }
     }
 
@@ -4124,7 +4137,8 @@ mod tests {
         // MOD-131 M4 P60: `settings.targets.agents`, `install` and `cancel`, 299.
         // MOD-145 P21: `settings.hierarchy.archive`, 300.
         // MOD-136 M3 D7: `chat.coordinator`, 301.
-        assert_eq!(CATALOGUE.len(), 301);
+        // MOD-136 M3 D2: `backlog.runs.ask_coordinator`, 302.
+        assert_eq!(CATALOGUE.len(), 302);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {

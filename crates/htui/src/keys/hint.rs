@@ -882,6 +882,7 @@ mod tests {
         assert_eq!(
             texts(keys.help_lines(views::RUNS_CONFIRM, bare)),
             [
+                "Runs: t ask coordinator",
                 "Choice: Left/h previous option · Right/l next option · Space toggle",
                 "Confirm: y yes · n/Esc no",
                 "List: j/Down down · k/Up up",
@@ -965,6 +966,7 @@ mod tests {
         assert_eq!(
             texts(keys.help_lines(views::RUNS_CONFIRM, bare)),
             [
+                "Runs: t ask coordinator",
                 "Choice: Left/h previous option · Right/l next option",
                 "Confirm: Space yes · n/Esc no",
                 "List: j/Down down · k/Up up",

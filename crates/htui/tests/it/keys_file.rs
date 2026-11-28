@@ -598,7 +598,7 @@ mod binary {
             ),
             (
                 "moved",
-                "version = 2\n[choice]\ntoggle = [\"t\"]\n[backlog.filter_form]\nclear = [\"space\"]\n",
+                "version = 2\n[choice]\ntoggle = [\"z\"]\n[backlog.filter_form]\nclear = [\"space\"]\n",
                 None,
             ),
         ] {
@@ -617,7 +617,7 @@ mod binary {
                 }
                 None => {
                     assert_eq!(output.status.code(), Some(0), "{name}: {stderr}");
-                    assert!(stdout.contains("toggle = [\"t\"]"), "{name}: {stdout}");
+                    assert!(stdout.contains("toggle = [\"z\"]"), "{name}: {stdout}");
                 }
             }
         }
