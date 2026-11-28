@@ -14,7 +14,7 @@ use htui_core::model::{
     AnswerOutcome, CoordinatorOwner, CoordinatorRunSpec, FollowUpRefusal, FollowUpRequest,
     FollowUpText, KeyQualifier, NewFollowUp, RunCommandId, TurnLease, TurnStart, WorkspaceId,
 };
-use htui_core::prompt::coordinator::{CoordinatorAsk, checklist_ask};
+use htui_core::prompt::coordinator::{CoordinatorAsk, checklist_ask, relayed_ask};
 use htui_core::prompt::render::HostnameLine;
 use htui_core::prompt::settings::resolve_coordinator;
 use htui_core::store::WorkerStore;
@@ -111,6 +111,8 @@ impl AgentRuntime {
         let request = match ask {
             CoordinatorAsk::Message(_) => "coordinator_send",
             CoordinatorAsk::Checklist { .. } => "coordinator_ask",
+            // A relay is hosted by the run runtime alone; the TUI's own runtime never gets one.
+            CoordinatorAsk::Relayed { .. } => "coordinator_send",
         };
         let refuse = |message: String| Ok(Served::Reply(StoreReply::Failed { request, message }));
         let writer = backend
@@ -206,6 +208,7 @@ impl AgentRuntime {
                     let text = match &ask {
                         CoordinatorAsk::Message(text) => text.clone(),
                         CoordinatorAsk::Checklist { key, .. } => checklist_ask(key),
+                        CoordinatorAsk::Relayed { from, text } => relayed_ask(from, text),
                     };
                     let text = match FollowUpText::new(text) {
                         Ok(text) => text,

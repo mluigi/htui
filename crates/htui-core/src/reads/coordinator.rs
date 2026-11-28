@@ -1,10 +1,11 @@
 //! The coordinator's reads (MOD-136 M2 S8): what `run_query` and `waiting_query` answer.
 //!
 //! A coordinator turn (`R-ORCH-14`) reads what is **below** it: the items of the projects
-//! [`projects_below`] names, which is the owner's own project in M2 and, from M4, a workspace's
-//! members too. The reads are generic over [`WorkerStore`] and take no new store method: the
-//! items, their runs and integration records, the repos and the pending drafts, requirement drafts
-//! and status requests all come through reads the engine and the waiting list already use.
+//! [`projects_below`] names: the owner's own project for a project's coordinator, a workspace's
+//! scope row and its member projects for a workspace's (MOD-136 M4 S3). The reads are generic over
+//! [`WorkerStore`]: the items, their latest runs and integration records (one batch read,
+//! `latest_graph_runs`), the repos and the pending drafts, requirement drafts and status requests
+//! all come through reads the engine and the waiting list already use.
 //!
 //! **No proposal's text is in an answer** (M2 S10, `R-ID-6`): [`WaitingLine`] names a proposal by
 //! its reference, its proposer and its time, never by its title, body, reason or rationale, so a
@@ -31,8 +32,8 @@ use serde::Serialize;
 use super::{ITEM_QUERY_LIMIT_MAX, RUN_TEXT_BYTES, ReadRefusal, cut, resolve_key, unknown_cursor};
 use crate::model::{
     COORDINATOR_PHASE, CoordinatorOwner, DraftSubject, IntegrateMode, IntegrationState, Item,
-    ItemFilter, ItemState, ItemSummary, KeyQualifier, ProjectId, ReadReach, Repo, RunKind, RunMode,
-    RunStatus, Scope, WaitingDraft, WaitingStatusRequest, WaitingSubject, latest_graph_run,
+    ItemFilter, ItemId, ItemState, ItemSummary, KeyQualifier, LatestGraphRun, ProjectId, ReadReach,
+    Repo, RunKind, RunMode, RunStatus, Scope, WaitingDraft, WaitingStatusRequest, WaitingSubject,
 };
 use crate::prompt::render::one_line_title;
 use crate::store::WorkerStore;
@@ -62,11 +63,25 @@ const REASONS: [&str; 9] = [
 ];
 
 /// The projects below `owner`'s coordinator: the items of these are the ones it reads and proposes
-/// for. In M2 only the owner's own project (a workspace's scope row for a workspace owner);
-/// M4 adds a workspace's member projects.
+/// for. A project's coordinator has its own project below it. A workspace's has its scope row, then
+/// its member projects by position (MOD-136 M4 S3), which is `reach.project_ids()` **only when**
+/// the reach spans that workspace alone: a reach that spans more is not the workspace's, so the
+/// answer fails closed to the scope row.
 #[must_use]
-pub fn projects_below(owner: CoordinatorOwner) -> Vec<ProjectId> {
-    vec![owner.project()]
+pub fn projects_below(reach: &ReadReach, owner: CoordinatorOwner) -> Vec<ProjectId> {
+    match owner {
+        CoordinatorOwner::Project(project) => vec![project],
+        CoordinatorOwner::Workspace {
+            workspace,
+            scope_row,
+        } => {
+            if reach.workspaces == [workspace] {
+                reach.project_ids()
+            } else {
+                vec![scope_row]
+            }
+        }
+    }
 }
 
 /// Resolves `key` (`KEY`, `slug:KEY` or `@ws:KEY`) to an item below `owner`'s coordinator: the
@@ -83,7 +98,7 @@ pub async fn resolve_below<S: WorkerStore>(
     key: &str,
 ) -> Result<Item, ReadRefusal> {
     let item = resolve_key(store, reach, key).await?;
-    if projects_below(owner).contains(&item.project_id) {
+    if projects_below(reach, owner).contains(&item.project_id) {
         return Ok(item);
     }
     let slug = reach.slug(owner.project()).unwrap_or_default();
@@ -255,7 +270,7 @@ async fn below_items<S: WorkerStore>(
     reach: &ReadReach,
     owner: CoordinatorOwner,
 ) -> Result<(Scope, Vec<ItemSummary>), ReadRefusal> {
-    let projects = projects_below(owner);
+    let projects = projects_below(reach, owner);
     let scope = Scope {
         workspace_id: reach.scope().workspace_id,
         project_ids: projects.clone(),
@@ -319,11 +334,23 @@ pub async fn runs_below<S: WorkerStore>(
         .collect();
     let (page, total, next_cursor) = page_of("r", rows, query)?;
 
+    // One batch read answers every page item's latest run and its records (MOD-136 M4 T3).
+    let ids: Vec<ItemId> = page.iter().map(|item| item.id).collect();
+    let mut latest_runs: HashMap<ItemId, LatestGraphRun> = store
+        .latest_graph_runs(&ids)
+        .await?
+        .into_iter()
+        .map(|latest| (latest.item, latest))
+        .collect();
     let mut repos: HashMap<ProjectId, Vec<Repo>> = HashMap::new();
     let mut runs = Vec::with_capacity(page.len());
     for item in &page {
-        let summaries = store.runs(item.id).await?;
-        let Some(latest) = latest_graph_run(&summaries) else {
+        let Some(LatestGraphRun {
+            run: latest,
+            integrations,
+            ..
+        }) = latest_runs.remove(&item.id)
+        else {
             // The run went away between the two reads; the item lists on its next read.
             continue;
         };
@@ -331,9 +358,7 @@ pub async fn runs_below<S: WorkerStore>(
             slot.insert(store.repos_with_archived(item.project_id).await?);
         }
         let known = repos.get(&item.project_id).map_or(&[][..], Vec::as_slice);
-        let integrations = store
-            .integrations(latest.id)
-            .await?
+        let integrations = integrations
             .into_iter()
             .map(|record| IntegrationView {
                 repo: known
@@ -581,7 +606,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::ids;
-    use crate::model::{DraftId, DraftRef, RunId, StepId};
+    use crate::model::{DraftId, DraftRef, RunId, StepId, latest_graph_run};
     use crate::store::MemStore;
 
     /// The platform workspace's coordinator, owned by its scope row.
@@ -617,12 +642,55 @@ mod tests {
             .collect()
     }
 
-    /// S8: M2's below set is the owner's own project, a scope row for a workspace's owner; M4
-    /// widens it, so the answer is a list.
-    #[test]
-    fn projects_below_is_the_owners_own_project_for_both_owners() {
-        assert_eq!(projects_below(HTUI), vec![ids::PROJECT_HTUI]);
-        assert_eq!(projects_below(PLATFORM), vec![ids::PROJECT_SCOPE_PLATFORM]);
+    /// A reach spanning the platform and graphics workspaces, built from their own reaches: the
+    /// `PLATFORM` owner's reach as a session that spans more than its workspace would hold it.
+    async fn spanning(store: &MemStore) -> ReadReach {
+        const GRAPHICS: CoordinatorOwner = CoordinatorOwner::Workspace {
+            workspace: ids::WORKSPACE_GRAPHICS,
+            scope_row: ids::PROJECT_SCOPE_GRAPHICS,
+        };
+        let platform = reach_of(store, PLATFORM).await;
+        let graphics = reach_of(store, GRAPHICS).await;
+        let mut rows = Vec::new();
+        for (workspace, reach) in [
+            (ids::WORKSPACE_PLATFORM, &platform),
+            (ids::WORKSPACE_GRAPHICS, &graphics),
+        ] {
+            for (at, project) in reach.projects.iter().enumerate().skip(1) {
+                let position = i32::try_from(at).expect("a small reach");
+                rows.push((workspace, Some(position), project.clone()));
+            }
+        }
+        ReadReach::assemble(
+            platform.projects[0].clone(),
+            vec![ids::WORKSPACE_PLATFORM, ids::WORKSPACE_GRAPHICS],
+            rows,
+        )
+    }
+
+    /// MOD-136 M4 S3: a project's coordinator has its own project below it; a workspace's has the
+    /// scope row and its members in reach order, but only over a reach of that workspace alone.
+    #[tokio::test]
+    async fn projects_below_is_the_project_for_a_project_and_the_workspace_for_a_scope_row() {
+        let store = MemStore::demo();
+        let htui = reach_of(&store, HTUI).await;
+        assert_eq!(projects_below(&htui, HTUI), vec![ids::PROJECT_HTUI]);
+        let platform = reach_of(&store, PLATFORM).await;
+        assert_eq!(
+            projects_below(&platform, PLATFORM),
+            vec![
+                ids::PROJECT_SCOPE_PLATFORM,
+                ids::PROJECT_HTUI,
+                ids::PROJECT_AGY
+            ]
+        );
+        let spanning = spanning(&store).await;
+        assert_eq!(spanning.workspaces.len(), 2);
+        assert_eq!(
+            projects_below(&spanning, PLATFORM),
+            vec![ids::PROJECT_SCOPE_PLATFORM],
+            "a reach that spans more is not the workspace's: fail closed"
+        );
     }
 
     /// S8: the items with a non-cancelled graph run that are not closed, in `ItemState::ALL`
@@ -641,9 +709,17 @@ mod tests {
                 ("ANA-1".to_owned(), "done"),
             ]
         );
-        assert!(
-            listed(&store, PLATFORM).await.is_empty(),
-            "the scope row holds no item"
+        assert_eq!(
+            listed(&store, PLATFORM).await,
+            [
+                ("htui:TOOL-1".to_owned(), "needs you"),
+                ("htui:CLEAN-1".to_owned(), "failed"),
+                ("htui:FEAT-1".to_owned(), "running"),
+                ("htui:FEAT-3".to_owned(), "queued"),
+                ("htui:ANA-1".to_owned(), "done"),
+                ("agy:ANA-1".to_owned(), "done"),
+            ],
+            "the scope row holds no item; its members' items list in attention order, by reach"
         );
         let words: Vec<usize> = listed(&store, HTUI)
             .await
@@ -661,11 +737,12 @@ mod tests {
             .expect("a state word")
     }
 
-    /// S7: a key resolves as the reach resolves it, then must be below the coordinator; a key of
-    /// the workspace's other project and the scope row's own items are refused as not below,
-    /// in the key as written and the owner's slug.
+    /// S7, M4 S3: a key resolves as the reach resolves it, then must be below the coordinator: a
+    /// project's coordinator refuses a sibling's key, a workspace's reaches every member and
+    /// refuses a stranger (the reach's words) and, over a reach that spans more than its workspace,
+    /// what lies outside its scope row (the below words, the key as written and the owner's slug).
     #[tokio::test]
-    async fn resolve_below_refuses_what_the_reach_holds_but_the_owner_does_not() {
+    async fn resolve_below_reaches_a_member_and_refuses_a_stranger() {
         let store = MemStore::demo();
         let reach = reach_of(&store, HTUI).await;
         let own = resolve_below(&store, &reach, HTUI, "FEAT-1")
@@ -684,12 +761,30 @@ mod tests {
             other.to_string(),
             "out of scope: agy:FEAT-1 is not below the htui coordinator"
         );
-        let scope_row = reach_of(&store, PLATFORM).await;
-        let below_the_workspace = resolve_below(&store, &scope_row, PLATFORM, "htui:FEAT-1")
+        let workspace = reach_of(&store, PLATFORM).await;
+        for (key, project) in [
+            ("htui:FEAT-1", ids::PROJECT_HTUI),
+            ("agy:FEAT-1", ids::PROJECT_AGY),
+        ] {
+            let member = resolve_below(&store, &workspace, PLATFORM, key)
+                .await
+                .expect("a member's item is below the workspace's coordinator");
+            assert_eq!(member.project_id, project, "{key}");
+        }
+        let stranger = resolve_below(&store, &workspace, PLATFORM, "vulkan-tutorials:FEAT-1")
             .await
-            .expect_err("a member is not below the scope row in M2");
+            .expect_err("a member of another workspace");
         assert_eq!(
-            below_the_workspace.to_string(),
+            stranger.to_string(),
+            "out of scope: vulkan-tutorials:FEAT-1 is not an item of this workspace",
+            "the reach's words, before the below check"
+        );
+        let spanning = spanning(&store).await;
+        let outside = resolve_below(&store, &spanning, PLATFORM, "htui:FEAT-1")
+            .await
+            .expect_err("the reach holds it, the below set is the scope row alone");
+        assert_eq!(
+            outside.to_string(),
             "out of scope: htui:FEAT-1 is not below the @platform coordinator"
         );
         let missing = resolve_below(&store, &reach, HTUI, "NOPE-9")
@@ -700,6 +795,160 @@ mod tests {
             "out of scope: NOPE-9 is not an item of this workspace",
             "the reach's words, before the below check"
         );
+    }
+
+    /// MOD-136 M4 T4: a workspace's coordinator reads its members' items with their latest runs and
+    /// records: keys qualified by project, the run each member's item has.
+    #[tokio::test]
+    async fn runs_below_lists_a_workspaces_members_items_with_their_records() {
+        let store = MemStore::demo();
+        let reach = reach_of(&store, PLATFORM).await;
+        let page = runs_below(&store, &reach, PLATFORM, &first(50))
+            .await
+            .expect("a page");
+        assert_eq!(page.total, 6);
+        let own = reach_of(&store, HTUI).await;
+        let htui = runs_below(&store, &own, HTUI, &first(50))
+            .await
+            .expect("a page");
+        let members: Vec<_> = page
+            .runs
+            .iter()
+            .filter(|run| run.key.starts_with("htui:"))
+            .map(|run| {
+                (
+                    run.key.trim_start_matches("htui:"),
+                    &run.run,
+                    &run.integrations,
+                )
+            })
+            .collect();
+        let alone: Vec<_> = htui
+            .runs
+            .iter()
+            .map(|run| (run.key.as_str(), &run.run, &run.integrations))
+            .collect();
+        assert_eq!(members, alone, "a member's rows are its own coordinator's");
+        assert!(
+            page.runs.iter().any(|run| run.key == "agy:ANA-1"),
+            "{:?}",
+            page.runs
+        );
+    }
+
+    /// MOD-136 M4 T3: the page's runs and records come from one batch read and equal what the
+    /// per-item reads answered: the item's `runs`, its latest graph run, that run's integrations.
+    #[tokio::test]
+    async fn runs_below_answers_what_the_per_item_reads_answered() {
+        let store = MemStore::demo();
+        let reach = reach_of(&store, PLATFORM).await;
+        let page = runs_below(&store, &reach, PLATFORM, &first(50))
+            .await
+            .expect("a page");
+        let (_, items) = below_items(&store, &reach, PLATFORM)
+            .await
+            .expect("the items");
+        let mut checked = 0;
+        for run in &page.runs {
+            let item = items
+                .iter()
+                .find(|item| item_key(&reach, item.project_id, &item.key) == run.key)
+                .expect("an item of the page");
+            let summaries = store.runs(item.id).await.expect("runs");
+            let latest = latest_graph_run(&summaries).expect("a graph run");
+            assert_eq!(
+                (
+                    latest.status,
+                    latest.mode,
+                    latest.queued_at,
+                    latest.finished_at
+                ),
+                (
+                    run.run.status,
+                    run.run.mode,
+                    run.run.queued_at,
+                    run.run.finished_at
+                ),
+                "{}",
+                run.key
+            );
+            let records: Vec<_> = store
+                .integrations(latest.id)
+                .await
+                .expect("records")
+                .into_iter()
+                .map(|record| (record.mode, record.state, record.target_branch))
+                .collect();
+            let shown: Vec<_> = run
+                .integrations
+                .iter()
+                .map(|view| (view.mode, view.state, view.target_branch.clone()))
+                .collect();
+            assert_eq!(shown, records, "{}", run.key);
+            checked += 1;
+        }
+        assert_eq!(checked, 6);
+    }
+
+    /// MOD-136 M4 T4: a workspace's coordinator waits on its members' drafts too: a member
+    /// coordinator's draft is keyed by that coordinator's label, the workspace's own draft for a
+    /// member's item by its own, and no proposal's text is in a row.
+    #[tokio::test]
+    async fn waiting_below_lists_a_members_coordinator_draft_and_the_workspaces_own() {
+        use crate::model::{CoordinatorRunSpec, NewDraft};
+        use crate::store::{DraftStore, StepFence, WriteStore};
+
+        let store = MemStore::demo();
+        for owner in [HTUI, PLATFORM] {
+            let spec = CoordinatorRunSpec::mint(
+                owner,
+                ids::BOX,
+                ids::USER,
+                ids::AGENT_CLAUDE,
+                "sonnet".to_owned(),
+            );
+            WriteStore::start_coordinator_run(&store, &spec)
+                .await
+                .expect("starts");
+            store
+                .propose_draft(
+                    StepFence::Unleased,
+                    NewDraft {
+                        id: DraftId::new(),
+                        project_id: ids::PROJECT_HTUI,
+                        kind_id: ids::KIND_HTUI_FEAT,
+                        title: "PLANTED-DRAFT-TITLE".to_owned(),
+                        body: "PLANTED-DRAFT-BODY".to_owned(),
+                        step: spec.step_id,
+                    },
+                )
+                .await
+                .expect("a draft");
+        }
+        let reach = reach_of(&store, PLATFORM).await;
+        let page = waiting_below(&store, &reach, PLATFORM, &first(50))
+            .await
+            .expect("a page");
+        let mut drafts: Vec<(&str, &str)> = page
+            .waiting
+            .iter()
+            .filter(|line| line.draft.is_some())
+            .map(|line| (line.key.as_str(), line.by.as_deref().unwrap_or_default()))
+            .collect();
+        drafts.sort_unstable();
+        assert_eq!(
+            drafts,
+            [
+                ("@platform coordinator", "@platform coordinator"),
+                ("htui coordinator", "htui coordinator"),
+            ]
+        );
+        assert!(
+            page.waiting.iter().any(|line| line.key == "agy:ANA-1"),
+            "a member's item rows wait too"
+        );
+        let text = serde_json::to_string(&page.waiting).expect("serialises");
+        assert!(!text.contains("PLANTED"), "{text}");
     }
 
     /// S8: an item row names the state a person acts on, in the Backlog's words; nothing runs,

@@ -87,7 +87,7 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
             project.unwrap_or_default()
         )));
     };
-    if !projects_below(owner).contains(&chosen.id) {
+    if !projects_below(reach, owner).contains(&chosen.id) {
         return Err(ToolError(format!(
             "out of scope: project {} is not below the {} coordinator",
             chosen.slug,

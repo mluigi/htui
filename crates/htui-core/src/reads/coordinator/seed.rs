@@ -8,10 +8,12 @@
 
 use super::{PageQuery, RunsBelow, WaitingBelow, runs_below, waiting_below};
 use crate::model::{
-    CoordinatorOwner, EventKind, KeyQualifier, MemoryKind, MemoryState, ReadReach, SessionEvent,
+    CoordinatorOwner, EventKind, KeyQualifier, MemoryKind, MemoryState, ReadReach, RunStatus,
+    SessionEvent,
 };
+use crate::prompt::coordinator::{RELAYED_LEAD, relayed_text_of};
 use crate::prompt::{MEMORY_TOKEN_CAP, TokenEstimator, select_memory};
-use crate::reads::ReadRefusal;
+use crate::reads::{RUN_TEXT_BYTES, ReadRefusal, cut};
 use crate::store::WorkerStore;
 
 /// The size of the first page of runs and of waiting rows a seed holds.
@@ -20,10 +22,14 @@ pub const SEED_PAGE: u8 = 50;
 pub const TAIL_LINES: usize = 20;
 /// The most bytes of one tail line.
 pub const TAIL_LINE_BYTES: usize = 1024;
+/// How many relayed turns a workspace owner's seed lists (MOD-136 M4 S6).
+pub const RELAY_LINES: usize = 5;
 
 /// What a coordinator turn's seed is rendered from.
 #[derive(Debug, Clone)]
 pub struct SeedFacts {
+    /// Whose coordinator the turn is: the header names the owner's own tools.
+    pub owner: CoordinatorOwner,
     /// The owner's display key (`api coordinator`, `@platform coordinator`).
     pub coordinator: String,
     /// The first page of `run_query`'s answer.
@@ -32,8 +38,28 @@ pub struct SeedFacts {
     pub waiting: WaitingBelow,
     /// The project's `Active` memory entries the freeze's selection keeps, in its order.
     pub memory: Vec<SeedMemory>,
+    /// What a workspace owner relayed to its projects' coordinators, newest first; empty for a
+    /// project's.
+    pub relays: Vec<RelayLine>,
     /// The previous turn's last lines, oldest first.
     pub tail: Vec<TailLine>,
+}
+
+/// One message a workspace coordinator relayed, and what came of it (MOD-136 M4 S6): the target
+/// project's slug, the turn's status, the relayed text, the target coordinator's last reply and
+/// the turn's failure. All text is cut; the reply is an agent's, never a proposal.
+#[derive(Debug, Clone)]
+pub struct RelayLine {
+    /// The target project's slug.
+    pub project: String,
+    /// The relayed turn's status.
+    pub status: RunStatus,
+    /// The relayed text, cut to [`TAIL_LINE_BYTES`].
+    pub ask: String,
+    /// The turn's last `assistant_text` row, cut to [`TAIL_LINE_BYTES`].
+    pub reply: Option<String>,
+    /// `run.failure`, capped at [`RUN_TEXT_BYTES`].
+    pub failure: Option<String>,
 }
 
 /// One memory entry of a seed.
@@ -63,6 +89,9 @@ pub enum TailAuthor {
     Person,
     /// The coordinator: an agent-text row.
     Coordinator,
+    /// A workspace coordinator's relayed message: a `prompt` row whose ask starts with
+    /// [`RELAYED_LEAD`].
+    Relayed,
 }
 
 /// The facts of a turn for `owner`: the first page of [`runs_below`] and of [`waiting_below`],
@@ -107,17 +136,68 @@ pub async fn seed_facts<S: WorkerStore>(
             .iter()
             .map(|known| (known.id, known.slug.clone(), Vec::new())),
     );
+    let relays = match owner {
+        CoordinatorOwner::Workspace { .. } => relay_lines(store, reach, owner).await?,
+        CoordinatorOwner::Project(_) => Vec::new(),
+    };
     Ok(SeedFacts {
+        owner,
         coordinator: slugs.coordinator(owner.project()),
         runs,
         waiting,
         memory,
+        relays,
         tail: tail_lines(tail),
     })
 }
 
-/// The last [`TAIL_LINES`] `prompt`, `follow_up` (a [`TailAuthor::Person`]) and `assistant_text`
-/// (a [`TailAuthor::Coordinator`]) rows of `events`, in `seq` order, each text cut to
+/// The workspace owner's last [`RELAY_LINES`] relays with what came of each: the relayed text
+/// (its prompt row's ask after the no-consent sentence), the last `assistant_text` row as the
+/// reply, and the turn's failure.
+async fn relay_lines<S: WorkerStore>(
+    store: &S,
+    reach: &ReadReach,
+    owner: CoordinatorOwner,
+) -> Result<Vec<RelayLine>, ReadRefusal> {
+    let limit = u8::try_from(RELAY_LINES).unwrap_or(u8::MAX);
+    let mut lines = Vec::new();
+    for turn in store.relayed_turns(owner.project(), limit).await? {
+        let events = store.step_events(turn.step).await?.unwrap_or_default();
+        let text_of = |row: &SessionEvent| row.payload.get("text")?.as_str().map(str::to_owned);
+        let ask = events
+            .iter()
+            .filter(|row| row.kind == EventKind::Prompt)
+            .min_by_key(|row| row.seq)
+            .and_then(text_of)
+            .map(|opening| {
+                let ask = ask_of(&opening).unwrap_or_default();
+                relayed_text_of(ask).unwrap_or(ask).to_owned()
+            })
+            .unwrap_or_default();
+        let reply = events
+            .iter()
+            .filter(|row| row.kind == EventKind::AssistantText)
+            .max_by_key(|row| row.seq)
+            .and_then(text_of);
+        lines.push(RelayLine {
+            project: reach
+                .slug(turn.project)
+                .map_or_else(|| turn.project.to_string(), str::to_owned),
+            status: turn.status,
+            ask: cut_bytes(&ask, TAIL_LINE_BYTES).to_owned(),
+            reply: reply.map(|reply| cut_bytes(&reply, TAIL_LINE_BYTES).to_owned()),
+            failure: turn
+                .failure
+                .as_deref()
+                .map(|failure| cut(failure, RUN_TEXT_BYTES).0),
+        });
+    }
+    Ok(lines)
+}
+
+/// The last [`TAIL_LINES`] `prompt`, `follow_up` (a [`TailAuthor::Person`], or a
+/// [`TailAuthor::Relayed`] `prompt` whose ask is a relayed one, shown by its relayed text) and
+/// `assistant_text` (a [`TailAuthor::Coordinator`]) rows of `events`, in `seq` order, each text cut to
 /// [`TAIL_LINE_BYTES`] on a char boundary. The text is the row's `payload["text"]`; a row with none
 /// is skipped, as is every other kind.
 ///
@@ -128,14 +208,20 @@ pub fn tail_lines(events: &[SessionEvent]) -> Vec<TailLine> {
     let mut rows: Vec<(i32, TailAuthor, &str)> = events
         .iter()
         .filter_map(|row| {
-            let author = match row.kind {
+            let mut author = match row.kind {
                 EventKind::Prompt | EventKind::FollowUp => TailAuthor::Person,
                 EventKind::AssistantText => TailAuthor::Coordinator,
                 _ => return None,
             };
             let text = row.payload.get("text")?.as_str()?;
             let text = if row.kind == EventKind::Prompt {
-                ask_of(text)?
+                let ask = ask_of(text)?;
+                if ask.starts_with(RELAYED_LEAD) {
+                    author = TailAuthor::Relayed;
+                    relayed_text_of(ask).unwrap_or(ask)
+                } else {
+                    ask
+                }
             } else {
                 text
             };
@@ -196,12 +282,17 @@ mod tests {
     use crate::fixtures::ids;
     use crate::model::{
         CoordinatorRunSpec, CoordinatorStart, EventRole, MemoryBody, MemoryEntryId, MemorySubject,
-        NewDraft, NewMemoryEntry, StepId,
+        NewDraft, NewMemoryEntry, StepId, TurnLease, TurnStart,
     };
+    use crate::prompt::coordinator::relayed_ask;
     use crate::scrub::MinimalScrubber;
     use crate::store::{DraftStore, MemStore, StepFence, WriteStore};
 
     const HTUI: CoordinatorOwner = CoordinatorOwner::Project(ids::PROJECT_HTUI);
+    const PLATFORM: CoordinatorOwner = CoordinatorOwner::Workspace {
+        workspace: ids::WORKSPACE_PLATFORM,
+        scope_row: ids::PROJECT_SCOPE_PLATFORM,
+    };
 
     fn first() -> PageQuery {
         PageQuery {
@@ -335,6 +426,205 @@ mod tests {
         assert!(!shown.contains("Old subject"), "{shown}");
     }
 
+    /// A turn of `owner` started `seconds` after the epoch under `host`'s lease, relayed by
+    /// `origin` when given.
+    async fn turn(
+        store: &MemStore,
+        owner: CoordinatorOwner,
+        seconds: i64,
+        origin: Option<crate::model::RunId>,
+        host: uuid::Uuid,
+    ) -> CoordinatorRunSpec {
+        let mut spec = CoordinatorRunSpec::mint(
+            owner,
+            ids::BOX,
+            ids::USER,
+            ids::AGENT_CLAUDE,
+            "sonnet".to_owned(),
+        );
+        spec.started_at = DateTime::<Utc>::UNIX_EPOCH + chrono::TimeDelta::seconds(seconds);
+        if let Some(origin) = origin {
+            spec = spec.relayed_by(origin);
+        }
+        let lease = TurnLease {
+            owner: host,
+            box_id: ids::BOX,
+            ttl: chrono::TimeDelta::minutes(5),
+        };
+        assert_eq!(
+            WriteStore::start_coordinator_turn(store, &spec, lease, None)
+                .await
+                .expect("starts"),
+            TurnStart::Started
+        );
+        spec
+    }
+
+    /// Appends `rows` (kind, seq, text) to `step` under `host`'s lease.
+    async fn record(
+        store: &MemStore,
+        host: uuid::Uuid,
+        step: StepId,
+        rows: &[(EventKind, i32, &str)],
+    ) {
+        let events: Vec<SessionEvent> = rows
+            .iter()
+            .map(|(kind, seq, text)| SessionEvent {
+                run_step_id: step,
+                ..row(*seq, *kind, Some(text))
+            })
+            .collect();
+        WriteStore::append_events(store, StepFence::Lease(host), &events)
+            .await
+            .expect("recorded");
+    }
+
+    /// MOD-136 M4 S6: a workspace owner's seed lists its relays newest first with the relayed text
+    /// (after the no-consent sentence), the target's last reply cut at 1 KiB on a char boundary and
+    /// a failed relay's failure; a relay of another workspace is not listed.
+    #[tokio::test]
+    async fn seed_facts_for_a_workspace_lists_its_relays_with_their_replies() {
+        let store = MemStore::demo();
+        let reach = WorkerStore::read_reach(&store, PLATFORM.project(), PLATFORM.workspace())
+            .await
+            .expect("the owner's project exists");
+        let host = uuid::Uuid::now_v7();
+        let origin = turn(&store, PLATFORM, 0, None, host).await;
+        let first = turn(
+            &store,
+            CoordinatorOwner::Project(ids::PROJECT_HTUI),
+            1,
+            Some(origin.run_id),
+            host,
+        )
+        .await;
+        let long = format!("a{}", "é".repeat(1000));
+        record(
+            &store,
+            host,
+            first.step_id,
+            &[
+                (
+                    EventKind::Prompt,
+                    0,
+                    &relayed_ask("@platform coordinator", "is htui ready?"),
+                ),
+                (EventKind::AssistantText, 1, "thinking"),
+                (EventKind::AssistantText, 2, &long),
+            ],
+        )
+        .await;
+        let second = turn(
+            &store,
+            CoordinatorOwner::Project(ids::PROJECT_AGY),
+            2,
+            Some(origin.run_id),
+            host,
+        )
+        .await;
+        record(
+            &store,
+            host,
+            second.step_id,
+            &[(
+                EventKind::Prompt,
+                0,
+                &relayed_ask("@platform coordinator", "and agy?"),
+            )],
+        )
+        .await;
+        assert!(
+            WriteStore::finish_coordinator_turn(
+                &store,
+                second.run_id,
+                host,
+                RunStatus::Failed,
+                Some("agent exited"),
+            )
+            .await
+            .expect("finished")
+        );
+
+        let facts = seed_facts(&store, &reach, PLATFORM, &[])
+            .await
+            .expect("the facts");
+        assert_eq!(facts.owner, PLATFORM);
+        let lines: Vec<_> = facts
+            .relays
+            .iter()
+            .map(|line| {
+                (
+                    line.project.as_str(),
+                    line.status,
+                    line.ask.as_str(),
+                    line.reply.as_deref().map(str::len),
+                    line.failure.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (
+                    "agy",
+                    RunStatus::Failed,
+                    "and agy?",
+                    None,
+                    Some("agent exited")
+                ),
+                (
+                    "htui",
+                    RunStatus::Running,
+                    "is htui ready?",
+                    Some(1023),
+                    None
+                ),
+            ]
+        );
+        assert!(long.starts_with(facts.relays[1].reply.as_deref().expect("a reply")));
+    }
+
+    /// MOD-136 M4 S6: a project owner's seed has no relays, whatever its project was relayed.
+    #[tokio::test]
+    async fn seed_facts_for_a_project_owner_has_no_relays() {
+        let store = MemStore::demo();
+        let reach = WorkerStore::read_reach(&store, HTUI.project(), HTUI.workspace())
+            .await
+            .expect("the owner's project exists");
+        let host = uuid::Uuid::now_v7();
+        let origin = turn(&store, PLATFORM, 0, None, host).await;
+        turn(&store, HTUI, 1, Some(origin.run_id), host).await;
+        let facts = seed_facts(&store, &reach, HTUI, &[])
+            .await
+            .expect("the facts");
+        assert_eq!(facts.owner, HTUI);
+        assert!(facts.relays.is_empty(), "{:?}", facts.relays);
+    }
+
+    /// MOD-136 M4 S6: a `prompt` row whose ask is a relayed one is a `Relayed` line, shown by the
+    /// relayed text; the same words a person typed are a person's line.
+    #[test]
+    fn tail_lines_marks_a_relayed_prompt() {
+        let ask = relayed_ask("@platform coordinator", "ship the fix");
+        let lines = tail_lines(&[
+            row(0, EventKind::Prompt, Some(&ask)),
+            row(1, EventKind::FollowUp, Some("thanks")),
+            row(2, EventKind::Prompt, Some("ship the fix")),
+        ]);
+        let got: Vec<(TailAuthor, &str)> = lines
+            .iter()
+            .map(|line| (line.author, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (TailAuthor::Relayed, "ship the fix"),
+                (TailAuthor::Person, "thanks"),
+                (TailAuthor::Person, "ship the fix"),
+            ]
+        );
+    }
+
     /// S6: the last 20 of 30 rows, in order, with their authors; tool-call rows and rows with no
     /// text are skipped.
     #[test]
@@ -380,6 +670,8 @@ mod tests {
     fn a_prompt_rows_tail_line_is_the_ask_not_the_opening() {
         use crate::prompt::coordinator::{CoordinatorAsk, SeedPart, render};
         let facts = SeedFacts {
+            owner: HTUI,
+            relays: Vec::new(),
             coordinator: "htui coordinator".to_owned(),
             runs: RunsBelow {
                 runs: Vec::new(),
