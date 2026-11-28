@@ -228,10 +228,15 @@ impl AgentRuntime {
                                 via: TurnVia::FollowUp,
                             }));
                         }
-                        // The turn just ended: a message always opens a turn, so start once more.
+                        // The turn just ended: a message always opens a turn, so start again. The
+                        // old run turns terminal only after its session's `drive` returned and the
+                        // finish committed, so wait a beat between the bounded tries.
                         FollowUpRequest::Refused(
                             FollowUpRefusal::SessionEnded | FollowUpRefusal::NotRunning,
-                        ) if restarts == 0 => restarts += 1,
+                        ) if restarts < FOLLOW_UP_RETRIES => {
+                            restarts += 1;
+                            tokio::time::sleep(FOLLOW_UP_RETRY_GAP).await;
+                        }
                         // The turn has no window yet (it is still starting).
                         FollowUpRequest::Refused(FollowUpRefusal::NotStarted)
                             if follow_retries < FOLLOW_UP_RETRIES =>

@@ -400,6 +400,60 @@ async fn a_live_turn_of_another_process_with_no_window_is_retried_then_refused()
     );
 }
 
+/// R-TUI-6: a message always opens a turn. The old turn's window is closed (its session ended) but
+/// its run turns terminal a beat later (the recorder's finish and the finish commit come after
+/// `drive` returns), so the restart waits for it rather than refusing at the first look.
+#[tokio::test(start_paused = true)]
+async fn a_send_just_after_a_turn_ended_waits_for_its_run_to_turn_terminal() {
+    let mut rig = rig(one_turn("again"), true).await;
+    let planted = CoordinatorRunSpec::mint(
+        CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        rig.agent,
+        "m".to_owned(),
+    );
+    let owner = Uuid::now_v7();
+    let lease = TurnLease {
+        owner,
+        box_id: ids::BOX,
+        ttl: chrono::TimeDelta::seconds(600),
+    };
+    assert_eq!(
+        rig.store
+            .start_coordinator_turn(&planted, lease, None)
+            .await
+            .expect("the planted turn starts"),
+        TurnStart::Started
+    );
+    let session = htui_core::model::RelaySessionId::new();
+    assert!(
+        rig.store
+            .open_follow_ups(planted.run_id, planted.step_id, session, owner)
+            .await
+            .expect("the window opens")
+    );
+    rig.store
+        .close_follow_ups(planted.step_id, session, "the session ended")
+        .await
+        .expect("the window closes");
+    let store = rig.store.clone();
+    let (run, step) = (planted.run_id, planted.step_id);
+    let finisher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        store
+            .finish_coordinator_turn(run, owner, RunStatus::Done, None)
+            .await
+            .expect("the old turn finishes");
+    });
+
+    let (second, handle) = rig.open(7, htui(), "one more").await;
+    assert_ne!(second, step, "a new turn, not the old one");
+    finisher.await.expect("the finisher returns");
+    rig.until_ended(7).await;
+    handle.await.expect("the new turn's task returns");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_scope_with_no_project_opens_the_workspaces_own_coordinator() {
     let mut rig = rig(one_turn("hello"), true).await;
