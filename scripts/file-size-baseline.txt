@@ -2,16 +2,5 @@
 # <lines><TAB><path>, sorted by path. The file-size gate step fails a listed file that grows, an
 # over-cap file not listed, and an entry whose file is gone or back at the cap. Delete an entry
 # when its file is split; the cap is 3000 (GATE_FILE_SIZE_CAP).
-3270	crates/htui-agent/tests/it/cli_driver.rs
-4207	crates/htui-agent/tests/it/install.rs
-3798	crates/htui-agent/tests/it/relay.rs
 # WriteStore is one trait of about 3,700 lines: it cannot be cut by area and splitting it into subtraits is a public API change (CLEAN-15 D9, maintainer decision 2026-11-28). It leaves this list only when a follow-up item decomposes it.
 3713	crates/htui-core/src/store/traits/write_store.rs
-3023	crates/htui-worker/tests/it/auto_queue.rs
-4541	crates/htui/tests/it/backlog.rs
-4836	crates/htui/tests/it/box_settings.rs
-4109	crates/htui/tests/it/kinds.rs
-4134	crates/htui/tests/it/prompt_settings.rs
-3768	crates/htui/tests/it/secrets_settings.rs
-3744	crates/htui/tests/it/skills.rs
-3891	crates/htui/tests/it/target_settings.rs
