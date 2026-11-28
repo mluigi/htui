@@ -459,17 +459,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_checklist_sweep_needs_a_root_and_tools_and_starts_one_task_at_a_time() {
+    async fn the_checklist_sweep_starts_one_task_at_a_time_and_a_bare_runtime_only_reaps() {
         let root = tempfile::tempdir().expect("a root");
         let tools = Arc::new(FakeToolHost::default()) as Arc<dyn ToolHost>;
 
-        // No root, no tool host: no task.
-        let bare = runtime().with_tool_host(Arc::clone(&tools));
+        // No root, or no tool host: a task still starts, for the reap alone (it opens no turn: the
+        // worker's `coordinator_turns` cases pin that).
+        let mut bare = runtime().with_tool_host(Arc::clone(&tools));
         checklist_sweep(&ctx(&bare), ids::BOX);
-        assert_eq!(tracked(&bare), 0, "no coordinator root");
-        let toolless = runtime().with_coordinator_root(root.path().to_owned());
+        assert_eq!(tracked(&bare), 1, "no coordinator root: the reap task");
+        assert!(bare.settle(Duration::from_secs(20)).await.is_empty());
+        let mut toolless = runtime().with_coordinator_root(root.path().to_owned());
         checklist_sweep(&ctx(&toolless), ids::BOX);
-        assert_eq!(tracked(&toolless), 0, "no tool host");
+        assert_eq!(tracked(&toolless), 1, "no tool host: the reap task");
+        assert!(toolless.settle(Duration::from_secs(20)).await.is_empty());
 
         let mut runtime = runtime()
             .with_tool_host(tools)
