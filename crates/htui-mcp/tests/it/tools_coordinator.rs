@@ -1000,6 +1000,26 @@ async fn a_refused_follow_up_or_resolution_writes_nothing() {
         ),
         "refused: title is 257 bytes, the limit is 256"
     );
+    for (title, said) in [
+        ("   ", "invalid arguments: title is empty"),
+        (
+            "Add\u{0}retries",
+            "invalid arguments: title may not contain NUL",
+        ),
+    ] {
+        assert_eq!(
+            refused(
+                &call(
+                    &mut client,
+                    "follow_up_propose",
+                    follow_up(json!({"title": title}))
+                )
+                .await
+            ),
+            said,
+            "a blank or NUL title is refused in the tools' words, not the store's"
+        );
+    }
     for extra in [
         json!({"title": format!("Rotate {credential}")}),
         json!({"body": credential}),
@@ -1073,16 +1093,26 @@ async fn a_refused_follow_up_or_resolution_writes_nothing() {
         status.starts_with("invalid arguments: unknown field `status`"),
         "open is not expressible: {status}"
     );
-    let blank = refused(
-        &call(
-            &mut client,
-            "resolution_propose",
-            resolution(json!({"reason": "   "})),
-        )
-        .await,
-    )
-    .to_owned();
-    assert!(blank.starts_with("refused: "), "{blank}");
+    for (reason, said) in [
+        ("   ", "invalid arguments: reason is empty"),
+        (
+            "all\u{0}merged",
+            "invalid arguments: reason may not contain NUL",
+        ),
+    ] {
+        assert_eq!(
+            refused(
+                &call(
+                    &mut client,
+                    "resolution_propose",
+                    resolution(json!({"reason": reason}))
+                )
+                .await
+            ),
+            said,
+            "a blank or NUL reason is refused in the tools' words, not the store's"
+        );
+    }
     let leaked = refused(
         &call(
             &mut client,
@@ -1222,8 +1252,19 @@ async fn a_refused_citation_proposal_writes_nothing() {
         refuse(with(json!({"rationale": "r".repeat(2049)}))).await,
         "refused: rationale is 2049 bytes, the limit is 2048"
     );
-    let text = refuse(with(json!({"rationale": "   "}))).await;
-    assert!(text.starts_with("refused: "), "{text}");
+    for (rationale, said) in [
+        ("   ", "invalid arguments: rationale is empty"),
+        (
+            "the\u{0}text",
+            "invalid arguments: rationale may not contain NUL",
+        ),
+    ] {
+        assert_eq!(
+            refuse(with(json!({"rationale": rationale}))).await,
+            said,
+            "a blank or NUL rationale is refused in the tools' words, not the store's"
+        );
+    }
 
     for item in [ids::HTUI_ANA_1, ids::HTUI_ANA_2] {
         let proposals = DraftStore::item_citation_proposals(&store, item)

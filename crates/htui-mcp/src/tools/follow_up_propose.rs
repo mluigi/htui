@@ -13,10 +13,13 @@
 
 use htui_core::model::{DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DraftId, NewDraft};
 use htui_core::reads::coordinator::projects_below;
-use htui_core::store::{DraftStore, WorkerHost, WorkerStore};
+use htui_core::store::{DraftStore, WorkerHost};
 use serde_json::{Value, json};
 
-use super::{Ctx, ToolDef, ToolError, ToolResult, args, below, schema_of, scrubbed, store_error};
+use super::{
+    Ctx, ToolDef, ToolError, ToolResult, args, below, non_blank, resolve_kind, schema_of, scrubbed,
+    store_error,
+};
 
 // The proposing run and step are the scope's (I-1): a `run_id`, an `item_id` or a `step` is
 // refused. A plain comment, not a doc: schemars would hand a doc to the agent as the schema's
@@ -91,28 +94,11 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
             reach.slug(owner.project()).unwrap_or_default()
         )));
     }
-    let kinds = WorkerStore::item_kinds(store, chosen.id)
-        .await
-        .map_err(store_error)?;
-    let wanted = kind.to_lowercase();
-    let Some(picked) = kinds
-        .iter()
-        .find(|known| known.prefix.to_lowercase() == wanted || known.name.to_lowercase() == wanted)
-    else {
-        let names: Vec<String> = kinds
-            .iter()
-            .map(|known| format!("{} ({})", known.prefix, known.name))
-            .collect();
-        return Err(ToolError(format!(
-            "invalid arguments: {} has no kind {kind}; its kinds: {}",
-            chosen.slug,
-            names.join(", ")
-        )));
-    };
+    let picked = resolve_kind(store, chosen.id, &chosen.slug, &kind).await?;
     let title = scrubbed(session.scrubber.as_ref(), title)?;
     let body = scrubbed(session.scrubber.as_ref(), body)?;
-    // The store trims the title; its cap is on what it stores.
-    let title = title.trim();
+    // The title is trimmed and judged blank here, as the store would; its cap is on what it stores.
+    let title = non_blank("title", &title)?;
     if title.len() > DRAFT_TITLE_MAX {
         return Err(ToolError(format!(
             "refused: title is {} bytes, the limit is {DRAFT_TITLE_MAX}",

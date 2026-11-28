@@ -12,12 +12,16 @@
 //! M3, so the tool is offered nowhere outside tests. `reason` is scrubbed first, fail closed
 //! (I-5), then trimmed and capped as a status request's reason is; it is the card's text and is
 //! not stored.
+//!
+//! The permission card shows the arguments as the agent wrote them, before this tool scrubs
+//! `reason`, so a host that draws the card (M3's) must scrub what the card displays itself: the
+//! scrub here protects what the tool answers and starts, not what the person is shown.
 
 use htui_core::model::STATUS_REQUEST_REASON_MAX;
 use htui_core::store::WorkerHost;
 use serde_json::{Value, json};
 
-use super::{Ctx, ToolDef, ToolError, ToolResult, args, below, schema_of, scrubbed};
+use super::{Ctx, ToolDef, ToolError, ToolResult, args, below, non_blank, schema_of, scrubbed};
 
 // The coordinator and the run's workspace are the scope's (I-1): an argument naming either is
 // refused. A plain comment, not a doc: schemars would hand a doc to the agent as the schema's
@@ -54,15 +58,7 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
     let session = ctx.session;
     let scope = &session.scope;
     let reason = scrubbed(session.scrubber.as_ref(), reason)?;
-    let reason = reason.trim();
-    if reason.is_empty() {
-        return Err(ToolError("invalid arguments: reason is empty".to_owned()));
-    }
-    if reason.contains('\0') {
-        return Err(ToolError(
-            "invalid arguments: reason may not contain NUL".to_owned(),
-        ));
-    }
+    let reason = non_blank("reason", &reason)?;
     if reason.len() > STATUS_REQUEST_REASON_MAX {
         return Err(ToolError(format!(
             "refused: reason is {} bytes, the limit is {STATUS_REQUEST_REASON_MAX}",

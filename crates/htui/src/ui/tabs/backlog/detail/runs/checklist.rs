@@ -89,7 +89,8 @@ const MIN_WIDTH: usize = 30;
 const MARGIN_COLS: u16 = 4;
 
 /// The cells a line's content may take when the modal is widest: `MAX_WIDTH` less the gutter
-/// column. A coordinator's rationale is cut to it so one proposal takes one line.
+/// column. A coordinator's rationale is cut to it so one proposal takes one line;
+/// [`Checklist::render`] cuts it again to the width it draws at when the terminal leaves less.
 const CUT_WIDTH: u16 = MAX_WIDTH - 1;
 
 /// The indent of an integration record under its heading.
@@ -209,6 +210,12 @@ impl Checklist {
     /// `Some(i)` the `i`th suspect citation, then the follow-ups after the last citation's row,
     /// `None` a line the cursor never lands on.
     pub(super) fn lines(&self, theme: &Theme) -> Vec<(Line<'static>, Option<usize>)> {
+        self.lines_cut(theme, CUT_WIDTH)
+    }
+
+    /// [`lines`](Self::lines) with a coordinator's rationale cut to `cut` cells, the width the
+    /// lines are drawn at.
+    fn lines_cut(&self, theme: &Theme, cut: u16) -> Vec<(Line<'static>, Option<usize>)> {
         let preview = &self.preview;
         let checklist = &preview.checklist;
         let mut lines = vec![(
@@ -344,7 +351,7 @@ impl Checklist {
                         lines.push((
                             ellipsize(
                                 styled(format!("{RATIONALE_INDENT}{rationale}"), theme.dim),
-                                CUT_WIDTH,
+                                cut,
                             ),
                             None,
                         ));
@@ -416,7 +423,7 @@ impl Checklist {
         ctx: &Ctx<'_>,
     ) -> Rect {
         let theme = ctx.theme;
-        let lines = self.lines(theme);
+        let mut lines = self.lines(theme);
         let wanted = lines
             .iter()
             .map(|(line, _)| line.width())
@@ -432,6 +439,11 @@ impl Checklist {
             .unwrap_or(u16::MAX)
             .min(MAX_WIDTH)
             .min(room);
+        // A rationale is one line cut to the width drawn at, not to the widest the modal grows:
+        // cut wider, a narrow terminal would wrap it into several.
+        if content_w.saturating_sub(1) < CUT_WIDTH {
+            lines = self.lines_cut(theme, content_w.saturating_sub(1));
+        }
         let rows = layout(&lines, content_w.saturating_sub(1));
         let content = Modal::new(CLOSE_OUT_TITLE)
             .size(ModalSize::Fit {
@@ -1321,6 +1333,87 @@ pub(crate) mod tests {
             "{} cells: {text}",
             cells::cell_width(text)
         );
+    }
+
+    /// The checklist drawn into a `width` x `height` terminal, one `String` per row, trailing blanks
+    /// trimmed.
+    fn drawn(checklist: &Checklist, width: u16, height: u16) -> Vec<String> {
+        use crate::app::{Emit, TopBarState};
+        use crate::keys::Keys;
+        use crate::store_worker::Origin;
+        use htui_core::model::Scope;
+
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: Vec::new(),
+        };
+        let (projects, top_bar, keys, theme, emit) = (
+            Vec::new(),
+            TopBarState::default(),
+            Keys::compiled().clone(),
+            Theme::default(),
+            Emit::default(),
+        );
+        let ctx = Ctx::new(
+            &scope,
+            &projects,
+            &top_bar,
+            &keys,
+            &theme,
+            Origin::Tab(crate::ui::tabs::BacklogTab::ID),
+            &emit,
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("the test backend is constructible");
+        term.draw(|frame| {
+            checklist.render(frame, frame.area(), "j/k row", &ctx);
+        })
+        .expect("the checklist draws");
+        let buffer = term.backend().buffer();
+        (buffer.area.top()..buffer.area.bottom())
+            .map(|y| {
+                let row: String = (buffer.area.left()..buffer.area.right())
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    /// MOD-136 M2 F2: a long rationale is one line cut at the width the modal is drawn at, on a
+    /// narrow terminal as on a wide one: it ends in an ellipsis inside the border and does not
+    /// wrap into a second line.
+    #[test]
+    fn a_long_rationale_is_cut_at_the_width_drawn_on_a_narrow_terminal() {
+        let citation = suspect("R-ENT-1", CitationKind::Addresses, 1, 2);
+        let long = (1..=30)
+            .map(|n| format!("word{n:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let checklist = with_proposals(
+            vec![citation.clone()],
+            vec![proposal(&citation, None, &long)],
+        );
+        for width in [100_u16, 40, 34] {
+            let rows = drawn(&checklist, width, 30);
+            let said: Vec<&String> = rows.iter().filter(|row| row.contains("word")).collect();
+            assert_eq!(
+                said.len(),
+                1,
+                "one rationale line at {width} columns: {rows:#?}"
+            );
+            let row = said[0];
+            assert!(
+                row.trim_end_matches([' ', '\u{2502}'])
+                    .ends_with('\u{2026}'),
+                "cut with an ellipsis inside the border at {width} columns: {row}"
+            );
+            assert!(
+                cells::cell_width(row) <= usize::from(width),
+                "{} cells at {width} columns: {row}",
+                cells::cell_width(row)
+            );
+        }
     }
 
     /// MOD-154 D6: a pending `closed` status request with a closable resolution keeps `(proposed)`
