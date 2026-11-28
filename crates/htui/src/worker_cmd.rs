@@ -146,12 +146,19 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
         Some(search) => tools.with_search(search),
         None => tools,
     };
+    // MOD-136 M3 S9: the tool host is built before the runtime, so it takes a late starter that
+    // the runtime binds below, once its last builder has run.
+    let late = Arc::new(htui_orch::tools::LateStarter::default());
+    let tools = tools.with_starter(late.clone());
     let runtime = with_secrets_and_components(
         RunRuntime::<PgStore, Unaddressed>::production()
             .with_role(Role::Worker)
-            .with_tool_host(Arc::new(tools)),
+            .with_tool_host(Arc::new(tools))
+            .with_coordinator_root(root.clone()),
         &Arc::new(crate::secrets::KeyringInfisical::new()),
     );
+    // `configure()` takes the shared state alone, so the starter comes after the last builder.
+    late.bind(runtime.run_starter(pg.clone()));
     tracing::info!(box_id = %pg.this_box(), pool = pool.get(), "htui worker ready");
     htui_worker::worker::run(pg, runtime, WorkerConfig::PRODUCTION, shutdown).await;
     // MOD-159 M1 plan D7: the job ends and lets go of its leases, so another process indexes on

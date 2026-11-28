@@ -67,6 +67,13 @@ use crate::views::{
 // The runtime
 // ---------------------------------------------------------------------------------------------
 
+mod coordinator;
+
+/// MOD-136 M3 S9: what the production run starter answers once the session moved to another
+/// database (`SetDsn`): it enqueues nothing on the database the session left.
+pub const STARTER_SERVER_MOVED: &str =
+    "htui moved to another database since it started: restart htui to let a coordinator start runs";
+
 /// Blueprint D202 (R-39): a `StartRun` found the repo map changed while a walk of this process
 /// is live, so the isolator cannot be rebuilt under it.
 pub const REPOS_MOVED: &str =
@@ -381,6 +388,12 @@ struct Shared<P: ReplySink> {
     /// MOD-166 D8: the pin probe [`RunRuntime::with_pin_probe`] injected; `None`, the production
     /// value, builds a [`GitPinProbe`] over this box's checkouts at each memory sweep.
     pin_probe: Option<Arc<dyn PinProbe>>,
+    /// MOD-136 M3 S4: htui's config root, under which each coordinator's working directory is
+    /// (`htui_orch::coordinator::coordinator_dir`); `None` opens no checklist turn.
+    coordinator_root: Option<PathBuf>,
+    /// MOD-136 M3 S7: one checklist sweep at a time ([`coordinator::checklist_sweep`]), on a task
+    /// of its own, so a turn that runs for minutes never holds the next tick.
+    checklist_sweeping: AtomicBool,
 }
 
 /// MOD-12 M2 D4: whether `batch` is new to `noted`, recording it if so (once-per-batch logs).
@@ -1738,6 +1751,8 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
                 memory_sweep: StdMutex::new((None, PinMemo::new())),
                 memory_sweep_every: MEMORY_SWEEP_EVERY,
                 pin_probe: None,
+                coordinator_root: None,
+                checklist_sweeping: AtomicBool::new(false),
             }),
             events: Some(receiver),
             host: PhantomData,
@@ -1923,6 +1938,32 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
     pub fn with_author(mut self, author: Arc<dyn StepAuthor>) -> Self {
         self.configure().author = Some(author);
         self
+    }
+
+    /// MOD-136 M3 S4: a runtime whose checklist turns run in `root/coordinator/<project>` (htui's
+    /// config root). Without one no checklist turn opens.
+    ///
+    /// # Panics
+    /// When called after the runtime has served.
+    #[must_use]
+    pub fn with_coordinator_root(mut self, root: PathBuf) -> Self {
+        self.configure().coordinator_root = Some(root);
+        self
+    }
+
+    /// MOD-136 M3 S9: the production [`RunStarter`](htui_orch::tools::RunStarter) over this runtime
+    /// and `host`: `item_enqueue` enqueues a `manual` run through the engine's own checks and
+    /// walks nothing; the run is claimed by its driver box's claim scan. Once the session moves to
+    /// another server ([`forget_server`](Self::forget_server)) it answers [`STARTER_SERVER_MOVED`].
+    ///
+    /// Call it after every builder: it holds the shared state, which `configure` needs alone.
+    #[must_use]
+    pub fn run_starter(&self, host: H) -> Arc<dyn htui_orch::tools::RunStarter> {
+        Arc::new(coordinator::RuntimeStarter {
+            shared: Arc::clone(&self.shared),
+            host,
+            generation: self.shared.server.load(Ordering::SeqCst),
+        })
     }
 
     /// MOD-11 D11: a runtime whose engines open one tool lease per session on `tools` (the
@@ -2773,6 +2814,8 @@ async fn sweep_once<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: TaskCtx<
     // MOD-166 D8: on a task of its own, whatever `memory_capture` says (existing entries still
     // reach prompts).
     memory_sweep(&ctx, box_id);
+    // MOD-136 M3 S7: on a task of its own too, for the executing role only (the early return above).
+    coordinator::checklist_sweep(&ctx, box_id);
 }
 
 /// MOD-44 P33: the sweep's run-host arm, once per sweep of the box's executing process (I-1 is

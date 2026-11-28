@@ -1,0 +1,531 @@
+//! MOD-136 M3 T4: the executor hosts the coordinator's checklist turns, and the production
+//! [`RunStarter`] is built over the runtime (S7, S9, S12).
+//!
+//! A child of `runtime`, so it reads [`Kit`], [`TaskCtx`] and [`Shared`] without widening any of them.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use htui_agent::record::{CapBasis, RunCap};
+use htui_core::model::{
+    BoxId, ChecklistDue, CoordinatorRunSpec, ItemId, ProjectCaps, ProjectId, RunMode, RunStatus,
+    SnapshotCandidate, TurnLease, TurnStart, WorkspaceId,
+};
+use htui_core::prompt::coordinator::CoordinatorAsk;
+use htui_core::prompt::render::HostnameLine;
+use htui_core::prompt::settings::{resolve_box_hostname, resolve_coordinator};
+use htui_core::scrub::MinimalScrubber;
+use htui_core::secret::{project_scope, resolve_project};
+use htui_core::store::{WorkerHost, WorkerStore};
+use htui_orch::coordinator::{TurnHost, TurnOutcome, coordinator_dir, drive_turn, plan_opening};
+use htui_orch::tools::{RunStarter, StartFuture};
+use htui_orch::{LeaseTimes, SessionKey};
+use serde_json::Value;
+
+use super::{Kit, PREEMPTED, ReplySink, STARTER_SERVER_MOVED, Shared, TaskCtx, walked};
+
+/// Why a due checklist was left alone this sweep. Each is one `debug` line naming the item.
+#[derive(Debug)]
+enum Skip {
+    /// The runtime has no coordinator root (no working directory to give a session).
+    NoRoot,
+    /// A read failed (the parts, the setting, the start itself).
+    Unread(String),
+    /// The project's `coordinator` setting is unset or malformed.
+    NoSetting,
+    /// The setting's agent is not in the registry.
+    NoAgent,
+    /// The agent is disabled.
+    Disabled,
+    /// The agent is switched off on this box.
+    SwitchedOff,
+    /// The agent's driver would not build.
+    NoDriver(String),
+    /// The project's caps do not parse.
+    BadCaps(String),
+    /// A person's turn of the owner is live; the row waits for a later sweep.
+    Live,
+    /// A turn already names the graph run.
+    Checklisted,
+}
+
+impl core::fmt::Display for Skip {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NoRoot => f.write_str("the runtime has no coordinator directory"),
+            Self::Unread(why) => write!(f, "a read failed: {why}"),
+            Self::NoSetting => f.write_str("the project has no usable coordinator setting"),
+            Self::NoAgent => f.write_str("the coordinator's agent is not in the registry"),
+            Self::Disabled => f.write_str("the coordinator's agent is disabled"),
+            Self::SwitchedOff => f.write_str("the coordinator's agent is switched off on this box"),
+            Self::NoDriver(why) => write!(f, "the coordinator's driver would not build: {why}"),
+            Self::BadCaps(why) => write!(f, "the project's caps do not parse: {why}"),
+            Self::Live => f.write_str("a coordinator turn of the owner is live: left for later"),
+            Self::Checklisted => f.write_str("a turn already names this run"),
+        }
+    }
+}
+
+/// Frees the one-checklist-task-at-a-time claim however the task ends, an abort before its first
+/// poll included: it is built before the spawn and moved in.
+struct Swept<P: ReplySink>(Arc<Shared<P>>);
+
+impl<P: ReplySink> Drop for Swept<P> {
+    fn drop(&mut self) {
+        self.0.checklist_sweeping.store(false, Ordering::SeqCst);
+    }
+}
+
+/// S7: the sweep's checklist arm, once per sweep of the box's executing process (I-1 is
+/// `sweep_once`'s early return). Starts [`checklist_sweep_task`] on a tracked task of its own, so a
+/// turn that runs for minutes holds neither the claims nor the next tick; none while one runs,
+/// none without a coordinator root, none without a tool host (a turn without tools cannot
+/// propose).
+pub(super) fn checklist_sweep<H: WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>, box_id: BoxId) {
+    let shared = &ctx.shared;
+    if shared.coordinator_root.is_none() || shared.tools.is_none() {
+        tracing::debug!(
+            "no checklist turns: this runtime has no coordinator directory or no tools"
+        );
+        return;
+    }
+    if ctx.host.writer().is_none() || shared.walks.closed() {
+        return;
+    }
+    if shared
+        .checklist_sweeping
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let swept = Swept(Arc::clone(shared));
+    let ctx = TaskCtx {
+        shared: Arc::clone(shared),
+        host: ctx.host.clone(),
+        sink: ctx.sink.clone(),
+        addr: None,
+        name: "checklist sweep",
+        tag: Arc::default(),
+    };
+    let tag = Arc::clone(&ctx.tag);
+    let handle = tokio::spawn(async move {
+        let _swept = swept;
+        Box::pin(checklist_sweep_task(&ctx, box_id)).await;
+    });
+    shared.track(tag, handle);
+}
+
+/// Reaps this box's expired turns, then opens one checklist turn per due row, in order, each
+/// driven to its end before the next (S7).
+async fn checklist_sweep_task<H: WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>, box_id: BoxId) {
+    let Some(writer) = ctx.host.writer() else {
+        return;
+    };
+    match writer
+        .reap_coordinator_turns(box_id, ctx.shared.clock.now())
+        .await
+    {
+        Ok(reaped) if !reaped.is_empty() => {
+            tracing::info!(
+                turns = reaped.len(),
+                "coordinator turns of this box were interrupted"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(%err, "this box's coordinator turns were not reaped");
+            return;
+        }
+    }
+    let due = match writer.checklist_turns_due(box_id).await {
+        Ok(due) => due,
+        Err(err) => {
+            tracing::warn!(%err, "the due checklist turns were not read");
+            return;
+        }
+    };
+    for row in &due {
+        if ctx.shared.walks.closed() {
+            return;
+        }
+        Box::pin(open_checklist_turn(ctx, box_id, row)).await;
+    }
+}
+
+/// One due row: its checklist turn, or one `debug` line saying why not.
+async fn open_checklist_turn<H: WorkerHost, P: ReplySink>(
+    ctx: &TaskCtx<H, P>,
+    box_id: BoxId,
+    due: &ChecklistDue,
+) {
+    if let Err(skip) = host_turn(ctx, box_id, due).await {
+        tracing::debug!(item = %due.item_key, reason = %skip, "no checklist turn this sweep");
+    }
+}
+
+/// Closes a minted turn that cannot be driven, `failed` with `why`.
+async fn fail_turn<S: WorkerStore>(
+    store: &S,
+    spec: &CoordinatorRunSpec,
+    lease: TurnLease,
+    why: &str,
+) {
+    if let Err(err) = store
+        .finish_coordinator_turn(spec.run_id, lease.owner, RunStatus::Failed, Some(why))
+        .await
+    {
+        tracing::warn!(%err, run = %spec.run_id, "a coordinator turn was not closed");
+    }
+}
+
+/// R-SEC-2: no project secret reaches the session, but the recorder masks the project's own. The
+/// host's resolved scrubber for the owner project when it has a provider, else one over none.
+async fn turn_scrubber<S: WorkerStore, P: ReplySink>(
+    shared: &Shared<P>,
+    store: &S,
+    project: ProjectId,
+) -> Result<MinimalScrubber, String> {
+    let row = store
+        .project(project)
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("project {project} is gone"))?;
+    match project_scope(&row) {
+        Ok(None) => Ok(MinimalScrubber::new(Vec::<String>::new())),
+        Ok(Some(_)) => {
+            let resolved = resolve_project(shared.secrets.as_deref(), &row)
+                .await
+                .map_err(|cause| cause.refusal())?;
+            let map = resolved
+                .as_ref()
+                .map(|resolved| resolved.as_map().clone())
+                .unwrap_or_default();
+            Ok(MinimalScrubber::from_resolved(&map).0)
+        }
+        Err(cause) => Err(cause.refusal()),
+    }
+}
+
+/// S7: resolves the owner's coordinator, mints the turn under this process's lease and drives it.
+async fn host_turn<H: WorkerHost, P: ReplySink>(
+    ctx: &TaskCtx<H, P>,
+    box_id: BoxId,
+    due: &ChecklistDue,
+) -> Result<(), Skip> {
+    let shared = &ctx.shared;
+    let root = shared.coordinator_root.as_deref().ok_or(Skip::NoRoot)?;
+    let kit = Kit::read(shared, &ctx.host, false)
+        .await
+        .map_err(Skip::Unread)?;
+    let project = due.owner.project();
+    let settings: Value = ctx
+        .host
+        .project_settings(project)
+        .await
+        .map_err(|err| Skip::Unread(err.to_string()))?
+        .ok_or(Skip::NoSetting)?;
+    let chosen = resolve_coordinator(Some(&settings)).ok_or(Skip::NoSetting)?;
+    let summary = kit.agents.get(&chosen.agent_id).ok_or(Skip::NoAgent)?;
+    if !summary.agent.enabled {
+        return Err(Skip::Disabled);
+    }
+    if summary.user_off {
+        return Err(Skip::SwitchedOff);
+    }
+    let caps =
+        ProjectCaps::from_settings(&settings).map_err(|err| Skip::BadCaps(err.to_string()))?;
+    let driver = kit
+        .drivers
+        .driver_for(&summary.agent, summary.on_box.as_ref())
+        .map_err(|err| Skip::NoDriver(err.to_string()))?;
+    let times = LeaseTimes::from_app(&kit.app);
+
+    let spec = CoordinatorRunSpec::mint(
+        due.owner,
+        box_id,
+        due.started_by,
+        chosen.agent_id,
+        chosen.model.clone(),
+    );
+    let lease = TurnLease {
+        owner: kit.owner,
+        box_id,
+        ttl: times.ttl,
+    };
+    match kit
+        .writer
+        .start_coordinator_turn(&spec, lease, Some(due.run))
+        .await
+    {
+        Ok(TurnStart::Started) => {}
+        Ok(TurnStart::Live { .. }) => return Err(Skip::Live),
+        Ok(TurnStart::Checklisted { .. }) => return Err(Skip::Checklisted),
+        Err(err) => return Err(Skip::Unread(err.to_string())),
+    }
+
+    // Minted: from here on every way out closes the turn.
+    let scrubber = match turn_scrubber(shared, &kit.writer, project).await {
+        Ok(scrubber) => scrubber,
+        Err(why) => {
+            fail_turn(&kit.writer, &spec, lease, &why).await;
+            return Ok(());
+        }
+    };
+    let ask = CoordinatorAsk::Checklist {
+        item: due.item,
+        key: due.item_key.clone(),
+    };
+    let opening = async {
+        let reach = kit
+            .writer
+            .read_reach(project, due.owner.workspace())
+            .await
+            .map_err(|err| err.to_string())?;
+        plan_opening(
+            &kit.writer,
+            &reach,
+            due.owner,
+            box_id,
+            chosen.agent_id,
+            driver.caps(),
+            &ask,
+        )
+        .await
+        .map_err(|err| err.to_string())
+    }
+    .await;
+    let opening = match opening {
+        Ok(opening) => opening,
+        Err(why) => {
+            fail_turn(&kit.writer, &spec, lease, &why).await;
+            return Ok(());
+        }
+    };
+
+    // The turn is a task of this process like a walk: shutdown and a server swap cancel it.
+    let walk = shared.walks.child(spec.run_id);
+    let host = TurnHost {
+        store: &kit.writer,
+        tools: kit.tools.as_deref(),
+        driver,
+        agent: summary,
+        policy: (kit.policy)(chosen.agent_id),
+        box_id,
+        user: due.started_by,
+        lease,
+        heartbeat: times.refresh,
+        cwd: coordinator_dir(root, project),
+        scrubber: &scrubber,
+        run_cap: caps.run_micros.map(|micros| RunCap {
+            micros,
+            grace: shared.cancel_grace,
+            basis: CapBasis::Run,
+        }),
+        hostname: if resolve_box_hostname(Some(&settings)) {
+            HostnameLine::Shown
+        } else {
+            HostnameLine::Omitted
+        },
+        ui: None,
+        control: shared.walks.control(spec.run_id),
+    };
+    // Boxed (S12): `drive_turn`'s state machine inline would grow this task past the debug stack.
+    match walked(&walk, Box::pin(drive_turn(host, &spec, opening))).await {
+        Some(TurnOutcome::Failed(why)) => {
+            tracing::debug!(item = %due.item_key, %why, "a checklist turn failed");
+        }
+        Some(outcome) => {
+            tracing::debug!(item = %due.item_key, ?outcome, "a checklist turn ended");
+        }
+        None => {
+            // The runtime closed (or the server moved) under the turn: its session is dropped, and
+            // the run is closed here rather than left for the sweep's reaping.
+            if let Err(err) = kit
+                .writer
+                .finish_coordinator_turn(spec.run_id, lease.owner, RunStatus::Cancelled, None)
+                .await
+            {
+                tracing::warn!(%err, run = %spec.run_id, "a cancelled checklist turn was not closed");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// S9: the production [`RunStarter`] over a run runtime: `item_enqueue` enqueues a `manual` run through
+/// the engine's own checks and walks nothing; the queued run is claimed by its driver box's claim
+/// scan like any queued run.
+pub(super) struct RuntimeStarter<H: WorkerHost, P: ReplySink> {
+    pub(super) shared: Arc<Shared<P>>,
+    pub(super) host: H,
+    /// The server generation this starter was made at ([`Shared::server`]).
+    pub(super) generation: u64,
+}
+
+impl<H: WorkerHost, P: ReplySink> RuntimeStarter<H, P> {
+    fn moved(&self) -> bool {
+        self.shared.server.load(Ordering::SeqCst) != self.generation
+    }
+}
+
+impl<H: WorkerHost, P: ReplySink> RunStarter for RuntimeStarter<H, P> {
+    fn start_run(&self, item: ItemId, workspace: Option<WorkspaceId>) -> StartFuture<'_> {
+        Box::pin(async move {
+            if self.moved() {
+                return Err(STARTER_SERVER_MOVED.to_owned());
+            }
+            let kit = Kit::read(&self.shared, &self.host, false).await?;
+            if let Some(refusal) = kit.walking_refusal() {
+                return Err(refusal);
+            }
+            let driver =
+                |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
+            let engine = kit.engine(&driver);
+            if self.shared.walks.closed() {
+                return Err(PREEMPTED.to_owned());
+            }
+            // The session may have left this database while the parts were read.
+            if self.moved() {
+                return Err(STARTER_SERVER_MOVED.to_owned());
+            }
+            Box::pin(engine.enqueue_on(item, RunMode::Manual, None, workspace, None))
+                .await
+                .map(|row| row.id)
+                .map_err(|err| err.to_string())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use htui_agent::registry::DriverFactory;
+    use htui_core::fixtures::ids;
+    use htui_core::store::MemStore;
+    use htui_orch::fake::{FakeIsolator, FakeToolHost, FakeVerifier};
+    use htui_orch::tools::ToolHost;
+    use htui_store::Backend;
+
+    use super::{Skip, checklist_sweep};
+    use crate::runtime::{RunRuntime, TaskCtx};
+    use crate::{ReplySink, RunReply};
+
+    /// The answers nobody reads.
+    #[derive(Debug, Clone, Default)]
+    struct Quiet;
+
+    impl ReplySink for Quiet {
+        type Addr = u64;
+        type Subscriber = u64;
+
+        fn subscriber(addr: &u64) -> u64 {
+            *addr
+        }
+
+        fn send(&self, _to: &u64, _reply: RunReply) {}
+    }
+
+    fn runtime() -> RunRuntime<Backend, Quiet> {
+        RunRuntime::with_parts(
+            Arc::new(FakeIsolator::new()) as Arc<dyn htui_orch::Isolator>,
+            Arc::new(FakeVerifier::new()),
+            DriverFactory::new(),
+        )
+    }
+
+    fn ctx(runtime: &RunRuntime<Backend, Quiet>) -> TaskCtx<Backend, Quiet> {
+        TaskCtx {
+            shared: Arc::clone(&runtime.shared),
+            host: Backend::memory(MemStore::demo()),
+            sink: Quiet,
+            addr: None,
+            name: "sweep",
+            tag: Arc::default(),
+        }
+    }
+
+    fn tracked(runtime: &RunRuntime<Backend, Quiet>) -> usize {
+        runtime
+            .shared
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[tokio::test]
+    async fn the_checklist_sweep_needs_a_root_and_tools_and_starts_one_task_at_a_time() {
+        let root = tempfile::tempdir().expect("a root");
+        let tools = Arc::new(FakeToolHost::default()) as Arc<dyn ToolHost>;
+
+        // No root, no tool host: no task.
+        let bare = runtime().with_tool_host(Arc::clone(&tools));
+        checklist_sweep(&ctx(&bare), ids::BOX);
+        assert_eq!(tracked(&bare), 0, "no coordinator root");
+        let toolless = runtime().with_coordinator_root(root.path().to_owned());
+        checklist_sweep(&ctx(&toolless), ids::BOX);
+        assert_eq!(tracked(&toolless), 0, "no tool host");
+
+        let mut runtime = runtime()
+            .with_tool_host(tools)
+            .with_coordinator_root(root.path().to_owned());
+        // One is running: a second starts nothing.
+        runtime
+            .shared
+            .checklist_sweeping
+            .store(true, Ordering::SeqCst);
+        checklist_sweep(&ctx(&runtime), ids::BOX);
+        assert_eq!(tracked(&runtime), 0, "a task is already running");
+
+        // None running: one starts, and frees the claim when it ends.
+        runtime
+            .shared
+            .checklist_sweeping
+            .store(false, Ordering::SeqCst);
+        checklist_sweep(&ctx(&runtime), ids::BOX);
+        assert_eq!(tracked(&runtime), 1);
+        assert!(runtime.settle(Duration::from_secs(20)).await.is_empty());
+        assert!(!runtime.shared.checklist_sweeping.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_skip_says_why_in_words() {
+        let words = [
+            (Skip::NoRoot, "the runtime has no coordinator directory"),
+            (Skip::Unread("down".to_owned()), "a read failed: down"),
+            (
+                Skip::NoSetting,
+                "the project has no usable coordinator setting",
+            ),
+            (
+                Skip::NoAgent,
+                "the coordinator's agent is not in the registry",
+            ),
+            (Skip::Disabled, "the coordinator's agent is disabled"),
+            (
+                Skip::SwitchedOff,
+                "the coordinator's agent is switched off on this box",
+            ),
+            (
+                Skip::NoDriver("no adapter".to_owned()),
+                "the coordinator's driver would not build: no adapter",
+            ),
+            (
+                Skip::BadCaps("a cap".to_owned()),
+                "the project's caps do not parse: a cap",
+            ),
+            (
+                Skip::Live,
+                "a coordinator turn of the owner is live: left for later",
+            ),
+            (Skip::Checklisted, "a turn already names this run"),
+        ];
+        for (skip, said) in words {
+            assert_eq!(skip.to_string(), said);
+        }
+    }
+}
