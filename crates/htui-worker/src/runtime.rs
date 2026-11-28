@@ -1966,6 +1966,22 @@ impl<H: htui_core::store::WorkerHost, P: ReplySink> RunRuntime<H, P> {
         })
     }
 
+    /// MOD-136 M4 S5: the production [`TurnRelayer`](htui_orch::tools::TurnRelayer) over this
+    /// runtime and `host`: `coordinator_relay` opens a turn of a member project's coordinator under
+    /// this process's lease and drives it on a task of this runtime, whatever its role (hosting a
+    /// session on demand is not an executor claim). Once the session moves to another server
+    /// ([`forget_server`](Self::forget_server)) it answers [`STARTER_SERVER_MOVED`].
+    ///
+    /// Call it after every builder: it holds the shared state, which `configure` needs alone.
+    #[must_use]
+    pub fn turn_relayer(&self, host: H) -> Arc<dyn htui_orch::tools::TurnRelayer> {
+        Arc::new(coordinator::RuntimeRelayer {
+            shared: Arc::clone(&self.shared),
+            host,
+            generation: self.shared.server.load(Ordering::SeqCst),
+        })
+    }
+
     /// MOD-11 D11: a runtime whose engines open one tool lease per session on `tools` (the
     /// worker's `McpHost<PgStore>`, the TUI's `McpHost<Backend>`). [`shutdown`](Self::shutdown)
     /// closes it.

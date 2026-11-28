@@ -1,4 +1,5 @@
 mod auto_queue;
+mod coordinator_relay;
 mod coordinator_turns;
 mod deps;
 mod landing;

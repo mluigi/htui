@@ -33,11 +33,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// How long a case waits for the runtime to settle.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The answers nobody reads: the sweep is unaddressed.
 #[derive(Debug, Clone, Default)]
-struct TestSink(Arc<StdMutex<Vec<(u64, RunReply)>>>);
+pub(super) struct TestSink(Arc<StdMutex<Vec<(u64, RunReply)>>>);
 
 impl ReplySink for TestSink {
     type Addr = u64;
@@ -59,7 +59,7 @@ fn done() -> ScriptEvent {
 }
 
 /// A turn that proposes a follow-up through the tool host, says so and ends.
-fn proposing() -> Script {
+pub(super) fn proposing() -> Script {
     Script::one_turn(vec![
         ScriptEvent::Emit(DriverEvent::ToolCall(ToolCallEvent {
             tool_call_id: "call-1".to_owned(),
@@ -77,17 +77,17 @@ fn proposing() -> Script {
 }
 
 /// The demo with its queued `RUN_2` cancelled, so no sweep claims it, and this box a worker's.
-struct Harness {
-    store: MemStore,
+pub(super) struct Harness {
+    pub(super) store: MemStore,
     /// A second box of the same user: it drives the runs this box must leave alone.
     other: BoxId,
-    adapter: FakeAdapter,
-    tools: Arc<FakeToolHost>,
+    pub(super) adapter: FakeAdapter,
+    pub(super) tools: Arc<FakeToolHost>,
     root: tempfile::TempDir,
 }
 
 impl Harness {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let mut data = demo_data();
         let other = BoxId::new();
         let mut row = data
@@ -119,7 +119,7 @@ impl Harness {
     }
 
     /// A runtime of `role` over the fakes, its ticker an hour, with a tool host and a root.
-    fn runtime(&self, role: Role) -> RunRuntime<Backend, TestSink> {
+    pub(super) fn runtime(&self, role: Role) -> RunRuntime<Backend, TestSink> {
         let mut factory = DriverFactory::new();
         factory.register("acp", Box::new(self.adapter.clone()));
         RunRuntime::with_parts(
@@ -133,12 +133,12 @@ impl Harness {
         .with_coordinator_root(self.root.path().to_owned())
     }
 
-    fn backend(&self) -> Backend {
+    pub(super) fn backend(&self) -> Backend {
         Backend::memory(self.store.clone())
     }
 
     /// One explicit sweep of `runtime`, settled.
-    async fn sweep(&self, runtime: &mut RunRuntime<Backend, TestSink>) {
+    pub(super) async fn sweep(&self, runtime: &mut RunRuntime<Backend, TestSink>) {
         runtime.sweep_with(&self.backend(), &TestSink::default());
         assert!(
             runtime.settle(PATIENCE).await.is_empty(),
@@ -146,7 +146,7 @@ impl Harness {
         );
     }
 
-    async fn executor(&self, executor: Executor) {
+    pub(super) async fn executor(&self, executor: Executor) {
         let row = self
             .store
             .box_row(ids::BOX)
@@ -169,7 +169,7 @@ impl Harness {
     }
 
     /// The htui project's coordinator setting, `value`.
-    async fn coordinator(&self, value: Value) {
+    pub(super) async fn coordinator(&self, value: Value) {
         let project = self
             .store
             .project(ids::PROJECT_HTUI)
@@ -189,7 +189,7 @@ impl Harness {
         assert!(matches!(set, CasOutcome::Applied(_)), "{set:?}");
     }
 
-    async fn coordinated(&self) {
+    pub(super) async fn coordinated(&self) {
         self.coordinator(
             json!({"agent_id": ids::AGENT_CLAUDE.as_uuid().to_string(), "model": "sonnet"}),
         )
@@ -318,7 +318,7 @@ impl Harness {
             .expect("the demo project has no repo yet");
     }
 
-    async fn last(&self) -> Option<CoordinatorTurn> {
+    pub(super) async fn last(&self) -> Option<CoordinatorTurn> {
         self.store
             .last_coordinator_turn(ids::PROJECT_HTUI)
             .await
@@ -326,7 +326,7 @@ impl Harness {
     }
 
     /// A person's turn of the htui coordinator, live under a lease of `ttl`.
-    async fn live_turn(&self, ttl: TimeDelta) -> (CoordinatorRunSpec, TurnLease) {
+    pub(super) async fn live_turn(&self, ttl: TimeDelta) -> (CoordinatorRunSpec, TurnLease) {
         let spec = CoordinatorRunSpec::mint(
             CoordinatorOwner::Project(ids::PROJECT_HTUI),
             ids::BOX,
@@ -351,7 +351,7 @@ impl Harness {
 }
 
 /// What the turn's step recorded, as text.
-async fn recorded(store: &MemStore, turn: &CoordinatorTurn) -> Vec<(EventKind, String)> {
+pub(super) async fn recorded(store: &MemStore, turn: &CoordinatorTurn) -> Vec<(EventKind, String)> {
     store
         .step_events(turn.step)
         .await
