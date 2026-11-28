@@ -756,7 +756,7 @@ mod tests {
     fn a_rebound_priority_key_works_and_the_old_one_does_not() {
         let keys = load_str(
             "version = 2\n[requirements]\npriority_must = \"M\"\npriority_later = \"alt-l\"\n\
-             [choice]\ntoggle = \"t\"\n",
+             [choice]\ntoggle = \"z\"\n",
         )
         .expect("the file loads");
         // MOD-115 M2 RV4: the hint row and the `?` box name the rebound keys, not `m/l`/`Space`.
@@ -769,7 +769,7 @@ mod tests {
             .into_iter()
             .flat_map(|line| line.entries)
             .collect();
-        for listed in ["M priority must", "Alt+l priority later", "t toggle"] {
+        for listed in ["M priority must", "Alt+l priority later", "z toggle"] {
             assert!(entries.iter().any(|entry| entry == listed), "{entries:?}");
         }
         let mut form = on_priority(Priority::Later);
@@ -780,7 +780,7 @@ mod tests {
         assert_eq!(press(&mut form, "alt-l", &keys), FormOutcome::Stay);
         assert_eq!(form.priority, Priority::Later);
         assert_eq!(press(&mut form, "space", &keys), FormOutcome::Pass);
-        assert_eq!(press(&mut form, "t", &keys), FormOutcome::Stay);
+        assert_eq!(press(&mut form, "z", &keys), FormOutcome::Stay);
         assert_eq!(form.priority, Priority::Must);
         // `l` is still `choice.next`, which toggles.
         assert_eq!(press(&mut form, "l", &keys), FormOutcome::Stay);
