@@ -1964,6 +1964,7 @@ mod tests {
         source!("ui/tabs/backlog/detail/prompt.rs"),
         source!("ui/tabs/backlog/detail/requirements.rs"),
         source!("ui/tabs/backlog/detail/runs.rs"),
+        source!("ui/tabs/backlog/detail/runs/lines.rs"),
         source!("ui/tabs/chat/mod.rs"),
         source!("ui/tabs/logs/mod.rs"),
         source!("ui/tabs/workspaces/mod.rs"),
