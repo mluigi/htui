@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.number,\n                  d.status  AS \"status: DraftStatus\",\n                  r.item_id AS \"run_item?: ItemId\"\n             FROM requirement_draft d JOIN run r ON r.id = d.run_id\n            WHERE d.id = $1\n              FOR UPDATE OF d",
+  "query": "SELECT d.number,\n                  d.status  AS \"status: DraftStatus\",\n                  COALESCE(r.item_id, d.for_item_id) AS \"run_item?: ItemId\"\n             FROM requirement_draft d JOIN run r ON r.id = d.run_id\n            WHERE d.id = $1\n              FOR UPDATE OF d",
   "describe": {
     "columns": [
       {
@@ -29,12 +29,7 @@
         "ordinal": 2,
         "name": "run_item?: ItemId",
         "type_info": "Uuid",
-        "origin": {
-          "Table": {
-            "table": "run",
-            "name": "item_id"
-          }
-        }
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -45,8 +40,8 @@
     "nullable": [
       false,
       false,
-      true
+      null
     ]
   },
-  "hash": "b15a3ba9d5fcf4c0b692044a1aa65ede0c643bae9dfcbd24bc68264851fcd21b"
+  "hash": "d7b6fb2deecff2f2e50abb357f36aba8565831c2917033859c3c79612b603765"
 }

@@ -15,6 +15,11 @@ use htui_core::model::{
     StatusRequestId, StepId, StepRole, StoredRequirementDraft,
 };
 use htui_core::store::draft::conformance::{DRAFT_CASES, run_draft_case};
+use htui_core::store::draft::coordinator_conformance::{
+    COORDINATOR_DRAFT_CASES, SettledCitationProposals, plant_coordinator_proposals,
+    run_coordinator_draft_case, settle_an_items_citation_proposals,
+    settle_reconfirms_by_the_version_they_were_read_at,
+};
 use htui_core::store::draft::requirement_conformance::{
     REQUIREMENT_DRAFT_CASES, run_requirement_draft_case,
 };
@@ -2179,4 +2184,638 @@ async fn accept_status_request_racing_close_out_never_deadlocks() {
         orders.iter().all(|c| *c > 0),
         "both arrival orders observed: {orders:?}"
     );
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-136 M2 T2: a coordinator turn's drafts, follow-ups and resolutions
+// ------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pg_store_coordinator_draft_conformance() {
+    for name in COORDINATOR_DRAFT_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return;
+        };
+        println!("coordinator draft case {name}");
+        run_coordinator_draft_case(name, &db.store).await;
+        db.drop_db().await;
+    }
+}
+
+#[test]
+fn coordinator_draft_case_list_matches_mem_store() {
+    assert_eq!(
+        COORDINATOR_DRAFT_CASES.len(),
+        15,
+        "MOD-136 M2 T2's eight, T3's six and review fix round F1's one coordinator draft cases, the \
+         count htui-core's draft_store pins for MemStore"
+    );
+}
+
+/// A turn of `htui`'s own coordinator, started as the host starts one.
+async fn htui_coordinator_turn(store: &impl WriteStore) -> htui_core::model::CoordinatorRunSpec {
+    let spec = htui_core::model::CoordinatorRunSpec::mint(
+        htui_core::model::CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    WriteStore::start_coordinator_run(store, &spec)
+        .await
+        .expect("start the coordinator's turn");
+    spec
+}
+
+/// S3: `item_draft.for_item_id` is `ON DELETE CASCADE`: deleting the item a follow-up is for
+/// takes that follow-up and leaves the turn and its other follow-ups. (The conformance case can
+/// only delete the whole project, which takes the turn too.)
+#[tokio::test]
+async fn a_follow_up_goes_with_the_item_it_is_for_by_its_foreign_key() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let turn = htui_coordinator_turn(store).await;
+    let probe = WriteStore::mint_item(
+        store,
+        new_item(
+            ids::PROJECT_HTUI,
+            ids::KIND_HTUI_FEAT,
+            "the item a follow-up is for",
+        ),
+    )
+    .await
+    .expect("mint the item");
+    let doomed = store
+        .propose_follow_up(
+            StepFence::Unleased,
+            new_draft(turn.step_id, "for the probe"),
+            probe.id,
+        )
+        .await
+        .expect("propose a follow-up for the probe");
+    let kept = store
+        .propose_follow_up(
+            StepFence::Unleased,
+            new_draft(turn.step_id, "for ANA-2"),
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect("propose a follow-up for ANA-2");
+    assert_eq!(
+        store.follow_ups_for(probe.id).await.expect("follow-ups"),
+        vec![doomed.clone()],
+        "the follow-up is pending before the delete"
+    );
+
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(probe.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("delete the probe item");
+
+    assert!(
+        store
+            .follow_ups_for(probe.id)
+            .await
+            .expect("follow-ups")
+            .is_empty(),
+        "the deleted item has no follow-up"
+    );
+    assert_eq!(
+        store.draft(doomed.id).await.expect("read the draft"),
+        None,
+        "the draft went with its item"
+    );
+    assert_eq!(
+        store.run_drafts(turn.run_id).await.expect("run drafts"),
+        vec![kept],
+        "the turn keeps its other follow-up"
+    );
+    assert!(
+        ReadStore::run(store, turn.run_id)
+            .await
+            .expect("read the run")
+            .is_some(),
+        "and the turn itself stays"
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_writer_forwards_coordinator_proposals() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    for writer in [
+        Writer::Online(db.store.clone()),
+        Writer::Memory(MemStore::demo()),
+    ] {
+        let turn = htui_coordinator_turn(&writer).await;
+        let draft = writer
+            .propose_follow_up(
+                StepFence::Unleased,
+                new_draft(turn.step_id, "forwarded"),
+                ids::HTUI_ANA_2,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: propose_follow_up: {err}", writer.label()));
+        let request = writer
+            .propose_resolution(
+                StepFence::Unleased,
+                htui_core::model::NewStatusRequest {
+                    id: StatusRequestId::new(),
+                    requested_status: Status::Closed,
+                    resolution: Some(htui_core::model::Resolution::Done),
+                    reason: "forwarded".to_owned(),
+                    step: turn.step_id,
+                },
+                ids::HTUI_ANA_2,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: propose_resolution: {err}", writer.label()));
+        assert_eq!(
+            writer
+                .follow_ups_for(ids::HTUI_ANA_2)
+                .await
+                .expect("follow_ups_for"),
+            vec![draft.clone()],
+            "{}: follow_ups_for",
+            writer.label()
+        );
+        assert_eq!(
+            writer
+                .item_pending_status_requests(ids::HTUI_ANA_2)
+                .await
+                .expect("item_pending_status_requests"),
+            vec![request],
+            "{}: the resolution is the item's request",
+            writer.label()
+        );
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: vec![ids::PROJECT_HTUI],
+        };
+        let waiting = writer.pending_drafts(&scope).await.expect("pending_drafts");
+        assert_eq!(
+            waiting
+                .iter()
+                .filter(|row| row.run_id == turn.run_id)
+                .map(|row| (&row.proposer, row.draft))
+                .collect::<Vec<_>>(),
+            vec![(
+                &htui_core::model::WaitingSubject::Coordinator(turn.owner),
+                draft.reference()
+            )],
+            "{}: pending_drafts lists it under the coordinator",
+            writer.label()
+        );
+    }
+    db.drop_db().await;
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-136 M2 T3: citation proposals, amends for an item, close-out settles them
+// ------------------------------------------------------------------------------------------
+
+/// The id, action, status, decider and whether it is decided, of every proposal row, by creation.
+async fn proposal_rows(
+    pool: &sqlx::PgPool,
+) -> Vec<(uuid::Uuid, String, String, Option<uuid::Uuid>, bool)> {
+    sqlx::query_as(
+        "SELECT id, action, status, decided_by, decided_at IS NOT NULL
+           FROM citation_proposal ORDER BY created_at, id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the proposal rows")
+}
+
+/// Reads the `citation_proposal` rows back and checks each against what the conformance case that
+/// settled them says it decided: every decided proposal has its status, the closer and a time, and
+/// another item's proposal is still pending. (No trait read lists a settled proposal.)
+async fn assert_settled(pool: &sqlx::PgPool, settled: &SettledCitationProposals) {
+    let rows = proposal_rows(pool).await;
+    for (id, status) in &settled.decided {
+        let row = rows
+            .iter()
+            .find(|row| row.0 == id.as_uuid())
+            .unwrap_or_else(|| panic!("proposal {id} is stored"));
+        assert_eq!(
+            (row.2.as_str(), row.3, row.4),
+            (status.as_str(), Some(settled.closer.as_uuid()), true),
+            "proposal {id} ({}): decided by the closer",
+            row.1
+        );
+    }
+    let theirs = rows
+        .iter()
+        .find(|row| row.0 == settled.untouched.as_uuid())
+        .expect("the other item's proposal is stored");
+    assert_eq!(
+        (theirs.2.as_str(), theirs.3, theirs.4),
+        ("pending", None, false),
+        "another item's proposal is left pending"
+    );
+}
+
+/// S5, D6: close-out of an item decides each of its pending proposals by the closer: a re-confirm
+/// by whether the close re-stamped its citation, an amend by its requirement draft's status; another
+/// item's proposal stays pending. (No trait read lists a settled proposal, so this reads the table.)
+#[tokio::test]
+async fn close_out_decides_each_citation_proposal_by_the_closer() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let settled = settle_an_items_citation_proposals(&db.store).await;
+    assert_settled(&db.pool, &settled).await;
+    // Review F1 1: the draft of the amend the close rejected is rejected by the closer in the same
+    // write, through the row update `reject_requirement_draft` makes (the status, the decider, the
+    // time and the reason), and a draft that was accepted or rejected before keeps its own.
+    // In the order the case proposes them: accepted before the close, left pending, rejected
+    // before the close.
+    let drafts: Vec<(String, Option<uuid::Uuid>, bool, Option<String>)> = sqlx::query_as(
+        "SELECT d.status, d.decided_by, d.decided_at IS NOT NULL, d.reason
+           FROM citation_proposal p JOIN requirement_draft d ON d.id = p.requirement_draft_id
+          WHERE p.item_id = $1 ORDER BY p.created_at, p.id",
+    )
+    .bind(ids::HTUI_ANA_1.as_uuid())
+    .fetch_all(&db.pool)
+    .await
+    .expect("read the amend proposals' drafts");
+    let user = Some(ids::USER.as_uuid());
+    assert_eq!(
+        drafts,
+        [
+            ("accepted".to_owned(), user, true, None),
+            (
+                "rejected".to_owned(),
+                user,
+                true,
+                Some("item closed as done".to_owned())
+            ),
+            ("rejected".to_owned(), user, true, None),
+        ],
+        "the accepted draft stays accepted, the pending one is rejected by the close, and the one \
+         rejected before keeps its own decision"
+    );
+    db.drop_db().await;
+}
+
+/// Review F1 2: close-out accepts a re-confirm proposal only when the person's re-confirm stamps the
+/// version the proposal read, on Postgres's own rows.
+#[tokio::test]
+async fn close_out_accepts_a_reconfirm_proposal_only_at_the_version_it_read() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let settled = settle_reconfirms_by_the_version_they_were_read_at(&db.store).await;
+    assert_settled(&db.pool, &settled).await;
+    db.drop_db().await;
+}
+
+/// Review F1 7: twenty-five re-confirms of one coordinator turn proposed at once; the run's advisory
+/// lock counts them one at a time, so exactly twenty land and the rest are refused with the cap.
+#[tokio::test]
+async fn citation_proposal_cap_holds_under_concurrent_proposals() {
+    use htui_core::model::{
+        CITATION_PROPOSALS_PER_RUN, CitationAction, CitationKind, CitationProposalId,
+        NewCitationProposal,
+    };
+    use htui_core::store::draft::citation_proposal_cap_reached;
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let turn = htui_coordinator_turn(store).await;
+    let head = WorkerStore::requirement(store, ids::REQ_ENT_1)
+        .await
+        .expect("read ENT-1")
+        .expect("ENT-1");
+    let answers = futures::future::join_all((0..25).map(|n| {
+        store.propose_citation(
+            StepFence::Unleased,
+            NewCitationProposal {
+                id: CitationProposalId::new(),
+                item: ids::HTUI_ANA_1,
+                requirement: ids::REQ_ENT_1,
+                kind: CitationKind::Addresses,
+                version_seen: head.version,
+                action: CitationAction::Reconfirm,
+                amend: None,
+                rationale: format!("raced {n}"),
+                step: turn.step_id,
+            },
+        )
+    }))
+    .await;
+    let (admitted, refused): (Vec<_>, Vec<_>) = answers.into_iter().partition(Result::is_ok);
+    assert_eq!(
+        admitted.len(),
+        CITATION_PROPOSALS_PER_RUN,
+        "exactly the cap lands"
+    );
+    for refusal in refused {
+        assert_eq!(
+            refusal.map(|proposal| proposal.id),
+            Err(StoreError::Constraint(citation_proposal_cap_reached())),
+            "the rest are refused with the cap"
+        );
+    }
+    assert_eq!(
+        store
+            .item_citation_proposals(ids::HTUI_ANA_1)
+            .await
+            .expect("item_citation_proposals")
+            .len(),
+        CITATION_PROPOSALS_PER_RUN,
+        "the item holds exactly the cap"
+    );
+    db.drop_db().await;
+}
+
+/// S5: a close-out that accepts follow-ups (`close_out_with_follow_ups`) settles the item's citation
+/// proposals in the same write, as `close_out_accepted` does.
+#[tokio::test]
+async fn a_close_out_with_follow_ups_settles_citation_proposals_too() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let turn = htui_coordinator_turn(store).await;
+    plant_coordinator_proposals(store, turn.run_id, turn.step_id).await;
+    let follow_up = store
+        .follow_ups_for(ids::HTUI_ANA_1)
+        .await
+        .expect("follow-ups")
+        .pop()
+        .expect("the planted follow-up");
+    let seen = WorkerStore::requirement(store, ids::REQ_ENT_1)
+        .await
+        .expect("read ENT-1")
+        .expect("ENT-1")
+        .version;
+    let accept = CloseOutAccept {
+        resolution: htui_core::model::Resolution::Done,
+        names: None,
+        reconfirm: vec![htui_core::model::AcceptedReconfirm {
+            requirement: ids::REQ_ENT_1,
+            kind: htui_core::model::CitationKind::Addresses,
+            version: seen,
+        }],
+    };
+    let summary = NewDocument {
+        id: DocumentId::new(),
+        item_id: ids::HTUI_ANA_1,
+        kind: "summary".to_owned(),
+        title: "summary of ANA-1".to_owned(),
+        body: String::new(),
+        produced_by_step_id: None,
+        created_by: ids::USER,
+        created_at: chrono::Utc::now(),
+    };
+    store
+        .close_out_with_follow_ups(
+            ids::HTUI_ANA_1,
+            &accept,
+            &CloseOutFollowUps {
+                accepted: std::iter::once((follow_up.id, ItemId::new())).collect(),
+                decided_by: ids::USER,
+                box_id: Some(ids::BOX),
+            },
+            summary,
+            &[],
+        )
+        .await
+        .expect("close ANA-1 with its follow-up");
+
+    let user = Some(ids::USER.as_uuid());
+    assert_eq!(
+        proposal_rows(&db.pool)
+            .await
+            .into_iter()
+            .map(|row| (row.1, row.2, row.3, row.4))
+            .collect::<Vec<_>>(),
+        vec![
+            ("reconfirm".to_owned(), "accepted".to_owned(), user, true),
+            ("amend".to_owned(), "rejected".to_owned(), user, true),
+        ],
+        "the re-confirmed citation's proposal is accepted, the amend whose draft is pending rejected"
+    );
+    db.drop_db().await;
+}
+
+/// S1, S3: a proposal goes with the requirement draft it carries and with its item, by their
+/// foreign keys, and the turn that proposed it stays.
+#[tokio::test]
+async fn a_citation_proposal_goes_with_its_draft_and_its_item_by_foreign_keys() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let turn = htui_coordinator_turn(store).await;
+    plant_coordinator_proposals(store, turn.run_id, turn.step_id).await;
+    assert_eq!(
+        proposal_rows(&db.pool)
+            .await
+            .into_iter()
+            .map(|row| row.1)
+            .collect::<Vec<_>>(),
+        ["reconfirm", "amend"],
+        "both proposals are stored"
+    );
+
+    sqlx::query("DELETE FROM requirement_draft WHERE for_item_id = $1")
+        .bind(ids::HTUI_ANA_1.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("delete the amend's requirement draft");
+    assert_eq!(
+        proposal_rows(&db.pool)
+            .await
+            .into_iter()
+            .map(|row| row.1)
+            .collect::<Vec<_>>(),
+        ["reconfirm"],
+        "the amend proposal went with its requirement draft"
+    );
+
+    let probe = WriteStore::mint_item(
+        store,
+        new_item(ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "a probe item"),
+    )
+    .await
+    .expect("mint the probe");
+    WriteStore::cite(
+        store,
+        probe.id,
+        ids::REQ_ENT_2,
+        htui_core::model::CitationKind::Addresses,
+        None,
+    )
+    .await
+    .expect("cite ENT-2");
+    let moved = WriteStore::amend_requirement(
+        store,
+        ids::REQ_ENT_2,
+        1,
+        htui_core::model::RequirementPatch {
+            body: Some("moved past the citation".to_owned()),
+            author_id: ids::USER,
+            box_id: Some(ids::BOX),
+            reason: "amended".to_owned(),
+            ..htui_core::model::RequirementPatch::default()
+        },
+        ids::HTUI_ANA_2,
+    )
+    .await
+    .expect("amend ENT-2");
+    assert!(
+        matches!(moved, htui_core::model::RequirementUpdate::Updated(_)),
+        "the head moves past the probe's stamp"
+    );
+    let ent_2 = WorkerStore::requirement(store, ids::REQ_ENT_2)
+        .await
+        .expect("read ENT-2")
+        .expect("ENT-2");
+    store
+        .propose_citation(
+            StepFence::Unleased,
+            htui_core::model::NewCitationProposal {
+                id: htui_core::model::CitationProposalId::new(),
+                item: probe.id,
+                requirement: ids::REQ_ENT_2,
+                kind: htui_core::model::CitationKind::Addresses,
+                version_seen: ent_2.version,
+                action: htui_core::model::CitationAction::Reconfirm,
+                amend: None,
+                rationale: "the probe's".to_owned(),
+                step: turn.step_id,
+            },
+        )
+        .await
+        .expect("propose for the probe");
+    assert_eq!(
+        proposal_rows(&db.pool).await.len(),
+        2,
+        "the probe's proposal is stored beside ANA-1's"
+    );
+
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(probe.id.as_uuid())
+        .execute(&db.pool)
+        .await
+        .expect("delete the probe item");
+    assert_eq!(
+        proposal_rows(&db.pool).await.len(),
+        1,
+        "the probe's proposal went with its item; ANA-1's stays"
+    );
+    assert!(
+        ReadStore::run(store, turn.run_id)
+            .await
+            .expect("read the run")
+            .is_some(),
+        "and the turn itself stays"
+    );
+    db.drop_db().await;
+}
+
+/// S10: the reads a trait does not carry (the queue runner's `ready_items` and the Queue pane's
+/// `queue_rows`) answer what they answered before a coordinator's proposals were planted.
+#[tokio::test]
+async fn coordinator_proposals_leave_the_queue_reads_alone() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let turn = htui_coordinator_turn(store).await;
+    let scope = Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+    };
+    let reads = || async {
+        (
+            format!(
+                "{:?}",
+                store.ready_items(&scope, ids::BOX).await.expect("ready")
+            ),
+            format!(
+                "{:?}",
+                store.queue_rows(ids::BOX).await.expect("queue rows")
+            ),
+        )
+    };
+    let before = reads().await;
+    plant_coordinator_proposals(store, turn.run_id, turn.step_id).await;
+    assert_eq!(
+        before,
+        reads().await,
+        "the queue reads do not see a proposal"
+    );
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_writer_forwards_citation_proposals() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    for writer in [
+        Writer::Online(db.store.clone()),
+        Writer::Memory(MemStore::demo()),
+    ] {
+        let turn = htui_coordinator_turn(&writer).await;
+        let ent_1 = WorkerStore::requirement(&writer, ids::REQ_ENT_1)
+            .await
+            .unwrap_or_else(|err| panic!("{}: read ENT-1: {err}", writer.label()))
+            .expect("ENT-1");
+        let proposal = writer
+            .propose_citation(
+                StepFence::Unleased,
+                htui_core::model::NewCitationProposal {
+                    id: htui_core::model::CitationProposalId::new(),
+                    item: ids::HTUI_ANA_1,
+                    requirement: ids::REQ_ENT_1,
+                    kind: htui_core::model::CitationKind::Addresses,
+                    version_seen: ent_1.version,
+                    action: htui_core::model::CitationAction::Amend,
+                    amend: Some((
+                        DraftId::new(),
+                        htui_core::model::CitationAmend {
+                            body: Some("Forwarded.".to_owned()),
+                            rationale: None,
+                            priority: None,
+                        },
+                    )),
+                    rationale: "forwarded".to_owned(),
+                    step: turn.step_id,
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: propose_citation: {err}", writer.label()));
+        assert_eq!(
+            writer
+                .item_citation_proposals(ids::HTUI_ANA_1)
+                .await
+                .expect("item_citation_proposals"),
+            vec![proposal.clone()],
+            "{}: item_citation_proposals",
+            writer.label()
+        );
+        let draft = proposal.requirement_draft.expect("the amend's draft");
+        assert_eq!(
+            writer
+                .requirement_draft(draft.id)
+                .await
+                .expect("requirement_draft")
+                .map(|row| row.reference()),
+            Some(draft),
+            "{}: the amend's requirement draft is written with it",
+            writer.label()
+        );
+    }
+    db.drop_db().await;
 }

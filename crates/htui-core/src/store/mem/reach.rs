@@ -658,6 +658,34 @@ impl State {
                 }
             }
         }
+        // MOD-136 M2 S3: a draft proposed for an item goes with that item (`for_item_id ... ON
+        // DELETE CASCADE`), of either kind; the `for` map then forgets every draft that is gone.
+        let for_gone: Vec<crate::model::DraftId> = self
+            .draft_for
+            .iter()
+            .filter(|(_, item)| gone.items.contains(item))
+            .map(|(draft, _)| *draft)
+            .collect();
+        self.drafts.retain(|row| !for_gone.contains(&row.id));
+        self.requirement_drafts
+            .retain(|id, _| !for_gone.contains(id));
+        let (drafts, requirement_drafts) = (&self.drafts, &self.requirement_drafts);
+        self.draft_for.retain(|id, _| {
+            requirement_drafts.contains_key(id) || drafts.iter().any(|row| row.id == *id)
+        });
+        // MOD-136 M2 S3: a citation proposal goes with its item, its run, its step, its cited
+        // requirement (the foreign key to the citation cascades) and its requirement draft (all
+        // `ON DELETE CASCADE`); the drafts above are already settled.
+        let requirement_drafts = &self.requirement_drafts;
+        self.citation_proposals.retain(|_, row| {
+            !gone.items.contains(&row.item_id)
+                && !gone.runs.contains(&row.run_id)
+                && !row.step_id.is_some_and(|step| gone.steps.contains(&step))
+                && !gone.requirements.contains(&row.requirement_id)
+                && row
+                    .requirement_draft
+                    .is_none_or(|draft| requirement_drafts.contains_key(&draft.id))
+        });
         // MOD-154 D1: a status request goes with its item, its run, and its step (`ON DELETE CASCADE`).
         self.status_requests.retain(|_, row| {
             !gone.items.contains(&row.item_id)

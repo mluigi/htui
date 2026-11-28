@@ -18,7 +18,7 @@ use htui_core::clock::{Clock, SystemClock};
 use htui_core::model::Transport;
 use htui_core::scrub::{MinimalScrubber, Scrubber};
 use htui_orch::secrets::StepEnv;
-use htui_orch::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
+use htui_orch::tools::{RunStarter, ToolHost, ToolHostError, ToolLease, ToolScope};
 use htui_orch::verify::CommandShell;
 use serde_json::{Value, json};
 use tokio::io::{
@@ -79,6 +79,8 @@ struct Config {
     /// D12: `None` leaves `search_concepts` unadvertised; MOD-160 D5: so does a search whose
     /// `offered()` is false when a session opens.
     search: Option<Arc<dyn ConceptSearch>>,
+    /// MOD-136 M2 S9: `None` leaves `item_enqueue` unadvertised.
+    starter: Option<Arc<dyn RunStarter>>,
     /// The absolute binary the agent starts as `<binary> mcp`.
     binary: PathBuf,
     /// Every text a tool persists or returns is scrubbed first (I-5).
@@ -101,6 +103,8 @@ pub(crate) struct Session<S> {
     pub(crate) cancel: CancellationToken,
     /// D12: the concept index, when the host has one and offered it at `open` (MOD-160 D5).
     pub(crate) search: Option<Arc<dyn ConceptSearch>>,
+    /// MOD-136 M2 S9: how `item_enqueue` starts a run, when the host has a way to.
+    pub(crate) starter: Option<Arc<dyn RunStarter>>,
     /// I-5: the host's scrubber, with the step env's mask over it (MOD-117 D8: the host-wide
     /// scrubber knows no run secret).
     pub(crate) scrubber: Arc<dyn Scrubber>,
@@ -258,6 +262,7 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
                 listener: StdMutex::new(None),
                 config: StdMutex::new(Config {
                     search: None,
+                    starter: None,
                     binary,
                     scrubber: Arc::new(MinimalScrubber::new([])),
                     clock: Arc::new(SystemClock),
@@ -270,6 +275,14 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
     #[must_use]
     pub fn with_search(self, search: Arc<dyn ConceptSearch>) -> Self {
         lock(&self.inner.config).search = Some(search);
+        self
+    }
+
+    /// MOD-136 M2 S9: attaches the way `item_enqueue` starts a run, which a person allows first.
+    /// Without one the tool is not offered to any session.
+    #[must_use]
+    pub fn with_starter(self, starter: Arc<dyn RunStarter>) -> Self {
+        lock(&self.inner.config).starter = Some(starter);
         self
     }
 
@@ -353,6 +366,7 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
             // MOD-160 D5: the offer is read once, now; `offered()` takes only its own lock and
             // awaits nothing (`R-NF-3`). A session not offered the tool holds no index at all.
             let search = config.search.clone().filter(|search| search.offered());
+            let starter = config.starter.clone();
             let session = Session {
                 scope,
                 store,
@@ -360,8 +374,10 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
                 cancel: CancellationToken::new(),
                 caps: HostCaps {
                     search: search.is_some(),
+                    enqueue: starter.is_some(),
                 },
                 search,
+                starter,
                 scrubber: env.layered(Arc::clone(&config.scrubber)),
                 clock: Arc::clone(&config.clock),
                 command_slot: Arc::new(tokio::sync::Semaphore::new(1)),

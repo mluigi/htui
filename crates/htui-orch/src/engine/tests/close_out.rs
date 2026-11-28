@@ -2,6 +2,14 @@
 
 use super::*;
 
+use htui_core::model::{
+    CitationAction, CitationAmend, CitationProposalId, CoordinatorOwner, CoordinatorRunSpec,
+    NewCitationProposal, NewStatusRequest, StatusRequestId,
+};
+use htui_core::store::DraftStore as _;
+
+use crate::closeout;
+
 /// MOD-4 plan D167's first confirmation counts what `CloseOut` would write, and is refused
 /// while a run of the item is live.
 #[tokio::test]
@@ -1001,4 +1009,470 @@ async fn close_out_refuses_a_decided_follow_up_and_writes_nothing() {
     let row = harness.orch.item(ids::HTUI_ANA_1).await;
     assert_eq!((row.status, row.resolution), (Status::Open, None));
     assert_eq!(summaries_of_ana_1(&harness).await, summaries, "no summary");
+}
+
+/// MOD-136 M2 T4: a coordinator's turn of `htui`, started as M1's host starts one. Answers its
+/// step, which proposes under `StepFence::Unleased`.
+async fn coordinator_step(harness: &Harness) -> StepId {
+    let spec = CoordinatorRunSpec::mint(
+        CoordinatorOwner::Project(ids::PROJECT_HTUI),
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    harness
+        .orch
+        .store
+        .start_coordinator_run(&spec)
+        .await
+        .expect("the project has no live turn yet");
+    spec.step_id
+}
+
+/// MOD-136 M2 T4: a follow-up draft `step`'s coordinator turn proposes for `for_item`.
+async fn follow_up_for(
+    harness: &Harness,
+    step: StepId,
+    title: &str,
+    for_item: htui_core::model::ItemId,
+) -> htui_core::model::Draft {
+    harness
+        .orch
+        .store
+        .propose_follow_up(
+            StepFence::Unleased,
+            htui_core::model::NewDraft {
+                id: htui_core::model::DraftId::new(),
+                project_id: ids::PROJECT_HTUI,
+                kind_id: ids::KIND_HTUI_FEAT,
+                title: title.to_owned(),
+                body: format!("why {title}"),
+                step,
+            },
+            for_item,
+        )
+        .await
+        .expect("the item is open and below the coordinator")
+}
+
+/// MOD-136 M2 T4 (S5): a follow-up a coordinator's turn proposed for the item is in the
+/// preview's `follow_ups` beside an item run's draft, by number and once; one it proposed for
+/// another item, or for no item, is not.
+#[tokio::test]
+async fn close_out_preview_lists_a_coordinators_follow_up_for_the_item() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    harness_engine!(harness.orch, engine);
+    let first = follow_up_for(&harness, step, "coordinator first", ids::HTUI_ANA_1).await;
+    let second = ana_1_follow_up(&harness, "item run second").await;
+    let third = follow_up_for(&harness, step, "coordinator third", ids::HTUI_ANA_1).await;
+    let other_item = follow_up_for(&harness, step, "for ANA-2", ids::HTUI_ANA_2).await;
+    let untargeted = proposed_by(&harness, step, "for no item").await;
+    assert!(
+        first.number < second.number && second.number < third.number,
+        "numbers are minted in proposal order"
+    );
+
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(
+        preview
+            .follow_ups
+            .iter()
+            .map(|follow_up| follow_up.draft.id)
+            .collect::<Vec<_>>(),
+        [first.id, second.id, third.id],
+        "the item run's draft and the coordinator's two, by number, once each (not `{:?}` of `ANA-2` \
+         nor `{:?}`, which is for no item)",
+        other_item.id,
+        untargeted.id
+    );
+    for follow_up in &preview.follow_ups {
+        assert_eq!(
+            (
+                follow_up.target_slug.as_str(),
+                follow_up.kind_prefix.as_deref()
+            ),
+            ("htui", Some("FEAT")),
+            "{follow_up:?}"
+        );
+        assert!(follow_up.acceptable());
+    }
+}
+
+/// MOD-136 M2 T4 (S5): `CloseOut` accepts a follow-up a coordinator proposed for the item: the
+/// draft is decided by the closer, the item it mints is linked `origin` to the closed item.
+#[tokio::test]
+async fn close_out_mints_a_follow_up_a_coordinator_proposed_for_the_item() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    let draft = follow_up_for(&harness, step, "coordinator follow-up", ids::HTUI_ANA_1).await;
+    let resolution = harness
+        .orch
+        .store
+        .close_out_checklist(ids::HTUI_ANA_1)
+        .await
+        .expect("MemStore never fails a read")
+        .proposed;
+    let outcome = harness
+        .dispatch(Command::CloseOut {
+            item: ids::HTUI_ANA_1,
+            resolution,
+            names: None,
+            reconfirm: vec![],
+            follow_ups: vec![draft.id],
+        })
+        .await
+        .expect("the draft is pending and proposed for `ANA-1`");
+    assert!(
+        matches!(outcome, CommandOutcome::ClosedOut { item, .. } if item == ids::HTUI_ANA_1),
+        "{outcome:?}"
+    );
+    let decided = draft_now(&harness, draft.id).await;
+    assert_eq!(
+        (decided.status, decided.decided_by),
+        (
+            htui_core::model::DraftStatus::Accepted,
+            Some(harness.orch.user())
+        )
+    );
+    let minted = decided.item_id.expect("an accepted draft names its item");
+    assert_eq!(harness.orch.item(minted).await.title, draft.title);
+    let links = harness
+        .orch
+        .store
+        .links(minted, 1)
+        .await
+        .expect("MemStore never fails a read");
+    assert!(
+        links.edges.iter().any(|edge| edge.kind == LinkKind::Origin
+            && edge.from_item_id == minted
+            && edge.to_item_id == ids::HTUI_ANA_1),
+        "{:?}",
+        links.edges
+    );
+}
+
+/// MOD-136 M2 T4 (S5, MOD-154 D6 path): the `closed` request a coordinator's turn proposed for
+/// the item is the preview's `status_request` and its `resolution`, as an item run's is.
+#[tokio::test]
+async fn close_out_preview_proposes_a_coordinators_closed_resolution() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    harness_engine!(harness.orch, engine);
+    let before = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_ne!(
+        before.resolution,
+        Resolution::Withdrawn,
+        "the checklist proposes another resolution"
+    );
+    assert!(before.status_request.is_none());
+
+    let request = harness
+        .orch
+        .store
+        .propose_resolution(
+            StepFence::Unleased,
+            NewStatusRequest {
+                id: StatusRequestId::new(),
+                requested_status: Status::Closed,
+                resolution: Some(Resolution::Withdrawn),
+                reason: "the coordinator saw it superseded".to_owned(),
+                step,
+            },
+            ids::HTUI_ANA_1,
+        )
+        .await
+        .expect("the item is open and below the coordinator");
+
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(preview.resolution, Resolution::Withdrawn);
+    let proposed = preview.status_request.expect("the coordinator's request");
+    assert_eq!(
+        (
+            proposed.id,
+            proposed.resolution,
+            proposed.reason.as_str(),
+            proposed.step_label
+        ),
+        (
+            request.id,
+            Some(Resolution::Withdrawn),
+            "the coordinator saw it superseded",
+            None
+        ),
+        "the coordinator's step is no step of the item's runs, so it has no label"
+    );
+}
+
+/// MOD-136 M2 T4: a proposal to `action` on `ANA-1`'s suspect `addresses` citation of
+/// `R-ENT-1`, read at `version`; an amend carries a new body.
+fn ent_1_proposal(
+    step: StepId,
+    action: CitationAction,
+    version: i32,
+    rationale: &str,
+) -> NewCitationProposal {
+    NewCitationProposal {
+        id: CitationProposalId::new(),
+        item: ids::HTUI_ANA_1,
+        requirement: ids::REQ_ENT_1,
+        kind: htui_core::model::CitationKind::Addresses,
+        version_seen: version,
+        action,
+        amend: (action == CitationAction::Amend).then(|| {
+            (
+                htui_core::model::DraftId::new(),
+                CitationAmend {
+                    body: Some("Every entity carries a stable key.".to_owned()),
+                    rationale: None,
+                    priority: None,
+                },
+            )
+        }),
+        rationale: rationale.to_owned(),
+        step,
+    }
+}
+
+/// MOD-136 M2 T4 (S5, D6): a re-confirm proposal on a suspect citation is in the preview's
+/// `citation_proposals`, the newest of two wins, and the citation stays suspect: the person's
+/// re-confirm is the only write.
+#[tokio::test]
+async fn close_out_preview_carries_the_newest_citation_proposal() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    harness_engine!(harness.orch, engine);
+    let ent_1 = ana_1_ent_1(&harness).await;
+    let version = ent_1.requirement.version;
+    assert!(
+        engine
+            .close_out_preview(ids::HTUI_ANA_1)
+            .await
+            .expect("an open item with no live run")
+            .citation_proposals
+            .is_empty(),
+        "nothing proposed yet"
+    );
+    for rationale in ["the first reading", "the second reading"] {
+        harness
+            .orch
+            .store
+            .propose_citation(
+                StepFence::Unleased,
+                ent_1_proposal(step, CitationAction::Reconfirm, version, rationale),
+            )
+            .await
+            .expect("a suspect citation read at its head");
+    }
+
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(
+        preview.citation_proposals,
+        [closeout::ProposedCitation {
+            requirement: ids::REQ_ENT_1,
+            kind: htui_core::model::CitationKind::Addresses,
+            action: CitationAction::Reconfirm,
+            draft: None,
+            rationale: "the second reading".to_owned(),
+        }],
+        "the newest proposal of the one suspect citation"
+    );
+    assert_eq!(
+        ana_1_ent_1(&harness).await,
+        ent_1,
+        "still suspect and unstamped: a proposal re-confirms nothing"
+    );
+}
+
+/// MOD-136 M2 T4 (S5): a proposal whose citation was re-confirmed since is no longer suspect,
+/// so the preview drops it though the store still holds it pending.
+#[tokio::test]
+async fn close_out_preview_drops_a_proposal_for_a_citation_no_longer_suspect() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    harness_engine!(harness.orch, engine);
+    let version = ana_1_ent_1(&harness).await.requirement.version;
+    harness
+        .orch
+        .store
+        .propose_citation(
+            StepFence::Unleased,
+            ent_1_proposal(step, CitationAction::Reconfirm, version, "still holds"),
+        )
+        .await
+        .expect("a suspect citation read at its head");
+    assert_eq!(
+        engine
+            .close_out_preview(ids::HTUI_ANA_1)
+            .await
+            .expect("an open item with no live run")
+            .citation_proposals
+            .len(),
+        1,
+        "shown while the citation is suspect"
+    );
+
+    harness
+        .orch
+        .store
+        .reconfirm(
+            ids::HTUI_ANA_1,
+            ids::REQ_ENT_1,
+            htui_core::model::CitationKind::Addresses,
+        )
+        .await
+        .expect("the citation is live");
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert!(preview.checklist.suspect.is_empty(), "re-confirmed");
+    assert!(
+        preview.citation_proposals.is_empty(),
+        "{:?}",
+        preview.citation_proposals
+    );
+    assert_eq!(
+        harness
+            .orch
+            .store
+            .item_citation_proposals(ids::HTUI_ANA_1)
+            .await
+            .expect("MemStore never fails a read")
+            .len(),
+        1,
+        "the store still holds it pending: the preview drops it"
+    );
+}
+
+/// MOD-136 M2 F2 (S5): a proposal read at a version the requirement has since left is not shown,
+/// the checklist would present a re-confirm of a text the coordinator never read; one read at the
+/// new head is.
+#[tokio::test]
+async fn close_out_preview_drops_a_proposal_read_at_a_version_the_requirement_has_left() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    harness_engine!(harness.orch, engine);
+    let version = ana_1_ent_1(&harness).await.requirement.version;
+    harness
+        .orch
+        .store
+        .propose_citation(
+            StepFence::Unleased,
+            ent_1_proposal(step, CitationAction::Reconfirm, version, "the old text"),
+        )
+        .await
+        .expect("a suspect citation read at its head");
+    let amended = harness
+        .orch
+        .store
+        .amend_requirement(
+            ids::REQ_ENT_1,
+            version,
+            htui_core::model::RequirementPatch {
+                body: Some("Every entity carries a key.".to_owned()),
+                rationale: None,
+                priority: None,
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "amended".to_owned(),
+            },
+            ids::HTUI_FEAT_3,
+        )
+        .await
+        .expect("the amend answers");
+    assert!(matches!(
+        amended,
+        htui_core::model::RequirementUpdate::Updated(_)
+    ));
+
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(
+        preview.checklist.suspect.len(),
+        1,
+        "the citation is still suspect"
+    );
+    assert!(
+        preview.citation_proposals.is_empty(),
+        "{:?}",
+        preview.citation_proposals
+    );
+
+    harness
+        .orch
+        .store
+        .propose_citation(
+            StepFence::Unleased,
+            ent_1_proposal(step, CitationAction::Reconfirm, version + 1, "the new text"),
+        )
+        .await
+        .expect("a suspect citation read at its head");
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(
+        preview
+            .citation_proposals
+            .iter()
+            .map(|shown| shown.rationale.as_str())
+            .collect::<Vec<_>>(),
+        ["the new text"],
+        "the one read at the head the requirement stands at"
+    );
+}
+
+/// MOD-136 M2 T4 (S5): an amend proposal carries its requirement draft's reference.
+#[tokio::test]
+async fn close_out_preview_names_an_amend_proposals_draft() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    harness_engine!(harness.orch, engine);
+    let version = ana_1_ent_1(&harness).await.requirement.version;
+    let new = ent_1_proposal(step, CitationAction::Amend, version, "the text is wrong");
+    let (draft_id, _) = new.amend.clone().expect("an amend carries its fields");
+    harness
+        .orch
+        .store
+        .propose_citation(StepFence::Unleased, new)
+        .await
+        .expect("a suspect citation read at its head");
+    let draft = harness
+        .orch
+        .store
+        .requirement_draft(draft_id)
+        .await
+        .expect("MemStore never fails a read")
+        .expect("the amend wrote its requirement draft");
+
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(
+        preview.citation_proposals,
+        [closeout::ProposedCitation {
+            requirement: ids::REQ_ENT_1,
+            kind: htui_core::model::CitationKind::Addresses,
+            action: CitationAction::Amend,
+            draft: Some(draft.reference()),
+            rationale: "the text is wrong".to_owned(),
+        }]
+    );
 }

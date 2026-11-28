@@ -595,6 +595,14 @@ struct State {
     /// MOD-154 D1: `status_request`, by id. Goes with its item, its run, and its step (`ON DELETE
     /// CASCADE`). No fixture loads one.
     status_requests: BTreeMap<crate::model::StatusRequestId, crate::model::StatusRequest>,
+    /// MOD-136 M2 S3: the item a coordinator's proposal is for (`item_draft.for_item_id`,
+    /// `requirement_draft.for_item_id`), by draft id: both draft kinds share the id space. Goes
+    /// with its draft and with its item (`ON DELETE CASCADE`); an item run's draft has none.
+    draft_for: BTreeMap<crate::model::DraftId, ItemId>,
+    /// MOD-136 M2 S3: `citation_proposal`, by id. Goes with its item, its run, its step, its
+    /// cited requirement (the foreign key to the citation cascades) and its requirement draft
+    /// (`ON DELETE CASCADE`). No fixture loads one.
+    citation_proposals: BTreeMap<crate::model::CitationProposalId, crate::model::CitationProposal>,
     /// MOD-117 M1 plan D4: `component_kind`, by id. Global; `MemStore::from_demo` applies the
     /// bundled catalogue, as `PgStore::bootstrap` seeds it (plan D10).
     component_kinds: BTreeMap<crate::model::ComponentKindId, crate::model::ComponentKind>,

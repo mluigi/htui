@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO item_draft (id, project_id, kind_id, title, body, run_id, step_id)\n               VALUES ($1, $2, $3, $4, $5, $6, $7)\n               RETURNING id         AS \"id: DraftId\",\n                         number,\n                         project_id AS \"project_id: ProjectId\",\n                         kind_id    AS \"kind_id: ItemKindId\",\n                         title,\n                         body,\n                         run_id     AS \"run_id: RunId\",\n                         step_id    AS \"step_id: StepId\",\n                         status     AS \"status: DraftStatus\",\n                         item_id    AS \"item_id: ItemId\",\n                         decided_by AS \"decided_by: UserId\",\n                         decided_at,\n                         reason,\n                         created_at",
+  "query": "SELECT id         AS \"id: DraftId\",\n                      number,\n                      project_id AS \"project_id: ProjectId\",\n                      kind_id    AS \"kind_id: ItemKindId\",\n                      title,\n                      body,\n                      run_id     AS \"run_id: RunId\",\n                      step_id    AS \"step_id: StepId\",\n                      status     AS \"status: DraftStatus\",\n                      item_id    AS \"item_id: ItemId\",\n                      decided_by AS \"decided_by: UserId\",\n                      decided_at,\n                      reason,\n                      created_at\n                 FROM item_draft\n                WHERE for_item_id = $1 AND status = 'pending'\n                ORDER BY number",
   "describe": {
     "columns": [
       {
@@ -160,12 +160,6 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid",
-        "Uuid",
-        "Uuid",
-        "Text",
-        "Text",
-        "Uuid",
         "Uuid"
       ]
     },
@@ -186,5 +180,5 @@
       false
     ]
   },
-  "hash": "fc8cd674c6cce6d132665587a1483e6821a3424aa68e6c8b561ab4443c42ec02"
+  "hash": "2f4cfe244e026e1d63288dc048464edc4ec981c453d1a038a5578885f43b3978"
 }

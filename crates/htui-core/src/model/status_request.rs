@@ -87,7 +87,9 @@ pub struct NewStatusRequest {
     pub resolution: Option<Resolution>,
     /// Why the step proposes this status change; the store trims it.
     pub reason: String,
-    /// The proposing step, whose run must be an item's.
+    /// The proposing step. `propose_status_request` takes an item run's step; a coordinator
+    /// turn's step proposes through
+    /// [`DraftStore::propose_resolution`](crate::store::DraftStore::propose_resolution).
     pub step: StepId,
 }
 

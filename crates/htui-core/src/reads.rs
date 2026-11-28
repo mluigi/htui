@@ -1,7 +1,8 @@
 //! The agent's workspace reads (MOD-112 M1): what `item_query` and `item_read` answer.
 //!
 //! The assembly behind the read tools, generic over [`WorkerStore`] and free of MCP types, so
-//! MOD-136's coordinator and M2's document and requirement reads share it. Every read is bounded
+//! MOD-136's coordinator (its own reads, below its projects, are [`coordinator`]) and M2's
+//! document and requirement reads share it. Every read is bounded
 //! by a [`ReadReach`] the host resolves per call ([`WorkerStore::read_reach`]): a key outside it
 //! reads exactly like a missing one (plan D6), and a linked item outside it is the prompt's
 //! `R-PRM-2` stub ([`stub_line`]). Everything returned goes through [`scrub_read`] (plan D10),
@@ -25,6 +26,7 @@ use crate::prompt::render::{one_line_title, stub_line};
 use crate::scrub::{Scrubber, Unmasked};
 use crate::store::{DraftStore, StoreError, WorkerStore};
 
+pub mod coordinator;
 pub mod document;
 pub mod requirement;
 pub mod requirement_propose;

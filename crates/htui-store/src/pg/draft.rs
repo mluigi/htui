@@ -11,13 +11,18 @@
 
 use htui_core::model::item_spec::parse_title;
 use htui_core::model::{
-    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CloseOutAccept,
-    CloseOutFollowUps, CloseOutWritten, DRAFTS_PER_RUN, Draft, DraftId, DraftRef, DraftStatus,
-    DraftSubject, ItemId, ItemKindId, LinkKind, NewDocument, NewDraft, NewItem,
-    NewRequirementDraft, NewStatusRequest, ProjectId, RunId, RunStepCommit, Scope, StatusRequest,
-    StatusRequestId, StepId, StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest,
+    AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, CitationProposal,
+    CloseOutAccept, CloseOutFollowUps, CloseOutWritten, CoordinatorOwner, DRAFTS_PER_RUN, Draft,
+    DraftId, DraftRef, DraftStatus, DraftSubject, ItemId, ItemKindId, LinkKind,
+    NewCitationProposal, NewDocument, NewDraft, NewItem, NewRequirementDraft, NewStatusRequest,
+    ProjectId, RunId, RunKind, RunStepCommit, Scope, Status, StatusRequest, StatusRequestId,
+    StepId, StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest, WaitingSubject,
+    WorkspaceId,
 };
-use htui_core::store::draft::draft_reason_refusal;
+use htui_core::store::draft::{
+    coordinator_target_not_below, draft_reason_refusal, proposal_for_needs_a_coordinator,
+    status_request_item_closed,
+};
 use htui_core::store::{
     DraftStore, Result, StepFence, StoreError, draft_body_refusal, draft_cap_reached,
     draft_decided, draft_needs_an_item_run, draft_title_refusal, follow_up_has_no_kind,
@@ -26,6 +31,7 @@ use htui_core::store::{
 use uuid::Uuid;
 
 use super::PgStore;
+use super::citation_proposal;
 use super::requirement_draft;
 use super::status_request;
 use super::write::{
@@ -34,14 +40,15 @@ use super::write::{
 use crate::error::map_sqlx;
 
 /// The draft `id` locked for its decision (`FOR UPDATE OF d`): its reference, its status and
-/// the proposing run's item. `NotFound item_draft` for an unknown id, `draft_decided` for a
+/// the item it was proposed for: the proposing run's item, else the item a coordinator's turn
+/// proposed it for (MOD-136 M2 S5). `NotFound item_draft` for an unknown id, `draft_decided` for a
 /// decided one; the lock is held to the caller's commit, so a second decision waits for the
 /// first and then reads it decided.
 async fn lock_pending(conn: &mut sqlx::PgConnection, id: DraftId) -> Result<Option<ItemId>> {
     let row = sqlx::query!(
         r#"SELECT d.number,
                   d.status  AS "status: DraftStatus",
-                  r.item_id AS "run_item?: ItemId"
+                  COALESCE(r.item_id, d.for_item_id) AS "run_item?: ItemId"
              FROM item_draft d JOIN run r ON r.id = d.run_id
             WHERE d.id = $1
               FOR UPDATE OF d"#,
@@ -82,6 +89,119 @@ async fn kind_project(conn: &mut sqlx::PgConnection, id: ItemKindId) -> Result<O
     .map_err(map_sqlx)
 }
 
+/// MOD-136 M2 S4: the coordinator whose turn `run` is, and the project it runs in: `run.kind`,
+/// `run.project_id` and the project's `owner_workspace_id`, read on the caller's transaction
+/// (`step_scope` answers no kind). `None` for an item run and for a chat run.
+pub(super) async fn coordinator_of(
+    conn: &mut sqlx::PgConnection,
+    run: RunId,
+) -> Result<Option<(CoordinatorOwner, ProjectId)>> {
+    let row = sqlx::query!(
+        r#"SELECT r.kind                 AS "kind: RunKind",
+                  r.item_id              AS "item_id?: ItemId",
+                  r.project_id           AS "project_id: ProjectId",
+                  p.owner_workspace_id   AS "owner_workspace_id?: WorkspaceId"
+             FROM run r JOIN project p ON p.id = r.project_id
+            WHERE r.id = $1"#,
+        run.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(row
+        .filter(|row| row.kind == RunKind::Coordinator && row.item_id.is_none())
+        .map(|row| {
+            let owner = match row.owner_workspace_id {
+                Some(workspace) => CoordinatorOwner::Workspace {
+                    workspace,
+                    scope_row: row.project_id,
+                },
+                None => CoordinatorOwner::Project(row.project_id),
+            };
+            (owner, row.project_id)
+        }))
+}
+
+/// MOD-136 M2 S4, after the step and fence: the run is a coordinator's turn
+/// ([`proposal_for_needs_a_coordinator`]), and `for_item` exists (`NotFound item`), is below the
+/// coordinator (in M2: in the project the turn runs in, [`coordinator_target_not_below`]) and is
+/// not closed ([`status_request_item_closed`]). The item is read `FOR SHARE`, so it cannot be
+/// deleted before the proposal commits.
+pub(super) async fn require_coordinator_target(
+    conn: &mut sqlx::PgConnection,
+    run: RunId,
+    for_item: ItemId,
+) -> Result<()> {
+    let Some((_, turn_project)) = coordinator_of(&mut *conn, run).await? else {
+        return Err(StoreError::Constraint(proposal_for_needs_a_coordinator()));
+    };
+    let item = sqlx::query!(
+        r#"SELECT i.key        AS "key!",
+                  i.project_id AS "project_id: ProjectId",
+                  i.status     AS "status: Status"
+             FROM item i
+            WHERE i.id = $1
+              FOR SHARE OF i"#,
+        for_item.as_uuid(),
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx)?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "item",
+        id: for_item.to_string(),
+    })?;
+    if item.project_id != turn_project {
+        let slug = sqlx::query_scalar!(
+            r#"SELECT slug FROM project WHERE id = $1"#,
+            turn_project.as_uuid(),
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+        return Err(StoreError::Constraint(coordinator_target_not_below(
+            &item.key, &slug,
+        )));
+    }
+    if item.status == Status::Closed {
+        return Err(StoreError::Constraint(status_request_item_closed(
+            &item.key,
+        )));
+    }
+    Ok(())
+}
+
+/// MOD-136 M2 S6: who a pending draft's run is on the waiting list: the item run's item (with the
+/// key parts the list sorts by), or a coordinator turn's owner (`owner_workspace_id` is its
+/// project's, so a scope row's turn is the workspace's). A run of neither kind is none.
+pub(super) fn waiting_proposer(
+    item: (Option<ItemId>, Option<String>, Option<String>, Option<i32>),
+    run_kind: RunKind,
+    owner_workspace_id: Option<WorkspaceId>,
+    project: ProjectId,
+) -> Option<WaitingSubject> {
+    match item {
+        (Some(item), Some(item_key), Some(key_prefix), Some(key_number)) => {
+            Some(WaitingSubject::Item {
+                item,
+                item_key,
+                key_prefix,
+                key_number,
+            })
+        }
+        (None, ..) if run_kind == RunKind::Coordinator => {
+            Some(WaitingSubject::Coordinator(match owner_workspace_id {
+                Some(workspace) => CoordinatorOwner::Workspace {
+                    workspace,
+                    scope_row: project,
+                },
+                None => CoordinatorOwner::Project(project),
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// MOD-135 M3: the draft reads and writes `accept_draft` and `close_out_with_follow_ups` share,
 /// on the caller's connection. Associated fns at the trait impl's depth, so each `r#"…"#` keeps
 /// its statement's bytes and with them its `.sqlx` entry (D10).
@@ -109,6 +229,77 @@ impl PgStore {
             id.as_uuid(),
         )
         .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    /// `propose_draft`'s checks from the kind's project on, then its insert, on the caller's
+    /// transaction: the kind's project, the title and body, the run's cap, then the row.
+    /// `for_item` is the item a coordinator's follow-up is for (MOD-136 M2 S3).
+    async fn insert_draft(
+        conn: &mut sqlx::PgConnection,
+        run: RunId,
+        new: NewDraft,
+        for_item: Option<ItemId>,
+    ) -> Result<Draft> {
+        if kind_project(&mut *conn, new.kind_id)
+            .await?
+            .is_none_or(|project| project != new.project_id)
+        {
+            return Err(StoreError::Constraint(item_kind_not_in_project(
+                new.kind_id,
+                new.project_id,
+            )));
+        }
+        if let Some(refusal) = draft_title_refusal(&new.title) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        let title = parse_title(&new.title).map_err(|e| StoreError::Constraint(e.to_string()))?;
+        if let Some(refusal) = draft_body_refusal(&new.body) {
+            return Err(StoreError::Constraint(refusal));
+        }
+        // The run's proposals count one at a time: two fanned-out steps of one run proposing at
+        // once would otherwise both count nineteen and both insert.
+        advisory_xact_lock(&mut *conn, format!("item_draft:{run}")).await?;
+        let proposed: i64 = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!" FROM item_draft WHERE run_id = $1"#,
+            run.as_uuid(),
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+        if usize::try_from(proposed).unwrap_or(usize::MAX) >= DRAFTS_PER_RUN {
+            return Err(StoreError::Constraint(draft_cap_reached()));
+        }
+        sqlx::query_as!(
+            Draft,
+            r#"INSERT INTO item_draft (id, project_id, kind_id, title, body, run_id, step_id,
+                                       for_item_id)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+               RETURNING id         AS "id: DraftId",
+                         number,
+                         project_id AS "project_id: ProjectId",
+                         kind_id    AS "kind_id: ItemKindId",
+                         title,
+                         body,
+                         run_id     AS "run_id: RunId",
+                         step_id    AS "step_id: StepId",
+                         status     AS "status: DraftStatus",
+                         item_id    AS "item_id: ItemId",
+                         decided_by AS "decided_by: UserId",
+                         decided_at,
+                         reason,
+                         created_at"#,
+            new.id.as_uuid(),
+            new.project_id.as_uuid(),
+            new.kind_id.as_uuid(),
+            title,
+            new.body,
+            run.as_uuid(),
+            new.step.as_uuid(),
+            for_item.map(ItemId::as_uuid),
+        )
+        .fetch_one(&mut *conn)
         .await
         .map_err(map_sqlx)
     }
@@ -252,67 +443,11 @@ impl DraftStore for PgStore {
     async fn propose_draft(&self, fence: StepFence, new: NewDraft) -> Result<Draft> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let scope = step_scope(&mut tx, new.step, fence).await?;
-        if scope.item.is_none() {
+        // A coordinator's turn has no item and may propose (MOD-136 M2 S4); a chat run may not.
+        if scope.item.is_none() && coordinator_of(&mut tx, scope.run).await?.is_none() {
             return Err(StoreError::Constraint(draft_needs_an_item_run()));
         }
-        if kind_project(&mut tx, new.kind_id)
-            .await?
-            .is_none_or(|project| project != new.project_id)
-        {
-            return Err(StoreError::Constraint(item_kind_not_in_project(
-                new.kind_id,
-                new.project_id,
-            )));
-        }
-        if let Some(refusal) = draft_title_refusal(&new.title) {
-            return Err(StoreError::Constraint(refusal));
-        }
-        let title = parse_title(&new.title).map_err(|e| StoreError::Constraint(e.to_string()))?;
-        if let Some(refusal) = draft_body_refusal(&new.body) {
-            return Err(StoreError::Constraint(refusal));
-        }
-        // The run's proposals count one at a time: two fanned-out steps of one run proposing at
-        // once would otherwise both count nineteen and both insert.
-        advisory_xact_lock(&mut tx, format!("item_draft:{}", scope.run)).await?;
-        let proposed: i64 = sqlx::query_scalar!(
-            r#"SELECT count(*) AS "count!" FROM item_draft WHERE run_id = $1"#,
-            scope.run.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        if usize::try_from(proposed).unwrap_or(usize::MAX) >= DRAFTS_PER_RUN {
-            return Err(StoreError::Constraint(draft_cap_reached()));
-        }
-        let draft = sqlx::query_as!(
-            Draft,
-            r#"INSERT INTO item_draft (id, project_id, kind_id, title, body, run_id, step_id)
-               VALUES ($1, $2, $3, $4, $5, $6, $7)
-               RETURNING id         AS "id: DraftId",
-                         number,
-                         project_id AS "project_id: ProjectId",
-                         kind_id    AS "kind_id: ItemKindId",
-                         title,
-                         body,
-                         run_id     AS "run_id: RunId",
-                         step_id    AS "step_id: StepId",
-                         status     AS "status: DraftStatus",
-                         item_id    AS "item_id: ItemId",
-                         decided_by AS "decided_by: UserId",
-                         decided_at,
-                         reason,
-                         created_at"#,
-            new.id.as_uuid(),
-            new.project_id.as_uuid(),
-            new.kind_id.as_uuid(),
-            title,
-            new.body,
-            scope.run.as_uuid(),
-            new.step.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+        let draft = Self::insert_draft(&mut tx, scope.run, new, None).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(draft)
     }
@@ -383,11 +518,14 @@ impl DraftStore for PgStore {
         }
         let projects: Vec<Uuid> = scope.project_ids.iter().map(|id| id.as_uuid()).collect();
         let rows = sqlx::query!(
-            r#"SELECT i.id           AS "item: ItemId",
-                      i.project_id   AS "project: ProjectId",
-                      i.key          AS "item_key!",
-                      i.key_prefix,
-                      i.key_number,
+            r#"SELECT i.id           AS "item?: ItemId",
+                      COALESCE(i.project_id, r.project_id)
+                                     AS "project!: ProjectId",
+                      i.key          AS "item_key?",
+                      i.key_prefix   AS "key_prefix?",
+                      i.key_number   AS "key_number?",
+                      r.kind         AS "run_kind: RunKind",
+                      pj.owner_workspace_id AS "owner_workspace_id?: WorkspaceId",
                       r.id           AS "run_id: RunId",
                       r.queued_at    AS run_queued_at,
                       s.id           AS "step_id: StepId",
@@ -407,11 +545,14 @@ impl DraftStore for PgStore {
                       d.created_at
                  FROM item_draft d
                  JOIN run r       ON r.id = d.run_id
-                 JOIN item i      ON i.id = r.item_id
+                 JOIN project pj  ON pj.id = r.project_id
+                 LEFT JOIN item i ON i.id = r.item_id
                  JOIN run_step s  ON s.id = d.step_id
                  JOIN project p   ON p.id = d.project_id
                  LEFT JOIN item_kind k ON k.id = d.kind_id
-                WHERE d.status = 'pending' AND i.project_id = ANY($1)"#,
+                WHERE d.status = 'pending'
+                  AND ((i.id IS NOT NULL AND i.project_id = ANY($1))
+                    OR (r.kind = 'coordinator' AND r.project_id = ANY($1)))"#,
             &projects[..],
         )
         .fetch_all(&self.pool)
@@ -419,29 +560,34 @@ impl DraftStore for PgStore {
         .map_err(map_sqlx)?;
         let mut out: Vec<WaitingDraft> = rows
             .into_iter()
-            .map(|row| WaitingDraft {
-                item: row.item,
-                project: row.project,
-                item_key: row.item_key,
-                key_prefix: row.key_prefix,
-                key_number: row.key_number,
-                run_id: row.run_id,
-                run_queued_at: row.run_queued_at,
-                step_id: row.step_id,
-                step_position: row.step_position,
-                step_attempt: row.step_attempt,
-                step_fanout_index: row.step_fanout_index,
-                step_fanned: row.step_fanned,
-                phase_name: row.phase_name,
-                draft: DraftRef {
-                    number: row.draft_number,
-                    id: row.draft_id,
-                },
-                target_slug: row.target_slug,
-                kind_prefix: row.kind_prefix,
-                title: row.title,
-                created_at: row.created_at,
-                subject: DraftSubject::Item,
+            .filter_map(|row| {
+                let proposer = waiting_proposer(
+                    (row.item, row.item_key, row.key_prefix, row.key_number),
+                    row.run_kind,
+                    row.owner_workspace_id,
+                    row.project,
+                )?;
+                Some(WaitingDraft {
+                    proposer,
+                    project: row.project,
+                    run_id: row.run_id,
+                    run_queued_at: row.run_queued_at,
+                    step_id: row.step_id,
+                    step_position: row.step_position,
+                    step_attempt: row.step_attempt,
+                    step_fanout_index: row.step_fanout_index,
+                    step_fanned: row.step_fanned,
+                    phase_name: row.phase_name,
+                    draft: DraftRef {
+                        number: row.draft_number,
+                        id: row.draft_id,
+                    },
+                    target_slug: row.target_slug,
+                    kind_prefix: row.kind_prefix,
+                    title: row.title,
+                    created_at: row.created_at,
+                    subject: DraftSubject::Item,
+                })
             })
             .collect();
         WaitingDraft::sort_canonical(&mut out);
@@ -569,6 +715,72 @@ impl DraftStore for PgStore {
         }
     }
 
+    /// MOD-136 M2 S4: the fence, the coordinator and its target (read `FOR SHARE`), then
+    /// `propose_draft`'s own checks, in `MemStore`'s order.
+    async fn propose_follow_up(
+        &self,
+        fence: StepFence,
+        new: NewDraft,
+        for_item: ItemId,
+    ) -> Result<Draft> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let scope = step_scope(&mut tx, new.step, fence).await?;
+        require_coordinator_target(&mut tx, scope.run, for_item).await?;
+        let draft = Self::insert_draft(&mut tx, scope.run, new, Some(for_item)).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(draft)
+    }
+
+    async fn propose_resolution(
+        &self,
+        fence: StepFence,
+        new: NewStatusRequest,
+        for_item: ItemId,
+    ) -> Result<StatusRequest> {
+        status_request::propose(self, fence, new, Some(for_item)).await
+    }
+
+    async fn follow_ups_for(&self, item: ItemId) -> Result<Vec<Draft>> {
+        sqlx::query_as!(
+            Draft,
+            r#"SELECT id         AS "id: DraftId",
+                      number,
+                      project_id AS "project_id: ProjectId",
+                      kind_id    AS "kind_id: ItemKindId",
+                      title,
+                      body,
+                      run_id     AS "run_id: RunId",
+                      step_id    AS "step_id: StepId",
+                      status     AS "status: DraftStatus",
+                      item_id    AS "item_id: ItemId",
+                      decided_by AS "decided_by: UserId",
+                      decided_at,
+                      reason,
+                      created_at
+                 FROM item_draft
+                WHERE for_item_id = $1 AND status = 'pending'
+                ORDER BY number"#,
+            item.as_uuid(),
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    // -- MOD-136 M2: citation proposals, in `citation_proposal.rs`.
+
+    async fn propose_citation(
+        &self,
+        fence: StepFence,
+        new: NewCitationProposal,
+    ) -> Result<CitationProposal> {
+        citation_proposal::propose(self, fence, new).await
+    }
+
+    async fn item_citation_proposals(&self, item: ItemId) -> Result<Vec<CitationProposal>> {
+        citation_proposal::item_pending(self, item).await
+    }
+
     // -- MOD-118 M4: requirement drafts, in `requirement_draft.rs` so this impl stays one block.
 
     async fn propose_requirement_draft(
@@ -621,7 +833,7 @@ impl DraftStore for PgStore {
         fence: StepFence,
         new: NewStatusRequest,
     ) -> Result<StatusRequest> {
-        status_request::propose(self, fence, new).await
+        status_request::propose(self, fence, new, None).await
     }
 
     async fn run_status_requests(&self, run: RunId) -> Result<Vec<StatusRequest>> {

@@ -2,6 +2,7 @@
 //! links and notes.
 
 use super::*;
+use crate::model::{CitationAction, DraftStatus};
 
 impl State {
     /// Whether any `document` row, item or owner (MOD-147 D2), has `id`: the one primary key
@@ -842,18 +843,75 @@ impl State {
         for sr in self
             .status_requests
             .values_mut()
-            .filter(|sr| sr.item_id == item && sr.status == crate::model::DraftStatus::Pending)
+            .filter(|sr| sr.item_id == item && sr.status == DraftStatus::Pending)
         {
             let matches = sr.requested_status == Status::Closed
                 && sr.resolution.is_none_or(|r| r == resolution);
             sr.status = if matches {
-                crate::model::DraftStatus::Accepted
+                DraftStatus::Accepted
             } else {
-                crate::model::DraftStatus::Rejected
+                DraftStatus::Rejected
             };
             sr.decided_by = Some(document.created_by);
             sr.decided_at = Some(now);
             sr.decision_reason = (!matches).then(|| rejected_reason.clone());
+        }
+        // MOD-136 M2 S5, D6 (review F1 1): a still-pending requirement draft of an amend proposal
+        // this close rejects is rejected with it, by the closer, as
+        // [`State::reject_requirement_draft`] marks one (the status, the decider, the time and
+        // the reason); an accepted or already rejected draft keeps its own decision. Decided
+        // before the proposals, which read the drafts' statuses: a pending draft is never accepted.
+        let abandoned: Vec<_> = self
+            .citation_proposals
+            .values()
+            .filter(|row| {
+                row.item_id == item
+                    && row.status == DraftStatus::Pending
+                    && row.action == CitationAction::Amend
+            })
+            .filter_map(|row| row.requirement_draft.map(|draft| draft.id))
+            .collect();
+        for id in abandoned {
+            if let Some(draft) = self
+                .requirement_drafts
+                .get_mut(&id)
+                .filter(|draft| draft.status == DraftStatus::Pending)
+            {
+                draft.status = DraftStatus::Rejected;
+                draft.decided_by = Some(document.created_by);
+                draft.decided_at = Some(now);
+                draft.reason = Some(rejected_reason.clone());
+            }
+        }
+        // MOD-136 M2 S5, D6: settle every pending citation proposal of `item` the same way, by
+        // the closer: a `reconfirm` is accepted when this close re-stamps its citation at the
+        // version the proposal read (review F1 2: a re-confirm of another version, the
+        // requirement having moved on, decides it `rejected`), an `amend` when its requirement
+        // draft is accepted; the rest are rejected.
+        let drafts = &self.requirement_drafts;
+        for proposal in self
+            .citation_proposals
+            .values_mut()
+            .filter(|row| row.item_id == item && row.status == DraftStatus::Pending)
+        {
+            let accepted = match proposal.action {
+                CitationAction::Reconfirm => accept.reconfirm.iter().any(|row| {
+                    row.requirement == proposal.requirement_id
+                        && row.kind == proposal.kind
+                        && row.version == proposal.version_seen
+                }),
+                CitationAction::Amend => proposal
+                    .requirement_draft
+                    .and_then(|draft| drafts.get(&draft.id))
+                    .is_some_and(|draft| draft.status == DraftStatus::Accepted),
+            };
+            proposal.status = if accepted {
+                DraftStatus::Accepted
+            } else {
+                DraftStatus::Rejected
+            };
+            proposal.decided_by = Some(document.created_by);
+            proposal.decided_at = Some(now);
         }
         Ok(document)
     }

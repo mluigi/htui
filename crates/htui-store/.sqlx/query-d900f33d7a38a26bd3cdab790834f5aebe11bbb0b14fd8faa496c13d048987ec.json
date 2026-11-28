@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE requirement_draft d\n                SET status = 'rejected',\n                    decided_by = $2,\n                    decided_at = clock_timestamp(),\n                    reason = $3\n               FROM citation_proposal p\n              WHERE p.requirement_draft_id = d.id\n                AND p.item_id = $1 AND p.status = 'pending'\n                AND d.status = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d900f33d7a38a26bd3cdab790834f5aebe11bbb0b14fd8faa496c13d048987ec"
+}

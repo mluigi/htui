@@ -81,6 +81,7 @@ pub mod activity;
 pub mod agent;
 pub mod box_;
 pub mod bundle;
+pub mod citation_proposal;
 pub mod closeout;
 pub mod collect;
 pub mod command;
@@ -149,6 +150,10 @@ pub use bundle::{
     EffectiveEntry, EffectivePart, ExcerptCommand, HOME_PLACEHOLDER, Hygiene, LlmFile, LlmProbe,
     PartServer, ReadyProbe, SeedPlan, StateSource, StoredBundle, StoredPart, VersionRange,
 };
+pub use citation_proposal::{
+    CITATION_PROPOSAL_RATIONALE_MAX, CITATION_PROPOSALS_PER_RUN, CitationAction, CitationAmend,
+    CitationProposal, NewCitationProposal,
+};
 pub use closeout::{
     AcceptedReconfirm, CloseOutAccept, CloseOutChecklist, CloseOutFacts, CloseOutFollowUps,
     CloseOutRecord, CloseOutWritten, OpenChild, waits_for_close_out,
@@ -198,11 +203,12 @@ pub use hierarchy::{
     slug_of, workspace_folder,
 };
 pub use ids::{
-    AgentId, ArtifactLinkId, BatchId, BoxId, CommandId, CommandRunId, ComponentId, ComponentKindId,
-    DocumentId, DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId, McpServerId, MemoryEntryId,
-    NoteId, PermissionId, PersonaId, PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId,
-    RequirementAreaId, RequirementId, RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId,
-    StatusRequestId, StepGraphId, StepId, TargetId, UserId, WorkspaceId,
+    AgentId, ArtifactLinkId, BatchId, BoxId, CitationProposalId, CommandId, CommandRunId,
+    ComponentId, ComponentKindId, DocumentId, DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId,
+    McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId, PhaseId, ProjectId,
+    PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId, RunCommandId,
+    RunId, RunPlanId, SkillBindingId, SkillId, StatusRequestId, StepGraphId, StepId, TargetId,
+    UserId, WorkspaceId,
 };
 pub use indexer::{
     IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,
@@ -411,6 +417,12 @@ mod tests {
     #[test]
     fn requirement_state_matches_check_list() {
         check_enum(RequirementState::ALL, &["active", "withdrawn"]);
+    }
+
+    /// `0063_coordinator_proposals.sql`'s `chk_citation_proposal_action` (MOD-136 M2).
+    #[test]
+    fn citation_action_matches_check_list() {
+        check_enum(CitationAction::ALL, &["reconfirm", "amend"]);
     }
 
     #[test]

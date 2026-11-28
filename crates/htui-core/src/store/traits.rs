@@ -2808,7 +2808,13 @@ pub trait WriteStore: ReadStore {
     /// `reserves` citation of a withdrawn requirement ([`withdrawn_requirement_cited`]), then a
     /// requirement whose current version is not the one seen
     /// ([`reconfirm_saw_another_version`]); then the commit steps. Writes, in order: the
-    /// document, the commits, the link, the re-stamps, and the item set `closed`.
+    /// document, the commits, the link, the re-stamps, and the item set `closed`; then it settles
+    /// what is pending on the item (MOD-136 M2 S5, D6): the status requests (MOD-154 D4) and the
+    /// citation proposals of a coordinator's turn
+    /// ([`DraftStore::propose_citation`](crate::store::DraftStore::propose_citation)), each
+    /// decided by the closer: a re-confirm `accepted` when it is one of `accept.reconfirm`, at the
+    /// version it read, an amend when its requirement draft is `accepted`, the rest `rejected`; the
+    /// still-pending requirement draft of a rejected amend is rejected with it.
     ///
     /// # Errors
     /// Every error of [`close_out`](Self::close_out), plus the three citation refusals above.

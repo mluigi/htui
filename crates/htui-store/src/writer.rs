@@ -2738,6 +2738,74 @@ impl htui_core::store::DraftStore for Writer {
         }
     }
 
+    async fn propose_follow_up(
+        &self,
+        fence: StepFence,
+        new: htui_core::model::NewDraft,
+        for_item: ItemId,
+    ) -> Result<htui_core::model::Draft> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::propose_follow_up(store, fence, new, for_item).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::propose_follow_up(pg, fence, new, for_item).await
+            }
+        }
+    }
+
+    async fn propose_resolution(
+        &self,
+        fence: StepFence,
+        new: htui_core::model::NewStatusRequest,
+        for_item: ItemId,
+    ) -> Result<htui_core::model::StatusRequest> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::propose_resolution(store, fence, new, for_item).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::propose_resolution(pg, fence, new, for_item).await
+            }
+        }
+    }
+
+    async fn follow_ups_for(&self, item: ItemId) -> Result<Vec<htui_core::model::Draft>> {
+        match self {
+            Self::Memory(store) => htui_core::store::DraftStore::follow_ups_for(store, item).await,
+            Self::Online(pg) => htui_core::store::DraftStore::follow_ups_for(pg, item).await,
+        }
+    }
+
+    async fn propose_citation(
+        &self,
+        fence: StepFence,
+        new: htui_core::model::NewCitationProposal,
+    ) -> Result<htui_core::model::CitationProposal> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::propose_citation(store, fence, new).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::propose_citation(pg, fence, new).await
+            }
+        }
+    }
+
+    async fn item_citation_proposals(
+        &self,
+        item: ItemId,
+    ) -> Result<Vec<htui_core::model::CitationProposal>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::DraftStore::item_citation_proposals(store, item).await
+            }
+            Self::Online(pg) => {
+                htui_core::store::DraftStore::item_citation_proposals(pg, item).await
+            }
+        }
+    }
+
     async fn propose_requirement_draft(
         &self,
         fence: StepFence,

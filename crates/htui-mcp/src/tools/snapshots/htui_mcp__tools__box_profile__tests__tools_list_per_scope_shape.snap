@@ -2066,5 +2066,968 @@ expression: "serde_json::to_string_pretty(&Value::Object(lists)).expect(\"serial
         "title": "ProposeArgs"
       }
     }
+  ],
+  "coordinator turn": [
+    {
+      "name": "box_profile",
+      "description": "Describes the machine this session runs on: its OS, CPU, RAM, GPU and the tools found on it.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "title": "BoxProfileArgs"
+      }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "document_read",
+      "description": "Reads a document of this session's workspace (an item's, or a project's own by its slug): without `section` its outline of headings, then one section by id, paged with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose document: an item key (`FEAT-12`, `api:FEAT-12`, `@shop:WS-1`) or a project's slug (`api`, `@shop`) for its own documents; this step's item when omitted.",
+            "default": null
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document kind (`plan`, `prd`, ...); the owner's kinds are listed when omitted.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version to read; the latest when omitted.",
+            "minimum": 1,
+            "default": null
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A section `id` from the outline, to read that section; the outline when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous page's `next_cursor`, for the rest of its section in the same version.",
+            "default": null
+          },
+          "outline_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A cut outline's `outline_next`, with the same `version`: the outline goes on after that section.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "requirement_query",
+      "description": "Lists requirements of this session's workspace by state, project or literal text in a key or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in a requirement's key or body.",
+            "default": null
+          },
+          "states": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "active",
+                "withdrawn"
+              ]
+            },
+            "description": "Requirement states to keep; both when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own requirements.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many requirements, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "requirement_read",
+      "description": "Reads one requirement by key: its text, parent and refinements, and every item citing it with the citation's kind.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The requirement's key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "run_query",
+      "description": "Lists the item runs below this coordinator, by attention, each with its item's state and its integration records.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many runs, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "waiting_query",
+      "description": "Lists what waits on a person below this coordinator, by key and reason; a proposal's text is never shown.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many rows, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "follow_up_propose",
+      "description": "Proposes a follow-up item for an item below this coordinator, as a draft a person accepts on that item's close-out checklist or the waiting list.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item this follow-up is for, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project by slug, below this coordinator; the project of the `for` item when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "for",
+          "title",
+          "kind"
+        ],
+        "title": "FollowUpArgs"
+      }
+    },
+    {
+      "name": "resolution_propose",
+      "description": "Proposes how an item below this coordinator should close, as a status request its close-out checklist shows as the proposed resolution.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item to close, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "resolution": {
+            "type": "string",
+            "enum": [
+              "done",
+              "concluded",
+              "rejected",
+              "withdrawn",
+              "superseded",
+              "duplicate"
+            ],
+            "description": "How the item should close."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the item should close this way, at most 2048 bytes; the person deciding reads it first."
+          }
+        },
+        "required": [
+          "for",
+          "resolution",
+          "reason"
+        ],
+        "title": "ResolutionArgs"
+      }
+    },
+    {
+      "name": "citation_propose",
+      "description": "Proposes re-confirming a suspect requirement citation of an item below this coordinator, or amending the requirement, for a person to decide at close-out.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item whose citation this is, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "requirement": {
+            "type": "string",
+            "description": "The cited requirement, by key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "addresses",
+              "amends",
+              "withdraws",
+              "reserves"
+            ],
+            "description": "How the item cites the requirement."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The version of the requirement as requirement_read answered it; a newer one is refused."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "reconfirm",
+              "amend"
+            ],
+            "description": "`reconfirm` keeps the requirement as it is; `amend` changes it, with `amend` naming the change."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "Why the coordinator proposes this, at most 2048 bytes; the person deciding reads it first."
+          },
+          "amend": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The requirement's new body, at most 16384 bytes.",
+                "default": null
+              },
+              "rationale": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The requirement's new rationale, at most 16384 bytes; empty clears it.",
+                "default": null
+              },
+              "priority": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "must",
+                  "later",
+                  null
+                ],
+                "description": "The requirement's new priority.",
+                "default": null
+              }
+            },
+            "description": "With action `amend`, and with it alone: the requirement's new body, rationale (empty clears it) or priority."
+          }
+        },
+        "required": [
+          "for",
+          "requirement",
+          "kind",
+          "version",
+          "action",
+          "rationale"
+        ],
+        "title": "CitationArgs"
+      }
+    }
+  ],
+  "coordinator turn, run starter": [
+    {
+      "name": "box_profile",
+      "description": "Describes the machine this session runs on: its OS, CPU, RAM, GPU and the tools found on it.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "title": "BoxProfileArgs"
+      }
+    },
+    {
+      "name": "item_query",
+      "description": "Lists items of this session's workspace (its projects and the workspace's own items) by status, project or literal text in a key, title or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in an item's key, title or body.",
+            "default": null
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "open",
+                "blocked",
+                "closed"
+              ]
+            },
+            "description": "Item statuses to keep; every status when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own items.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many items, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "item_read",
+      "description": "Reads one item of this session's workspace by key (this step's item when omitted): body, links both ways with their states, documents by kind, notes and runs with their authors; pages with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's key: `FEAT-12` in this project, `api:FEAT-12` in project `api`, or `@shop:WS-1` for workspace `shop`'s own item; this step's item when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous answer's `notes_next` or `runs_next`, for the notes or runs after it.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "document_read",
+      "description": "Reads a document of this session's workspace (an item's, or a project's own by its slug): without `section` its outline of headings, then one section by id, paged with `cursor`.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose document: an item key (`FEAT-12`, `api:FEAT-12`, `@shop:WS-1`) or a project's slug (`api`, `@shop`) for its own documents; this step's item when omitted.",
+            "default": null
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The document kind (`plan`, `prd`, ...); the owner's kinds are listed when omitted.",
+            "default": null
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version to read; the latest when omitted.",
+            "minimum": 1,
+            "default": null
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A section `id` from the outline, to read that section; the outline when omitted.",
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A previous page's `next_cursor`, for the rest of its section in the same version.",
+            "default": null
+          },
+          "outline_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A cut outline's `outline_next`, with the same `version`: the outline goes on after that section.",
+            "default": null
+          }
+        },
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "requirement_query",
+      "description": "Lists requirements of this session's workspace by state, project or literal text in a key or body; works without knowledge search.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Literal text, matched case-insensitively in a requirement's key or body.",
+            "default": null
+          },
+          "states": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "active",
+                "withdrawn"
+              ]
+            },
+            "description": "Requirement states to keep; both when omitted.",
+            "default": null
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One project of this workspace by slug: `api`, or `@shop` for workspace `shop`'s own requirements.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many requirements, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "requirement_read",
+      "description": "Reads one requirement by key: its text, parent and refinements, and every item citing it with the citation's kind.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The requirement's key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ReadArgs"
+      }
+    },
+    {
+      "name": "run_query",
+      "description": "Lists the item runs below this coordinator, by attention, each with its item's state and its integration records.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many runs, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "waiting_query",
+      "description": "Lists what waits on a person below this coordinator, by key and reason; a proposal's text is never shown.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous answer's `next_cursor`, for the next page.",
+            "default": null
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 1,
+            "description": "At most this many rows, 1 to 50; 20 when omitted.",
+            "maximum": 50,
+            "default": null
+          }
+        },
+        "title": "QueryArgs"
+      }
+    },
+    {
+      "name": "follow_up_propose",
+      "description": "Proposes a follow-up item for an item below this coordinator, as a draft a person accepts on that item's close-out checklist or the waiting list.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item this follow-up is for, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "title": {
+            "type": "string",
+            "description": "The proposed item's title, at most 256 bytes."
+          },
+          "body": {
+            "type": "string",
+            "description": "The proposed item's body, at most 16384 bytes; empty when omitted.",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "description": "The item kind, by prefix (`FEAT`) or name (`feature`), in any case; one of the target project's kinds."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target project by slug, below this coordinator; the project of the `for` item when omitted.",
+            "default": null
+          }
+        },
+        "required": [
+          "for",
+          "title",
+          "kind"
+        ],
+        "title": "FollowUpArgs"
+      }
+    },
+    {
+      "name": "resolution_propose",
+      "description": "Proposes how an item below this coordinator should close, as a status request its close-out checklist shows as the proposed resolution.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item to close, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "resolution": {
+            "type": "string",
+            "enum": [
+              "done",
+              "concluded",
+              "rejected",
+              "withdrawn",
+              "superseded",
+              "duplicate"
+            ],
+            "description": "How the item should close."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the item should close this way, at most 2048 bytes; the person deciding reads it first."
+          }
+        },
+        "required": [
+          "for",
+          "resolution",
+          "reason"
+        ],
+        "title": "ResolutionArgs"
+      }
+    },
+    {
+      "name": "citation_propose",
+      "description": "Proposes re-confirming a suspect requirement citation of an item below this coordinator, or amending the requirement, for a person to decide at close-out.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "for": {
+            "type": "string",
+            "description": "The item whose citation this is, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "requirement": {
+            "type": "string",
+            "description": "The cited requirement, by key: `R-ENT-1` in this project, `W-ORCH-1` in this workspace, or `api:R-ENT-1` and `@shop:W-ORCH-1` by project."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "addresses",
+              "amends",
+              "withdraws",
+              "reserves"
+            ],
+            "description": "How the item cites the requirement."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The version of the requirement as requirement_read answered it; a newer one is refused."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "reconfirm",
+              "amend"
+            ],
+            "description": "`reconfirm` keeps the requirement as it is; `amend` changes it, with `amend` naming the change."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "Why the coordinator proposes this, at most 2048 bytes; the person deciding reads it first."
+          },
+          "amend": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The requirement's new body, at most 16384 bytes.",
+                "default": null
+              },
+              "rationale": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The requirement's new rationale, at most 16384 bytes; empty clears it.",
+                "default": null
+              },
+              "priority": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "must",
+                  "later",
+                  null
+                ],
+                "description": "The requirement's new priority.",
+                "default": null
+              }
+            },
+            "description": "With action `amend`, and with it alone: the requirement's new body, rationale (empty clears it) or priority."
+          }
+        },
+        "required": [
+          "for",
+          "requirement",
+          "kind",
+          "version",
+          "action",
+          "rationale"
+        ],
+        "title": "CitationArgs"
+      }
+    },
+    {
+      "name": "item_enqueue",
+      "description": "Asks to start a run of an item below this coordinator; a person allows or denies the request before the run is queued.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The item to start a run of, by key: `FEAT-1`, or `api:FEAT-1` by project; it must be below this coordinator."
+          },
+          "reason": {
+            "type": "string",
+            "description": "One line saying why the run should start now; the person allowing the request reads it first. At most 2048 bytes."
+          }
+        },
+        "required": [
+          "key",
+          "reason"
+        ],
+        "title": "EnqueueArgs"
+      }
+    }
   ]
 }

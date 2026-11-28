@@ -46,7 +46,7 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// `0056_bundle.sql` (MOD-128 M1) adds `bundle_entry`, `bundle_part` and `bundle_switch`, and
 /// then the two of `0058_requirement_drafts.sql` (MOD-118 M4), and then the one of
 /// `0059_status_requests.sql` (MOD-154), and then the one of `0061_memory_neighbours.sql`
-/// (MOD-167 M2).
+/// (MOD-167 M2), and then the one of `0063_coordinator_proposals.sql` (MOD-136 M2).
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -153,6 +153,8 @@ const TABLES: &[&str] = &[
     "status_request",
     // 0061_memory_neighbours.sql (MOD-167 M2)
     "memory_neighbour_check",
+    // 0063_coordinator_proposals.sql (MOD-136 M2)
+    "citation_proposal",
 ];
 
 #[tokio::test]
@@ -176,7 +178,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -205,8 +207,8 @@ async fn migrations_apply_on_a_clean_database() {
          0053_target_image_digest.sql, MOD-117 M1's 0054_component_catalogue.sql, MOD-117 M2's \
          0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql, MOD-131 M1's \
          0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql, MOD-154's 0059_status_requests.sql, \
-         MOD-145's 0060_repo_kinds.sql, MOD-167 M2's 0061_memory_neighbours.sql and MOD-136 M1's \
-         0062_coordinator_runs.sql, in ordinal order"
+         MOD-145's 0060_repo_kinds.sql, MOD-167 M2's 0061_memory_neighbours.sql, MOD-136 M1's \
+         0062_coordinator_runs.sql and MOD-136 M2's 0063_coordinator_proposals.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -224,7 +226,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        76,
+        77,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -249,13 +251,14 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-118 M4's 0058_requirement_drafts.sql adds requirement_draft and \
          requirement_draft_part and MOD-154's 0059_status_requests.sql adds status_request \
          and MOD-167 M2's 0061_memory_neighbours.sql adds memory_neighbour_check \
+         and MOD-136 M2's 0063_coordinator_proposals.sql adds citation_proposal \
          (MOD-136 M1's 0062_coordinator_runs.sql adds no table)"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 76 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 77 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -275,7 +278,8 @@ async fn migrations_apply_on_a_clean_database() {
          0056_bundle.sql (bundle_entry, bundle_part, bundle_switch), MOD-118 M4's \
          0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and MOD-154's \
          0059_status_requests.sql (status_request) and MOD-167 M2's 0061_memory_neighbours.sql \
-         (memory_neighbour_check) and nothing else (MOD-136 M1's 0062_coordinator_runs.sql adds no \
+         (memory_neighbour_check) and MOD-136 M2's 0063_coordinator_proposals.sql \
+         (citation_proposal) and nothing else (MOD-136 M1's 0062_coordinator_runs.sql adds no \
          table), got {present:?}"
     );
 
@@ -4908,8 +4912,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(62),
-        "sixty-two embedded migrations, none applied (through MOD-136 M1's 0062_coordinator_runs.sql)"
+        MigrationState::Pending(63),
+        "sixty-three embedded migrations, none applied (through MOD-136 M2's 0063_coordinator_proposals.sql)"
     );
 
     db.drop_db().await;
@@ -5009,8 +5013,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(62),
-        "sixty-two embedded migrations, through MOD-136 M1's 0062_coordinator_runs.sql"
+        MigrationState::Pending(63),
+        "sixty-three embedded migrations, through MOD-136 M2's 0063_coordinator_proposals.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -5018,8 +5022,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(62),
-        "every one of the sixty-two, through MOD-136 M1's 0062_coordinator_runs.sql, is pending"
+        HeadlessError::MigrationsPending(63),
+        "every one of the sixty-three, through MOD-136 M2's 0063_coordinator_proposals.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -5041,8 +5045,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(62),
-        "every one of the sixty-two, through MOD-136 M1's 0062_coordinator_runs.sql, is pending"
+        HeadlessError::MigrationsPending(63),
+        "every one of the sixty-three, through MOD-136 M2's 0063_coordinator_proposals.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5193,8 +5197,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        62,
-        "the later applies migrate nothing: the sixty-two embedded migrations (through MOD-136 M1's 0062_coordinator_runs.sql) are applied once"
+        63,
+        "the later applies migrate nothing: the sixty-three embedded migrations (through MOD-136 M2's 0063_coordinator_proposals.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -15311,6 +15315,456 @@ async fn migration_0062_flags_a_coordinator_turns_events_as_a_conversation() {
             ("graph", "step_failed".to_owned(), false, None, true),
         ],
         "a coordinator turn's failed step reads as a conversation, as a chat's does"
+    );
+
+    db.drop_db().await;
+}
+
+/// MOD-136 M2 S1: `0063_coordinator_proposals.sql` over a v62 schema holding a project, a box, a user, three
+/// items, a requirement, a live `addresses` citation of the first item, and a coordinator run with its
+/// step. `item_draft` and `requirement_draft` take a nullable `for_item_id` that deleting the item
+/// cascades; `citation_proposal` admits a `reconfirm` with no draft and an `amend` with one, refuses the
+/// shapes `chk_citation_proposal_amend`, `_action`, `_rationale`, `_status` and `_decided` name, takes
+/// only a cited `(item, requirement, kind)` (live or tombstoned), and goes with its item, its draft and
+/// its run. Every column, index and constraint is commented, and the table says it is not mirrored.
+#[tokio::test]
+async fn migration_0063_holds_coordinator_proposals() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(62, &db.pool)
+        .await
+        .expect("apply 0001 through 0062");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod136m2").await;
+    let box_id = insert_box(pool, user).await;
+    let pk = plant_project_kind(pool, user, "proposals").await;
+    let item = plant_item(pool, pk, 1, "open", None, user).await;
+    let other = plant_item(pool, pk, 2, "open", None, user).await;
+    let third = plant_item(pool, pk, 3, "open", None, user).await;
+    let area = insert_requirement_area(pool, pk.0, "ENT").await;
+    let requirement = try_requirement(
+        pool,
+        pk.0,
+        area,
+        "ENT",
+        Some(1),
+        "R-ENT-1",
+        None,
+        None,
+        user,
+    )
+    .await
+    .expect("plant a requirement");
+    for cited in [item, third] {
+        sqlx::query(
+            "INSERT INTO item_requirement (item_id, requirement_id, kind, requirement_version) \
+             VALUES ($1, $2, 'addresses', 1)",
+        )
+        .bind(cited)
+        .bind(requirement)
+        .execute(pool)
+        .await
+        .expect("plant a live citation");
+    }
+    let run = try_coordinator_era_run(
+        pool,
+        (pk.0, None),
+        ("coordinator", "running"),
+        (box_id, user),
+    )
+    .await
+    .expect("plant a coordinator run");
+    let step: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO run_step (run_id, position, phase_name, status) \
+         VALUES ($1, 0, 'turn', 'running') RETURNING id",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await
+    .expect("plant a coordinator step");
+
+    MIGRATOR.run_to(63, pool).await.expect("apply 0063");
+
+    // for_item_id on both draft tables: admitted, null by default, and the item's deletion takes
+    // the draft with it.
+    let item_draft = async |for_item: Option<uuid::Uuid>| -> Result<uuid::Uuid, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO item_draft (id, project_id, kind_id, title, run_id, step_id, for_item_id) \
+             VALUES ($1, $2, $3, 'a follow-up', $4, $5, $6) RETURNING id",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(pk.0)
+        .bind(pk.1)
+        .bind(run)
+        .bind(step)
+        .bind(for_item)
+        .fetch_one(pool)
+        .await
+    };
+    let amend_draft = async |for_item: Option<uuid::Uuid>| -> Result<uuid::Uuid, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO requirement_draft (id, op, project_id, target_id, base_version, body, \
+                                            why, run_id, step_id, for_item_id) \
+             VALUES ($1, 'amend', $2, $3, 1, 'a new body', 'why', $4, $5, $6) RETURNING id",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(pk.0)
+        .bind(requirement)
+        .bind(run)
+        .bind(step)
+        .bind(for_item)
+        .fetch_one(pool)
+        .await
+    };
+    let untargeted = item_draft(None)
+        .await
+        .expect("an item draft with no target");
+    let (for_other_item, for_other_requirement) = (
+        item_draft(Some(other))
+            .await
+            .expect("an item draft for an item"),
+        amend_draft(Some(other))
+            .await
+            .expect("a requirement draft for an item"),
+    );
+    let targets: Vec<(Option<uuid::Uuid>, Option<uuid::Uuid>)> = sqlx::query_as(
+        "SELECT (SELECT for_item_id FROM item_draft WHERE id = $1), \
+                (SELECT for_item_id FROM requirement_draft WHERE id = $2)",
+    )
+    .bind(untargeted)
+    .bind(for_other_requirement)
+    .fetch_all(pool)
+    .await
+    .expect("read the targets");
+    assert_eq!(
+        targets,
+        vec![(None, Some(other))],
+        "for_item_id is NULL unless given"
+    );
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(other)
+        .execute(pool)
+        .await
+        .expect("delete the item the drafts are for");
+    let left: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM item_draft UNION ALL SELECT id FROM requirement_draft")
+            .fetch_all(pool)
+            .await
+            .expect("read the drafts left");
+    assert_eq!(
+        left,
+        vec![untargeted],
+        "deleting the item deletes the item draft and the requirement draft for it ({for_other_item}, \
+         {for_other_requirement}), and leaves an untargeted one"
+    );
+
+    // citation_proposal: one reconfirm with no draft, then the shapes the CHECKs refuse.
+    let proposal = async |item: uuid::Uuid,
+                          kind: &str,
+                          action: &str,
+                          draft: Option<uuid::Uuid>,
+                          rationale: &str|
+           -> Result<uuid::Uuid, sqlx::Error> {
+        sqlx::query_scalar(
+            "INSERT INTO citation_proposal (id, item_id, requirement_id, kind, version_seen, \
+                                            action, requirement_draft_id, rationale, run_id, \
+                                            step_id) \
+             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9) RETURNING id",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(item)
+        .bind(requirement)
+        .bind(kind)
+        .bind(action)
+        .bind(draft)
+        .bind(rationale)
+        .bind(run)
+        .bind(step)
+        .fetch_one(pool)
+        .await
+    };
+    let reconfirm = proposal(item, "addresses", "reconfirm", None, "still holds")
+        .await
+        .expect("a reconfirm with no draft is admitted");
+    let (status, decided, created): (String, bool, bool) = sqlx::query_as(
+        "SELECT status, decided_at IS NOT NULL OR decided_by IS NOT NULL, created_at IS NOT NULL \
+           FROM citation_proposal WHERE id = $1",
+    )
+    .bind(reconfirm)
+    .fetch_one(pool)
+    .await
+    .expect("read the proposal");
+    assert_eq!(
+        (status.as_str(), decided, created),
+        ("pending", false, true),
+        "a new proposal is pending, undecided and stamped"
+    );
+
+    let own_draft = amend_draft(Some(item))
+        .await
+        .expect("a requirement draft for the item");
+    for (what, result, constraint) in [
+        (
+            "an amend with no draft",
+            proposal(item, "addresses", "amend", None, "why").await,
+            "chk_citation_proposal_amend",
+        ),
+        (
+            "a reconfirm with a draft",
+            proposal(item, "addresses", "reconfirm", Some(own_draft), "why").await,
+            "chk_citation_proposal_amend",
+        ),
+        (
+            "an unknown action",
+            proposal(item, "addresses", "ignore", None, "why").await,
+            "chk_citation_proposal_action",
+        ),
+        (
+            "a blank rationale",
+            proposal(item, "addresses", "reconfirm", None, "   ").await,
+            "chk_citation_proposal_rationale",
+        ),
+        (
+            "a rationale over 2 KiB",
+            proposal(item, "addresses", "reconfirm", None, &"x".repeat(2049)).await,
+            "chk_citation_proposal_rationale",
+        ),
+    ] {
+        let err = result.expect_err(what);
+        assert_eq!(
+            refusal_of(&err),
+            ("23514".to_owned(), constraint.to_owned()),
+            "{what}"
+        );
+    }
+    proposal(item, "addresses", "reconfirm", None, &"x".repeat(2048))
+        .await
+        .expect("a rationale of exactly 2 KiB");
+    let err = proposal(item, "reserves", "reconfirm", None, "why")
+        .await
+        .expect_err("a proposal on a kind the item does not cite");
+    assert_eq!(
+        refusal_of(&err),
+        (
+            "23503".to_owned(),
+            "fk_citation_proposal_citation".to_owned()
+        ),
+        "a proposal names a cited (item, requirement, kind)"
+    );
+    let amend = proposal(item, "addresses", "amend", Some(own_draft), "reword it")
+        .await
+        .expect("an amend with its requirement draft is admitted");
+
+    // The decision columns: a pending row carries none, a decided one carries both.
+    let decide = async |status: &str, by: Option<uuid::Uuid>, at: bool| {
+        sqlx::query(
+            "UPDATE citation_proposal \
+                SET status = $2, decided_by = $3, decided_at = CASE WHEN $4 THEN now() END \
+              WHERE id = $1",
+        )
+        .bind(reconfirm)
+        .bind(status)
+        .bind(by)
+        .bind(at)
+        .execute(pool)
+        .await
+    };
+    for (what, result, constraint) in [
+        (
+            "a pending proposal with a decider",
+            decide("pending", Some(user), true).await,
+            "chk_citation_proposal_decided",
+        ),
+        (
+            "an accepted proposal with no decider",
+            decide("accepted", None, false).await,
+            "chk_citation_proposal_decided",
+        ),
+        (
+            "an unknown status",
+            decide("withdrawn", Some(user), true).await,
+            "chk_citation_proposal_status",
+        ),
+    ] {
+        let err = result.expect_err(what);
+        assert_eq!(
+            refusal_of(&err),
+            ("23514".to_owned(), constraint.to_owned()),
+            "{what}"
+        );
+    }
+    decide("accepted", Some(user), true)
+        .await
+        .expect("an accepted proposal with its decider");
+    decide("rejected", Some(user), true)
+        .await
+        .expect("a rejected proposal with its decider");
+
+    // A tombstoned citation still holds a proposal: the key is the row's, live or not.
+    sqlx::query("UPDATE item_requirement SET deleted_at = now() WHERE item_id = $1")
+        .bind(item)
+        .execute(pool)
+        .await
+        .expect("tombstone the citation");
+    proposal(item, "addresses", "reconfirm", None, "kept on a tombstone")
+        .await
+        .expect("a proposal on a tombstoned citation");
+
+    // Cascades: the draft takes its amend, the item takes its proposals, the run takes the rest.
+    sqlx::query("DELETE FROM requirement_draft WHERE id = $1")
+        .bind(own_draft)
+        .execute(pool)
+        .await
+        .expect("delete the amend's draft");
+    let amends: i64 = sqlx::query_scalar("SELECT count(*) FROM citation_proposal WHERE id = $1")
+        .bind(amend)
+        .fetch_one(pool)
+        .await
+        .expect("count the amend");
+    assert_eq!(
+        amends, 0,
+        "deleting its requirement draft deletes the amend"
+    );
+    proposal(third, "addresses", "reconfirm", None, "for the third")
+        .await
+        .expect("a proposal of the third item");
+    let by_item = async |item: uuid::Uuid| -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM citation_proposal WHERE item_id = $1")
+            .bind(item)
+            .fetch_one(pool)
+            .await
+            .expect("count an item's proposals")
+    };
+    assert_eq!((by_item(item).await, by_item(third).await), (3, 1));
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(third)
+        .execute(pool)
+        .await
+        .expect("delete the third item");
+    assert_eq!(
+        by_item(third).await,
+        0,
+        "deleting the item deletes its proposals"
+    );
+    sqlx::query("DELETE FROM run WHERE id = $1")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("delete the run");
+    assert_eq!(
+        common::count(pool, "citation_proposal").await,
+        0,
+        "deleting the run deletes the proposals"
+    );
+
+    // Not mirrored; every column, index and constraint says what MOD-136 M2 gave it.
+    let on_table: Option<String> =
+        sqlx::query_scalar("SELECT obj_description('citation_proposal'::regclass, 'pg_class')")
+            .fetch_one(pool)
+            .await
+            .expect("table comment");
+    assert!(
+        on_table.as_deref().is_some_and(
+            |text| text.starts_with("MOD-136 M2 D6: ") && text.ends_with("Not mirrored.")
+        ),
+        "the table comment says whose it is and ends with Not mirrored., got {on_table:?}"
+    );
+    let uncommented: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text FROM pg_attribute a \
+          WHERE a.attrelid = 'citation_proposal'::regclass AND a.attnum > 0 \
+            AND NOT a.attisdropped \
+            AND coalesce(col_description(a.attrelid, a.attnum), '') NOT LIKE 'MOD-136 M2 D6: %' \
+          ORDER BY a.attnum",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("column comments");
+    assert!(
+        uncommented.is_empty(),
+        "every column of citation_proposal has a comment starting `MOD-136 M2 D6: `, missing: {uncommented:?}"
+    );
+    let for_item_comments: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT c.relname::text, col_description(a.attrelid, a.attnum) \
+           FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+          WHERE a.attname = 'for_item_id' AND c.relname IN ('item_draft', 'requirement_draft') \
+          ORDER BY c.relname",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("for_item_id comments");
+    assert_eq!(
+        for_item_comments.len(),
+        2,
+        "both draft tables have the column"
+    );
+    for (table, comment) in &for_item_comments {
+        assert!(
+            comment
+                .as_deref()
+                .is_some_and(|text| text.starts_with("MOD-136 M2 D5: ")),
+            "{table}.for_item_id has a MOD-136 M2 D5 comment, got {comment:?}"
+        );
+    }
+    let uncommented: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM ( \
+             SELECT conname::text AS name, obj_description(oid, 'pg_constraint') AS comment \
+               FROM pg_constraint WHERE conrelid = 'citation_proposal'::regclass \
+                AND (contype = 'c' OR conname LIKE 'fk_citation_proposal_%') \
+             UNION ALL \
+             SELECT i.indexname::text, obj_description(format('%I.%I', i.schemaname, i.indexname)::regclass, 'pg_class') \
+               FROM pg_indexes i WHERE i.tablename IN ('citation_proposal', 'item_draft', 'requirement_draft') \
+                AND i.indexname IN ('idx_citation_proposal_item_pending', 'idx_citation_proposal_run', \
+                                    'idx_citation_proposal_step', 'idx_citation_proposal_draft', \
+                                    'idx_citation_proposal_citation', \
+                                    'idx_item_draft_for_item', 'idx_requirement_draft_for_item') \
+         ) named WHERE coalesce(comment, '') NOT LIKE 'MOD-136 M2 D_: %' ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("constraint and index comments");
+    assert!(
+        uncommented.is_empty(),
+        "every constraint and index MOD-136 M2 adds is commented, missing: {uncommented:?}"
+    );
+    let indexes: BTreeSet<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes \
+          WHERE tablename IN ('citation_proposal', 'item_draft', 'requirement_draft')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("indexes")
+    .into_iter()
+    .collect();
+    for idx in [
+        "idx_citation_proposal_item_pending",
+        "idx_citation_proposal_run",
+        "idx_citation_proposal_step",
+        "idx_citation_proposal_draft",
+        "idx_citation_proposal_citation",
+        "idx_item_draft_for_item",
+        "idx_requirement_draft_for_item",
+    ] {
+        assert!(indexes.contains(idx), "missing index {idx}: {indexes:?}");
+    }
+    // Review F1 5: the composite foreign key to the citation is backed by an index on its columns,
+    // in the key's order, so a deleted citation (or item, or requirement) finds its proposals.
+    let backing: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text \
+           FROM pg_index i \
+           JOIN pg_class c ON c.oid = i.indexrelid \
+           CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+          WHERE c.relname = 'idx_citation_proposal_citation' ORDER BY k.ord",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("the columns of the citation foreign key's index");
+    assert_eq!(
+        backing,
+        ["item_id", "requirement_id", "kind"],
+        "fk_citation_proposal_citation is backed by an index on its columns"
     );
 
     db.drop_db().await;

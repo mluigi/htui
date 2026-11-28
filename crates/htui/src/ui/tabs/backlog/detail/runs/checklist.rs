@@ -5,7 +5,8 @@
 //! is the checklist's proposal; when the latest graph run finished but its work has not landed,
 //! the records that hold `done` back; the integration records, one per line (`nothing to land`
 //! with none), earlier runs dim; the suspect citations, one row each, set to `re-confirm` or
-//! `leave`; the pending follow-up drafts (MOD-135 M3 D8), one row each, set to `accept` or
+//! `leave`, a coordinator's proposal for one (MOD-136 M2 S5) named after its choice with its
+//! rationale on a dim line under it; the pending follow-up drafts (MOD-135 M3 D8), one row each, set to `accept` or
 //! `leave`, a draft whose kind was deleted followed by a dim line saying so; and the item's open
 //! children, in the warning style.
 //!
@@ -16,7 +17,7 @@
 //! created unless the person presses (R-ID-6). Rows are drawn ellipsized, every other line wraps,
 //! and the window keeps the cursor's row in view.
 
-use htui_core::model::{AcceptedReconfirm, DraftId};
+use htui_core::model::{AcceptedReconfirm, CitationAction, DraftId};
 use htui_core::store::follow_up_has_no_kind;
 use htui_orch::closeout::{FollowUp, Preview, integration_outcome};
 use ratatui::Frame;
@@ -59,6 +60,14 @@ pub(super) const ACCEPT: &str = "accept";
 /// After the resolution while it is the checklist's proposal.
 pub(super) const PROPOSED: &str = " (proposed)";
 
+/// After a suspect citation's choice while a coordinator's turn proposed something for it
+/// (MOD-136 M2 S5): `proposed: re-confirm` or `proposed: amend draft:<n>`. The choice stays
+/// `leave`; the proposal is only read.
+pub(super) const PROPOSED_CITATION: &str = " \u{b7} proposed: ";
+
+/// The indent of a proposal's rationale under its citation's row.
+const RATIONALE_INDENT: &str = "    ";
+
 /// The checklist's keys with suspect citations: the rows, the pick, then `y`
 /// (`j/k row · ←/→ pick · y next` under the defaults, 27 cells, which a question's border holds
 /// at the pane's 43 columns); the `?` box lists every key. With no citation the pane's
@@ -78,6 +87,11 @@ const MIN_WIDTH: usize = 30;
 /// Columns a `Fit` modal leaves free on the screen, two each side (`kit::modal`), so the lines
 /// are wrapped at the width they are drawn at.
 const MARGIN_COLS: u16 = 4;
+
+/// The cells a line's content may take when the modal is widest: `MAX_WIDTH` less the gutter
+/// column. A coordinator's rationale is cut to it so one proposal takes one line;
+/// [`Checklist::render`] cuts it again to the width it draws at when the terminal leaves less.
+const CUT_WIDTH: u16 = MAX_WIDTH - 1;
 
 /// The indent of an integration record under its heading.
 const RECORD_INDENT: &str = "  ";
@@ -196,6 +210,12 @@ impl Checklist {
     /// `Some(i)` the `i`th suspect citation, then the follow-ups after the last citation's row,
     /// `None` a line the cursor never lands on.
     pub(super) fn lines(&self, theme: &Theme) -> Vec<(Line<'static>, Option<usize>)> {
+        self.lines_cut(theme, CUT_WIDTH)
+    }
+
+    /// [`lines`](Self::lines) with a coordinator's rationale cut to `cut` cells, the width the
+    /// lines are drawn at.
+    fn lines_cut(&self, theme: &Theme, cut: u16) -> Vec<(Line<'static>, Option<usize>)> {
         let preview = &self.preview;
         let checklist = &preview.checklist;
         let mut lines = vec![(
@@ -292,10 +312,24 @@ impl Checklist {
             for (index, (citation, &accepted)) in
                 checklist.suspect.iter().zip(&self.accepted).enumerate()
             {
+                // The newest pending proposal of a coordinator's turn for this citation: shown,
+                // never acted on (D6: the person's re-confirm is the only write).
+                let proposal = preview.citation_proposals.iter().find(|proposal| {
+                    proposal.requirement == citation.requirement.id
+                        && proposal.kind == citation.kind
+                });
+                let proposed = proposal.map_or_else(String::new, |proposal| {
+                    let action = match (proposal.action, proposal.draft) {
+                        (CitationAction::Amend, Some(draft)) => format!("amend {draft}"),
+                        (CitationAction::Amend, None) => "amend".to_owned(),
+                        (CitationAction::Reconfirm, _) => RECONFIRM.to_owned(),
+                    };
+                    format!("{PROPOSED_CITATION}{action}")
+                });
                 lines.push((
                     styled(
                         format!(
-                            "{} {} v{}\u{2192}v{}: {}",
+                            "{} {} v{}\u{2192}v{}: {}{proposed}",
                             citation.requirement.key,
                             citation.kind,
                             citation.requirement_version,
@@ -306,6 +340,23 @@ impl Checklist {
                     ),
                     Some(index + 1),
                 ));
+                if let Some(proposal) = proposal {
+                    // One line, as the status request's reason is drawn, cut to the modal.
+                    let rationale = proposal
+                        .rationale
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !rationale.is_empty() {
+                        lines.push((
+                            ellipsize(
+                                styled(format!("{RATIONALE_INDENT}{rationale}"), theme.dim),
+                                cut,
+                            ),
+                            None,
+                        ));
+                    }
+                }
             }
         }
         if !self.follow.is_empty() {
@@ -372,7 +423,7 @@ impl Checklist {
         ctx: &Ctx<'_>,
     ) -> Rect {
         let theme = ctx.theme;
-        let lines = self.lines(theme);
+        let mut lines = self.lines(theme);
         let wanted = lines
             .iter()
             .map(|(line, _)| line.width())
@@ -388,6 +439,11 @@ impl Checklist {
             .unwrap_or(u16::MAX)
             .min(MAX_WIDTH)
             .min(room);
+        // A rationale is one line cut to the width drawn at, not to the widest the modal grows:
+        // cut wider, a narrow terminal would wrap it into several.
+        if content_w.saturating_sub(1) < CUT_WIDTH {
+            lines = self.lines_cut(theme, content_w.saturating_sub(1));
+        }
         let rows = layout(&lines, content_w.saturating_sub(1));
         let content = Modal::new(CLOSE_OUT_TITLE)
             .size(ModalSize::Fit {
@@ -474,12 +530,12 @@ pub(crate) mod tests {
     use chrono::{DateTime, TimeZone, Utc};
     use htui_core::fixtures::ids;
     use htui_core::model::{
-        CitationKind, CloseOutChecklist, CloseOutRecord, Draft, DraftStatus, IntegrateMode,
-        Integration, IntegrationState, ItemCitation, ItemState, OpenChild, Priority, ProjectId,
-        RepoId, Requirement, RequirementAreaId, RequirementId, RequirementState, Resolution, RunId,
-        Status, StatusRequestId, UserId,
+        CitationKind, CloseOutChecklist, CloseOutRecord, Draft, DraftRef, DraftStatus,
+        IntegrateMode, Integration, IntegrationState, ItemCitation, ItemState, OpenChild, Priority,
+        ProjectId, RepoId, Requirement, RequirementAreaId, RequirementId, RequirementState,
+        Resolution, RunId, Status, StatusRequestId, UserId,
     };
-    use htui_orch::closeout::ProposedStatus;
+    use htui_orch::closeout::{ProposedCitation, ProposedStatus};
 
     use super::*;
 
@@ -552,6 +608,7 @@ pub(crate) mod tests {
             checklist,
             follow_ups: Vec::new(),
             status_request: None,
+            citation_proposals: Vec::new(),
         }
     }
 
@@ -1071,6 +1128,292 @@ pub(crate) mod tests {
                 ),
             ]
         );
+    }
+
+    /// A pending proposal of a coordinator's turn for `citation`: a re-confirm, or (with
+    /// `draft`) an amend whose requirement draft is `draft:<number>`.
+    fn proposal(citation: &ItemCitation, draft: Option<i64>, rationale: &str) -> ProposedCitation {
+        ProposedCitation {
+            requirement: citation.requirement.id,
+            kind: citation.kind,
+            action: if draft.is_some() {
+                CitationAction::Amend
+            } else {
+                CitationAction::Reconfirm
+            },
+            draft: draft.map(|number| DraftRef {
+                number,
+                id: DraftId::new(),
+            }),
+            rationale: rationale.to_owned(),
+        }
+    }
+
+    /// A finished `open` item's checklist with `suspect` citations and a coordinator's
+    /// `proposals` for them.
+    fn with_proposals(suspect: Vec<ItemCitation>, proposals: Vec<ProposedCitation>) -> Checklist {
+        let preview = preview_of(checklist_of(
+            Status::Open,
+            true,
+            suspect,
+            Vec::new(),
+            Vec::new(),
+        ));
+        Checklist::new(Preview {
+            citation_proposals: proposals,
+            ..preview
+        })
+    }
+
+    /// The lines after the suspect-citations heading, each with its row.
+    fn suspect_lines(checklist: &Checklist) -> Vec<(String, Option<usize>)> {
+        let lines = texts(checklist);
+        let head = lines
+            .iter()
+            .position(|(text, _)| text == SUSPECT_HEAD)
+            .expect("the suspect-citations heading");
+        lines[head + 1..].to_vec()
+    }
+
+    /// MOD-136 M2 S5, D6: a coordinator's re-confirm proposal is named after the citation's choice
+    /// and its rationale is one dim line under it; the choice still starts on `leave`, and no
+    /// follow-up or open-children line is added.
+    #[test]
+    fn a_reconfirm_proposal_shows_its_line_and_rationale_and_starts_on_leave() {
+        let citation = suspect("R-ENT-1", CitationKind::Addresses, 1, 2);
+        let checklist = with_proposals(
+            vec![citation.clone()],
+            vec![proposal(
+                &citation,
+                None,
+                "The change keeps\n the  requirement true.",
+            )],
+        );
+        assert_eq!(checklist.accepted(), 0, "the proposal pre-selects nothing");
+        assert_eq!(checklist.reconfirm(), [], "and re-confirms nothing");
+        assert_eq!(
+            suspect_lines(&checklist),
+            [
+                (
+                    "R-ENT-1 addresses v1\u{2192}v2: leave \u{b7} proposed: re-confirm".to_owned(),
+                    Some(1)
+                ),
+                (
+                    "    The change keeps the requirement true.".to_owned(),
+                    None
+                ),
+            ]
+        );
+        let theme = Theme::default();
+        let lines = checklist.lines(&theme);
+        let rationale = &lines[lines.len() - 1].0;
+        assert_eq!(rationale.spans[0].style, theme.dim, "the rationale is dim");
+        assert_eq!(lines.len(), texts(&checklist).len());
+    }
+
+    /// MOD-136 M2 D6: flipping a proposed citation to `re-confirm` sends what it sends with no
+    /// proposal; the proposal only annotates the line, and an amend proposal sends nothing.
+    #[test]
+    fn toggling_a_proposed_citation_sends_the_same_reconfirm_as_without_a_proposal() {
+        let citation = suspect("R-ENT-1", CitationKind::Addresses, 1, 2);
+        let mut plain = with_citations(vec![citation.clone()]);
+        let mut proposed = with_proposals(
+            vec![citation.clone()],
+            vec![proposal(&citation, None, "Still true.")],
+        );
+        let mut amended = with_proposals(
+            vec![citation.clone()],
+            vec![proposal(&citation, Some(9), "The body is wrong.")],
+        );
+        for checklist in [&mut plain, &mut proposed, &mut amended] {
+            for act in [Act::ListDown, Act::ChoiceToggle] {
+                assert!(checklist.on_act(act));
+            }
+        }
+        let expected = [AcceptedReconfirm {
+            requirement: citation.requirement.id,
+            kind: CitationKind::Addresses,
+            version: 2,
+        }];
+        assert_eq!(plain.reconfirm(), expected);
+        assert_eq!(proposed.reconfirm(), expected);
+        assert_eq!(amended.reconfirm(), expected);
+        assert_eq!(
+            suspect_lines(&proposed)[0],
+            (
+                "R-ENT-1 addresses v1\u{2192}v2: re-confirm \u{b7} proposed: re-confirm".to_owned(),
+                Some(1)
+            )
+        );
+        assert_eq!(
+            suspect_lines(&amended)[0],
+            (
+                "R-ENT-1 addresses v1\u{2192}v2: re-confirm \u{b7} proposed: amend draft:9"
+                    .to_owned(),
+                Some(1)
+            )
+        );
+        proposed.on_act(Act::ChoiceToggle);
+        assert_eq!(proposed.reconfirm(), [], "toggling back leaves it");
+    }
+
+    /// MOD-136 M2 S5: an amend proposal names its requirement draft by reference.
+    #[test]
+    fn an_amend_proposal_shows_its_draft_reference() {
+        let citation = suspect("R-ENT-1", CitationKind::Amends, 3, 4);
+        let checklist = with_proposals(
+            vec![citation.clone()],
+            vec![proposal(
+                &citation,
+                Some(9),
+                "The body names the old field.",
+            )],
+        );
+        assert_eq!(
+            suspect_lines(&checklist),
+            [
+                (
+                    "R-ENT-1 amends v3\u{2192}v4: leave \u{b7} proposed: amend draft:9".to_owned(),
+                    Some(1)
+                ),
+                ("    The body names the old field.".to_owned(), None),
+            ]
+        );
+        assert_eq!(checklist.reconfirm(), []);
+    }
+
+    /// MOD-136 M2 S5: a proposal is matched to its `(requirement, kind)`: a citation of the
+    /// same requirement under another kind, and one of another requirement, draw as before, and
+    /// the cursor still walks the citations only.
+    #[test]
+    fn a_proposal_marks_only_its_own_citation() {
+        let first = suspect("R-ENT-1", CitationKind::Addresses, 1, 2);
+        let mut other_kind = first.clone();
+        other_kind.kind = CitationKind::Reserves;
+        let second = suspect("R-ENT-2", CitationKind::Addresses, 1, 2);
+        let checklist = with_proposals(
+            vec![first, other_kind.clone(), second.clone()],
+            vec![proposal(&second, None, "Holds.")],
+        );
+        assert_eq!(
+            suspect_lines(&checklist),
+            [
+                ("R-ENT-1 addresses v1\u{2192}v2: leave".to_owned(), Some(1)),
+                ("R-ENT-1 reserves v1\u{2192}v2: leave".to_owned(), Some(2)),
+                (
+                    "R-ENT-2 addresses v1\u{2192}v2: leave \u{b7} proposed: re-confirm".to_owned(),
+                    Some(3)
+                ),
+                ("    Holds.".to_owned(), None),
+            ]
+        );
+    }
+
+    /// MOD-136 M2 S5: a rationale of several lines or a great length is one line cut to the
+    /// width the modal draws its content at, whitespace collapsed, ending in an ellipsis.
+    #[test]
+    fn a_long_rationale_is_one_line_cut_to_the_modal_width() {
+        let citation = suspect("R-ENT-1", CitationKind::Addresses, 1, 2);
+        let long = "the same words \n again ".repeat(40);
+        let checklist = with_proposals(
+            vec![citation.clone()],
+            vec![proposal(&citation, None, &long)],
+        );
+        let lines = suspect_lines(&checklist);
+        assert_eq!(lines.len(), 2, "one citation row and one rationale line");
+        let (text, row) = &lines[1];
+        assert_eq!(*row, None);
+        assert!(
+            text.starts_with("    the same words again the same"),
+            "{text}"
+        );
+        assert!(text.ends_with('\u{2026}'), "cut with an ellipsis: {text}");
+        assert!(
+            cells::cell_width(text) < usize::from(MAX_WIDTH),
+            "{} cells: {text}",
+            cells::cell_width(text)
+        );
+    }
+
+    /// The checklist drawn into a `width` x `height` terminal, one `String` per row, trailing blanks
+    /// trimmed.
+    fn drawn(checklist: &Checklist, width: u16, height: u16) -> Vec<String> {
+        use crate::app::{Emit, TopBarState};
+        use crate::keys::Keys;
+        use crate::store_worker::Origin;
+        use htui_core::model::Scope;
+
+        let scope = Scope {
+            workspace_id: ids::WORKSPACE_PLATFORM,
+            project_ids: Vec::new(),
+        };
+        let (projects, top_bar, keys, theme, emit) = (
+            Vec::new(),
+            TopBarState::default(),
+            Keys::compiled().clone(),
+            Theme::default(),
+            Emit::default(),
+        );
+        let ctx = Ctx::new(
+            &scope,
+            &projects,
+            &top_bar,
+            &keys,
+            &theme,
+            Origin::Tab(crate::ui::tabs::BacklogTab::ID),
+            &emit,
+        );
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+            .expect("the test backend is constructible");
+        term.draw(|frame| {
+            checklist.render(frame, frame.area(), "j/k row", &ctx);
+        })
+        .expect("the checklist draws");
+        let buffer = term.backend().buffer();
+        (buffer.area.top()..buffer.area.bottom())
+            .map(|y| {
+                let row: String = (buffer.area.left()..buffer.area.right())
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    /// MOD-136 M2 F2: a long rationale is one line cut at the width the modal is drawn at, on a
+    /// narrow terminal as on a wide one: it ends in an ellipsis inside the border and does not
+    /// wrap into a second line.
+    #[test]
+    fn a_long_rationale_is_cut_at_the_width_drawn_on_a_narrow_terminal() {
+        let citation = suspect("R-ENT-1", CitationKind::Addresses, 1, 2);
+        let long = (1..=30)
+            .map(|n| format!("word{n:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let checklist = with_proposals(
+            vec![citation.clone()],
+            vec![proposal(&citation, None, &long)],
+        );
+        for width in [100_u16, 40, 34] {
+            let rows = drawn(&checklist, width, 30);
+            let said: Vec<&String> = rows.iter().filter(|row| row.contains("word")).collect();
+            assert_eq!(
+                said.len(),
+                1,
+                "one rationale line at {width} columns: {rows:#?}"
+            );
+            let row = said[0];
+            assert!(
+                row.trim_end_matches([' ', '\u{2502}'])
+                    .ends_with('\u{2026}'),
+                "cut with an ellipsis inside the border at {width} columns: {row}"
+            );
+            assert!(
+                cells::cell_width(row) <= usize::from(width),
+                "{} cells at {width} columns: {row}",
+                cells::cell_width(row)
+            );
+        }
     }
 
     /// MOD-154 D6: a pending `closed` status request with a closable resolution keeps `(proposed)`

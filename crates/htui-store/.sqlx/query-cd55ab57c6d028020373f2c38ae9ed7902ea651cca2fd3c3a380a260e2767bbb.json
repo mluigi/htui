@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id\n               FROM requirement_draft d\n              WHERE d.status = 'pending'\n                AND d.id IN (SELECT p.requirement_draft_id\n                               FROM citation_proposal p\n                              WHERE p.item_id = $1 AND p.status = 'pending'\n                                AND p.requirement_draft_id IS NOT NULL)\n              ORDER BY d.id\n                FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "requirement_draft",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cd55ab57c6d028020373f2c38ae9ed7902ea651cca2fd3c3a380a260e2767bbb"
+}

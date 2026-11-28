@@ -276,9 +276,10 @@ not in `projects`. With `--project` or `--cwd` the rows cover that one project o
 | `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
 
 **Coordinator rows.** A coordinator's turn (a project's, or a workspace's) has no item, so its
-pending permission request is not in `rows`: it is in `coordinator_rows`, a top-level array in the
-overlay's order, which is **absent** when there is no such row. An answer without one is byte for byte what it was, and `version` stays `1`. The
-overlay lists the same row first in its project, keyed `<slug> coordinator` (`api coordinator`,
+pending permission requests and the drafts it proposed are not in `rows`: they are in
+`coordinator_rows`, a top-level array in the overlay's order, which is **absent** when there is no
+such row. An answer without one is byte for byte what it was, and `version` stays `1`. The
+overlay lists the same rows first in its project, keyed `<slug> coordinator` (`api coordinator`,
 `@platform coordinator` for a workspace's). Without `--project` or `--cwd` the rows also cover the
 workspace's own coordinator; with either, that one project's only.
 
@@ -286,16 +287,22 @@ workspace's own coordinator; with either, that one project's only.
 |---|---|---|
 | `project` | string | The slug of the coordinator's project, such as `api`; `@<workspace>` for a workspace's coordinator, such as `@platform`. |
 | `coordinator` | string | The owner's slug, as `project` reads it: `api`, or `@platform`. |
-| `reason` | string | Why the row waits: `permission`, the one reason a coordinator row has. |
-| `run_id` | uuid or `null` | The turn's run. A permission row, the one kind a coordinator row has, always carries it. |
+| `reason` | string | Why the row waits: `permission`, or `draft` for a draft the turn proposed (an item draft or a requirement draft: its `text` says which). |
+| `run_id` | uuid or `null` | The turn's run, which is the proposing turn's for a draft row. A coordinator row always carries it. |
 | `step_id` | uuid or `null` | The step the row is about. |
 | `step` | string or `null` | The step as the Runs pane labels it, `coordinator 0.1`. |
-| `text` | string | The tool the request asks for. |
-| `since` | timestamp | The request's `created_at`. |
+| `draft` | string | A `draft` row's draft, by reference: `draft:7`. Absent on a `permission` row. |
+| `draft_id` | uuid | A `draft` row's draft id. Absent on a `permission` row. |
+| `draft_of` | string | `requirement` on the `draft` row of a requirement draft. Absent on an item draft's row and on a `permission` row. |
+| `text` | string | The tool the request asks for; a draft row's `draft:7 · <project> · <KIND> · <title>`, or `draft:9 · <owner> · <what> · <why's first line>` for a requirement draft, as on `rows`. |
+| `since` | timestamp | The request's or the draft's `created_at`. |
 | `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
 
-There is no `item_key`, `qualified_key` or `item_id`: the row names no item. A reader of `rows` sees
-only item rows, as before.
+There is no `item_key`, `qualified_key` or `item_id`: the row names no item. A draft row names its
+draft as an item's does, in `draft` and `draft_id`, and says in `draft_of` when it is a requirement
+draft's, so a reader need not parse `text` to tell the two apart; `Enter` on its row in the TUI
+opens the draft to accept or reject. A permission row carries none of the three, so it reads as it
+did. A reader of `rows` sees only item rows, as before.
 
 The `reason` values:
 
@@ -309,7 +316,7 @@ The `reason` values:
 | `collect` | collect the branch of a run that worked on another box's target; the text names each repo's state (ready to collect, collecting, needs your confirmation with the paths and any rewrite, refused with the reason, collected, nothing to collect), or `waiting to collect its branch` when the states could not be read | the run's `collect` step's `updated_at` |
 | `interrupted` | retry, promote or cancel a run parked by an interrupt | the run's `updated_at` |
 | `permission` | answer an agent's permission request | the request's `created_at` |
-| `draft` | accept or reject an item an agent proposed with `item_create` ([drafts](htui-mcp.md#drafts)), or a change to the requirements it proposed with `requirement_propose` ([requirement drafts](htui-mcp.md#requirement-drafts), `draft_of` is `requirement`); the row is the proposing item and step, and `draft` names the draft | the draft's `created_at` |
+| `draft` | accept or reject an item an agent proposed with `item_create` ([drafts](htui-mcp.md#drafts)), or a change to the requirements it proposed with `requirement_propose` ([requirement drafts](htui-mcp.md#requirement-drafts), `draft_of` is `requirement`); the row is the proposing item and step, and `draft` names the draft; a coordinator turn's draft is in `coordinator_rows` instead, on the turn's run and step | the draft's `created_at` |
 
 **What `since` really is.** It is the last time the store stamped that row, on the database's
 clock. The park itself stamps it, so it is the moment the row began waiting, until something else

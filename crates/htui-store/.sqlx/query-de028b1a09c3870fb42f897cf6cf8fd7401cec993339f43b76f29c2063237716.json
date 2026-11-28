@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE citation_proposal p\n                SET status = CASE\n                        WHEN (p.action = 'reconfirm'\n                              AND EXISTS (SELECT 1\n                                            FROM UNNEST($3::uuid[], $4::text[], $5::int[])\n                                                   AS r(requirement_id, kind, version)\n                                           WHERE r.requirement_id = p.requirement_id\n                                             AND r.kind = p.kind\n                                             AND r.version = p.version_seen))\n                          OR (p.action = 'amend'\n                              AND EXISTS (SELECT 1\n                                            FROM requirement_draft d\n                                           WHERE d.id = p.requirement_draft_id\n                                             AND d.status = 'accepted'))\n                        THEN 'accepted'\n                        ELSE 'rejected'\n                    END,\n                    decided_by = $2,\n                    decided_at = clock_timestamp()\n              WHERE p.item_id = $1 AND p.status = 'pending'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "TextArray",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de028b1a09c3870fb42f897cf6cf8fd7401cec993339f43b76f29c2063237716"
+}

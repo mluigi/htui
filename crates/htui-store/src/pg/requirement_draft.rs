@@ -13,7 +13,9 @@
 //! `revise_in`'s citation insert. That is MOD-135 M2's order (the close-out share-locks its
 //! requirements before it locks its item), so a close-out of the proposing item cannot close a
 //! cycle with this accept; `accept_draft`'s `key_share_item` before the mint is the order this
-//! module must not copy.
+//! module must not copy. The same close-out also rejects the pending drafts of the amend proposals
+//! it rejects (MOD-136 M2 review F1 1) and locks them first, before its requirements, in that
+//! same order.
 
 use std::collections::BTreeMap;
 
@@ -22,10 +24,11 @@ use htui_core::model::{
     DraftStatus, DraftSubject, ItemId, NewRequirement, NewRequirementDraft, Priority, ProjectId,
     REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementAreaId, RequirementDraftOp,
     RequirementDraftPart, RequirementDraftText, RequirementId, RequirementState, RequirementUpdate,
-    RunId, Scope, StepId, StoredRequirementDraft, UserId, WaitingDraft,
+    RunId, RunKind, Scope, StepId, StoredRequirementDraft, UserId, WaitingDraft, WorkspaceId,
 };
 use htui_core::store::draft::{
-    RequirementDraftRevision, draft_reason_refusal, requirement_draft_revision,
+    RequirementDraftRevision, coordinator_amend_needs_an_item, draft_reason_refusal,
+    requirement_draft_revision,
 };
 use htui_core::store::{
     Result, StepFence, StoreError, accept_requirement_draft_text_refusal,
@@ -38,6 +41,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::PgStore;
+use super::draft::{coordinator_of, waiting_proposer};
 use super::write::{RequirementEdit, advisory_xact_lock, mint_in, revise_in, step_scope};
 use crate::error::map_sqlx;
 
@@ -196,14 +200,15 @@ async fn read_on(conn: &mut PgConnection, id: DraftId) -> Result<Option<StoredRe
 }
 
 /// The requirement draft `id` locked for its decision (`FOR UPDATE OF d`): its reference, its
-/// status and the proposing run's item. `NotFound requirement_draft` for an unknown id,
+/// status and the item it was proposed for: the proposing run's item, else the item a
+/// coordinator's turn proposed it for (MOD-136 M2 S5). `NotFound requirement_draft` for an unknown id,
 /// `draft_decided` for a decided one; the lock is held to the caller's commit, so a second
 /// decision waits for the first and then reads it decided.
 async fn lock_pending(conn: &mut PgConnection, id: DraftId) -> Result<Option<ItemId>> {
     let row = sqlx::query!(
         r#"SELECT d.number,
                   d.status  AS "status: DraftStatus",
-                  r.item_id AS "run_item?: ItemId"
+                  COALESCE(r.item_id, d.for_item_id) AS "run_item?: ItemId"
              FROM requirement_draft d JOIN run r ON r.id = d.run_id
             WHERE d.id = $1
               FOR UPDATE OF d"#,
@@ -246,8 +251,33 @@ pub(super) async fn propose(
     let mut tx = store.pool.begin().await.map_err(map_sqlx)?;
     let scope = step_scope(&mut tx, new.step, fence).await?;
     if scope.item.is_none() {
-        return Err(StoreError::Constraint(draft_needs_an_item_run()));
+        // A coordinator's turn has no item and may propose a `new` or a `split` (MOD-136 M2 S4);
+        // its `amend` and `withdraw` go through a citation of the item it decides.
+        if coordinator_of(&mut tx, scope.run).await?.is_none() {
+            return Err(StoreError::Constraint(draft_needs_an_item_run()));
+        }
+        if matches!(
+            new.op,
+            RequirementDraftOp::Amend | RequirementDraftOp::Withdraw
+        ) {
+            return Err(StoreError::Constraint(coordinator_amend_needs_an_item()));
+        }
     }
+    let draft = insert_in(&mut tx, scope.run, new, None).await?;
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(draft)
+}
+
+/// [`propose`]'s checks from the shape on, then the insert, on the caller's transaction `tx` and
+/// for the run `run` (whose step and fence the caller has checked): the shape, the texts, every
+/// part's area, the run's cap, the draft and its parts, read back. `for_item` is the item a
+/// coordinator's amend decides (MOD-136 M2 S3, `for_item_id`): its citation proposal's item.
+pub(super) async fn insert_in(
+    tx: &mut PgConnection,
+    run: RunId,
+    new: NewRequirementDraft,
+    for_item: Option<ItemId>,
+) -> Result<StoredRequirementDraft> {
     if let Some(refusal) = new_requirement_draft_shape_refusal(&new) {
         return Err(StoreError::Constraint(refusal));
     }
@@ -292,10 +322,10 @@ pub(super) async fn propose(
     }
     // The run's proposals count one at a time: two fanned-out steps of one run proposing at once
     // would otherwise both count nineteen and both insert.
-    advisory_xact_lock(&mut tx, format!("requirement_draft:{}", scope.run)).await?;
+    advisory_xact_lock(tx, format!("requirement_draft:{run}")).await?;
     let proposed: i64 = sqlx::query_scalar!(
         r#"SELECT count(*) AS "count!" FROM requirement_draft WHERE run_id = $1"#,
-        scope.run.as_uuid(),
+        run.as_uuid(),
     )
     .fetch_one(&mut *tx)
     .await
@@ -305,8 +335,8 @@ pub(super) async fn propose(
     }
     sqlx::query!(
         r#"INSERT INTO requirement_draft (id, op, project_id, target_id, base_version, body,
-                                          rationale, priority, why, run_id, step_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
+                                          rationale, priority, why, run_id, step_id, for_item_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
         new.id.as_uuid(),
         new.op.as_str(),
         new.project_id.as_uuid(),
@@ -316,8 +346,9 @@ pub(super) async fn propose(
         new.rationale,
         new.priority.map(Priority::as_str),
         new.why,
-        scope.run.as_uuid(),
+        run.as_uuid(),
         new.step.as_uuid(),
+        for_item.map(ItemId::as_uuid),
     )
     .execute(&mut *tx)
     .await
@@ -354,13 +385,12 @@ pub(super) async fn propose(
         .await
         .map_err(map_sqlx)?;
     }
-    let draft = read_on(&mut tx, new.id).await?.ok_or_else(|| {
+    let draft = read_on(&mut *tx, new.id).await?.ok_or_else(|| {
         StoreError::Backend(format!(
             "requirement draft `{}` was not found after its insert",
             new.id
         ))
     })?;
-    tx.commit().await.map_err(map_sqlx)?;
     Ok(draft)
 }
 
@@ -413,11 +443,14 @@ pub(super) async fn pending(store: &PgStore, scope: &Scope) -> Result<Vec<Waitin
     }
     let projects: Vec<Uuid> = scope.project_ids.iter().map(|id| id.as_uuid()).collect();
     let rows = sqlx::query!(
-        r#"SELECT i.id           AS "item: ItemId",
-                  i.project_id   AS "project: ProjectId",
-                  i.key          AS "item_key!",
-                  i.key_prefix,
-                  i.key_number,
+        r#"SELECT i.id           AS "item?: ItemId",
+                  COALESCE(i.project_id, r.project_id)
+                                 AS "project!: ProjectId",
+                  i.key          AS "item_key?",
+                  i.key_prefix   AS "key_prefix?",
+                  i.key_number   AS "key_number?",
+                  r.kind         AS "run_kind: RunKind",
+                  pj.owner_workspace_id AS "owner_workspace_id?: WorkspaceId",
                   r.id           AS "run_id: RunId",
                   r.queued_at    AS run_queued_at,
                   s.id           AS "step_id: StepId",
@@ -444,11 +477,14 @@ pub(super) async fn pending(store: &PgStore, scope: &Scope) -> Result<Vec<Waitin
                   d.created_at
              FROM requirement_draft d
              JOIN run r       ON r.id = d.run_id
-             JOIN item i      ON i.id = r.item_id
+             JOIN project pj  ON pj.id = r.project_id
+             LEFT JOIN item i ON i.id = r.item_id
              JOIN run_step s  ON s.id = d.step_id
              JOIN project p   ON p.id = d.project_id
              LEFT JOIN requirement t ON t.id = d.target_id
-            WHERE d.status = 'pending' AND i.project_id = ANY($1)"#,
+            WHERE d.status = 'pending'
+              AND ((i.id IS NOT NULL AND i.project_id = ANY($1))
+                OR (r.kind = 'coordinator' AND r.project_id = ANY($1)))"#,
         &projects[..],
     )
     .fetch_all(&store.pool)
@@ -458,12 +494,15 @@ pub(super) async fn pending(store: &PgStore, scope: &Scope) -> Result<Vec<Waitin
         .into_iter()
         .filter_map(|row| {
             let place = row.target_key.or(row.first_area_code)?;
+            let proposer = waiting_proposer(
+                (row.item, row.item_key, row.key_prefix, row.key_number),
+                row.run_kind,
+                row.owner_workspace_id,
+                row.project,
+            )?;
             Some(WaitingDraft {
-                item: row.item,
+                proposer,
                 project: row.project,
-                item_key: row.item_key,
-                key_prefix: row.key_prefix,
-                key_number: row.key_number,
                 run_id: row.run_id,
                 run_queued_at: row.run_queued_at,
                 step_id: row.step_id,
