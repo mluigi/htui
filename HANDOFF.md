@@ -15,6 +15,17 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-28):** **MOD-136 is done** (`docs/decisions/mod/mod-136.md`; four milestones, migrations
+0062-0065): coordinators are item-less turns (run kind `coordinator`), hosted by the TUI (Chat `c`) or, for a settled graph
+run's checklist, by the executor under a lease, seeded from the store and resumed or reseeded; six coordinator tools plus
+`requirement_propose` and `coordinator_relay` only read and propose, and a workspace coordinator follows its member projects
+and relays a marked, consent-free message (one hop, behind a permission card) to a project coordinator. The link-request
+tool moved to MOD-155 (D3). Owed on the host: the full gate on the merged tree; `cargo sqlx prepare --check` for 0063-0065
+(no `cargo-sqlx` here); one live agent smoke (turn resume, a checklist turn across a TUI exit, a scrubbed enqueue card, a
+relay from the TUI and from `htui worker`); the executor host's secret resolution and `plan_opening` still run before the
+turn's heartbeat; a release note that a user key file binding `[choice] toggle = "t"` collides with the Runs checklist's
+re-ask; a renumber of 0062-0065 if another branch lands a migration first.
+
 **Current status (2026-11-27):** **MOD-167 is done** (`docs/decisions/mod/mod-167.md`; two milestones): active project
 and workspace memory entries are a `memory` point type indexed by the lease holder, found by agents through
 `search_concepts` (`types: ["memory"]`, whole entry in the hit) and by the TUI and CLI searches; the prompt's left-out
@@ -28,16 +39,7 @@ refusal tests that failed since MOD-145 P19 now seed a primary repo before sendi
 sentence; the rule order (a repo-less project refuses every touched path first) is kept. Test-only. Owed on the host:
 the full gate on the merged tree.
 
-**Current status (2026-11-27):** **CLEAN-13 is done** (`docs/decisions/clean/clean-13.md`; three milestones):
-the seven giant, most-changed Rust files are split into modules by `scripts/split-rs.py`, every touched file at
-≤ 3K lines, each move proved by its `verify` (items and impl members identical per module, visibility scopes
-unchanged, tests one to one). `engine.rs`, `agent_worker.rs`, `store/mem.rs`, `store_worker.rs` lost their inline
-tests to `<stem>/tests/` (M1) and their production code to area children (M3, with `pg/write.rs`: `WriteStore for
-PgStore` delegates by area); both conformance suites are split by area with their case lists kept whole (M2). Open
-branches that edit any of these files conflict on every moved hunk: re-apply their edits in the new file. Follow-up
-MOD-191. Owed on the host: the full gate on the merged tree.
-
-## Parallel runs (2026-11-27)
+## Parallel runs (2026-11-28)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
@@ -48,7 +50,6 @@ items it follows are done.
 
 **Wave 1 (together)**
 
-- MOD-136: sonnet
 - MOD-162: sonnet
 - MOD-47: sonnet
 - MOD-108: sonnet
@@ -58,6 +59,7 @@ items it follows are done.
 - MOD-180: sonnet
 - MOD-114: sonnet
 - MOD-148: sonnet
+- MOD-151: sonnet
 
 **Wave 2**
 
@@ -308,56 +310,6 @@ items it follows are done.
   environment. Blocked on MOD-108; MOD-133 is done (`docs/decisions/mod/mod-133.md`: a `pull_request` record
   is `pending` with the pushed run branch head in `landed_hash`, skipped by `take_integrations` until this adapter widens
   the filter and settles it `pr_open`).
-- [ ] **MOD-136 - Coordinator turns and the workspace scope** (from ANA-34, `docs/ANA-34.md` §7.1,
-  §7.2, §7.7). `R-ORCH-14`, `R-TUI-6`, `R-MCP-2`, `R-ID-6`, `R-ENT-14`. A run kind `coordinator` and
-  workspace-owned runs; a `ToolScope` and a `WaitingRow` variant without an item; coordinator MCP tools
-  (read the runs and waiting rows below, write drafts into MOD-112's draft store, propose a resolution or a
-  re-confirmation, request an enqueue or a link through a permission card); turns opened by a message
-  in the TUI or by a checklist in the executor, resumed or reseeded from the store; the workspace
-  coordinator follows and relays only. Supplies MOD-121's coordinator groups. From ANA-35
-  (`docs/ANA-35.md` §9): workspace coordinator runs belong to the workspace's scope row (MOD-147)
-  instead of a nullable `run.project_id`; they still have no item, so the item-less `ToolScope` and
-  `WaitingRow` variants stay, and `uq_run_item_live` (graph runs only) leaves the `coordinator` kind
-  alone. Not blocked: MOD-135 is done (`docs/decisions/mod/mod-135.md`: the checklist a turn may open, follow-ups
-  through `DraftStore::close_out_with_follow_ups`); MOD-147 is done, `docs/decisions/mod/mod-147.md`; MOD-115 is done,
-  `docs/decisions/mod/mod-115.md`.
-  ANA-36 §7.2 adds design input: share the read code with MOD-112's `item_read` (`htui_core::reads`, done); link requests go through
-  MOD-155's pending state.
-  **Phase 1 landed (5315ae8c5..f500bd68d, 2026-11-27):** M1 store foundation per
-  `.claude/prds/mod-136-coordinator-turns.prd.md` (maintainer decisions D1-D9; `R-TUI-6` gained the turn sentence):
-  run kind `coordinator` and migration 0062 (item-less, one live turn per owner, `uq_run_coordinator_live`),
-  `WriteStore::start_coordinator_run`, graph-run readers and workspace run counts skip turns, a turn's permission
-  requests are item-less waiting rows (`coordinator_rows` in `htui waiting --json`, `version` stays 1),
-  `ToolScope.coordinator`, and the project-rung `coordinator` agent/model setting. Coordinator drafts moved to M2
-  (`propose_draft` refuses item-less runs). Migration 0062 renumbers if another branch lands one first. Owed on the
-  host: the full gate on the merged tree. Remaining: M2 MCP tools, M3 turn hosting, M4 workspace relay.
-  **Phase 2 landed (791297874..30729afe5, 2026-11-28):** M2 coordinator MCP tools per
-  `.claude/plans/mod-136-m2-coordinator-tools.plan.md`: migration 0063 (`for_item_id` on `item_draft` and
-  `requirement_draft`, D5; the online-only `citation_proposal` table, D6); `DraftStore` `propose_follow_up`,
-  `propose_resolution`, `propose_citation`, `follow_ups_for`, `item_citation_proposals` (a coordinator turn's drafts
-  are item-less waiting rows, `propose_draft`/`propose_requirement_draft` relaxed for coordinator runs only); the
-  close-out preview and checklist show a coordinator's follow-ups, resolution and re-confirm proposals (current
-  version only), and close-out settles them (a re-confirm is accepted only at the version it read, a rejected
-  amend's draft is rejected with it); six coordinator-only tools (`run_query`, `waiting_query`,
-  `follow_up_propose`, `resolution_propose`, `citation_propose`, `item_enqueue`, the last an asking tool through
-  the `RunStarter` seam, which no host provides until M3); `R-ID-6` conformance over both stores. Migration 0063
-  renumbers if another branch lands one first. Owed on the host: the full gate on the merged tree. Remaining: M3 turn
-  hosting (a production `RunStarter`; its permission card must scrub what it shows), M4 workspace relay (also: a Mem
-  conformance case for the `draft_for` cascade once a target can sit outside the turn's project, and a batch read
-  for `runs_below` across member projects).
-  **Phase 3 landed (6edd3d368..6c72ae7d8, 2026-11-28):** M3 turn hosting per
-  `.claude/plans/mod-136-m3-turn-hosting.plan.md`: migration 0064 (`run.checklist_of`, one checklist turn per graph
-  run); every coordinator turn holds a lease (`start_coordinator_turn`/`finish_coordinator_turn`/`reap_coordinator_turns`,
-  Pg `request_follow_up` widened to `kind <> 'chat'`); the seed (`reads::coordinator::seed`, 24 KiB budget, a prior
-  turn's ask as its tail); one turn driver for both hosts (`htui_orch::coordinator::drive_turn`, resume on the same box
-  and agent, else reseed) and the late-bound production `RunStarter` (`LateStarter`, refuses after a server swap); the
-  executor opens checklist turns under a lease; the TUI hosts a person's turn (`CoordinatorSend`/`Ask`/`Answer`), the
-  Chat tab's coordinator mode (`c`), the checklist's re-ask (`t`). Review: approve, six lows, four fixed (F1), one
-  script cleanup; a user key file binding `[choice] toggle = "t"` now collides in the Runs checklist. Migration 0064
-  renumbers if another branch lands one first. Owed on the host: the full gate on the merged tree; one live agent
-  smoke (resume across turns, a checklist turn surviving a TUI exit, a scrubbed enqueue card); the executor host's
-  secret resolution and `plan_opening` still run before the turn's heartbeat starts. Remaining: M4 workspace relay
-  (plus the M2 leftovers above).
 - [ ] **MOD-148 - Per-type seeds and the type picker** (from ANA-35, `docs/ANA-35.md` §7.4, §7.2).
   `R-ENT-3`, `R-ENT-6`, `R-ORCH-8`, `R-TUI-8`. Per-type kinds, graphs, phases, `needs_repo`, default
   isolation (`settings.default_isolation`: `worktree` for software, `local` otherwise) and templates,
@@ -394,8 +346,8 @@ items it follows are done.
   accept and reject on the item's links view and as a waiting row; `R-ENT-9`'s new kinds and workspace
   targets once ANA-35 adds them. `requirement_cite`: a new fenced `WorkerStore` method proposing
   `addresses`, `reserves` or `verifies`, pending until accepted, withdrawing only the run's own and never
-  overwriting a person's citation or proposer. MOD-136's coordinator link requests use the same pending
-  state. Blocked on nothing: MOD-149 (`W-` keys, `docs/decisions/mod/mod-149.md`) and MOD-150's kinds (`docs/decisions/mod/mod-150.md`) are done.
+  overwriting a person's citation or proposer. MOD-136 (done, `docs/decisions/mod/mod-136.md`) moved the coordinators'
+  link-request tool here (its PRD D3): once the pending state exists, add a coordinator tool that rides it. Blocked on nothing: MOD-149 (`W-` keys, `docs/decisions/mod/mod-149.md`) and MOD-150's kinds (`docs/decisions/mod/mod-150.md`) are done.
 - [ ] **MOD-156 - `document_patch` tool (wanted later)** (from ANA-36, `docs/ANA-36.md` §7.3, §8 Q12).
   `R-MCP-2`. Anchored edits (replace a section, upsert a table row, append under a heading) to the latest
   version of the step's own output document in one call, one new version per call, a typed refusal on an
@@ -773,7 +725,7 @@ items it follows are done.
   view-only while the agent works and writable when it asks; permissions answered with `a`/`A`/`r`.
   The htui agent itself: settings, Toolbox entries, agent rows, targets and the catalogue, acting
   without asking only on reads, catalogue updates and Toolbox additions. Overlaps MOD-103 (chat per
-  session): settle together. MOD-115 is done (`docs/decisions/mod/mod-115.md`); the coordinator groups are blocked on MOD-136 (from ANA-34).
+  session): settle together. MOD-115 is done (`docs/decisions/mod/mod-115.md`); MOD-136 is done (`docs/decisions/mod/mod-136.md`), so the coordinator groups can be built: `WriteStore::coordinator_groups(workspace)` lists the workspace coordinator first, then one per project, and `relayed_turns` lists the relays (from ANA-34).
   ANA-36 §7.2 adds design input: name the htui agent's tool surface; a secret is entered through a TUI
   form, never passed as a tool argument.
   **From MOD-131 M4 (2026-11-26, `docs/decisions/mod/mod-131.md`, OQ-1):** the htui agent's "install on a remote box"
@@ -1158,6 +1110,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 67 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 66 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 2 (CLEAN-14 shared add_repo test helper, CLEAN-15 re-split + file-size rule) |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |

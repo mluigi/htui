@@ -2,7 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-136-coordinator-turns.prd.md`
 **Selected Milestone**: 4 - Workspace coordinator: follow and relay
-**Status**: planned (builds on M1 5315ae8c5..f500bd68d, M2 791297874..30729afe5, M3 6edd3d368..3555480e9); fact-checked 2026-11-28 (27 claims amended)
+**Status**: complete (e0c1f83d4..837a6559a, 2026-11-28; review approve with findings, one fix round; builds on M1 5315ae8c5..f500bd68d, M2 791297874..30729afe5, M3 6edd3d368..3555480e9); fact-checked 2026-11-28 (27 claims amended)
 **Complexity**: Large (one Postgres migration, no cache migration; eight tasks over htui-core, htui-store, htui-agent (spies
 only), htui-orch, htui-mcp, htui-worker, htui)
 
