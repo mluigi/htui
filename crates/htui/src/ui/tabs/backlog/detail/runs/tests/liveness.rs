@@ -1,4 +1,5 @@
 //! The `liveness` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

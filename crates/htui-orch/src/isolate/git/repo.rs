@@ -201,7 +201,7 @@ pub fn paths_at(path: &Path, commit: &str, paths: &[String]) -> Result<Vec<Strin
     Ok(held)
 }
 
-/// MOD-166 D8: [`Isolator::pin_view`](super::Isolator::pin_view) over the checkout at `path`:
+/// MOD-166 D8: [`Isolator::pin_view`](super::super::Isolator::pin_view) over the checkout at `path`:
 /// `default_branch`'s local head and, through `cli`, the three-dot diff of `paths` from `pinned`
 /// to it. `None` when the checkout has no such branch or lacks the `pinned` commit.
 ///

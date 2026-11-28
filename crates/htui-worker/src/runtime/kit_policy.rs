@@ -1,4 +1,5 @@
 //! The `kit_policy` module of `runtime`.
+#![cfg(test)]
 
 use std::collections::HashMap;
 

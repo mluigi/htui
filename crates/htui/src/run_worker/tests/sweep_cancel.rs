@@ -1,4 +1,5 @@
 //! The `sweep_cancel` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

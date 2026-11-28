@@ -1,4 +1,5 @@
 //! The `cancel_poll` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

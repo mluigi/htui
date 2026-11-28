@@ -1,4 +1,5 @@
 //! The `actions` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

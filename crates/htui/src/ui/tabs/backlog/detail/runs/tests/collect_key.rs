@@ -1,4 +1,5 @@
 //! The `collect_key` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

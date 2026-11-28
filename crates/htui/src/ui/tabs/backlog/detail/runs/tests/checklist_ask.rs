@@ -1,4 +1,5 @@
 //! The `checklist_ask` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

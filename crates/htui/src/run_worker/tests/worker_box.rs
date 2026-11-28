@@ -1,4 +1,5 @@
 //! The `worker_box` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

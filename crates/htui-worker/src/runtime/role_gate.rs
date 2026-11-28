@@ -1,4 +1,5 @@
 //! The `role_gate` module of `runtime`.
+#![cfg(test)]
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;

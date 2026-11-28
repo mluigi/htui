@@ -1,4 +1,5 @@
 //! The `frames_stream` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

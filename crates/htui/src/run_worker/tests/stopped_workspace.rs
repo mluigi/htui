@@ -1,4 +1,5 @@
 //! The `stopped_workspace` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

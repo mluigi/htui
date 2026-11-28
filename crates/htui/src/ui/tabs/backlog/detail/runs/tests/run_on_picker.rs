@@ -1,4 +1,5 @@
 //! The `run_on_picker` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

@@ -1,4 +1,5 @@
 //! The `queue_store_errors` module of `runtime`.
+#![cfg(test)]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
