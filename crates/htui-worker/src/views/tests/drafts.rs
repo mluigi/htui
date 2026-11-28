@@ -1,4 +1,5 @@
 //! Tests of the permission and draft rows of a step.
+#![cfg(test)]
 
 use super::*;
 

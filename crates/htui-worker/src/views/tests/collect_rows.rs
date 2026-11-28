@@ -1,4 +1,5 @@
 //! Tests of the collect rows and the collect verdict.
+#![cfg(test)]
 
 use super::*;
 

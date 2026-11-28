@@ -1,4 +1,5 @@
 //! Tests of the action verdicts.
+#![cfg(test)]
 
 use super::*;
 

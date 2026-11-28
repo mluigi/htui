@@ -1,4 +1,5 @@
 //! Tests of the coordinator rows.
+#![cfg(test)]
 
 use super::*;
 

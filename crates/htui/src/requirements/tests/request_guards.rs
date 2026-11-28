@@ -1,4 +1,5 @@
 //! The `request_guards` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

@@ -1,4 +1,5 @@
 //! The `amend_withdraw` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

@@ -1,4 +1,5 @@
 //! The `mint_batch` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

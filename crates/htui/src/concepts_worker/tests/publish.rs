@@ -1,4 +1,5 @@
 //! The `publish` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

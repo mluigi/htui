@@ -1,4 +1,5 @@
 //! Tests of the row counts and the row order.
+#![cfg(test)]
 
 use super::*;
 

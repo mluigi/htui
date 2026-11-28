@@ -1,4 +1,5 @@
 //! Tests of the status-request rows.
+#![cfg(test)]
 
 use super::*;
 

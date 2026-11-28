@@ -1,4 +1,5 @@
 //! The `merge` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

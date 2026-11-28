@@ -1,4 +1,5 @@
 //! The `detail_citations` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

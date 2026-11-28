@@ -1,4 +1,5 @@
 //! Tests of the waiting rows of parked runs and items.
+#![cfg(test)]
 
 use super::*;
 

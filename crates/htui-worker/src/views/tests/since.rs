@@ -1,4 +1,5 @@
 //! Tests of the `since` stamp of each waiting row.
+#![cfg(test)]
 
 use super::*;
 

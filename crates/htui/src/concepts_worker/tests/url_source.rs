@@ -1,4 +1,5 @@
 //! The `url_source` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 
