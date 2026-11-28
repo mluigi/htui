@@ -14,7 +14,9 @@ use htui_core::model::{DRAFT_BODY_MAX, DRAFT_TITLE_MAX, DraftId, NewDraft};
 use htui_core::store::{DraftStore, WorkerHost, WorkerStore};
 use serde_json::{Value, json};
 
-use super::{Ctx, ToolDef, ToolError, ToolResult, args, schema_of, scrubbed, store_error};
+use super::{
+    Ctx, ToolDef, ToolError, ToolResult, args, resolve_kind, schema_of, scrubbed, store_error,
+};
 
 // The proposing run and step are the scope's (I-1): a `run_id`, an `item_id` or a `step` is
 // refused. A plain comment, not a doc: schemars would hand a doc to the agent as the schema's
@@ -75,24 +77,7 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
             project.unwrap_or_default()
         )));
     };
-    let kinds = WorkerStore::item_kinds(store, target.id)
-        .await
-        .map_err(store_error)?;
-    let wanted = kind.to_lowercase();
-    let Some(chosen) = kinds
-        .iter()
-        .find(|known| known.prefix.to_lowercase() == wanted || known.name.to_lowercase() == wanted)
-    else {
-        let names: Vec<String> = kinds
-            .iter()
-            .map(|known| format!("{} ({})", known.prefix, known.name))
-            .collect();
-        return Err(ToolError(format!(
-            "invalid arguments: {} has no kind {kind}; its kinds: {}",
-            target.slug,
-            names.join(", ")
-        )));
-    };
+    let chosen = resolve_kind(store, target.id, &target.slug, &kind).await?;
     let title = scrubbed(session.scrubber.as_ref(), title)?;
     let body = scrubbed(session.scrubber.as_ref(), body)?;
     // The store trims the title; its cap is on what it stores.

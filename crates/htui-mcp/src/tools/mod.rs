@@ -12,7 +12,7 @@
 //! one. A tool whose `advertised` answers `false` for a scope is absent from that session's
 //! `tools/list` and refused by `tools/call` (I-7).
 
-use htui_core::model::{CoordinatorOwner, Item, ReadReach};
+use htui_core::model::{CoordinatorOwner, Item, ItemKind, ProjectId, ReadReach};
 use htui_core::reads::{self, ReadRefusal};
 use htui_core::scrub::Scrubber;
 use htui_core::store::{StoreError, WorkerStore};
@@ -193,6 +193,53 @@ pub(crate) fn scrubbed(s: &dyn Scrubber, text: String) -> Result<String, ToolErr
         _ => Err(ToolError(
             "refused: the scrubber changed the text's type; nothing was written".to_owned(),
         )),
+    }
+}
+
+/// `text` trimmed, refused when nothing is left or a NUL is, in the words `item_status` uses for its
+/// `reason`: `invalid arguments: <field> is empty` and `invalid arguments: <field> may not contain
+/// NUL`. Called on the scrubbed text, so the store's own refusal of a blank or NUL field is never
+/// the agent's first word (MOD-136 M2 F2).
+pub(crate) fn non_blank<'a>(field: &str, text: &'a str) -> Result<&'a str, ToolError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(ToolError(format!("invalid arguments: {field} is empty")));
+    }
+    if text.contains('\0') {
+        return Err(ToolError(format!(
+            "invalid arguments: {field} may not contain NUL"
+        )));
+    }
+    Ok(text)
+}
+
+/// The kind of `project` (whose slug is `slug`) that `wanted` names, by prefix or by name in any
+/// case; refused as `invalid arguments: <slug> has no kind <wanted>; its kinds: <prefix (name)>, …`
+/// when it names none (`item_create`, `follow_up_propose`).
+pub(crate) async fn resolve_kind<S: WorkerStore>(
+    store: &S,
+    project: ProjectId,
+    slug: &str,
+    wanted: &str,
+) -> Result<ItemKind, ToolError> {
+    let mut kinds = WorkerStore::item_kinds(store, project)
+        .await
+        .map_err(store_error)?;
+    let lowered = wanted.to_lowercase();
+    match kinds.iter().position(|known| {
+        known.prefix.to_lowercase() == lowered || known.name.to_lowercase() == lowered
+    }) {
+        Some(at) => Ok(kinds.swap_remove(at)),
+        None => {
+            let names: Vec<String> = kinds
+                .iter()
+                .map(|known| format!("{} ({})", known.prefix, known.name))
+                .collect();
+            Err(ToolError(format!(
+                "invalid arguments: {slug} has no kind {wanted}; its kinds: {}",
+                names.join(", ")
+            )))
+        }
     }
 }
 

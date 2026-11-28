@@ -14,7 +14,9 @@ use htui_core::model::{
 use htui_core::store::{DraftStore, WorkerHost};
 use serde_json::{Value, json};
 
-use super::{Ctx, ToolDef, ToolError, ToolResult, args, below, schema_of, scrubbed, store_error};
+use super::{
+    Ctx, ToolDef, ToolError, ToolResult, args, below, non_blank, schema_of, scrubbed, store_error,
+};
 
 // The proposing run and step are the scope's (I-1): a `run_id` or a `status` is refused.
 // `Resolution` decodes through its `str_enum!` serde names, so an unknown one is `invalid
@@ -72,8 +74,9 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
     let store = &session.store;
     let target = below(store, scope, DEF.name, &for_item).await?;
     let reason = scrubbed(session.scrubber.as_ref(), reason)?;
-    // The store trims the reason and refuses a blank or NUL one; its cap is on what it stores.
-    let reason = reason.trim();
+    // A blank or NUL reason is refused here in `item_status`'s words; the cap is on what the store
+    // stores.
+    let reason = non_blank("reason", &reason)?;
     if reason.len() > STATUS_REQUEST_REASON_MAX {
         return Err(ToolError(format!(
             "refused: reason is {} bytes, the limit is {STATUS_REQUEST_REASON_MAX}",

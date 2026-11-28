@@ -20,7 +20,7 @@ use htui_core::store::{DraftStore, WorkerHost};
 use serde_json::{Value, json};
 
 use super::{
-    Ctx, ToolDef, ToolError, ToolResult, args, below, read_refusal, schema_of, scrubbed,
+    Ctx, ToolDef, ToolError, ToolResult, args, below, non_blank, read_refusal, schema_of, scrubbed,
     store_error,
 };
 
@@ -163,9 +163,10 @@ pub(crate) async fn call<H: WorkerHost>(ctx: Ctx<'_, H>, arguments: Value) -> To
     let scope = &session.scope;
     let store = &session.store;
     let scrubber = session.scrubber.as_ref();
-    // The store trims the rationale and refuses a blank or NUL one; its cap is on what it stores.
+    // A blank or NUL rationale is refused here in `item_status`'s words; the cap is on what the
+    // store stores.
     let rationale = scrubbed(scrubber, rationale)?;
-    let rationale = rationale.trim();
+    let rationale = non_blank("rationale", &rationale)?;
     if rationale.len() > CITATION_PROPOSAL_RATIONALE_MAX {
         return Err(ToolError(format!(
             "refused: rationale is {} bytes, the limit is {CITATION_PROPOSAL_RATIONALE_MAX}",
