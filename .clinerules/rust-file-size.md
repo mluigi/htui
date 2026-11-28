@@ -15,7 +15,9 @@ creating one that will be. Adopted by CLEAN-15.
 A Rust file is at most **3000 lines**, counted as `wc -l` of the committed file. It covers every
 `.rs` file under `crates/`, tests (`tests/it/**`, inline `mod tests`) included. There is no
 exemption: an item too big to cut by area (one function, one trait body, one table) is a maintainer
-decision, not a reason to skip the cap.
+decision, not a reason to skip the cap. The one decision so far is `WriteStore` (one trait of about 3,700 lines, in
+`crates/htui-core/src/store/traits/write_store.rs`), kept whole in the baseline until a follow-up item splits the trait
+into area subtraits (CLEAN-15 D9).
 
 A file under 3000 lines is not a target. Do not split a file to make it shorter than the cap, and
 do not pad or merge to reach it. The cap is a ceiling so that a file stays readable and an edit
