@@ -96,7 +96,9 @@ use crate::model::{
     UserId, WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId,
     WorkspacePatch, WorkspaceProject, WorkspaceRunCounts, WorkspaceStop,
 };
-use crate::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use crate::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorTurn, RelayedTurn, TurnLease, TurnStart,
+};
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
@@ -886,6 +888,12 @@ pub trait WriteStore: ReadStore {
     /// [`start_coordinator_run`](WriteStore::start_coordinator_run) refuses, and with
     /// [`checklist_turn_needs_a_graph_run`] when `checklist_of` names no `graph` run of the owner's
     /// project; a `ttl` out of range, as [`take_lease`](WriteStore::take_lease) refuses it.
+    ///
+    /// A spec with `relayed_from` (MOD-136 M4 S2) is checked after the owner, box, user, agent and
+    /// `checklist_of` checks and before the reaping: the origin is a live workspace coordinator
+    /// turn ([`relay_needs_a_workspace_turn`]), not itself relayed ([`relay_is_one_hop`]); the
+    /// owner is a project of that workspace ([`relay_target_not_below`]); and `checklist_of` is
+    /// none ([`relayed_turn_is_not_a_checklist`]).
     async fn start_coordinator_turn(
         &self,
         spec: &CoordinatorRunSpec,
@@ -944,6 +952,27 @@ pub trait WriteStore: ReadStore {
     ///
     /// The backend's own failures only.
     async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>>;
+
+    /// The turns whose `relayed_from` names a coordinator turn of `project`, the **origin** owner's
+    /// project (the scope row of the relaying workspace), newest first by `(started_at, id)`, at
+    /// most `limit` capped at [`RELAYED_TURNS_MAX`](crate::model::RELAYED_TURNS_MAX) (MOD-136 M4 S2). Ids, status, times and the
+    /// failure sentence only: no proposal's text is read (S7).
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> Result<Vec<RelayedTurn>>;
+
+    /// The coordinator conversations of `workspace` (MOD-136 M4 S9): the workspace's own first
+    /// (`owner: Workspace`, the scope row's slug), then one per member project in
+    /// `workspace_project.position` order, ties by project slug, **every** one of them even with no
+    /// turns. `turns` counts every coordinator run of the owner and `latest` is its newest by
+    /// `(started_at, id)` of any status.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` `workspace` for an unknown id.
+    async fn coordinator_groups(&self, workspace: WorkspaceId) -> Result<Vec<CoordinatorGroup>>;
 
     /// Writes `run_step.prompt_digest` and `run_step.trim_record`, both, and nothing else
     /// (`docs/ANA-5.md` §4.4): the pre-flight audit of `R-PRM-3` / `R-ORCH-11`, written at stage 3
@@ -5600,6 +5629,37 @@ pub fn checklist_turn_needs_a_graph_run() -> String {
     "a checklist turn is opened for a graph run of the coordinator's project".to_owned()
 }
 
+/// MOD-136 M4 S2: the origin of a relayed turn is no live workspace coordinator turn.
+#[must_use]
+pub fn relay_needs_a_workspace_turn() -> String {
+    "a relay is opened by a workspace coordinator's live turn".to_owned()
+}
+
+/// MOD-136 M4 S2: the origin of a relayed turn is itself a relayed turn.
+#[must_use]
+pub fn relay_is_one_hop() -> String {
+    "a relayed turn is not relayed again".to_owned()
+}
+
+/// MOD-136 M4 S2: a relay names `slug`, which is no member project of the `scope_slug` coordinator's
+/// workspace.
+#[must_use]
+pub fn relay_target_not_below(slug: &str, scope_slug: &str) -> String {
+    format!("`{slug}` is not a project of the `{scope_slug}` coordinator's workspace")
+}
+
+/// MOD-136 M4 S2: a relayed turn names a `checklist_of`.
+#[must_use]
+pub fn relayed_turn_is_not_a_checklist() -> String {
+    "a relayed turn is not a checklist turn".to_owned()
+}
+
+/// MOD-136 M4 S2: `start_coordinator_run`, which holds no lease, is handed a relayed spec.
+#[must_use]
+pub fn relayed_turn_needs_a_lease() -> String {
+    "a relayed turn is started under its host's lease".to_owned()
+}
+
 /// MOD-136 M3 S2, S3: what the next start or the box's sweep writes to `run.failure` of a turn whose
 /// host stopped without ending it.
 #[must_use]
@@ -7036,6 +7096,32 @@ mod tests {
         assert_eq!(
             coordinator_turn_interrupted(),
             "interrupted: the process hosting this coordinator turn stopped"
+        );
+    }
+
+    /// MOD-136 M4 S2: the five sentences a relay is refused with, word for word.
+    #[test]
+    fn the_relay_sentences_are_pinned() {
+        use super::{
+            relay_is_one_hop, relay_needs_a_workspace_turn, relay_target_not_below,
+            relayed_turn_is_not_a_checklist, relayed_turn_needs_a_lease,
+        };
+        assert_eq!(
+            relay_needs_a_workspace_turn(),
+            "a relay is opened by a workspace coordinator's live turn"
+        );
+        assert_eq!(relay_is_one_hop(), "a relayed turn is not relayed again");
+        assert_eq!(
+            relay_target_not_below("vulkan-tutorials", "@platform"),
+            "`vulkan-tutorials` is not a project of the `@platform` coordinator's workspace"
+        );
+        assert_eq!(
+            relayed_turn_is_not_a_checklist(),
+            "a relayed turn is not a checklist turn"
+        );
+        assert_eq!(
+            relayed_turn_needs_a_lease(),
+            "a relayed turn is started under its host's lease"
         );
     }
 

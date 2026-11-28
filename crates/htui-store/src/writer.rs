@@ -49,7 +49,9 @@ use htui_core::model::{
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop,
 };
-use htui_core::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use htui_core::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorTurn, RelayedTurn, TurnLease, TurnStart,
+};
 use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
@@ -816,6 +818,20 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.last_coordinator_turn(project).await,
             Self::Online(pg) => pg.last_coordinator_turn(project).await,
+        }
+    }
+
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> Result<Vec<RelayedTurn>> {
+        match self {
+            Self::Memory(store) => store.relayed_turns(project, limit).await,
+            Self::Online(pg) => pg.relayed_turns(project, limit).await,
+        }
+    }
+
+    async fn coordinator_groups(&self, workspace: WorkspaceId) -> Result<Vec<CoordinatorGroup>> {
+        match self {
+            Self::Memory(store) => store.coordinator_groups(workspace).await,
+            Self::Online(pg) => pg.coordinator_groups(workspace).await,
         }
     }
 

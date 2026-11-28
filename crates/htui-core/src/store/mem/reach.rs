@@ -696,6 +696,10 @@ impl State {
         // MOD-136 M3 S1: a checklist turn goes with its graph run, and the other way round.
         self.checklist_turns
             .retain(|graph, turn| !gone.runs.contains(graph) && !gone.runs.contains(turn));
+        // MOD-136 M4 S1: a relay link goes with its turn or its origin; the turn stays when only the
+        // origin goes (`ON DELETE SET NULL`).
+        self.relayed_turns
+            .retain(|turn, origin| !gone.runs.contains(turn) && !gone.runs.contains(origin));
         // MOD-42 plan D1: both relay tables go with their run (`ON DELETE CASCADE`, F-18).
         self.permissions
             .retain(|_, p| !gone.runs.contains(&p.row.run_id));

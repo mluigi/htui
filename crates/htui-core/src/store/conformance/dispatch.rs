@@ -1705,6 +1705,36 @@ pub(super) async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         "a_follow_up_reaches_a_leased_coordinator_turn" => {
             boxed(a_follow_up_reaches_a_leased_coordinator_turn, store).await;
         }
+        "a_relayed_turn_names_the_workspace_turn_it_came_from" => {
+            boxed(a_relayed_turn_names_the_workspace_turn_it_came_from, store).await;
+        }
+        "a_relay_is_refused_unless_a_workspace_turn_opens_it" => {
+            boxed(a_relay_is_refused_unless_a_workspace_turn_opens_it, store).await;
+        }
+        "a_relayed_turn_is_one_hop" => boxed(a_relayed_turn_is_one_hop, store).await,
+        "a_relay_names_a_member_project_of_the_workspace" => {
+            boxed(a_relay_names_a_member_project_of_the_workspace, store).await;
+        }
+        "a_relayed_turn_is_never_a_checklist_turn" => {
+            boxed(a_relayed_turn_is_never_a_checklist_turn, store).await;
+        }
+        "an_unleased_start_refuses_a_relayed_spec" => {
+            boxed(an_unleased_start_refuses_a_relayed_spec, store).await;
+        }
+        "relayed_turns_list_the_owners_relays_newest_first_and_no_proposal_text" => {
+            boxed(
+                relayed_turns_list_the_owners_relays_newest_first_and_no_proposal_text,
+                store,
+            )
+            .await;
+        }
+        "coordinator_groups_list_the_workspace_then_each_project" => {
+            boxed(
+                coordinator_groups_list_the_workspace_then_each_project,
+                store,
+            )
+            .await;
+        }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
 }

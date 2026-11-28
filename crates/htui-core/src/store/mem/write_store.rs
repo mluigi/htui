@@ -1,7 +1,9 @@
 //! `impl WriteStore for MemStore`: each trait member locks the state and calls `State`.
 
 use super::*;
-use crate::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use crate::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorTurn, RelayedTurn, TurnLease, TurnStart,
+};
 
 impl WriteStore for MemStore {
     async fn mint_item(&self, new: NewItem) -> Result<Item> {
@@ -169,6 +171,14 @@ impl WriteStore for MemStore {
 
     async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
         Ok(self.read(|state| state.last_coordinator_turn(project)))
+    }
+
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> Result<Vec<RelayedTurn>> {
+        Ok(self.read(|state| state.relayed_turns(project, limit)))
+    }
+
+    async fn coordinator_groups(&self, workspace: WorkspaceId) -> Result<Vec<CoordinatorGroup>> {
+        self.read(|state| state.coordinator_groups(workspace))
     }
 
     async fn set_step_prompt(

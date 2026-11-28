@@ -47,7 +47,7 @@ const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// then the two of `0058_requirement_drafts.sql` (MOD-118 M4), and then the one of
 /// `0059_status_requests.sql` (MOD-154), and then the one of `0061_memory_neighbours.sql`
 /// (MOD-167 M2), and then the one of `0063_coordinator_proposals.sql` (MOD-136 M2); `0064_coordinator_checklist_turns.sql`
-/// (MOD-136 M3) adds a column and no table.
+/// (MOD-136 M3) and `0065_coordinator_relays.sql` (MOD-136 M4) add a column and no table.
 const TABLES: &[&str] = &[
     "app_user",
     "capability_tag",
@@ -179,7 +179,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -209,8 +209,8 @@ async fn migrations_apply_on_a_clean_database() {
          0055_workspace_components.sql, MOD-128 M1's 0056_bundle.sql, MOD-131 M1's \
          0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql, MOD-154's 0059_status_requests.sql, \
          MOD-145's 0060_repo_kinds.sql, MOD-167 M2's 0061_memory_neighbours.sql, MOD-136 M1's \
-         0062_coordinator_runs.sql, MOD-136 M2's 0063_coordinator_proposals.sql and MOD-136 M3's \
-         0064_coordinator_checklist_turns.sql, in ordinal order"
+         0062_coordinator_runs.sql, MOD-136 M2's 0063_coordinator_proposals.sql, MOD-136 M3's \
+         0064_coordinator_checklist_turns.sql and MOD-136 M4's 0065_coordinator_relays.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -254,7 +254,7 @@ async fn migrations_apply_on_a_clean_database() {
          requirement_draft_part and MOD-154's 0059_status_requests.sql adds status_request \
          and MOD-167 M2's 0061_memory_neighbours.sql adds memory_neighbour_check \
          and MOD-136 M2's 0063_coordinator_proposals.sql adds citation_proposal \
-         (MOD-136 M1's 0062_coordinator_runs.sql and MOD-136 M3's 0064_coordinator_checklist_turns.sql add no table)"
+         (MOD-136 M1's 0062_coordinator_runs.sql, MOD-136 M3's 0064_coordinator_checklist_turns.sql and MOD-136 M4's 0065_coordinator_relays.sql add no table)"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
@@ -281,8 +281,8 @@ async fn migrations_apply_on_a_clean_database() {
          0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and MOD-154's \
          0059_status_requests.sql (status_request) and MOD-167 M2's 0061_memory_neighbours.sql \
          (memory_neighbour_check) and MOD-136 M2's 0063_coordinator_proposals.sql \
-         (citation_proposal) and nothing else (MOD-136 M1's 0062_coordinator_runs.sql and MOD-136 M3's \
-         0064_coordinator_checklist_turns.sql add no table), got {present:?}"
+         (citation_proposal) and nothing else (MOD-136 M1's 0062_coordinator_runs.sql, MOD-136 M3's \
+         0064_coordinator_checklist_turns.sql and MOD-136 M4's 0065_coordinator_relays.sql add no table), got {present:?}"
     );
 
     db.drop_db().await;
@@ -1175,6 +1175,15 @@ const MOD136_M3_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
      other run, a turn a message opened included.",
 )];
 
+/// The one `COMMENT ON COLUMN` text of `0065_coordinator_relays.sql` (MOD-136 M4 S1), verbatim,
+/// for [`ANA_COLUMN_COMMENTS`]'s reason.
+const MOD136_M4_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[(
+    "run",
+    "relayed_from",
+    "MOD-136 M4 D8: the workspace coordinator's turn that relayed this turn's message; NULL for \
+     every other run, and for a relayed turn whose origin was deleted.",
+)];
+
 /// The two `COMMENT ON COLUMN` texts of `0061_memory_neighbours.sql` (MOD-167 M2 S1, S2),
 /// verbatim, for [`ANA_COLUMN_COMMENTS`]'s reason.
 const MOD167_COLUMN_COMMENTS: &[(&str, &str, &str)] = &[
@@ -1887,6 +1896,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD145_COLUMN_COMMENTS)
         .chain(MOD167_COLUMN_COMMENTS)
         .chain(MOD136_M3_COLUMN_COMMENTS)
+        .chain(MOD136_M4_COLUMN_COMMENTS)
     {
         let actual: Option<String> = sqlx::query_scalar(
             "SELECT pg_catalog.col_description(c.oid, a.attnum) \
@@ -1984,6 +1994,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
             .chain(MOD145_COLUMN_COMMENTS)
             .chain(MOD167_COLUMN_COMMENTS)
             .chain(MOD136_M3_COLUMN_COMMENTS)
+            .chain(MOD136_M4_COLUMN_COMMENTS)
             .map(|(table, _, _)| (*table).to_owned())
             .collect::<BTreeSet<String>>()
             .into_iter()
@@ -2021,6 +2032,7 @@ async fn the_ana_column_comments_are_present_and_verbatim() {
         .chain(MOD145_COLUMN_COMMENTS)
         .chain(MOD167_COLUMN_COMMENTS)
         .chain(MOD136_M3_COLUMN_COMMENTS)
+        .chain(MOD136_M4_COLUMN_COMMENTS)
         .map(|(table, column, _)| ((*table).to_owned(), (*column).to_owned()))
         .collect();
     expected.sort();
@@ -4926,8 +4938,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(64),
-        "sixty-four embedded migrations, none applied (through MOD-136 M3's 0064_coordinator_checklist_turns.sql)"
+        MigrationState::Pending(65),
+        "sixty-five embedded migrations, none applied (through MOD-136 M4's 0065_coordinator_relays.sql)"
     );
 
     db.drop_db().await;
@@ -5027,8 +5039,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(64),
-        "sixty-four embedded migrations, through MOD-136 M3's 0064_coordinator_checklist_turns.sql"
+        MigrationState::Pending(65),
+        "sixty-five embedded migrations, through MOD-136 M4's 0065_coordinator_relays.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -5036,8 +5048,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(64),
-        "every one of the sixty-four, through MOD-136 M3's 0064_coordinator_checklist_turns.sql, is pending"
+        HeadlessError::MigrationsPending(65),
+        "every one of the sixty-five, through MOD-136 M4's 0065_coordinator_relays.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -5059,8 +5071,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(64),
-        "every one of the sixty-four, through MOD-136 M3's 0064_coordinator_checklist_turns.sql, is pending"
+        HeadlessError::MigrationsPending(65),
+        "every one of the sixty-five, through MOD-136 M4's 0065_coordinator_relays.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -5211,8 +5223,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        64,
-        "the later applies migrate nothing: the sixty-four embedded migrations (through MOD-136 M3's 0064_coordinator_checklist_turns.sql) are applied once"
+        65,
+        "the later applies migrate nothing: the sixty-five embedded migrations (through MOD-136 M4's 0065_coordinator_relays.sql) are applied once"
     );
 
     db.drop_db().await;
@@ -15923,6 +15935,172 @@ async fn migration_0064_opens_one_checklist_turn_per_graph_run() {
         .await
         .expect("count the turn");
     assert_eq!(left, 0, "deleting the graph run deletes its checklist turn");
+
+    db.drop_db().await;
+}
+
+/// MOD-136 M4 S1: `0065_coordinator_relays.sql` over a v64 schema holding a project, a box, a user, a
+/// workspace turn and a graph run. `run.relayed_from` is absent before it and NULL on every existing
+/// row after; a coordinator turn names the workspace turn that relayed it, several turns may name the
+/// same origin, a graph or chat run that names one (`chk_run_relayed_from`) and a coordinator turn
+/// that names both a graph run and an origin (`chk_run_relayed_not_checklist`) are refused; deleting
+/// the origin leaves the relayed turn standing with its link NULL. Every object it adds is commented.
+#[tokio::test]
+async fn migration_0065_links_a_relayed_turn_to_the_turn_that_relayed_it() {
+    let Some(db) = common::bare_db().await else {
+        return;
+    };
+    MIGRATOR
+        .run_to(64, &db.pool)
+        .await
+        .expect("apply 0001 through 0064");
+    let pool = &db.pool;
+    let user = insert_user(pool, "mod136m4").await;
+    let box_id = insert_box(pool, user).await;
+    let who = (box_id, user);
+    let project = insert_project(pool, user, "relays").await;
+    let other = insert_project(pool, user, "relaytarget").await;
+    let graph = try_coordinator_era_run(pool, (project, None), ("graph", "done"), who)
+        .await
+        .expect("plant a finished graph run");
+    let origin = try_coordinator_era_run(pool, (project, None), ("coordinator", "running"), who)
+        .await
+        .expect("plant a live coordinator turn");
+
+    sqlx::query("UPDATE run SET relayed_from = $1 WHERE id = $1")
+        .bind(origin)
+        .execute(pool)
+        .await
+        .expect_err("v64 has no relayed_from column");
+
+    MIGRATOR
+        .run_to(65, pool)
+        .await
+        .expect("apply 0065_coordinator_relays.sql");
+
+    let named: i64 = sqlx::query_scalar("SELECT count(*) FROM run WHERE relayed_from IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .expect("count the runs that name an origin");
+    assert_eq!(named, 0, "an existing run names none");
+
+    // A run of `kind` and `status` on `on`, relayed by `from`, the checklist of `of`.
+    let insert = async |kind: &str,
+                        status: &str,
+                        on: uuid::Uuid,
+                        from: Option<uuid::Uuid>,
+                        of: Option<uuid::Uuid>| {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO run (id, project_id, kind, mode, status, target_box_id, graph_snapshot, \
+                              started_by, relayed_from, checklist_of) \
+             VALUES ($1, $2, $3, 'manual', $4, $5, CASE WHEN $3 = 'graph' THEN '{}'::jsonb END, \
+                     $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(on)
+        .bind(kind)
+        .bind(status)
+        .bind(box_id)
+        .bind(user)
+        .bind(from)
+        .bind(of)
+        .execute(pool)
+        .await
+        .map(|_| id)
+    };
+
+    let turn = insert("coordinator", "done", other, Some(origin), None)
+        .await
+        .expect("a coordinator turn names the turn that relayed it");
+    insert("coordinator", "done", other, Some(origin), None)
+        .await
+        .expect("an origin may relay to the same project again once its turn ended");
+    insert("coordinator", "done", project, Some(origin), None)
+        .await
+        .expect("and to several projects: no unique index on the link");
+    for kind in ["graph", "chat"] {
+        let err = insert(kind, "done", other, Some(origin), None)
+            .await
+            .expect_err("only a coordinator turn is relayed");
+        assert_eq!(
+            refusal_of(&err),
+            ("23514".to_owned(), "chk_run_relayed_from".to_owned()),
+            "a {kind} run that names an origin"
+        );
+    }
+    let err = insert("coordinator", "done", other, Some(origin), Some(graph))
+        .await
+        .expect_err("a turn is a checklist or a relay, never both");
+    assert_eq!(
+        refusal_of(&err),
+        (
+            "23514".to_owned(),
+            "chk_run_relayed_not_checklist".to_owned()
+        ),
+        "a checklist turn that names an origin"
+    );
+    let err = insert(
+        "coordinator",
+        "done",
+        other,
+        Some(uuid::Uuid::now_v7()),
+        None,
+    )
+    .await
+    .expect_err("an origin that does not exist");
+    assert_eq!(
+        refusal_of(&err),
+        ("23503".to_owned(), "fk_run_relayed_from".to_owned()),
+        "the origin is a stored run"
+    );
+
+    let comments: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT col_description('run'::regclass, \
+                    (SELECT attnum FROM pg_attribute \
+                      WHERE attrelid = 'run'::regclass AND attname = 'relayed_from')) \
+         UNION ALL \
+         SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint \
+          WHERE conrelid = 'run'::regclass AND conname = 'fk_run_relayed_from' \
+         UNION ALL \
+         SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint \
+          WHERE conrelid = 'run'::regclass AND conname = 'chk_run_relayed_from' \
+         UNION ALL \
+         SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint \
+          WHERE conrelid = 'run'::regclass AND conname = 'chk_run_relayed_not_checklist' \
+         UNION ALL \
+         SELECT obj_description('idx_run_relayed_from'::regclass, 'pg_class')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read the comments");
+    assert_eq!(
+        comments.len(),
+        5,
+        "the column, the key, the two checks and the index"
+    );
+    for comment in comments {
+        assert!(
+            comment.is_some_and(|text| text.starts_with("MOD-136")),
+            "every object 0065 adds says where it comes from"
+        );
+    }
+
+    sqlx::query("DELETE FROM run WHERE id = $1")
+        .bind(origin)
+        .execute(pool)
+        .await
+        .expect("delete the origin turn");
+    let relinked: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT relayed_from FROM run WHERE id = $1")
+            .bind(turn)
+            .fetch_one(pool)
+            .await
+            .expect("the relayed turn stands");
+    assert_eq!(
+        relinked, None,
+        "deleting the origin leaves the relayed turn standing, unlinked"
+    );
 
     db.drop_db().await;
 }

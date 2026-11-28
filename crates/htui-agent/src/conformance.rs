@@ -52,7 +52,9 @@ use htui_core::model::{
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     normalize,
 };
-use htui_core::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use htui_core::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorTurn, RelayedTurn, TurnLease, TurnStart,
+};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::prompt::settings::SettingKey;
 use htui_core::scrub::{MinimalScrubber, Scrubber as _};
@@ -1047,6 +1049,15 @@ impl<S: WriteStore> WriteStore for UsageSpy<'_, S> {
         project: ProjectId,
     ) -> StoreResult<Option<CoordinatorTurn>> {
         self.inner.last_coordinator_turn(project).await
+    }
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> StoreResult<Vec<RelayedTurn>> {
+        self.inner.relayed_turns(project, limit).await
+    }
+    async fn coordinator_groups(
+        &self,
+        workspace: WorkspaceId,
+    ) -> StoreResult<Vec<CoordinatorGroup>> {
+        self.inner.coordinator_groups(workspace).await
     }
     /// Delegated, and deliberately not logged: this spy watches `set_step_usage` and the quota
     /// latch, and the chat path this suite drives never assembles a prompt (MOD-2 plan D97). The

@@ -28,7 +28,10 @@ use htui_core::model::{
     StepStatus, UpstreamEntry, UserId, WorkspaceBoxPath, WorkspaceId, WorkspaceStop,
     WorkspaceSummary,
 };
-use htui_core::model::{ChecklistDue, CoordinatorRunSpec, CoordinatorTurn, TurnLease, TurnStart};
+use htui_core::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorRunSpec, CoordinatorTurn, RelayedTurn, TurnLease,
+    TurnStart,
+};
 use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{
@@ -328,6 +331,12 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
         WriteStore::last_coordinator_turn(self, project).await
+    }
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> Result<Vec<RelayedTurn>> {
+        WriteStore::relayed_turns(self, project, limit).await
+    }
+    async fn coordinator_groups(&self, workspace: WorkspaceId) -> Result<Vec<CoordinatorGroup>> {
+        WriteStore::coordinator_groups(self, workspace).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await
@@ -1185,6 +1194,12 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
         WriteStore::last_coordinator_turn(self, project).await
+    }
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> Result<Vec<RelayedTurn>> {
+        WriteStore::relayed_turns(self, project, limit).await
+    }
+    async fn coordinator_groups(&self, workspace: WorkspaceId) -> Result<Vec<CoordinatorGroup>> {
+        WriteStore::coordinator_groups(self, workspace).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await

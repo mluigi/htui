@@ -1,0 +1,128 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH owners AS (\n                   SELECT p.id AS project_id, p.slug, true AS is_scope, 0::int4 AS position\n                     FROM project p\n                    WHERE p.owner_workspace_id = $1\n                   UNION ALL\n                   SELECT p.id, p.slug, false, wp.position\n                     FROM workspace_project wp\n                     JOIN project p ON p.id = wp.project_id\n                    WHERE wp.workspace_id = $1)\n               SELECT o.project_id AS \"project_id!: ProjectId\",\n                      o.slug       AS \"slug!\",\n                      o.is_scope   AS \"is_scope!\",\n                      c.turns      AS \"turns!\",\n                      l.run        AS \"run?: RunId\",\n                      l.step       AS \"step?: StepId\",\n                      l.status     AS \"status?: RunStatus\",\n                      l.agent_id   AS \"agent_id?: AgentId\",\n                      l.executing_box AS \"executing_box?: BoxId\",\n                      l.started_at,\n                      l.finished_at\n                 FROM owners o\n                 CROSS JOIN LATERAL (SELECT count(*) AS turns FROM run r\n                                      WHERE r.project_id = o.project_id\n                                        AND r.kind = 'coordinator') c\n                 LEFT JOIN LATERAL (\n                      SELECT r.id AS run, s.id AS step, r.status, s.agent_id,\n                             r.executing_box_id AS executing_box, r.started_at, r.finished_at\n                        FROM run r\n                        JOIN run_step s ON s.run_id = r.id AND s.position = 0\n                       WHERE r.project_id = o.project_id\n                         AND r.kind = 'coordinator'\n                       ORDER BY r.started_at DESC NULLS LAST, r.id DESC, s.attempt, s.fanout_index\n                       LIMIT 1) l ON true\n                ORDER BY o.is_scope DESC, o.position, o.slug",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id!: ProjectId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "slug!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "is_scope!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "turns!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "run?: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "step?: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "status?: RunStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "agent_id?: AgentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "executing_box?: BoxId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "executing_box_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "0560ba0561bfccf5c6aa7fd57a2558dc1fe936270f4a84e15729df9403fe9ded"
+}

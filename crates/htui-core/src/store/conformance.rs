@@ -759,6 +759,15 @@ pub const CASES: &[&str] = &[
     "checklist_turns_due_lists_a_settled_item_of_a_coordinated_project_once",
     "last_coordinator_turn_is_the_owners_newest_settled_turn",
     "a_follow_up_reaches_a_leased_coordinator_turn",
+    // MOD-136 M4 T1: a workspace coordinator's relay and the coordinator groups (S1, S2, S9)
+    "a_relayed_turn_names_the_workspace_turn_it_came_from",
+    "a_relay_is_refused_unless_a_workspace_turn_opens_it",
+    "a_relayed_turn_is_one_hop",
+    "a_relay_names_a_member_project_of_the_workspace",
+    "a_relayed_turn_is_never_a_checklist_turn",
+    "an_unleased_start_refuses_a_relayed_spec",
+    "relayed_turns_list_the_owners_relays_newest_first_and_no_proposal_text",
+    "coordinator_groups_list_the_workspace_then_each_project",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -1744,6 +1753,7 @@ mod child_waits;
 mod close_out;
 mod collects;
 mod coordinator;
+mod coordinator_relay;
 mod coordinator_turns;
 mod dispatch;
 mod divided_fanout;
@@ -1780,6 +1790,7 @@ use child_waits::*;
 use close_out::*;
 use collects::*;
 use coordinator::*;
+use coordinator_relay::*;
 use coordinator_turns::*;
 use dispatch::*;
 use divided_fanout::*;

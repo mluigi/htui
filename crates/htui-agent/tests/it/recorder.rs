@@ -53,7 +53,9 @@ use htui_core::model::{
     WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
     WorkspaceProject, normalize,
 };
-use htui_core::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use htui_core::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorTurn, RelayedTurn, TurnLease, TurnStart,
+};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::prompt::settings::SettingKey;
 use htui_core::scrub::{MinimalScrubber, Scrubber as _};
@@ -770,6 +772,15 @@ impl WriteStore for SpyStore {
         project: ProjectId,
     ) -> StoreResult<Option<CoordinatorTurn>> {
         self.inner.last_coordinator_turn(project).await
+    }
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> StoreResult<Vec<RelayedTurn>> {
+        self.inner.relayed_turns(project, limit).await
+    }
+    async fn coordinator_groups(
+        &self,
+        workspace: WorkspaceId,
+    ) -> StoreResult<Vec<CoordinatorGroup>> {
+        self.inner.coordinator_groups(workspace).await
     }
     async fn set_step_prompt(
         &self,

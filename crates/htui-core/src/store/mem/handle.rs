@@ -101,6 +101,7 @@ impl MemStore {
             command_claims: HashMap::new(),
             lease_owners: HashMap::new(),
             checklist_turns: BTreeMap::new(),
+            relayed_turns: BTreeMap::new(),
             openings: HashMap::new(),
             permissions: BTreeMap::new(),
             run_commands: BTreeMap::new(),

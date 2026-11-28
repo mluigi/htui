@@ -1,10 +1,14 @@
 //! `State`'s reads and item writes: step events, agents, boxes and chat runs.
 
 use super::*;
-use crate::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use crate::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorTurn, RELAYED_TURNS_MAX, RelayedTurn, TurnLease,
+    TurnStart,
+};
 use crate::store::traits::{
     CHECKLIST_TURNS_DUE_MAX, checklist_turn_needs_a_graph_run, coordinator_turn_interrupted,
-    lease_ttl_micros,
+    lease_ttl_micros, relay_is_one_hop, relay_needs_a_workspace_turn, relay_target_not_below,
+    relayed_turn_is_not_a_checklist, relayed_turn_needs_a_lease,
 };
 
 impl State {
@@ -1619,6 +1623,9 @@ impl State {
         &mut self,
         spec: &CoordinatorRunSpec,
     ) -> Result<CoordinatorStart> {
+        if spec.relayed_from.is_some() {
+            return Err(StoreError::Constraint(relayed_turn_needs_a_lease()));
+        }
         self.check_coordinator_spec(spec)?;
         let project = spec.owner.project();
 
@@ -1714,6 +1721,7 @@ impl State {
         {
             return Err(StoreError::Constraint(checklist_turn_needs_a_graph_run()));
         }
+        self.check_relay(spec, checklist_of)?;
 
         let expired: Vec<RunId> = self
             .runs
@@ -1764,6 +1772,9 @@ impl State {
             self.lease_owners.insert(spec.run_id, lease.owner);
             if let Some(graph) = checklist_of {
                 self.checklist_turns.insert(graph, spec.run_id);
+            }
+            if let Some(origin) = spec.relayed_from {
+                self.relayed_turns.insert(spec.run_id, origin);
             }
         }
         self.insert_coordinator_step(spec);
@@ -1893,6 +1904,166 @@ impl State {
         due.sort_by_key(|(finished, due)| (finished.is_none(), *finished, due.item));
         due.truncate(CHECKLIST_TURNS_DUE_MAX);
         due.into_iter().map(|(_, due)| due).collect()
+    }
+
+    /// MOD-136 M4 S2: the relay checks of `start_coordinator_turn`, in `PgStore`'s order: the origin
+    /// is a live coordinator turn, it is not itself relayed, it is a workspace's (its project is a
+    /// scope row), the owner is a member project of that workspace, and no `checklist_of` rides
+    /// along. A relayed turn is a project's, so the one-hop check precedes the scope-row one: it is
+    /// what names a relayed origin.
+    fn check_relay(&self, spec: &CoordinatorRunSpec, checklist_of: Option<RunId>) -> Result<()> {
+        let Some(origin) = spec.relayed_from else {
+            return Ok(());
+        };
+        let live = self.runs.get(&origin).filter(|run| {
+            run.kind == RunKind::Coordinator
+                && matches!(run.status, RunStatus::Running | RunStatus::AwaitingApproval)
+        });
+        let Some(live) = live else {
+            return Err(StoreError::Constraint(relay_needs_a_workspace_turn()));
+        };
+        if self.relayed_turns.contains_key(&origin) {
+            return Err(StoreError::Constraint(relay_is_one_hop()));
+        }
+        let Some((workspace, scope_slug)) =
+            self.projects.get(&live.project_id).and_then(|project| {
+                project
+                    .owner_workspace_id
+                    .map(|ws| (ws, project.slug.clone()))
+            })
+        else {
+            return Err(StoreError::Constraint(relay_needs_a_workspace_turn()));
+        };
+        let below = matches!(
+            spec.owner,
+            CoordinatorOwner::Project(project)
+                if self.workspace_projects.iter().any(|row| {
+                    row.workspace_id == workspace && row.project_id == project
+                })
+        );
+        if !below {
+            let slug = self
+                .projects
+                .get(&spec.owner.project())
+                .map(|project| project.slug.clone())
+                .unwrap_or_default();
+            return Err(StoreError::Constraint(relay_target_not_below(
+                &slug,
+                &scope_slug,
+            )));
+        }
+        if checklist_of.is_some() {
+            return Err(StoreError::Constraint(relayed_turn_is_not_a_checklist()));
+        }
+        Ok(())
+    }
+
+    /// [`WriteStore::relayed_turns`]: the turns whose origin is a coordinator turn of `project`,
+    /// newest first by `(started_at, id)`.
+    pub(super) fn relayed_turns(&self, project: ProjectId, limit: u8) -> Vec<RelayedTurn> {
+        let mut turns: Vec<(&Run, RunId, StepId)> = self
+            .relayed_turns
+            .iter()
+            .filter_map(|(turn, origin)| {
+                let origin_run = self.runs.get(origin)?;
+                if origin_run.kind != RunKind::Coordinator || origin_run.project_id != project {
+                    return None;
+                }
+                let run = self.runs.get(turn)?;
+                let step = self
+                    .steps
+                    .values()
+                    .find(|step| step.run_id == run.id && step.position == 0)?;
+                Some((run, *origin, step.id))
+            })
+            .collect();
+        turns.sort_by_key(|(run, _, _)| std::cmp::Reverse((run.started_at, run.id)));
+        turns.truncate(usize::from(limit.min(RELAYED_TURNS_MAX)));
+        turns
+            .into_iter()
+            .map(|(run, origin, step)| RelayedTurn {
+                run: run.id,
+                step,
+                project: run.project_id,
+                origin,
+                status: run.status,
+                started_at: run.started_at.unwrap_or(run.queued_at),
+                finished_at: run.finished_at,
+                failure: run.failure.clone(),
+            })
+            .collect()
+    }
+
+    /// [`WriteStore::coordinator_groups`]: the workspace's own coordinator, then one per member
+    /// project by `(position, slug)`.
+    pub(super) fn coordinator_groups(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Result<Vec<CoordinatorGroup>> {
+        let not_found = || StoreError::NotFound {
+            entity: "workspace",
+            id: workspace.to_string(),
+        };
+        if !self.workspaces.contains_key(&workspace) {
+            return Err(not_found());
+        }
+        let scope_row = self.scope_row_of(workspace).ok_or_else(not_found)?;
+        let mut members: Vec<(i32, String, ProjectId)> = self
+            .workspace_projects
+            .iter()
+            .filter(|row| row.workspace_id == workspace)
+            .filter_map(|row| {
+                let project = self.projects.get(&row.project_id)?;
+                Some((row.position, project.slug.clone(), project.id))
+            })
+            .collect();
+        members.sort();
+        let owners = std::iter::once(CoordinatorOwner::Workspace {
+            workspace,
+            scope_row,
+        })
+        .chain(
+            members
+                .into_iter()
+                .map(|(_, _, project)| CoordinatorOwner::Project(project)),
+        );
+        Ok(owners
+            .map(|owner| {
+                let project = owner.project();
+                let slug = self
+                    .projects
+                    .get(&project)
+                    .map(|row| row.slug.clone())
+                    .unwrap_or_default();
+                let runs = || {
+                    self.runs
+                        .values()
+                        .filter(|run| run.kind == RunKind::Coordinator && run.project_id == project)
+                };
+                let newest = runs().max_by_key(|run| (run.started_at, run.id));
+                let latest = newest.and_then(|run| {
+                    let step = self
+                        .steps
+                        .values()
+                        .find(|step| step.run_id == run.id && step.position == 0)?;
+                    Some(CoordinatorTurn {
+                        run: run.id,
+                        step: step.id,
+                        status: run.status,
+                        agent_id: step.agent_id,
+                        executing_box: run.executing_box_id,
+                        finished_at: run.finished_at,
+                    })
+                });
+                CoordinatorGroup {
+                    owner,
+                    slug,
+                    turns: u32::try_from(runs().count()).unwrap_or(u32::MAX),
+                    latest,
+                    latest_started_at: newest.and_then(|run| run.started_at),
+                }
+            })
+            .collect())
     }
 
     /// [`WriteStore::last_coordinator_turn`]: the newest terminal turn of `project` by

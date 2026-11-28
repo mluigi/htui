@@ -864,6 +864,9 @@ impl PgStore {
 
     /// A coordinator turn's `run` / `run_step` pair (MOD-136 S4), in one transaction.
     ///
+    /// A relayed spec is refused first, before any read ([`relayed_turn_needs_a_lease`]): a relay
+    /// is started under its host's lease, by `start_coordinator_turn`.
+    ///
     /// The project's `owner_workspace_id` and slug are read first (no row: the `run.project_id`
     /// reference sentence `start_chat_run` answers with) and the owner is checked against them (S3).
     /// Then one read finds whether the box, the user and the agent exist, and the first that does
@@ -892,6 +895,9 @@ impl PgStore {
         &self,
         spec: &CoordinatorRunSpec,
     ) -> Result<CoordinatorStart> {
+        if spec.relayed_from.is_some() {
+            return Err(StoreError::Constraint(relayed_turn_needs_a_lease()));
+        }
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let project = spec.owner.project();
 

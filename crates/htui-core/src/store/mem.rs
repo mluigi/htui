@@ -516,6 +516,11 @@ struct State {
     /// checklist. Beside `runs` as `lease_owners` is, because it is no [`Run`] field: nothing
     /// reads it off a run. It goes with either run, as `ON DELETE CASCADE` takes the turn.
     checklist_turns: BTreeMap<RunId, RunId>,
+    /// `run.relayed_from` (MOD-136 M4 S1): a relayed coordinator turn to the workspace turn that
+    /// relayed it. Beside `runs` as `checklist_turns` is, because it is no [`Run`] field. An entry
+    /// goes when its turn or its origin goes; the turn stays when only the origin does, as
+    /// `ON DELETE SET NULL` leaves it.
+    relayed_turns: BTreeMap<RunId, RunId>,
     /// `run_step.opening` (MOD-37 M5), beside `steps` as `lease_owners` sits beside `runs`: the
     /// column is a [`RunStepSummary`] field and not a [`RunStep`] one.
     openings: HashMap<StepId, StepOpening>,

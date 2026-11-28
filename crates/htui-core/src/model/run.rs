@@ -602,6 +602,10 @@ pub struct CoordinatorRunSpec {
     /// `run.queued_at`, `run.started_at` and `run_step.started_at`: one clock reading, truncated to
     /// microseconds by [`CoordinatorRunSpec::mint`] as [`ChatRunSpec::started_at`] is.
     pub started_at: DateTime<Utc>,
+    /// `run.relayed_from` (MOD-136 M4 S2): the workspace coordinator's turn that relayed this
+    /// turn's message, `None` for every turn a person or htui opened. Only
+    /// [`start_coordinator_turn`](crate::store::WriteStore::start_coordinator_turn) accepts one.
+    pub relayed_from: Option<RunId>,
 }
 
 impl CoordinatorRunSpec {
@@ -623,7 +627,15 @@ impl CoordinatorRunSpec {
             agent_id,
             model,
             started_at: Utc::now().trunc_subsecs(TIMESTAMPTZ_DIGITS),
+            relayed_from: None,
         }
+    }
+
+    /// The spec of a turn relayed by `origin`, a workspace coordinator's live turn (MOD-136 M4 S2).
+    #[must_use]
+    pub const fn relayed_by(mut self, origin: RunId) -> Self {
+        self.relayed_from = Some(origin);
+        self
     }
 }
 
@@ -698,21 +710,64 @@ pub struct ChecklistDue {
     pub started_by: UserId,
 }
 
-/// A coordinator's settled turn, as the next turn reads it to resume or reseed (MOD-136 M3 S2, S5).
+/// A coordinator turn, as the next turn reads it to resume or reseed (MOD-136 M3 S2, S5) and as the
+/// groups list shows its newest (MOD-136 M4 S9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoordinatorTurn {
     /// The turn's run.
     pub run: RunId,
     /// Its one step.
     pub step: StepId,
-    /// `run.status`: `done`, `failed` or `cancelled`.
+    /// `run.status`.
     pub status: RunStatus,
     /// `run_step.agent_id`.
     pub agent_id: Option<AgentId>,
     /// `run.executing_box_id`: the box the turn ran on.
     pub executing_box: Option<BoxId>,
+    /// `run.finished_at`: `None` while the turn is live.
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// The most relayed turns one [`relayed_turns`](crate::store::WriteStore::relayed_turns) answers
+/// (MOD-136 M4 S2).
+pub const RELAYED_TURNS_MAX: u8 = 20;
+
+/// A turn a workspace coordinator relayed to a project's coordinator (MOD-136 M4 S2): ids, status and
+/// the capped failure sentence only, never a proposal's text (S7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayedTurn {
+    /// The relayed turn's run.
+    pub run: RunId,
+    /// Its one step.
+    pub step: StepId,
+    /// The target's project: the turn's `run.project_id`.
+    pub project: ProjectId,
+    /// The workspace turn that relayed it: `run.relayed_from`.
+    pub origin: RunId,
+    /// `run.status`.
+    pub status: RunStatus,
+    /// `run.started_at`.
+    pub started_at: DateTime<Utc>,
     /// `run.finished_at`.
     pub finished_at: Option<DateTime<Utc>>,
+    /// `run.failure`.
+    pub failure: Option<String>,
+}
+
+/// One coordinator conversation of a workspace: its owner, how many turns it has had and its newest
+/// (MOD-136 M4 S9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorGroup {
+    /// Whose coordinator this is.
+    pub owner: CoordinatorOwner,
+    /// The owner project's slug: the scope row's for the workspace's own.
+    pub slug: String,
+    /// How many coordinator runs the owner has, of any status.
+    pub turns: u32,
+    /// The owner's newest turn by `(started_at, id)`, live or terminal.
+    pub latest: Option<CoordinatorTurn>,
+    /// `latest`'s `run.started_at`.
+    pub latest_started_at: Option<DateTime<Utc>>,
 }
 
 impl ChatRunSpec {
@@ -3628,6 +3683,33 @@ mod tests {
                     .expect("decodes");
             assert_eq!(back, owner, "an owner survives JSON");
         }
+    }
+
+    /// MOD-136 M4 S2: `relayed_by` sets `relayed_from` and nothing else; `mint` sets none.
+    #[test]
+    fn relayed_by_sets_only_the_relay_link() {
+        use super::{CoordinatorOwner, CoordinatorRunSpec};
+        use crate::fixtures::ids;
+
+        let plain = CoordinatorRunSpec::mint(
+            CoordinatorOwner::Project(ids::PROJECT_HTUI),
+            ids::BOX,
+            ids::USER,
+            ids::AGENT_CLAUDE,
+            "sonnet".to_owned(),
+        );
+        assert_eq!(plain.relayed_from, None, "a minted spec relays nothing");
+        let origin = RunId::new();
+        let relayed = plain.clone().relayed_by(origin);
+        assert_eq!(relayed.relayed_from, Some(origin));
+        assert_eq!(
+            CoordinatorRunSpec {
+                relayed_from: None,
+                ..relayed
+            },
+            plain,
+            "relayed_by changes no other field"
+        );
     }
 
     /// MOD-136 S4: `CoordinatorRunSpec::mint` mints a run id and a step id apart from every other

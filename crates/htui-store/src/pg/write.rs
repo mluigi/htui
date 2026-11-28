@@ -70,7 +70,9 @@ use htui_core::model::{
 };
 use htui_core::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
 use htui_core::model::{COORDINATOR_PHASE, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart};
-use htui_core::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use htui_core::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorTurn, RelayedTurn, TurnLease, TurnStart,
+};
 use htui_core::model::{CloseOutAccept, IntegrateMode, Integration, IntegrationState, LandOutcome};
 use htui_core::model::{
     Command, CommandId, CommandPatch, EnvPreset, EnvPresetId, EnvPresetPatch, NewCommand,
@@ -120,6 +122,7 @@ use htui_core::store::traits::{
 };
 use htui_core::store::traits::{
     coordinator_owner_is_a_scope_row, coordinator_owner_not_the_scope_row,
+    relayed_turn_needs_a_lease,
 };
 use htui_core::store::traits::{
     document_already_pinned, document_outside_reach, document_ref_label,
@@ -665,6 +668,21 @@ impl WriteStore for PgStore {
         project: ProjectId,
     ) -> impl Future<Output = Result<Option<CoordinatorTurn>>> {
         self.last_coordinator_turn_impl(project)
+    }
+
+    fn relayed_turns(
+        &self,
+        project: ProjectId,
+        limit: u8,
+    ) -> impl Future<Output = Result<Vec<RelayedTurn>>> {
+        self.relayed_turns_impl(project, limit)
+    }
+
+    fn coordinator_groups(
+        &self,
+        workspace: WorkspaceId,
+    ) -> impl Future<Output = Result<Vec<CoordinatorGroup>>> {
+        self.coordinator_groups_impl(workspace)
     }
 
     fn set_step_prompt(

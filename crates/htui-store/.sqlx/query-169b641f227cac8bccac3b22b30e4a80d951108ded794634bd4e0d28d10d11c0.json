@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO run (id, project_id, workspace_id, item_id, kind, mode, status,\n                                    target_box_id, executing_box_id, started_by, queued_at,\n                                    started_at, finished_at, lease_owner, lease_box_id,\n                                    lease_expires_at, checklist_of, relayed_from)\n                   VALUES ($1, $2, $3, NULL, 'coordinator', 'manual', 'running', $4, $4, $5, $6,\n                           $6, NULL, $7, $8,\n                           clock_timestamp() + $9::bigint * interval '1 microsecond', $10, $11)\n                   ON CONFLICT DO NOTHING\n                   RETURNING id AS \"id!: RunId\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "169b641f227cac8bccac3b22b30e4a80d951108ded794634bd4e0d28d10d11c0"
+}

@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.relayed_from IS NOT NULL AS \"relayed!\",\n                  p.owner_workspace_id AS \"workspace: WorkspaceId\",\n                  p.slug AS \"scope_slug!\"\n             FROM run r\n             JOIN project p ON p.id = r.project_id\n            WHERE r.id = $1\n              AND r.kind = 'coordinator'\n              AND r.status IN ('running', 'awaiting_approval')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "relayed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "workspace: WorkspaceId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "project",
+            "name": "owner_workspace_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "scope_slug!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "project",
+            "name": "slug"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      true,
+      false
+    ]
+  },
+  "hash": "fdce077d857d6fd4710feb9938316e7e304eda1803e4d4bcf7700cf63cb3155f"
+}

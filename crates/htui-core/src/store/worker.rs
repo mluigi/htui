@@ -75,7 +75,10 @@ use crate::model::{
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
     UserId, WorkspaceBoxPath, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
-use crate::model::{ChecklistDue, CoordinatorRunSpec, CoordinatorTurn, TurnLease, TurnStart};
+use crate::model::{
+    ChecklistDue, CoordinatorGroup, CoordinatorRunSpec, CoordinatorTurn, RelayedTurn, TurnLease,
+    TurnStart,
+};
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{
@@ -429,6 +432,19 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
         &self,
         project: ProjectId,
     ) -> impl Future<Output = Result<Option<CoordinatorTurn>>> + Send;
+
+    /// [`WriteStore::relayed_turns`].
+    fn relayed_turns(
+        &self,
+        project: ProjectId,
+        limit: u8,
+    ) -> impl Future<Output = Result<Vec<RelayedTurn>>> + Send;
+
+    /// [`WriteStore::coordinator_groups`].
+    fn coordinator_groups(
+        &self,
+        workspace: WorkspaceId,
+    ) -> impl Future<Output = Result<Vec<CoordinatorGroup>>> + Send;
 
     /// [`WriteStore::refresh_lease`].
     fn refresh_lease(
@@ -1371,6 +1387,12 @@ impl WorkerStore for MemStore {
     }
     async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
         WriteStore::last_coordinator_turn(self, project).await
+    }
+    async fn relayed_turns(&self, project: ProjectId, limit: u8) -> Result<Vec<RelayedTurn>> {
+        WriteStore::relayed_turns(self, project, limit).await
+    }
+    async fn coordinator_groups(&self, workspace: WorkspaceId) -> Result<Vec<CoordinatorGroup>> {
+        WriteStore::coordinator_groups(self, workspace).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await
