@@ -83,6 +83,12 @@ pub fn spawn_with(
 /// [`ComponentHost`](crate::component_host::ComponentHost) over `secrets`: the chat runtime serves
 /// the component requests through it, the run runtime brings a run's components up through it,
 /// and both take its one compose lock per workspace.
+///
+/// MOD-136 M3 T8 (S4, S9): with `starter` (the late starter `tools` was built with), the run
+/// runtime's production `RunStarter` is bound to it once the runtime is configured, so a
+/// coordinator's `item_enqueue` reaches the engine; `None` binds nothing. Unless the backend is a
+/// memory one (`--demo`), the run runtime also gets htui's config root as its coordinator root,
+/// where a checklist turn runs; a demo opens no checklist turn.
 pub fn spawn_hosted(
     started: Started,
     rx: mpsc::UnboundedReceiver<RequestEnvelope>,
@@ -90,6 +96,7 @@ pub fn spawn_hosted(
     runtime: AgentRuntime,
     tools: Option<Arc<htui_mcp::McpHost<Backend>>>,
     secrets: Option<Arc<dyn SecretSource>>,
+    starter: Option<Arc<htui_orch::tools::LateStarter>>,
 ) -> tokio::task::JoinHandle<()> {
     let mut runtime = runtime;
     let mut runs = crate::run_worker::production_for(&started.backend);
@@ -101,8 +108,19 @@ pub fn spawn_hosted(
         runtime = runtime.with_secret_source(Arc::clone(source));
         runs = runs.with_secret_source(Arc::clone(source));
     }
+    if !matches!(started.backend, Backend::Memory(_)) {
+        match htui_store::identity::config_root() {
+            Ok(root) => runs = runs.with_coordinator_root(root),
+            Err(err) => tracing::debug!(%err, "no coordinator root: no checklist turn opens"),
+        }
+    }
     if let Some(host) = &tools {
         (runtime, runs) = host_the_runtimes(runtime, runs, host);
+    }
+    // `run_starter` holds the shared state `configure` needs alone, so it comes after the last
+    // builder (claim 15).
+    if let Some(late) = &starter {
+        late.bind(runs.run_starter(started.backend.clone()));
     }
     spawn_with_concepts(
         started,

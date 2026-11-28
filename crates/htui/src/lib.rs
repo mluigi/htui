@@ -289,11 +289,17 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
     let (reply_tx, reply_rx) = mpsc::unbounded_channel();
     // MOD-11 D11: one MCP host for the TUI's walks and chats. A host that cannot start leaves
     // the TUI running without tools: a step then fails `missing_output`, loudly (OQ-9).
+    // MOD-136 M3 T8 (S9): the host is built before the run runtime exists, so `item_enqueue` starts
+    // runs through a late starter that `spawn_hosted` binds once the runtime is configured.
+    let late = Arc::new(htui_orch::tools::LateStarter::default());
     let tools = match htui_mcp::McpHost::new(started.backend.clone()) {
-        Ok(host) => Some(Arc::new(match mcp_search::production() {
-            Some(search) => host.with_search(search),
-            None => host,
-        })),
+        Ok(host) => Some(Arc::new(
+            match mcp_search::production() {
+                Some(search) => host.with_search(search),
+                None => host,
+            }
+            .with_starter(late.clone()),
+        )),
         Err(err) => {
             tracing::warn!(%err, "htui's MCP tools are not hosted this session");
             None
@@ -310,6 +316,7 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
         // MOD-10 D15: one secret source for the TUI's walks and chats, so they share each
         // provider's login latch; none under `--demo` (M4 blueprint A-5).
         secret_source(args.demo),
+        Some(late),
     );
 
     let mut app = App::new(request_tx);

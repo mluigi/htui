@@ -214,6 +214,7 @@ async fn the_loop_closes_the_shared_tool_host_after_both_runtimes() {
         AgentRuntime::production(),
         Some(Arc::clone(&host)),
         None,
+        None,
     );
 
     drop(req_tx);
@@ -307,4 +308,187 @@ async fn try_serve_refuses_the_scope_check_without_a_runtime() {
         }
         other => panic!("a check with no runtime is refused, not served: {other:?}"),
     }
+}
+
+/// A coordinator turn of `htui` on `store` and the scope of its one step: no item, no
+/// reach beyond its project, a lease of its own (MOD-136 M3 S11).
+async fn coordinator_tool_scope(store: &MemStore) -> htui_orch::tools::ToolScope {
+    use htui_core::model::{CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart};
+    use htui_core::store::WriteStore as _;
+
+    let owner = CoordinatorOwner::Project(ids::PROJECT_HTUI);
+    let spec = CoordinatorRunSpec::mint(
+        owner,
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    assert_eq!(
+        store
+            .start_coordinator_run(&spec)
+            .await
+            .expect("the turn starts"),
+        CoordinatorStart::Started
+    );
+    htui_orch::tools::ToolScope {
+        run_id: spec.run_id,
+        step_id: spec.step_id,
+        project_id: owner.project(),
+        workspace_id: owner.workspace(),
+        coordinator: Some(owner),
+        ..tool_scope()
+    }
+}
+
+/// One enabled, probed agent and a primary repo on this box, the demo's agents off: an item
+/// resolves a graph, which the engine's start checks need (the worker's own test shape).
+async fn one_candidate_agent(store: &MemStore) {
+    use htui_core::model::{Agent, AgentBox, AgentId, Billing, NewRepo, RepoId, Transport, Vcs};
+    use htui_core::store::WriteStore as _;
+
+    for summary in store.agents().await.expect("the agents read") {
+        let mut row = summary.agent;
+        row.enabled = false;
+        htui_core::fixtures::edit_agent(store, &row)
+            .await
+            .expect("the row is disabled");
+    }
+    let agent = AgentId::new();
+    let at = htui_core::fixtures::demo_at(0, 0);
+    store
+        .upsert_agent(
+            &Agent {
+                id: agent,
+                name: "scripted".to_owned(),
+                transport: Transport::Acp,
+                billing: Billing::Subscription,
+                models: Vec::new(),
+                default_model: Some("sonnet".to_owned()),
+                launch: serde_json::json!({ "command": "unused", "args": [] }),
+                settings: serde_json::json!({}),
+                enabled: true,
+                created_at: at,
+                updated_at: at,
+            },
+            None,
+        )
+        .await
+        .expect("the scripted row lands");
+    store
+        .upsert_agent_box(&AgentBox {
+            agent_id: agent,
+            box_id: ids::BOX,
+            enabled: true,
+            version: Some("0.0.0-fake".to_owned()),
+            path: None,
+            probed_at: Some(at),
+            quota: None,
+            quota_at: None,
+            updated_at: at,
+            probe: Some(serde_json::json!({ "status": "ready", "source": "probe" })),
+        })
+        .await
+        .expect("the agent_box row lands");
+    store
+        .create_repo(NewRepo {
+            id: RepoId::new(),
+            project_id: ids::PROJECT_HTUI,
+            name: "htui".to_owned(),
+            remote_url: None,
+            default_branch: Some("main".to_owned()),
+            is_primary: true,
+            vcs: Vcs::Git,
+        })
+        .await
+        .expect("the demo project has no repo yet");
+}
+
+/// `item_enqueue` of `ANA-2` through a host built `with_starter(late)` over `store`, hosted by
+/// `spawn_hosted` with `starter`; the call's answer. The loop is left running until the call
+/// is over.
+async fn enqueue_through_a_hosted_spawn(
+    store: &MemStore,
+    late: &Arc<htui_orch::tools::LateStarter>,
+    starter: Option<Arc<htui_orch::tools::LateStarter>>,
+) -> htui_mcp::protocol::CallResult {
+    use htui_orch::tools::ToolHost as _;
+
+    let host = Arc::new(
+        htui_mcp::McpHost::new(Backend::memory(store.clone()))
+            .expect("a tool host")
+            .with_starter(Arc::clone(late) as Arc<dyn htui_orch::tools::RunStarter>),
+    );
+    let scope = coordinator_tool_scope(store).await;
+    let lease = host.open(scope).expect("a lease");
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (rep_tx, _rep_rx) = mpsc::unbounded_channel();
+    let worker = spawn_hosted(
+        Started::detached(Backend::memory(store.clone())),
+        req_rx,
+        rep_tx,
+        AgentRuntime::production(),
+        Some(Arc::clone(&host)),
+        None,
+        starter,
+    );
+    let mut client = host
+        .client(&lease.spec.env[htui_mcp::ENV_TOKEN])
+        .expect("a live session");
+    client.initialize().await.expect("initialize");
+    let answer = client
+        .call(
+            "item_enqueue",
+            serde_json::json!({"key": "ANA-2", "reason": "The plan is approved."}),
+        )
+        .await
+        .expect("the call");
+    drop(client);
+    drop(lease);
+    drop(req_tx);
+    worker.await.expect("the loop ends");
+    answer
+}
+
+/// MOD-136 M3 T8 (S9): a hosted spawn given the late starter binds the run runtime's starter, so
+/// an `item_enqueue` through the tool host reaches the engine and queues a manual run.
+#[tokio::test]
+async fn a_hosted_spawn_binds_the_run_starter() {
+    let store = MemStore::demo();
+    one_candidate_agent(&store).await;
+    let late = Arc::new(htui_orch::tools::LateStarter::default());
+
+    let answer = enqueue_through_a_hosted_spawn(&store, &late, Some(Arc::clone(&late))).await;
+
+    assert!(!answer.is_error, "{}", answer.text);
+    let answer: Value = serde_json::from_str(&answer.text).expect("JSON");
+    assert_eq!(answer["status"], "queued", "{answer}");
+    assert_eq!(answer["item"], "ANA-2", "{answer}");
+    let run: htui_core::model::RunId =
+        serde_json::from_value(answer["run_id"].clone()).expect("a run id");
+    let row = ReadStore::run(&store, run)
+        .await
+        .expect("the read")
+        .expect("the run is stored");
+    assert_eq!(row.item_id, Some(ids::HTUI_ANA_2));
+    assert_eq!(row.mode, htui_core::model::RunMode::Manual);
+    assert!(format!("{late:?}").contains("bound"), "{late:?}");
+}
+
+/// MOD-136 M3 T8 (S9): with no starter given nothing is bound, and `item_enqueue` answers the
+/// late starter's own sentence.
+#[tokio::test]
+async fn a_hosted_spawn_without_a_starter_leaves_item_enqueue_not_ready() {
+    let store = MemStore::demo();
+    let late = Arc::new(htui_orch::tools::LateStarter::default());
+
+    let answer = enqueue_through_a_hosted_spawn(&store, &late, None).await;
+
+    assert!(answer.is_error, "{}", answer.text);
+    assert!(
+        answer.text.contains(htui_orch::tools::STARTER_NOT_READY),
+        "{}",
+        answer.text
+    );
+    assert_eq!(format!("{late:?}"), "LateStarter(\"unbound\")");
 }
