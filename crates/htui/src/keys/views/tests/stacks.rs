@@ -1,4 +1,5 @@
 //! The `stacks` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 
