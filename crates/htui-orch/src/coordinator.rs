@@ -202,9 +202,10 @@ impl<S: WorkerStore> core::fmt::Debug for TurnHost<'_, S> {
 /// refusal ends the turn `failed` with `not sent: ...` and nothing starts), then the tool lease
 /// opens, the session starts (a failed resume falls back to the reseed in the same turn, after a
 /// `resume_failed` row) and `drive` runs it with the permission relay and the follow-up window,
-/// raced against the lease heartbeat: a refused refresh cancels the session and ends the turn
-/// `Fenced`, which writes nothing. Every other end closes the run through
-/// `finish_coordinator_turn`.
+/// raced against the lease heartbeat, which runs from the first line (the tool lease's open and the
+/// session's start are raced against it as `drive` is, so a slow start is not reaped): a refused
+/// refresh cancels the session and ends the turn `Fenced`, which writes nothing. Every other end
+/// closes the run through `finish_coordinator_turn`.
 pub async fn drive_turn<S: WorkerStore>(
     host: TurnHost<'_, S>,
     spec: &CoordinatorRunSpec,
@@ -228,7 +229,13 @@ pub async fn drive_turn<S: WorkerStore>(
         control,
     } = host;
     let owner = lease.owner;
+    let ttl = lease.ttl;
     let run = spec.run_id;
+    // S3: the heartbeat from the first line, one ticker across the tool lease's open, the session's
+    // start and `drive`, so the lease TTL runs only against work the beat covers.
+    let beat = heartbeat.max(Duration::from_millis(1));
+    let mut ticker = tokio::time::interval_at(Instant::now() + beat, beat);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     // MOD-86 D7: what is sent is scrubbed before anything opens, as a chat's prompt is.
     let opening = match scrubbed(scrubber, opening) {
@@ -259,9 +266,19 @@ pub async fn drive_turn<S: WorkerStore>(
                 toolbox_writes: false,
                 coordinator: Some(spec.owner),
             };
-            match Box::pin(open_tools(tools, scope)).await {
-                Ok(lease) => Some(lease),
-                Err(err) => {
+            let opened = Box::pin(beating(
+                Box::pin(open_tools(tools, scope)),
+                &mut ticker,
+                store,
+                run,
+                owner,
+                ttl,
+            ))
+            .await;
+            match opened {
+                None => return TurnOutcome::Fenced,
+                Some(Ok(lease)) => Some(lease),
+                Some(Err(err)) => {
                     return conclude(store, run, owner, TurnOutcome::Failed(err.to_string())).await;
                 }
             }
@@ -300,13 +317,23 @@ pub async fn drive_turn<S: WorkerStore>(
         recorder = recorder.with_run_cap(cap);
     }
 
-    let started = Box::pin(start_session(
-        driver.as_ref(),
-        &session_spec,
-        opening,
-        &mut recorder,
+    let started = Box::pin(beating(
+        Box::pin(start_session(
+            driver.as_ref(),
+            &session_spec,
+            opening,
+            &mut recorder,
+        )),
+        &mut ticker,
+        store,
+        run,
+        owner,
+        ttl,
     ))
     .await;
+    let Some(started) = started else {
+        return TurnOutcome::Fenced;
+    };
     let (mut session, sent) = match started {
         Ok(started) => started,
         Err(DriverError::Store(StoreError::Fenced { .. })) => return TurnOutcome::Fenced,
@@ -348,9 +375,6 @@ pub async fn drive_turn<S: WorkerStore>(
             Some(&relay),
             &mut inner,
         ));
-        let beat = heartbeat.max(Duration::from_millis(1));
-        let mut ticker = tokio::time::interval_at(Instant::now() + beat, beat);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
@@ -359,7 +383,7 @@ pub async fn drive_turn<S: WorkerStore>(
                     cancel.send_replace(outer.signal());
                 }
                 _ = ticker.tick(), if !fenced => {
-                    match store.refresh_lease(run, owner, lease.ttl).await {
+                    match store.refresh_lease(run, owner, ttl).await {
                         Ok(true) => {}
                         Ok(false) => {
                             fenced = true;
@@ -396,6 +420,34 @@ pub async fn drive_turn<S: WorkerStore>(
     };
     drop(tool_lease);
     conclude(store, run, owner, outcome).await
+}
+
+/// Awaits `work` while the turn's lease is refreshed on every beat of `ticker`: `Some(out)` when it
+/// finishes, `None` when a refresh is refused (the lease is another process's: the turn is fenced
+/// and `work` dropped). A refresh that errs is logged and ridden out, as in the drive loop.
+async fn beating<S: WorkerStore, T>(
+    mut work: std::pin::Pin<Box<impl Future<Output = T>>>,
+    ticker: &mut tokio::time::Interval,
+    store: &S,
+    run: htui_core::model::RunId,
+    owner: Uuid,
+    ttl: chrono::TimeDelta,
+) -> Option<T> {
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut work => return Some(out),
+            _ = ticker.tick() => {
+                match store.refresh_lease(run, owner, ttl).await {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(err) => {
+                        tracing::warn!(%err, %run, "a coordinator turn's lease was not refreshed");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Opens the turn's tool lease. Async only so the caller can box it (S12).

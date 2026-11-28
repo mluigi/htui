@@ -692,6 +692,85 @@ async fn a_refused_lease_refresh_is_ridden_out_until_one_answers() {
     assert_eq!(outcome, TurnOutcome::Done, "a store blip is not a fence");
 }
 
+/// A driver whose `start` takes `delay` before it reaches the wrapped fake.
+#[derive(Debug)]
+struct SlowStart {
+    inner: FakeDriver,
+    delay: Duration,
+}
+
+impl htui_agent::driver::AgentDriver for SlowStart {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn caps(&self) -> DriverCaps {
+        self.inner.caps()
+    }
+
+    fn start<'a>(
+        &'a self,
+        spec: htui_agent::driver::SessionSpec,
+        prompt: String,
+    ) -> htui_agent::driver::DriverFuture<'a, Box<dyn htui_agent::driver::AgentSession>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            self.inner.start(spec, prompt).await
+        })
+    }
+}
+
+/// S3: the lease is refreshed from the turn's first line, not from the start of `drive`: a lease
+/// another process takes while the session is still starting is found at the next beat, the
+/// turn ends `Fenced` with no finish, and the slow start is never let through.
+#[tokio::test(start_paused = true)]
+async fn the_lease_is_refreshed_while_the_session_is_still_starting() {
+    let store = MemStore::demo();
+    let agent = claude(&store).await;
+    let scrub = scrubber();
+    let turn = mint(&store).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let fake = driver(Script::one_turn(vec![text("never"), done()]));
+    let slot = fake.spec_handle();
+    let mut turn_host = host(
+        &store,
+        None,
+        &agent,
+        &scrub,
+        &turn,
+        dir.path(),
+        driver(Script::one_turn(Vec::new())),
+    );
+    turn_host.driver = Box::new(SlowStart {
+        inner: fake,
+        delay: Duration::from_secs(10),
+    });
+    let client = async {
+        // Past the first beat (1 s), before the start would answer: another process holds the
+        // lease, so the next beat's refresh is refused.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            store
+                .release_lease(turn.spec.run_id, turn.lease.owner)
+                .await
+                .expect("the release is answered")
+        );
+    };
+    let (outcome, ()) = tokio::join!(
+        drive_turn(turn_host, &turn.spec, TurnOpening::Reseed("go".to_owned())),
+        client
+    );
+
+    assert_eq!(outcome, TurnOutcome::Fenced);
+    assert_eq!(slot.get(), None, "the slow start was dropped, not awaited");
+    let run = store
+        .run(turn.spec.run_id)
+        .await
+        .expect("the run reads")
+        .expect("the run is stored");
+    assert_eq!(run.status, RunStatus::Running, "no finish was written");
+}
+
 /// A starter that answers one run.
 struct Fixed(RunId);
 
