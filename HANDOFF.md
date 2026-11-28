@@ -15,6 +15,15 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-28):** **CLEAN-15 is done** (`docs/decisions/clean/clean-15.md`; five milestones, 57 files): no Rust file under
+`crates/` is over 3000 lines but `htui-core/src/store/traits/write_store.rs` (one trait of 3,713 lines, CLEAN-16). The
+`rust-file-size` rule (both copies), the ratcheting `file-size` gate step with `scripts/file-size-baseline.txt` (shrink-only,
+one entry left), `scripts/snap-move.py` for moving insta snapshots with their tests, and the `extensibility.rs` sweeps
+skipping `#![cfg(test)]` files are the standing result. Owed on the host: the full gate on the merged tree; the `.ps1`
+twins (`gate.ps1 -SelfTest`, `validate-workflow-docs.ps1`, `install-workflow-hooks.ps1 -SelfTest`, `pre-commit.ps1`) never ran
+(no `pwsh` here); a re-sync of the generated `.agents/rules/`. Postgres and Qdrant suites skip silently without
+`HTUI_TEST_DATABASE_URL` and `HTUI_TEST_QDRANT_URL`: the run's final checks used 5440 and 6336.
+
 **Current status (2026-11-28):** **MOD-136 is done** (`docs/decisions/mod/mod-136.md`; four milestones, migrations
 0062-0065): coordinators are item-less turns (run kind `coordinator`), hosted by the TUI (Chat `c`) or, for a settled graph
 run's checklist, by the executor under a lease, seeded from the store and resumed or reseeded; six coordinator tools plus
@@ -33,11 +42,6 @@ line points at the tool when a Qdrant URL was configured at resolve. The lease h
 nearest entries by raw cosine in `memory_neighbour_check` (migration `0061`, not mirrored), shown in the Memory pane's
 detail as candidates; nothing acts on a score. Global entries wait for MOD-168. Owed on the host: the full gate on the
 merged tree, and a renumber of `0061` if another branch lands a migration first.
-
-**Current status (2026-11-27):** **MOD-191 is done** (`docs/decisions/mod/mod-191.md`, `aef7f7d33`): the three `htui`
-refusal tests that failed since MOD-145 P19 now seed a primary repo before sending an unknown one, and pin the exact
-sentence; the rule order (a repo-less project refuses every touched path first) is kept. Test-only. Owed on the host:
-the full gate on the merged tree.
 
 ## Parallel runs (2026-11-28)
 
@@ -1032,20 +1036,15 @@ items it follows are done.
   in a `tests/it` common module and one in `crate::testkit` for unit tests; leave production `create_repo` calls
   (`hierarchy`, `workspace_setup`) alone. Test-only, no behaviour change. Not blocked.
 
-- [ ] **CLEAN-15 - Re-split the Rust files over 3K lines and add a file-size rule so they stay split**
-  (from CLEAN-13, `docs/decisions/clean/clean-13.md`). No behaviour change. CLEAN-13 took seven files to
-  ≤ 3K lines, but 57 files are over 3K again (39 src, 18 tests; 18 over 5K). The largest are
-  `ui/tabs/backlog/detail/runs.rs` (11.3K), `htui-orch/src/graph.rs` (10.1K), `htui-worker/src/runtime.rs`
-  (8.4K), `isolate/real.rs` (8.0K), `store/traits.rs` (7.8K), `orch/fake.rs` (7.3K), and the tests
-  `pg_criteria.rs` (17.5K) and `migrations.rs` (16.1K). Two parts. (1) Re-split by area with
-  `scripts/split-rs.py`, each cut proved by `verify`, most-changed first, in milestones (production files, then
-  test files). (2) A rule so it cannot recur: a `rust-file-size` rule in `.claude/rules/` plus its `.clinerules/` copy
-  (path-scoped to `crates/**/*.rs`: a 3K-line cap, what to do at the cap, split by area and not by line), a
-  pointer in `AGENTS.md`, and a ratcheting `file-size` gate step in `gate.sh`/`gate.ps1` that fails when a
-  file crosses the cap, with a baseline allowlist that only shrinks so existing offenders do not block until they
-  are split. To settle in the plan: whether the cap is 3K for tests too, and whether `store/traits.rs` and the
-  conformance case lists count (CLEAN-13 kept those whole on purpose). Open branches that edit these files
-  conflict on every moved hunk, so run it when they have landed. Not blocked. **Phase M1 landed (`48370fafa`..`cdfd0fa75`, 2026-11-28):** the `rust-file-size` rule (both copies, registered in the validator and hooks), the `file-size` gate step with `scripts/file-size-baseline.txt` (57 files), `scripts/snap-move.py`, and the `extensibility.rs` sweeps skipping `#![cfg(test)]` files; PRD `.claude/prds/clean-15-rust-file-size.prd.md`, plan `.claude/plans/clean-15-rust-file-size.plan.md` (M2-M5 open). The `.ps1` twins are unrun (no `pwsh` here): owed on Windows. **Phase M2 landed (`c4a9f014b`..`d31943fa2`+, 2026-11-28):** 11 production files over 5K cut by area (T5-T15), every cut proved by `verify`; `store/traits.rs` 7.8K to 2.4K with `WriteStore` (one trait of about 3,700 lines) moved whole to `store/traits/write_store.rs`, the one permanent baseline entry by maintainer decision (follow-up: decompose it into area subtraits, to be filed at close-out). M4-M5 open. **Phase M3 landed (`860755674`..`e3bffa60e`, 2026-11-28):** 28 production files of 3K to 5K cut (T16-T23: mostly the inline tests extracted, a few split by area), each proved by `verify`; the baseline is down to the 18 test files and `write_store.rs`. M4-M5 (the 18 test files) open.
+- [ ] **CLEAN-16 - Decompose `WriteStore` into area subtraits so `write_store.rs` fits the 3K cap**
+  (from CLEAN-15, `docs/decisions/clean/clean-15.md`). `WriteStore` (`htui-core/src/store/traits/write_store.rs`, 3,713
+  lines) is one trait of about 218 method declarations with docs, the one Rust file left over the cap and the one entry in
+  `scripts/file-size-baseline.txt`; a trait cannot be cut across files, so CLEAN-15 moved it whole (maintainer decision
+  2026-11-28). Split it into area subtraits (items, runs, queue, memory, drafts, ...) and settle in the plan: whether
+  `WriteStore` stays as an umbrella supertrait with a blanket impl so the roughly 2,500 `S: WriteStore` bounds and
+  `dyn WriteStore` uses do not change, how `MemStore`, `PgStore`, `Writer` and the fakes implement the parts, and the
+  `delegate` shape CLEAN-13 used in `pg/write`. Done when no file is over 3000 lines, the baseline holds no entry, and the
+  exception sentence in the `rust-file-size` rule (both copies) is gone. No behaviour change. Not blocked.
 
 ### Tooling findings
 
@@ -1111,5 +1110,5 @@ items it follows are done.
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
 | MOD-N   | 66 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
-| CLEAN-N | 2 (CLEAN-14 shared add_repo test helper, CLEAN-15 re-split + file-size rule) |
+| CLEAN-N | 2 (CLEAN-14 shared add_repo test helper, CLEAN-16 decompose WriteStore) |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |

@@ -77,11 +77,11 @@ Decisions taken at the PRD gate (maintainer, 2026-11-28, recommended answers):
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | File-size rule and ratchet gate | `rust-file-size` rule (both copies), `AGENTS.md` pointer, `file-size` gate step in `gate.sh`/`gate.ps1` with a shrink-only baseline of the 57 files and self-tests | in-progress | `.claude/plans/clean-15-rust-file-size.plan.md` (T1-T4) |
-| 2 | Production files over 5K | 11 production files at ≤ 3K, each proved by `verify` | pending | `.claude/plans/clean-15-rust-file-size.plan.md` (T5-T15) |
-| 3 | Production files 3K to 5K | 28 production files at ≤ 3K | pending | `.claude/plans/clean-15-rust-file-size.plan.md` (T16-T23) |
-| 4 | Test files over 5K | 7 test files at ≤ 3K, snapshots renamed with their tests | pending | `.claude/plans/clean-15-rust-file-size.plan.md` (T24-T30) |
-| 5 | Test files 3K to 5K | 11 test files at ≤ 3K; the baseline is empty | pending | `.claude/plans/clean-15-rust-file-size.plan.md` (T31-T34) |
+| 1 | File-size rule and ratchet gate | `rust-file-size` rule (both copies), `AGENTS.md` pointer, `file-size` gate step in `gate.sh`/`gate.ps1` with a shrink-only baseline of the 57 files and self-tests | complete | `.claude/plans/clean-15-rust-file-size.plan.md` (T1-T4) |
+| 2 | Production files over 5K | 11 production files at ≤ 3K, each proved by `verify` | complete | `.claude/plans/clean-15-rust-file-size.plan.md` (T5-T15) |
+| 3 | Production files 3K to 5K | 28 production files at ≤ 3K | complete | `.claude/plans/clean-15-rust-file-size.plan.md` (T16-T23) |
+| 4 | Test files over 5K | 7 test files at ≤ 3K, snapshots renamed with their tests | complete | `.claude/plans/clean-15-rust-file-size.plan.md` (T24-T30) |
+| 5 | Test files 3K to 5K | 11 test files at ≤ 3K; the baseline is empty | complete | `.claude/plans/clean-15-rust-file-size.plan.md` (T31-T34) |
 
 ## Open Questions
 
@@ -103,4 +103,4 @@ Decisions taken at the PRD gate (maintainer, 2026-11-28, recommended answers):
 | The baseline file rots: stale entries, or entries copied to hide growth | Low | Medium | The step fails on an entry whose file is ≤ cap or missing, and on any file longer than its entry |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning pending via /plan.*
+*Status: COMPLETE — five milestones shipped (2026-11-28); write-up `docs/decisions/clean/clean-15.md`. One file (`write_store.rs`) stays over the cap by maintainer decision, CLEAN-16.*

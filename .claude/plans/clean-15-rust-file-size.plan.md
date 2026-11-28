@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/clean-15-rust-file-size.prd.md`
 **Selected Milestone**: all five (M1 the rule and gate; M2–M5 the splits), in order, one commit per task, a milestone close after each
 **Complexity**: Large by count (57 files, 34 tasks, about 300K lines move), every move mechanical (`scripts/split-rs.py` proves it)
-**Status**: planned on `main` at `cc558ee58`, working tree clean; fact-checked, not started
+**Status**: all five milestones landed on `main` (`48370fafa`..`3ad5530fe`, 2026-11-28); write-up `docs/decisions/clean/clean-15.md`
 
 ## Summary
 
