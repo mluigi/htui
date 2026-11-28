@@ -1416,23 +1416,25 @@ impl HierarchySection {
         };
         let target = *target;
         match stage {
-            DeleteStage::Counting | DeleteStage::Warn(_) => match answer {
-                Some(Act::ConfirmYes) => {
-                    if let DeleteStage::Warn(reach) = stage {
-                        *stage = DeleteStage::Typed {
-                            reach: reach.clone(),
-                            field: TextField::new(),
-                        };
+            DeleteStage::Counting | DeleteStage::Warn(_) => {
+                return match answer {
+                    Some(Act::ConfirmYes) => {
+                        if let DeleteStage::Warn(reach) = stage {
+                            *stage = DeleteStage::Typed {
+                                reach: reach.clone(),
+                                field: TextField::new(),
+                            };
+                        }
+                        Handled::Consumed
                     }
-                    return Handled::Consumed;
-                }
-                Some(Act::ConfirmNo) => {
-                    self.mode = Mode::Browse;
-                    return Handled::Consumed;
-                }
-                // A global act, or nothing.
-                _ => return modal_rest(stack, chord),
-            },
+                    Some(Act::ConfirmNo) => {
+                        self.mode = Mode::Browse;
+                        Handled::Consumed
+                    }
+                    // A global act, or nothing.
+                    _ => modal_rest(stack, chord),
+                };
+            }
             DeleteStage::Typed { reach, field } => match field.on_key(key) {
                 FieldOutcome::Submit => {
                     if field.text() == Some(slug.as_str()) {
@@ -1951,39 +1953,6 @@ impl SettingsSection for HierarchySection {
         !matches!(self.mode, Mode::Browse)
     }
 
-    fn key_stack(&self) -> Option<Stack<'static>> {
-        Some(self.stack())
-    }
-
-    /// MOD-22 review M-1: a bracketed paste into the open form's focused field, or into the
-    /// typed-slug confirmation. The warning before it is not a field: a paste there is dropped, so
-    /// its `y` advances nothing.
-    fn on_paste(&mut self, text: &str, _ctx: &mut Ctx<'_>) -> Handled {
-        match &mut self.mode {
-            Mode::Editing(editor) => {
-                if let Some(field) = editor.fields.get_mut(editor.focus) {
-                    field.input.on_paste(text);
-                }
-                Handled::Consumed
-            }
-            Mode::Deleting {
-                stage: DeleteStage::Typed { field, .. },
-                ..
-            } => {
-                field.on_paste(text);
-                Handled::Consumed
-            }
-            // MOD-49 P6: a paste into the picker's go-to field, opening it when it is closed.
-            Mode::Picking { picker, .. } => {
-                picker.on_paste(text);
-                Handled::Consumed
-            }
-            Mode::Memory { pane, .. } => pane.on_paste(text),
-            Mode::Documents { pane, .. } => pane.on_paste(text),
-            Mode::Browse | Mode::Deleting { .. } | Mode::Archiving { .. } => Handled::Pass,
-        }
-    }
-
     fn on_key(&mut self, key: KeyEvent, ctx: &mut Ctx<'_>) -> Handled {
         // MOD-163 D20: the memory pane takes every key while it is open; its `back` closes it.
         if let Mode::Memory { pane, .. } = &mut self.mode {
@@ -2018,6 +1987,39 @@ impl SettingsSection for HierarchySection {
             return self.on_archiving_key(key, ctx);
         }
         self.on_browse_key(key, ctx)
+    }
+
+    fn key_stack(&self) -> Option<Stack<'static>> {
+        Some(self.stack())
+    }
+
+    /// MOD-22 review M-1: a bracketed paste into the open form's focused field, or into the
+    /// typed-slug confirmation. The warning before it is not a field: a paste there is dropped, so
+    /// its `y` advances nothing.
+    fn on_paste(&mut self, text: &str, _ctx: &mut Ctx<'_>) -> Handled {
+        match &mut self.mode {
+            Mode::Editing(editor) => {
+                if let Some(field) = editor.fields.get_mut(editor.focus) {
+                    field.input.on_paste(text);
+                }
+                Handled::Consumed
+            }
+            Mode::Deleting {
+                stage: DeleteStage::Typed { field, .. },
+                ..
+            } => {
+                field.on_paste(text);
+                Handled::Consumed
+            }
+            // MOD-49 P6: a paste into the picker's go-to field, opening it when it is closed.
+            Mode::Picking { picker, .. } => {
+                picker.on_paste(text);
+                Handled::Consumed
+            }
+            Mode::Memory { pane, .. } => pane.on_paste(text),
+            Mode::Documents { pane, .. } => pane.on_paste(text),
+            Mode::Browse | Mode::Deleting { .. } | Mode::Archiving { .. } => Handled::Pass,
+        }
     }
 
     fn on_reply(&mut self, reply: &StoreReply, ctx: &mut Ctx<'_>) {
@@ -2208,16 +2210,6 @@ impl SettingsSection for HierarchySection {
         }
     }
 
-    fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
-        key_line(self.hint_text(keys), theme)
-    }
-
-    /// MOD-117 M3 D12: a refused retire (no component host: `--demo`, a harness without a
-    /// runtime) has nothing to say: the delete stands and no container was asked about.
-    fn absorbs_failure(&self, request: &str) -> bool {
-        request == RETIRE_COMPONENTS
-    }
-
     /// MOD-147 M3 D10: the documents pane asked for the edit; with no pane open the outcome
     /// lands nowhere.
     fn on_external_edit(&mut self, outcome: ExternalEditOutcome, ctx: &mut Ctx<'_>) {
@@ -2227,14 +2219,10 @@ impl SettingsSection for HierarchySection {
         }
     }
 
-    fn scroll(&self) -> Option<ScrollSpan> {
-        if let Mode::Memory { pane, .. } = &self.mode {
-            return pane.scroll();
-        }
-        if let Mode::Documents { pane, .. } = &self.mode {
-            return pane.scroll();
-        }
-        self.scroll.get()
+    /// MOD-117 M3 D12: a refused retire (no component host: `--demo`, a harness without a
+    /// runtime) has nothing to say: the delete stands and no container was asked about.
+    fn absorbs_failure(&self, request: &str) -> bool {
+        request == RETIRE_COMPONENTS
     }
 
     fn render(&self, frame: &mut Frame<'_>, area: Rect, ctx: &Ctx<'_>) {
@@ -2309,6 +2297,20 @@ impl SettingsSection for HierarchySection {
             // Always the browse stack: the popup's hint stays while the go-to field is open.
             picker.render(frame, area, theme, ctx.keys(), views::HIERARCHY_PICKER);
         }
+    }
+
+    fn key_hint(&self, keys: &Keys, theme: &Theme) -> Option<Line<'static>> {
+        key_line(self.hint_text(keys), theme)
+    }
+
+    fn scroll(&self) -> Option<ScrollSpan> {
+        if let Mode::Memory { pane, .. } = &self.mode {
+            return pane.scroll();
+        }
+        if let Mode::Documents { pane, .. } = &self.mode {
+            return pane.scroll();
+        }
+        self.scroll.get()
     }
 }
 
