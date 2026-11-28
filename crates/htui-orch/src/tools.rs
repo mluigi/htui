@@ -203,6 +203,43 @@ pub trait RunStarter: Send + Sync {
     fn start_run(&self, item: ItemId, workspace: Option<WorkspaceId>) -> StartFuture<'_>;
 }
 
+/// MOD-136 M3 S9: what [`LateStarter`] answers until the runtime has bound the real starter.
+pub const STARTER_NOT_READY: &str = "htui is still starting: ask again in a moment";
+
+/// MOD-136 M3 S9: the `RunStarter` a production tool host is built with before the run runtime
+/// exists. [`bind`](Self::bind) sets the real one once the runtime is configured; until then
+/// `item_enqueue` is refused with [`STARTER_NOT_READY`], in words.
+#[derive(Default)]
+pub struct LateStarter(std::sync::OnceLock<std::sync::Arc<dyn RunStarter>>);
+
+impl LateStarter {
+    /// Binds `starter`; `false` (and `starter` dropped) when one is bound already, which stays.
+    pub fn bind(&self, starter: std::sync::Arc<dyn RunStarter>) -> bool {
+        self.0.set(starter).is_ok()
+    }
+}
+
+impl core::fmt::Debug for LateStarter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("LateStarter")
+            .field(&if self.0.get().is_some() {
+                "bound"
+            } else {
+                "unbound"
+            })
+            .finish()
+    }
+}
+
+impl RunStarter for LateStarter {
+    fn start_run(&self, item: ItemId, workspace: Option<WorkspaceId>) -> StartFuture<'_> {
+        match self.0.get() {
+            Some(starter) => starter.start_run(item, workspace),
+            None => Box::pin(async { Err(STARTER_NOT_READY.to_owned()) }),
+        }
+    }
+}
+
 /// MOD-11 R1 M2: `tool` of the MCP server `server` as an agent calls it — and as both transports
 /// title the call a permission request names: `mcp__<server>__<tool>`.
 #[must_use]

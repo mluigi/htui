@@ -45,6 +45,7 @@ pub mod command;
 pub mod components;
 #[cfg(feature = "test-support")]
 pub mod conformance;
+pub mod coordinator;
 pub mod divide;
 pub mod engine;
 #[cfg(feature = "test-support")]
