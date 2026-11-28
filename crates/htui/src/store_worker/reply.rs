@@ -110,6 +110,21 @@ pub enum StoreReply {
     /// Many of these answer one [`StoreRequest::ChatStart`], all carrying that request's `seq`, so
     /// `App::is_fresh` passes every one of them until the tab starts another chat.
     Chat(ChatFrame),
+    /// A [`StoreRequest::CoordinatorSend`] or [`StoreRequest::CoordinatorAsk`] reached a turn
+    /// (MOD-136 M3 S8): an `Opened` one then streams [`StoreReply::Chat`] frames at the request's
+    /// address until [`ChatFrame::Ended`]; a `FollowUp` one is the whole answer.
+    CoordinatorTurn {
+        /// Whose coordinator.
+        owner: CoordinatorOwner,
+        /// The display key (`api coordinator`, `@platform coordinator`).
+        key: String,
+        /// The turn's run.
+        run: htui_core::model::RunId,
+        /// The turn's step: what `ChatCancel` and `CoordinatorAnswer` name.
+        step: StepId,
+        /// How the text reached the turn.
+        via: TurnVia,
+    },
     /// The chat is open: its handshake finished and its first prompt is on the wire.
     ChatAccepted {
         /// The step every event of this chat is recorded against.
@@ -904,6 +919,15 @@ impl<T, S> WriteOutcome<T, S> {
             Self::Stale(what) => Ok(stale(reread?, what)),
         }
     }
+}
+
+/// How a coordinator message reached its turn (MOD-136 M3 S8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnVia {
+    /// The message opened a new turn, hosted by this process.
+    Opened,
+    /// The owner's live turn was open: the message is queued as its follow-up.
+    FollowUp,
 }
 
 /// One frame of a chat stream.

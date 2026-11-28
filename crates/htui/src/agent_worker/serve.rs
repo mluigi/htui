@@ -1,6 +1,8 @@
 //! Promoted steps, serving requests, the sweep of finished tasks and shutdown.
 
+use super::coordinator::{COORDINATOR_ANSWER_REFUSED, COORDINATOR_SEND_REFUSED};
 use super::*;
+use htui_core::prompt::coordinator::CoordinatorAsk;
 
 impl AgentRuntime {
     /// [`attach_promoted`](Self::attach_promoted)'s body, with `?` for the store's refusals.
@@ -177,6 +179,7 @@ impl AgentRuntime {
                 caps,
                 task: None,
                 stream: frames.stream.clone(),
+                coordinator: false,
             },
         );
         self.started.push(step_id);
@@ -348,6 +351,20 @@ impl AgentRuntime {
                     Err(err) => Served::Reply(failed(REQUIREMENT_REWRITE, &err)),
                 }
             }
+            // MOD-136 M3 S8: a coordinator turn takes its messages and answers through its own
+            // requests; the chat's two are refused for its step.
+            StoreRequest::ChatSend { step_id, .. } if self.hosts_coordinator(*step_id) => {
+                Served::Reply(StoreReply::Failed {
+                    request: "chat_send",
+                    message: COORDINATOR_SEND_REFUSED.to_owned(),
+                })
+            }
+            StoreRequest::ChatAnswer { step_id, .. } if self.hosts_coordinator(*step_id) => {
+                Served::Reply(StoreReply::Failed {
+                    request: "chat_answer",
+                    message: COORDINATOR_ANSWER_REFUSED.to_owned(),
+                })
+            }
             StoreRequest::ChatSend { step_id, text } => self.command(
                 *step_id,
                 "chat_send",
@@ -369,6 +386,33 @@ impl AgentRuntime {
                     reply: addr,
                 },
             ),
+            StoreRequest::CoordinatorSend { target, text } => {
+                let ask = CoordinatorAsk::Message(text.clone());
+                match self
+                    .coordinator_send(backend, replies, addr, *target, ask)
+                    .await
+                {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed("coordinator_send", &err)),
+                }
+            }
+            StoreRequest::CoordinatorAsk { item } => {
+                match self.coordinator_ask(backend, replies, addr, *item).await {
+                    Ok(served) => served,
+                    Err(err) => Served::Reply(failed("coordinator_ask", &err)),
+                }
+            }
+            StoreRequest::CoordinatorAnswer {
+                owner,
+                step_id,
+                option_id,
+            } => match self
+                .coordinator_answer(backend, *owner, *step_id, option_id)
+                .await
+            {
+                Ok(reply) => Served::Reply(reply),
+                Err(err) => Served::Reply(failed("coordinator_answer", &err)),
+            },
             StoreRequest::ChatCancel { step_id } => self.command(
                 *step_id,
                 "chat_cancel",

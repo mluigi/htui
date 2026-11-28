@@ -278,6 +278,7 @@ impl AgentRuntime {
                 caps,
                 task: None,
                 stream: frames.stream.clone(),
+                coordinator: false,
             },
         );
         self.started.push(chat.step_id);

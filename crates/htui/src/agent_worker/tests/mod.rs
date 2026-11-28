@@ -1736,6 +1736,7 @@ mod box_probes;
 mod chat_commands;
 mod chat_scrub;
 mod component_catalogue;
+mod coordinator_turns;
 mod help_turn;
 mod install;
 mod panics;

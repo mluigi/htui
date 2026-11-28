@@ -21,6 +21,7 @@ use htui_agent::auth::{AuthCall, AuthChoice, AuthMethodInfo};
 use htui_agent::driver::{AgentSessionRef, DriverCaps, PermissionAnswer, PermissionRequestId};
 use htui_agent::event::{DriverEnvelope, StopReason};
 use htui_agent::probe::ProbeStatus;
+use htui_core::model::CoordinatorOwner;
 use htui_core::model::{ACTIVITY_PAGE, ActivityPage, Executor, Vcs};
 use htui_core::model::{
     AgentId, AgentSummary, AnswerOutcome, BatchClose, BatchId, BindingChange, BindingKey,
@@ -164,6 +165,10 @@ pub const REQUIREMENT_REWRITE: &str = "requirement_rewrite";
 /// is set (or its value does not resolve); nothing is started.
 pub const NO_LIGHT_MODEL: &str =
     "no light model is set (Settings \u{203a} Prompt \u{203a} Light model)";
+
+/// MOD-136 M3 S8: the sentence after a slug when a message names a coordinator its project has not
+/// set: `{slug} has no coordinator agent: Settings sets one`.
+pub const NO_COORDINATOR: &str = "no coordinator agent: Settings sets one";
 
 /// Who asked, and therefore who the reply is addressed to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -500,6 +505,9 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::ChatSend { .. }
         | StoreRequest::ChatAnswer { .. }
         | StoreRequest::ChatCancel { .. }
+        | StoreRequest::CoordinatorSend { .. }
+        | StoreRequest::CoordinatorAsk { .. }
+        | StoreRequest::CoordinatorAnswer { .. }
         | StoreRequest::ChatFollow { .. }
         | StoreRequest::EditHelp { .. }
         | StoreRequest::RequirementRewrite { .. }

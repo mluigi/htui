@@ -608,6 +608,9 @@ pub(crate) fn spawn_with_concepts(
                         | StoreRequest::ChatSend { .. }
                         | StoreRequest::ChatAnswer { .. }
                         | StoreRequest::ChatCancel { .. }
+                        | StoreRequest::CoordinatorSend { .. }
+                        | StoreRequest::CoordinatorAsk { .. }
+                        | StoreRequest::CoordinatorAnswer { .. }
                         | StoreRequest::ChatFollow { .. }
                         | StoreRequest::EditHelp { .. }
                         | StoreRequest::RequirementRewrite { .. }

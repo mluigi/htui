@@ -415,6 +415,9 @@ pub struct LiveChat {
     /// move (blueprint D185). The address alone, not a sender: a runtime holding a reply sender
     /// per chat would keep the reply channel open after every session had ended.
     stream: Stream,
+    /// MOD-136 M3 S8: a coordinator turn, whose commands take `Cancel` only: `ChatSend` and
+    /// `ChatAnswer` for it are refused with a pointer to the requests that serve it.
+    coordinator: bool,
 }
 
 impl core::fmt::Debug for LiveChat {
@@ -780,6 +783,12 @@ pub struct AgentRuntime {
     /// through, each in a task of its own; `None` (`--demo`, a harness without one) answers them
     /// [`COMPONENTS_OFF`].
     components: Option<Arc<ComponentHost>>,
+    /// MOD-136 M3 S3: the lease owner every coordinator turn this process hosts is minted under:
+    /// one id per process, so a turn's refresh and finish are fenced to the process that opened it.
+    lease_owner: uuid::Uuid,
+    /// MOD-136 M3 S4: htui's config root, under which a coordinator turn's directory lives
+    /// (`htui_orch::coordinator::coordinator_dir`); `None` refuses a coordinator message.
+    coordinator_root: Option<std::path::PathBuf>,
 }
 
 impl core::fmt::Debug for AgentRuntime {
@@ -968,6 +977,8 @@ impl AgentRuntime {
             ssh_cli: None,
             ssh_helper: None,
             components: None,
+            lease_owner: uuid::Uuid::now_v7(),
+            coordinator_root: None,
         }
     }
 
@@ -1183,7 +1194,23 @@ impl AgentRuntime {
     /// implies are built inside the install task (blueprint P-13).
     #[must_use]
     pub fn production() -> Self {
-        Self::new(DriverFactory::production()).with_installer(InstallConfig::default())
+        let runtime =
+            Self::new(DriverFactory::production()).with_installer(InstallConfig::default());
+        // MOD-136 M3 S4: a config root that cannot be found leaves coordinator messages refused.
+        match htui_store::identity::config_root() {
+            Ok(root) => runtime.with_coordinator_root(root),
+            Err(err) => {
+                tracing::warn!(%err, "no config root: coordinator turns are not hosted");
+                runtime
+            }
+        }
+    }
+
+    /// Where a coordinator turn's directory lives (MOD-136 M3 S4): `root/coordinator/<project>`.
+    #[must_use]
+    pub fn with_coordinator_root(mut self, root: std::path::PathBuf) -> Self {
+        self.coordinator_root = Some(root);
+        self
     }
 
     /// A runtime that installs from this registry, into this root (MOD-20 D18).
@@ -2041,6 +2068,7 @@ struct Answer {
 }
 
 mod chat;
+mod coordinator;
 mod delivery;
 mod installs;
 mod probes;

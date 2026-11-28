@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// Whose coordinator a [`StoreRequest::CoordinatorSend`] writes to (MOD-136 M3 S10, D7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorTarget {
+    /// The owner is known: the waiting row's reveal sends this.
+    Owner(CoordinatorOwner),
+    /// The Chat tab's `chat.coordinator`: `project` is `Some(p)` when the scope names exactly one
+    /// project, else `None`. The host maps `None` to the workspace's scope row
+    /// (`CoordinatorOwner::Workspace`), and `Some(p)` to `Project(p)`, or to the workspace's owner
+    /// when `p` is the scope row.
+    Scope {
+        /// The workspace the TUI is inside.
+        workspace: WorkspaceId,
+        /// The one project the scope names, if it names exactly one.
+        project: Option<ProjectId>,
+    },
+}
+
 /// Everything the UI can ask the store for.
 ///
 /// MOD-2 milestone 4 is the worked example of how this list grows: [`StoreRequest::StepEvents`]
@@ -112,6 +129,35 @@ pub enum StoreRequest {
     ChatCancel {
         /// The step the chat records against.
         step_id: StepId,
+    },
+    /// A person's message to a coordinator (MOD-136 M3 S8): "a message always opens a turn". The
+    /// TUI host resolves the owner from `target`, then either hosts a new turn here (answered by
+    /// [`StoreReply::CoordinatorTurn`] with [`TurnVia::Opened`], then a [`StoreReply::Chat`]
+    /// frame per event until [`ChatFrame::Ended`]) or queues `text` as a follow-up of the owner's
+    /// live turn ([`TurnVia::FollowUp`]). Refused offline with `DATABASE_UNREACHABLE`.
+    CoordinatorSend {
+        /// Whose coordinator.
+        target: CoordinatorTarget,
+        /// What the person typed.
+        text: String,
+    },
+    /// A person's re-ask of an item's close-out checklist (MOD-136 M3 S8, D2): a turn of the item's
+    /// project's coordinator, opened by the checklist sentence and named by no `checklist_of`.
+    /// Answered as [`StoreRequest::CoordinatorSend`] is.
+    CoordinatorAsk {
+        /// The item whose checklist is asked.
+        item: ItemId,
+    },
+    /// An answer to the permission request a coordinator turn is parked on, from the Chat tab's
+    /// digits (MOD-136 M3 S8): a chat frame does not carry the store's `PermissionId`, so the host
+    /// finds the step's one open request itself. Works for a turn hosted here or elsewhere.
+    CoordinatorAnswer {
+        /// Whose coordinator.
+        owner: CoordinatorOwner,
+        /// The turn's step.
+        step_id: StepId,
+        /// The chosen option.
+        option_id: String,
     },
     /// Stream a live chat's frames to this request's address from now on (MOD-4 plan D165,
     /// blueprint D185).
@@ -1894,6 +1940,9 @@ impl StoreRequest {
             Self::ChatSend { .. } => "chat_send",
             Self::ChatAnswer { .. } => "chat_answer",
             Self::ChatCancel { .. } => "chat_cancel",
+            Self::CoordinatorSend { .. } => "coordinator_send",
+            Self::CoordinatorAsk { .. } => "coordinator_ask",
+            Self::CoordinatorAnswer { .. } => "coordinator_answer",
             Self::ChatFollow { .. } => "chat_follow",
             Self::EditHelp { .. } => EDIT_HELP,
             Self::RequirementRewrite { .. } => REQUIREMENT_REWRITE,
