@@ -42,7 +42,7 @@ $EndMarker = '# workflow-hook-end'
 # Single source of truth for the sh-side path regex (kept identical across both installer
 # variants and scripts/githooks/pre-commit{,.ps1}): the workflow docs, plus both copies of
 # each rule, so the validator's rule-copy check runs when either copy is staged.
-$DocsPattern = '^HANDOFF\.md$|^DECISIONS\.md$|^docs/decisions/.+\.md$|^docs/ANA-[^/]+\.md$|^\.claude/rules/(workflow|concept)-docs\.md$|^\.clinerules/(workflow|concept)-docs\.md$'
+$DocsPattern = '^HANDOFF\.md$|^DECISIONS\.md$|^docs/decisions/.+\.md$|^docs/ANA-[^/]+\.md$|^\.claude/rules/(workflow-docs|concept-docs|rust-file-size)\.md$|^\.clinerules/(workflow-docs|concept-docs|rust-file-size)\.md$'
 
 function ConvertTo-LfLines {
     # Whole-file CRLF->LF normalization (git sh hooks choke on stray \r), split to lines.
@@ -344,14 +344,15 @@ function Invoke-SelfTest {
             $failures += 'case10: block lost the WORKFLOW_SKIP_HOOK escape hatch'
         }
 
-        # Case 11: the watched-path pattern covers the workflow docs and both copies of both rules
+        # Case 11: the watched-path pattern covers the workflow docs and both copies of each rule
         # and nothing else, probed by running the emitted regex (-cmatch: the sh half's grep -E is
         # case-sensitive). The committed hooks must carry the identical pattern.
         $line11 = @(ConvertTo-LfLines $raw8) | Where-Object { $_ -match "WF_DOCS_PATTERN='" } | Select-Object -First 1
         $emitted11 = ($line11 -replace "^.*WF_DOCS_PATTERN='", '') -replace "'$", ''
         foreach ($probe11 in @('HANDOFF.md', 'DECISIONS.md', 'docs/decisions/mod/mod-1.md', 'docs/ANA-11.md',
                                '.claude/rules/workflow-docs.md', '.claude/rules/concept-docs.md',
-                               '.clinerules/workflow-docs.md', '.clinerules/concept-docs.md')) {
+                               '.clinerules/workflow-docs.md', '.clinerules/concept-docs.md',
+                               '.claude/rules/rust-file-size.md', '.clinerules/rust-file-size.md')) {
             if ($probe11 -cnotmatch $emitted11) { $failures += "case11: pattern misses $probe11" }
         }
         foreach ($probe11 in @('CONCEPTS.md', 'README.md', '.claude/rules/minimalism.md', '.clinerules/gortex.md',

@@ -18,6 +18,7 @@ byte-identical copies because each agent reads only its own directory: `.claude/
 
 - `workflow-docs.md` — `HANDOFF.md`, `DECISIONS.md`, `docs/decisions/**`, `docs/ANA-*.md`.
 - `concept-docs.md` — `CONCEPTS.md`.
+- `rust-file-size.md` — every Rust file under `crates/` (3000-line cap).
 
 Edit both copies in the same commit. `validate-workflow-docs` reports `rule-copy` when they differ,
 and the pre-commit hook blocks a commit that stages one copy out of step.
@@ -32,6 +33,10 @@ Overview: `.claude/skills/handoff-docs.md`.
 
 - Gate: `bash scripts/gate.sh` (Windows: `pwsh -NoProfile -File scripts/gate.ps1`). On Windows
   always run the `.ps1` twin of a script, never the `.sh`.
+- Rust file size (CLEAN-15): a Rust file under `crates/` is at most 3000 lines (`wc -l`), tests
+  included. The gate's `file-size` step fails a file over the cap that is not in
+  `scripts/file-size-baseline.txt`, and a baselined file that grew; the baseline only shrinks.
+  Split with `scripts/split-rs.py` (rule `rust-file-size.md`), never by retyping.
 - Integration tests: one binary per crate (TOOL-15). Each crate's `tests/<name>.rs` is the module
   `tests/it/<name>.rs` of the `it` target, so run one file as
   `cargo test -p <crate> --all-features --test it <name>::`, never `--test <name>`. The filter is a

@@ -54,7 +54,7 @@ END_MARKER='# workflow-hook-end'
 # Single source of truth for the sh-side path regex (kept identical across both installer
 # variants and scripts/githooks/pre-commit{,.ps1}): the workflow docs, plus both copies of
 # each rule, so the validator's rule-copy check runs when either copy is staged.
-DOCS_PATTERN='^HANDOFF\.md$|^DECISIONS\.md$|^docs/decisions/.+\.md$|^docs/ANA-[^/]+\.md$|^\.claude/rules/(workflow|concept)-docs\.md$|^\.clinerules/(workflow|concept)-docs\.md$'
+DOCS_PATTERN='^HANDOFF\.md$|^DECISIONS\.md$|^docs/decisions/.+\.md$|^docs/ANA-[^/]+\.md$|^\.claude/rules/(workflow-docs|concept-docs|rust-file-size)\.md$|^\.clinerules/(workflow-docs|concept-docs|rust-file-size)\.md$'
 
 trim() {
     local s="$1"
@@ -411,7 +411,7 @@ run_self_test() {
         *) failures+=('case10: block lost the WORKFLOW_SKIP_HOOK escape hatch') ;;
     esac
 
-    # Case 11: the watched-path pattern covers the workflow docs and both copies of both rules
+    # Case 11: the watched-path pattern covers the workflow docs and both copies of each rule
     # (so a staged copy reaches the rule-copy check) and nothing else, probed by running the
     # emitted regex. The committed hook must carry the identical pattern.
     local emitted11 probe11 committed11
@@ -420,7 +420,8 @@ run_self_test() {
     emitted11="${emitted11%\'}"
     for probe11 in 'HANDOFF.md' 'DECISIONS.md' 'docs/decisions/mod/mod-1.md' 'docs/ANA-11.md' \
                    '.claude/rules/workflow-docs.md' '.claude/rules/concept-docs.md' \
-                   '.clinerules/workflow-docs.md' '.clinerules/concept-docs.md'; do
+                   '.clinerules/workflow-docs.md' '.clinerules/concept-docs.md' \
+                   '.claude/rules/rust-file-size.md' '.clinerules/rust-file-size.md'; do
         echo "$probe11" | grep -E -q "$emitted11" || failures+=("case11: pattern misses $probe11")
     done
     for probe11 in 'CONCEPTS.md' 'README.md' '.claude/rules/minimalism.md' '.clinerules/gortex.md' \

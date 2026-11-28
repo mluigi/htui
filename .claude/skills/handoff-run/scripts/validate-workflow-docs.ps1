@@ -46,7 +46,8 @@ $ErrorActionPreference = 'Stop'
 # from .clinerules/. Each pair is source, copy - kept byte-identical (rule-copy).
 $RuleCopyPairs = @(
     @('.claude/rules/workflow-docs.md', '.clinerules/workflow-docs.md'),
-    @('.claude/rules/concept-docs.md', '.clinerules/concept-docs.md')
+    @('.claude/rules/concept-docs.md', '.clinerules/concept-docs.md'),
+    @('.claude/rules/rust-file-size.md', '.clinerules/rust-file-size.md')
 )
 
 function New-Finding {

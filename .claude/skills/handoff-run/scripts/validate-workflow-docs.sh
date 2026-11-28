@@ -64,6 +64,7 @@ SUMMARY_ROW_PATTERN="^\\|[[:space:]]*(${PREFIX_ALT})-N[[:space:]]*\\|[[:space:]]
 RULE_COPY_PAIRS=(
     '.claude/rules/workflow-docs.md .clinerules/workflow-docs.md'
     '.claude/rules/concept-docs.md .clinerules/concept-docs.md'
+    '.claude/rules/rust-file-size.md .clinerules/rust-file-size.md'
 )
 
 STATUS_LINE_START_PATTERN='^\*\*Current status'
