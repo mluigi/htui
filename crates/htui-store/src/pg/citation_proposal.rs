@@ -17,13 +17,13 @@ use chrono::{DateTime, Utc};
 use htui_core::model::{
     CITATION_PROPOSALS_PER_RUN, CitationAction, CitationKind, CitationProposal, CitationProposalId,
     DraftId, DraftRef, DraftStatus, ItemId, NewCitationProposal, NewRequirementDraft, ProjectId,
-    RequirementDraftOp, RequirementId, RunId, StepId, UserId,
+    RequirementDraftOp, RequirementId, RequirementState, RunId, StepId, UserId,
 };
 use htui_core::store::draft::{
     citation_not_suspect, citation_proposal_cap_reached, citation_proposal_rationale_refusal,
     citation_proposal_shape,
 };
-use htui_core::store::traits::reconfirm_saw_another_version;
+use htui_core::store::traits::{reconfirm_saw_another_version, requirement_withdrawn};
 use htui_core::store::{
     Result, StepFence, StoreError, citation_key, new_requirement_draft_shape_refusal,
     new_requirement_draft_text_refusal,
@@ -126,6 +126,7 @@ pub(super) async fn propose(
     let cited = sqlx::query!(
         r#"SELECT r.key                 AS "key!",
                   r.version             AS "version!",
+                  r.state               AS "state: RequirementState",
                   r.project_id          AS "project_id: ProjectId",
                   ir.requirement_version AS "stamp!"
              FROM item_requirement ir
@@ -144,6 +145,10 @@ pub(super) async fn propose(
         entity: "item_requirement",
         id: citation_key(new.item, new.requirement, new.kind),
     })?;
+    // Review F1 3: nothing can act on a proposal against a withdrawn requirement.
+    if cited.state == RequirementState::Withdrawn {
+        return Err(StoreError::Constraint(requirement_withdrawn(&cited.key)));
+    }
     if cited.version <= cited.stamp {
         return Err(StoreError::Constraint(citation_not_suspect(
             &cited.key, new.kind,
@@ -161,6 +166,10 @@ pub(super) async fn propose(
         return Err(StoreError::Constraint(citation_proposal_shape()));
     }
     let rationale = new.rationale.trim().to_owned();
+    // Review F1 4: an amend's bad rationale is the proposal's refusal, before its draft's.
+    if let Some(refusal) = citation_proposal_rationale_refusal(&rationale) {
+        return Err(StoreError::Constraint(refusal));
+    }
     let draft = new.amend.as_ref().map(|(id, amend)| NewRequirementDraft {
         id: *id,
         op: RequirementDraftOp::Amend,
@@ -181,9 +190,6 @@ pub(super) async fn propose(
         if let Some(refusal) = new_requirement_draft_text_refusal(draft) {
             return Err(StoreError::Constraint(refusal));
         }
-    }
-    if let Some(refusal) = citation_proposal_rationale_refusal(&rationale) {
-        return Err(StoreError::Constraint(refusal));
     }
     // The run's proposals count one at a time: two fanned-out steps of one run proposing at once
     // would otherwise both count nineteen and both insert.

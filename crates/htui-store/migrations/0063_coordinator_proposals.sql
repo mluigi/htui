@@ -62,10 +62,13 @@ CREATE TABLE citation_proposal (
 );
 CREATE INDEX idx_citation_proposal_item_pending ON citation_proposal (item_id) WHERE status = 'pending';
 CREATE INDEX idx_citation_proposal_run          ON citation_proposal (run_id, created_at, id);
--- The other cascading foreign keys: deleting a step or a requirement draft finds its proposals by
--- index.
+-- The other cascading foreign keys: deleting a step, a requirement draft or a citation (which its
+-- item's or its requirement's deletion cascades to) finds its proposals by index. The composite
+-- one is in the order of fk_citation_proposal_citation's columns, the order item_requirement's own
+-- primary key leads with.
 CREATE INDEX idx_citation_proposal_step         ON citation_proposal (step_id);
 CREATE INDEX idx_citation_proposal_draft        ON citation_proposal (requirement_draft_id);
+CREATE INDEX idx_citation_proposal_citation     ON citation_proposal (item_id, requirement_id, kind);
 
 COMMENT ON COLUMN item_draft.for_item_id IS
     'MOD-136 M2 D5: the item a coordinator turn''s follow-up draft is for, which close-out of that item '
@@ -135,3 +138,6 @@ COMMENT ON INDEX idx_citation_proposal_step IS
     'MOD-136 M2 D6: finds a step''s proposals, for the step''s delete.';
 COMMENT ON INDEX idx_citation_proposal_draft IS
     'MOD-136 M2 D6: finds a requirement draft''s proposal, for the draft''s delete and its accept.';
+COMMENT ON INDEX idx_citation_proposal_citation IS
+    'MOD-136 M2 D6: finds a citation''s proposals by the composite foreign key, for the cascade when its '
+    'item, its requirement or the citation itself is deleted.';

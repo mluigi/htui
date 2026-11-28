@@ -176,8 +176,10 @@ pub trait DraftStore: Send + Sync {
     /// The close also settles what a coordinator proposed for `item` (MOD-136 M2 S5, D6), as it
     /// settles its status requests: every pending citation proposal of the item is decided by the
     /// closer, a `reconfirm` `accepted` when `accept.reconfirm` re-stamps its
-    /// `(requirement, kind)` and `rejected` otherwise, an `amend` `accepted` when its requirement
-    /// draft is `accepted` and `rejected` otherwise.
+    /// `(requirement, kind)` at the version the proposal read (`version_seen`) and `rejected`
+    /// otherwise, an `amend` `accepted` when its requirement draft is `accepted` and `rejected`
+    /// otherwise; the requirement draft of an `amend` it rejects, when still pending, is rejected
+    /// with it, by the closer, so it leaves the waiting list and cannot be accepted afterwards.
     ///
     /// Decided in this order (D4), every refusal before any write:
     /// 1. each accepted draft, in draft-id order: unknown, not pending, proposed by a run of
@@ -271,13 +273,15 @@ pub trait DraftStore: Send + Sync {
     /// Checked in order: the step and `fence`; that the run is a coordinator's turn; that
     /// `new.item` exists, is below the coordinator and is not closed (as
     /// [`DraftStore::propose_follow_up`]); the live citation of `(item, requirement, kind)`
-    /// (`NotFound item_requirement`; a tombstoned one is none); that it is suspect
-    /// ([`citation_not_suspect`]); that `version_seen` is the requirement's head
+    /// (`NotFound item_requirement`; a tombstoned one is none); that its requirement is not
+    /// withdrawn ([`requirement_withdrawn`](crate::store::traits::requirement_withdrawn): nothing
+    /// could act on the proposal); that it is suspect ([`citation_not_suspect`]); that
+    /// `version_seen` is the requirement's head
     /// ([`reconfirm_saw_another_version`](crate::store::traits::reconfirm_saw_another_version)); the
-    /// shape (`amend` is `Some` exactly for `Amend`, [`citation_proposal_shape`]; an amend's
-    /// fields pass [`new_requirement_draft_shape_refusal`] and
-    /// [`new_requirement_draft_text_refusal`]); the rationale
-    /// ([`citation_proposal_rationale_refusal`]); then the run's cap
+    /// shape (`amend` is `Some` exactly for `Amend`, [`citation_proposal_shape`]); the rationale
+    /// ([`citation_proposal_rationale_refusal`], for an `Amend` too, before the draft's own
+    /// checks); an amend's fields ([`new_requirement_draft_shape_refusal`] and
+    /// [`new_requirement_draft_text_refusal`]); then the run's cap
     /// ([`citation_proposal_cap_reached`]; an amend's requirement draft also counts against
     /// [`requirement_draft_cap_reached`]'s).
     ///

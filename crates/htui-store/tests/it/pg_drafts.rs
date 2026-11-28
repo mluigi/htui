@@ -16,8 +16,9 @@ use htui_core::model::{
 };
 use htui_core::store::draft::conformance::{DRAFT_CASES, run_draft_case};
 use htui_core::store::draft::coordinator_conformance::{
-    COORDINATOR_DRAFT_CASES, plant_coordinator_proposals, run_coordinator_draft_case,
-    settle_an_items_citation_proposals,
+    COORDINATOR_DRAFT_CASES, SettledCitationProposals, plant_coordinator_proposals,
+    run_coordinator_draft_case, settle_an_items_citation_proposals,
+    settle_reconfirms_by_the_version_they_were_read_at,
 };
 use htui_core::store::draft::requirement_conformance::{
     REQUIREMENT_DRAFT_CASES, run_requirement_draft_case,
@@ -2205,9 +2206,9 @@ async fn pg_store_coordinator_draft_conformance() {
 fn coordinator_draft_case_list_matches_mem_store() {
     assert_eq!(
         COORDINATOR_DRAFT_CASES.len(),
-        14,
-        "MOD-136 M2 T2's eight and T3's six coordinator draft cases, the count htui-core's \
-         draft_store pins for MemStore"
+        15,
+        "MOD-136 M2 T2's eight, T3's six and review fix round F1's one coordinator draft cases, the \
+         count htui-core's draft_store pins for MemStore"
     );
 }
 
@@ -2391,16 +2392,11 @@ async fn proposal_rows(
     .expect("read the proposal rows")
 }
 
-/// S5, D6: close-out of an item decides each of its pending proposals by the closer: a re-confirm
-/// by whether the close re-stamped its citation, an amend by its requirement draft's status; another
-/// item's proposal stays pending. (No trait read lists a settled proposal, so this reads the table.)
-#[tokio::test]
-async fn close_out_decides_each_citation_proposal_by_the_closer() {
-    let Some(db) = Box::pin(common::demo_db()).await else {
-        return;
-    };
-    let settled = settle_an_items_citation_proposals(&db.store).await;
-    let rows = proposal_rows(&db.pool).await;
+/// Reads the `citation_proposal` rows back and checks each against what the conformance case that
+/// settled them says it decided: every decided proposal has its status, the closer and a time, and
+/// another item's proposal is still pending. (No trait read lists a settled proposal.)
+async fn assert_settled(pool: &sqlx::PgPool, settled: &SettledCitationProposals) {
+    let rows = proposal_rows(pool).await;
     for (id, status) in &settled.decided {
         let row = rows
             .iter()
@@ -2421,6 +2417,121 @@ async fn close_out_decides_each_citation_proposal_by_the_closer() {
         (theirs.2.as_str(), theirs.3, theirs.4),
         ("pending", None, false),
         "another item's proposal is left pending"
+    );
+}
+
+/// S5, D6: close-out of an item decides each of its pending proposals by the closer: a re-confirm
+/// by whether the close re-stamped its citation, an amend by its requirement draft's status; another
+/// item's proposal stays pending. (No trait read lists a settled proposal, so this reads the table.)
+#[tokio::test]
+async fn close_out_decides_each_citation_proposal_by_the_closer() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let settled = settle_an_items_citation_proposals(&db.store).await;
+    assert_settled(&db.pool, &settled).await;
+    // Review F1 1: the draft of the amend the close rejected is rejected by the closer in the same
+    // write, through the row update `reject_requirement_draft` makes (the status, the decider, the
+    // time and the reason), and a draft that was accepted or rejected before keeps its own.
+    // In the order the case proposes them: accepted before the close, left pending, rejected
+    // before the close.
+    let drafts: Vec<(String, Option<uuid::Uuid>, bool, Option<String>)> = sqlx::query_as(
+        "SELECT d.status, d.decided_by, d.decided_at IS NOT NULL, d.reason
+           FROM citation_proposal p JOIN requirement_draft d ON d.id = p.requirement_draft_id
+          WHERE p.item_id = $1 ORDER BY p.created_at, p.id",
+    )
+    .bind(ids::HTUI_ANA_1.as_uuid())
+    .fetch_all(&db.pool)
+    .await
+    .expect("read the amend proposals' drafts");
+    let user = Some(ids::USER.as_uuid());
+    assert_eq!(
+        drafts,
+        [
+            ("accepted".to_owned(), user, true, None),
+            (
+                "rejected".to_owned(),
+                user,
+                true,
+                Some("item closed as done".to_owned())
+            ),
+            ("rejected".to_owned(), user, true, None),
+        ],
+        "the accepted draft stays accepted, the pending one is rejected by the close, and the one \
+         rejected before keeps its own decision"
+    );
+    db.drop_db().await;
+}
+
+/// Review F1 2: close-out accepts a re-confirm proposal only when the person's re-confirm stamps the
+/// version the proposal read, on Postgres's own rows.
+#[tokio::test]
+async fn close_out_accepts_a_reconfirm_proposal_only_at_the_version_it_read() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let settled = settle_reconfirms_by_the_version_they_were_read_at(&db.store).await;
+    assert_settled(&db.pool, &settled).await;
+    db.drop_db().await;
+}
+
+/// Review F1 7: twenty-five re-confirms of one coordinator turn proposed at once; the run's advisory
+/// lock counts them one at a time, so exactly twenty land and the rest are refused with the cap.
+#[tokio::test]
+async fn citation_proposal_cap_holds_under_concurrent_proposals() {
+    use htui_core::model::{
+        CITATION_PROPOSALS_PER_RUN, CitationAction, CitationKind, CitationProposalId,
+        NewCitationProposal,
+    };
+    use htui_core::store::draft::citation_proposal_cap_reached;
+
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let turn = htui_coordinator_turn(store).await;
+    let head = WorkerStore::requirement(store, ids::REQ_ENT_1)
+        .await
+        .expect("read ENT-1")
+        .expect("ENT-1");
+    let answers = futures::future::join_all((0..25).map(|n| {
+        store.propose_citation(
+            StepFence::Unleased,
+            NewCitationProposal {
+                id: CitationProposalId::new(),
+                item: ids::HTUI_ANA_1,
+                requirement: ids::REQ_ENT_1,
+                kind: CitationKind::Addresses,
+                version_seen: head.version,
+                action: CitationAction::Reconfirm,
+                amend: None,
+                rationale: format!("raced {n}"),
+                step: turn.step_id,
+            },
+        )
+    }))
+    .await;
+    let (admitted, refused): (Vec<_>, Vec<_>) = answers.into_iter().partition(Result::is_ok);
+    assert_eq!(
+        admitted.len(),
+        CITATION_PROPOSALS_PER_RUN,
+        "exactly the cap lands"
+    );
+    for refusal in refused {
+        assert_eq!(
+            refusal.map(|proposal| proposal.id),
+            Err(StoreError::Constraint(citation_proposal_cap_reached())),
+            "the rest are refused with the cap"
+        );
+    }
+    assert_eq!(
+        store
+            .item_citation_proposals(ids::HTUI_ANA_1)
+            .await
+            .expect("item_citation_proposals")
+            .len(),
+        CITATION_PROPOSALS_PER_RUN,
+        "the item holds exactly the cap"
     );
     db.drop_db().await;
 }

@@ -15,9 +15,10 @@ use crate::model::{
     DraftStatus, DraftSubject, Item, ItemId, LinkKind, NewCitationProposal, NewDocument, NewDraft,
     NewItem, NewRequirement, NewRequirementDraft, NewStatusRequest, ProjectId,
     REQUIREMENT_DRAFTS_PER_RUN, Requirement, RequirementDraftOp, RequirementDraftPart,
-    RequirementDraftText, RequirementId, RequirementPatch, RequirementUpdate, Run, RunId, RunKind,
-    RunStep, RunStepCommit, STATUS_REQUESTS_PER_RUN, Scope, Status, StatusRequest, StatusRequestId,
-    StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest, WaitingSubject,
+    RequirementDraftText, RequirementId, RequirementPatch, RequirementState, RequirementUpdate,
+    Run, RunId, RunKind, RunStep, RunStepCommit, STATUS_REQUESTS_PER_RUN, Scope, Status,
+    StatusRequest, StatusRequestId, StoredRequirementDraft, UserId, WaitingDraft,
+    WaitingStatusRequest, WaitingSubject,
 };
 use crate::store::draft::{
     RequirementDraftRevision, citation_not_suspect, citation_proposal_cap_reached,
@@ -29,7 +30,7 @@ use crate::store::draft::{
     status_request_resolution_needs_closed,
 };
 use crate::store::error::{Result, StoreError};
-use crate::store::traits::reconfirm_saw_another_version;
+use crate::store::traits::{reconfirm_saw_another_version, requirement_withdrawn};
 use crate::store::{
     DraftStore, StepFence, accept_requirement_draft_text_refusal,
     accept_requirement_draft_texts_refusal, already_exists, citation_key, draft_body_refusal,
@@ -383,8 +384,8 @@ impl State {
     }
 
     /// MOD-136 M2 S4, in `PgStore`'s order after the step and fence: the coordinator and its
-    /// target, the live citation, that it is suspect, read at its head, the shape, the rationale,
-    /// then the caps. Every refusal is decided before the first write, so an amend's requirement
+    /// target, the live citation, that its requirement is not withdrawn, that it is suspect, read
+    /// at its head, the shape, the rationale, an amend's draft, then the caps. Every refusal is decided before the first write, so an amend's requirement
     /// draft and its proposal are written together or not at all.
     fn propose_citation(
         &mut self,
@@ -415,6 +416,10 @@ impl State {
                 entity: "requirement",
                 id: new.requirement.to_string(),
             })?;
+        // Review F1 3: nothing can act on a proposal against a withdrawn requirement.
+        if head.state == RequirementState::Withdrawn {
+            return Err(StoreError::Constraint(requirement_withdrawn(&head.key)));
+        }
         if !head.makes_suspect(stamp) {
             return Err(StoreError::Constraint(citation_not_suspect(
                 &head.key, new.kind,
@@ -432,6 +437,10 @@ impl State {
             return Err(StoreError::Constraint(citation_proposal_shape()));
         }
         let rationale = new.rationale.trim().to_owned();
+        // Review F1 4: an amend's bad rationale is the proposal's refusal, before its draft's.
+        if let Some(refusal) = citation_proposal_rationale_refusal(&rationale) {
+            return Err(StoreError::Constraint(refusal));
+        }
         let draft = new.amend.as_ref().map(|(id, amend)| NewRequirementDraft {
             id: *id,
             op: RequirementDraftOp::Amend,
@@ -452,9 +461,6 @@ impl State {
             if let Some(refusal) = new_requirement_draft_text_refusal(draft) {
                 return Err(StoreError::Constraint(refusal));
             }
-        }
-        if let Some(refusal) = citation_proposal_rationale_refusal(&rationale) {
-            return Err(StoreError::Constraint(refusal));
         }
         if self
             .citation_proposals
@@ -1438,15 +1444,14 @@ mod tests {
     use crate::model::{NewRun, NewRunStep, RunMode, StepId, StepRole};
     use crate::store::WriteStore;
 
-    /// MOD-136 M2 S5, D6: close-out decides each pending citation proposal of its item by the
-    /// closer (the settlement's conformance case reads only what the traits list, which is the
-    /// pending ones), and leaves another item's proposal pending.
-    #[tokio::test]
-    async fn close_out_decides_each_citation_proposal_by_the_closer() {
-        use crate::store::draft::coordinator_conformance::settle_an_items_citation_proposals;
-
-        let store = MemStore::demo();
-        let settled = settle_an_items_citation_proposals(&store).await;
+    /// Reads `store`'s citation proposals back and checks each against what the conformance case
+    /// that settled them says it decided (the case reads only what the traits list, which is the
+    /// pending ones): every decided proposal has its status and the closer, and another item's
+    /// proposal is still pending.
+    fn assert_settled(
+        store: &MemStore,
+        settled: &crate::store::draft::coordinator_conformance::SettledCitationProposals,
+    ) {
         let rows = store.read(|state| state.citation_proposals.clone());
         for (id, status) in &settled.decided {
             let row = rows.get(id).expect("the proposal is stored");
@@ -1464,6 +1469,28 @@ mod tests {
             (DraftStatus::Pending, None, None),
             "another item's proposal is left pending"
         );
+    }
+
+    /// MOD-136 M2 S5, D6: close-out decides each pending citation proposal of its item by the
+    /// closer, and leaves another item's proposal pending.
+    #[tokio::test]
+    async fn close_out_decides_each_citation_proposal_by_the_closer() {
+        use crate::store::draft::coordinator_conformance::settle_an_items_citation_proposals;
+
+        let store = MemStore::demo();
+        let settled = settle_an_items_citation_proposals(&store).await;
+        assert_settled(&store, &settled);
+    }
+
+    /// Review F1 2: close-out accepts a re-confirm proposal only when the person's re-confirm
+    /// stamps the version the proposal read.
+    #[tokio::test]
+    async fn close_out_accepts_a_reconfirm_proposal_only_at_the_version_it_read() {
+        use crate::store::draft::coordinator_conformance::settle_reconfirms_by_the_version_they_were_read_at;
+
+        let store = MemStore::demo();
+        let settled = settle_reconfirms_by_the_version_they_were_read_at(&store).await;
+        assert_settled(&store, &settled);
     }
 
     /// Plan D8: a pending draft is not an item, so the scheduler's read never lists one.

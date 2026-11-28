@@ -330,9 +330,9 @@ pub enum DraftSubject {
 }
 
 impl WaitingDraft {
-    /// A coordinator's draft first (it has no key: the empty key that sorts a coordinator row
-    /// first, MOD-136 M1 S9), then `(created_at, number)`, which keeps the item drafts in their
-    /// order; applied in Rust on every backend.
+    /// Every coordinator draft first (it has no item to key it by, MOD-136 M1 S9), then
+    /// `created_at`, then `number`, which keeps the item drafts in their order; applied in Rust on
+    /// every backend.
     pub fn sort_canonical(rows: &mut [Self]) {
         rows.sort_by_key(|row| {
             (
@@ -686,6 +686,7 @@ mod tests {
             .collect();
         assert_eq!(ids, [2, 3, 1]);
     }
+
     /// MOD-136 M2 S2: a coordinator's draft sorts before every item's; the item drafts keep
     /// `(created_at, number)`, which is the order they had before the proposer was a subject.
     #[test]

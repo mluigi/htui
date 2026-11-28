@@ -2812,8 +2812,9 @@ pub trait WriteStore: ReadStore {
     /// what is pending on the item (MOD-136 M2 S5, D6): the status requests (MOD-154 D4) and the
     /// citation proposals of a coordinator's turn
     /// ([`DraftStore::propose_citation`](crate::store::DraftStore::propose_citation)), each
-    /// decided by the closer: a re-confirm `accepted` when it is one of `accept.reconfirm`, an
-    /// amend when its requirement draft is `accepted`, the rest `rejected`.
+    /// decided by the closer: a re-confirm `accepted` when it is one of `accept.reconfirm`, at the
+    /// version it read, an amend when its requirement draft is `accepted`, the rest `rejected`; the
+    /// still-pending requirement draft of a rejected amend is rejected with it.
     ///
     /// # Errors
     /// Every error of [`close_out`](Self::close_out), plus the three citation refusals above.

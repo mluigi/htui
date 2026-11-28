@@ -15717,6 +15717,7 @@ async fn migration_0063_holds_coordinator_proposals() {
                FROM pg_indexes i WHERE i.tablename IN ('citation_proposal', 'item_draft', 'requirement_draft') \
                 AND i.indexname IN ('idx_citation_proposal_item_pending', 'idx_citation_proposal_run', \
                                     'idx_citation_proposal_step', 'idx_citation_proposal_draft', \
+                                    'idx_citation_proposal_citation', \
                                     'idx_item_draft_for_item', 'idx_requirement_draft_for_item') \
          ) named WHERE coalesce(comment, '') NOT LIKE 'MOD-136 M2 D_: %' ORDER BY name",
     )
@@ -15741,11 +15742,30 @@ async fn migration_0063_holds_coordinator_proposals() {
         "idx_citation_proposal_run",
         "idx_citation_proposal_step",
         "idx_citation_proposal_draft",
+        "idx_citation_proposal_citation",
         "idx_item_draft_for_item",
         "idx_requirement_draft_for_item",
     ] {
         assert!(indexes.contains(idx), "missing index {idx}: {indexes:?}");
     }
+    // Review F1 5: the composite foreign key to the citation is backed by an index on its columns,
+    // in the key's order, so a deleted citation (or item, or requirement) finds its proposals.
+    let backing: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname::text \
+           FROM pg_index i \
+           JOIN pg_class c ON c.oid = i.indexrelid \
+           CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+           JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+          WHERE c.relname = 'idx_citation_proposal_citation' ORDER BY k.ord",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("the columns of the citation foreign key's index");
+    assert_eq!(
+        backing,
+        ["item_id", "requirement_id", "kind"],
+        "fk_citation_proposal_citation is backed by an index on its columns"
+    );
 
     db.drop_db().await;
 }

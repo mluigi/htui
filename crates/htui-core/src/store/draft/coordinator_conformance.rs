@@ -13,7 +13,7 @@ use core::future::Future;
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::conformance::{Proposer, ana_2, assert_refused, new_draft, proposed, scope};
+use super::conformance::{Proposer, ana_2, assert_refused, new_draft, proposed, proposer, scope};
 use crate::fixtures::ids;
 use crate::model::{
     AcceptDraft, AcceptRequirementDraft, AcceptedReconfirm, CITATION_PROPOSAL_RATIONALE_MAX,
@@ -33,7 +33,7 @@ use crate::store::draft::{
     requirement_draft_text_refusal, status_request_cap_reached, status_request_item_closed,
     status_request_reason_refusal, status_request_resolution_needs_closed,
 };
-use crate::store::traits::reconfirm_saw_another_version;
+use crate::store::traits::{reconfirm_saw_another_version, requirement_withdrawn};
 use crate::store::{
     DraftStore, ReadStore, StepFence, StoreError, WorkerStore, WriteStore, citation_key,
     draft_needs_an_item_run, follow_up_of_another_item,
@@ -46,7 +46,7 @@ use crate::store::{
 /// [`STATUS_REQUEST_CASES`](super::status_request_conformance::STATUS_REQUEST_CASES), bound to
 /// `WriteStore + WorkerStore + DraftStore`. Cases write, so [`run_all_coordinator_drafts`]
 /// builds a fresh store per case.
-pub const COORDINATOR_DRAFT_CASES: [&str; 14] = [
+pub const COORDINATOR_DRAFT_CASES: [&str; 15] = [
     "a_coordinator_turn_proposes_a_follow_up_for_an_item_below",
     "a_follow_up_names_an_item_below_its_coordinator",
     "a_coordinator_turn_may_propose_an_untargeted_draft",
@@ -60,6 +60,7 @@ pub const COORDINATOR_DRAFT_CASES: [&str; 14] = [
     "an_amend_proposal_writes_its_requirement_draft_in_the_same_write",
     "accepting_a_coordinator_amend_decides_it_for_the_item",
     "close_out_settles_the_items_citation_proposals",
+    "close_out_accepts_a_reconfirm_only_at_the_version_it_was_read_at",
     "coordinator_proposals_reach_no_reader",
 ];
 
@@ -126,6 +127,9 @@ where
         }
         "close_out_settles_the_items_citation_proposals" => {
             Box::pin(close_out_settles_the_items_citation_proposals(store)).await;
+        }
+        "close_out_accepts_a_reconfirm_only_at_the_version_it_was_read_at" => {
+            Box::pin(close_out_accepts_a_reconfirm_only_at_the_version_it_was_read_at(store)).await;
         }
         "coordinator_proposals_reach_no_reader" => {
             Box::pin(coordinator_proposals_reach_no_reader(store)).await;
@@ -1642,6 +1646,45 @@ where
         (ids::HTUI_ANA_1, ids::REQ_ENT_2, CitationKind::Addresses),
         "a tombstoned citation",
     );
+    // Review F1 3: a withdrawn requirement takes no proposal, which nothing could act on.
+    WriteStore::cite(
+        store,
+        ids::HTUI_ANA_1,
+        ids::REQ_STO_1,
+        CitationKind::Addresses,
+        None,
+    )
+    .await
+    .expect(CASE);
+    let sto_1 = head_of(CASE, store, ids::REQ_STO_1).await;
+    WriteStore::withdraw_requirement(
+        store,
+        ids::REQ_STO_1,
+        sto_1.version,
+        ids::HTUI_ANA_2,
+        ids::USER,
+        Some(ids::BOX),
+    )
+    .await
+    .expect(CASE);
+    let sto_1 = head_of(CASE, store, ids::REQ_STO_1).await;
+    assert_refused(
+        CASE,
+        store
+            .propose_citation(
+                by.fence,
+                reconfirm_of(
+                    by,
+                    ids::HTUI_ANA_1,
+                    &sto_1,
+                    CitationKind::Addresses,
+                    "withdrawn since",
+                ),
+            )
+            .await,
+        &requirement_withdrawn(&sto_1.key),
+        "a withdrawn requirement",
+    );
     assert_refused(
         CASE,
         store
@@ -1702,6 +1745,26 @@ where
         rationale: None,
         priority: None,
     };
+    // Review F1 4: an amend's bad rationale is the proposal's refusal, not its draft's.
+    for rationale in ["   ", "a\0b"] {
+        let expected = citation_proposal_rationale_refusal(rationale)
+            .unwrap_or_else(|| panic!("{CASE}: {rationale:?} is refused by the shared sentence"));
+        assert_refused(
+            CASE,
+            store
+                .propose_citation(
+                    by.fence,
+                    NewCitationProposal {
+                        action: CitationAction::Amend,
+                        amend: Some((DraftId::new(), amend(Some("a body")))),
+                        ..valid(rationale)
+                    },
+                )
+                .await,
+            &expected,
+            "an amend with a bad rationale",
+        );
+    }
     assert_refused(
         CASE,
         store
@@ -2188,8 +2251,10 @@ pub struct SettledCitationProposals {
 }
 
 /// S5: close-out of `ANA-1` settles its pending citation proposals: a re-confirm is accepted when
-/// the close re-stamps its citation and rejected otherwise, an amend by its requirement draft's
-/// status. Written against any store, and returned for the one that can read the rows back.
+/// the close re-stamps its citation (at the version the proposal read) and rejected otherwise, an
+/// amend by its requirement draft's status, and the still-pending draft of an amend it rejects is
+/// rejected with it. Written against any store, and returned for the one that can read the rows
+/// back.
 ///
 /// # Panics
 ///
@@ -2349,14 +2414,53 @@ where
         vec![theirs.clone()],
         "{CASE}: another item's proposal stays pending"
     );
-    assert_eq!(
-        store
-            .requirement_draft(draft_of(&amend_pending))
+    // Review F1 1: a rejected amend takes its still-pending requirement draft with it, decided by
+    // the closer, so that accepting the draft later cannot write an `amends` citation on the
+    // closed item under a proposal that says `rejected`. A draft decided before the close keeps
+    // its own decision and decider.
+    let drafts_after = async |proposal: &crate::model::CitationProposal| {
+        let draft = store
+            .requirement_draft(draft_of(proposal))
             .await
             .expect(CASE)
-            .map(|draft| draft.status),
-        Some(DraftStatus::Pending),
-        "{CASE}: the close settles the proposal, not the requirement draft it carries"
+            .unwrap_or_else(|| panic!("{CASE}: the draft is stored"));
+        (draft.status, draft.decided_by, draft.reason)
+    };
+    assert_eq!(
+        drafts_after(&amend_pending).await,
+        (
+            DraftStatus::Rejected,
+            Some(ids::USER),
+            Some("item closed as done".to_owned())
+        ),
+        "{CASE}: close-out rejects the pending draft of the amend it rejects, by the closer"
+    );
+    assert_eq!(
+        drafts_after(&amend_rejected).await,
+        (DraftStatus::Rejected, Some(ids::USER), None),
+        "{CASE}: a draft rejected before the close keeps its decision"
+    );
+    assert_eq!(
+        drafts_after(&amend_accepted).await.0,
+        DraftStatus::Accepted,
+        "{CASE}: an accepted draft stays accepted"
+    );
+    assert!(
+        store
+            .accept_requirement_draft(AcceptRequirementDraft {
+                draft: draft_of(&amend_pending),
+                decided_by: ids::USER,
+                box_id: Some(ids::BOX),
+                texts: vec![RequirementDraftText {
+                    position: 0,
+                    body: "Too late.".to_owned(),
+                    rationale: "because".to_owned(),
+                    priority: sto_1.priority,
+                }],
+            })
+            .await
+            .is_err(),
+        "{CASE}: the rejected draft cannot be accepted afterwards"
     );
     SettledCitationProposals {
         decided: vec![
@@ -2385,8 +2489,153 @@ where
     );
 }
 
+/// Review F1 2: close-out accepts a re-confirm proposal only when the person's re-confirm stamps
+/// the version the proposal read. Written against any store, and returned for the one that can read
+/// the rows back.
+///
+/// `ANA-1` cites ENT-1 and STO-1, both suspect. The coordinator proposes to re-confirm each at the
+/// head it reads. ENT-1 then moves on to the next version, so the person re-confirms that one
+/// (the only version a re-confirm is admitted at) and the proposal, which read the version before,
+/// is rejected. STO-1 stays where the proposal read it and is re-confirmed there: accepted.
+///
+/// # Panics
+///
+/// On the first failed assertion.
+pub async fn settle_reconfirms_by_the_version_they_were_read_at<S>(
+    store: &S,
+) -> SettledCitationProposals
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str = "close_out_accepts_a_reconfirm_only_at_the_version_it_was_read_at";
+    let by = htui_turn(CASE, store).await;
+    // STO-1: cited by ANA-1 at version 1, then moved past it, and read at the head it has.
+    WriteStore::cite(
+        store,
+        ids::HTUI_ANA_1,
+        ids::REQ_STO_1,
+        CitationKind::Addresses,
+        None,
+    )
+    .await
+    .expect(CASE);
+    let amend = async |requirement: RequirementId, version: i32| {
+        let moved = WriteStore::amend_requirement(
+            store,
+            requirement,
+            version,
+            RequirementPatch {
+                body: Some(format!("moved past version {version}")),
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "amended".to_owned(),
+                ..RequirementPatch::default()
+            },
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect(CASE);
+        assert!(
+            matches!(moved, crate::model::RequirementUpdate::Updated(_)),
+            "{CASE}: the head moves past version {version}"
+        );
+    };
+    amend(ids::REQ_STO_1, 1).await;
+    let (ent_1, sto_1) = (
+        head_of(CASE, store, ids::REQ_ENT_1).await,
+        head_of(CASE, store, ids::REQ_STO_1).await,
+    );
+    let propose =
+        async |new: NewCitationProposal| store.propose_citation(by.fence, new).await.expect(CASE);
+    let stale = propose(reconfirm_of(
+        by,
+        ids::HTUI_ANA_1,
+        &ent_1,
+        CitationKind::Addresses,
+        "read before the requirement moved on",
+    ))
+    .await;
+    let current = propose(reconfirm_of(
+        by,
+        ids::HTUI_ANA_1,
+        &sto_1,
+        CitationKind::Addresses,
+        "read at the head it still has",
+    ))
+    .await;
+    let theirs = propose(reconfirm_of(
+        by,
+        ids::HTUI_FEAT_1,
+        &sto_1,
+        CitationKind::Addresses,
+        "for another item",
+    ))
+    .await;
+    assert_eq!(
+        (stale.version_seen, current.version_seen),
+        (ent_1.version, sto_1.version),
+        "{CASE}: each proposal names the version its proposer read"
+    );
+
+    // ENT-1 moves on after the proposal; the checklist now shows the person the newer version.
+    amend(ids::REQ_ENT_1, ent_1.version).await;
+    let mut accept = ana_1_accept(CASE, store).await;
+    assert_eq!(
+        accept
+            .reconfirm
+            .iter()
+            .map(|row| row.version)
+            .collect::<Vec<_>>(),
+        vec![ent_1.version + 1],
+        "{CASE}: the person re-confirms the version after the one the proposal read"
+    );
+    accept.reconfirm.push(AcceptedReconfirm {
+        requirement: ids::REQ_STO_1,
+        kind: CitationKind::Addresses,
+        version: sto_1.version,
+    });
+    WriteStore::close_out_accepted(store, ids::HTUI_ANA_1, &accept, ana_1_summary(), &[])
+        .await
+        .expect(CASE);
+
+    assert!(
+        store
+            .item_citation_proposals(ids::HTUI_ANA_1)
+            .await
+            .expect(CASE)
+            .is_empty(),
+        "{CASE}: the close decided both proposals"
+    );
+    SettledCitationProposals {
+        decided: vec![
+            (stale.id, DraftStatus::Rejected),
+            (current.id, DraftStatus::Accepted),
+        ],
+        closer: ids::USER,
+        untouched: theirs.id,
+    }
+}
+
+/// Review F1 2: [`settle_reconfirms_by_the_version_they_were_read_at`] as a conformance case; the
+/// rows' statuses are read back by each backend's own test.
+async fn close_out_accepts_a_reconfirm_only_at_the_version_it_was_read_at<S>(store: &S)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    let settled = settle_reconfirms_by_the_version_they_were_read_at(store).await;
+    assert_eq!(
+        settled.decided.len(),
+        2,
+        "close_out_accepts_a_reconfirm_only_at_the_version_it_was_read_at: two proposals were decided"
+    );
+}
+
 /// The answers of every read a coordinator's proposal must not move (S10), each named, as text.
-async fn reader_answers<S>(case: &str, store: &S, item_run: RunId) -> Vec<(&'static str, String)>
+async fn reader_answers<S>(
+    case: &str,
+    store: &S,
+    item_runs: &[(&'static str, RunId)],
+) -> Vec<(&'static str, String)>
 where
     S: WriteStore + WorkerStore + DraftStore,
 {
@@ -2468,24 +2717,29 @@ where
                 .expect(case)
         ),
     ));
-    answers.push((
-        "run_drafts",
-        format!("{:?}", store.run_drafts(item_run).await.expect(case)),
-    ));
-    answers.push((
-        "run_requirement_drafts",
-        format!(
-            "{:?}",
-            store.run_requirement_drafts(item_run).await.expect(case)
-        ),
-    ));
-    answers.push((
-        "run_status_requests",
-        format!(
-            "{:?}",
-            store.run_status_requests(item_run).await.expect(case)
-        ),
-    ));
+    for (name, item_run) in item_runs {
+        answers.push((
+            "run_drafts",
+            format!(
+                "{name}: {:?}",
+                store.run_drafts(*item_run).await.expect(case)
+            ),
+        ));
+        answers.push((
+            "run_requirement_drafts",
+            format!(
+                "{name}: {:?}",
+                store.run_requirement_drafts(*item_run).await.expect(case)
+            ),
+        ));
+        answers.push((
+            "run_status_requests",
+            format!(
+                "{name}: {:?}",
+                store.run_status_requests(*item_run).await.expect(case)
+            ),
+        ));
+    }
     answers
 }
 
@@ -2562,8 +2816,12 @@ where
 {
     const CASE: &str = "coordinator_proposals_reach_no_reader";
     let by = htui_turn(CASE, store).await;
-    let item_run = ana_2(CASE, store).await;
-    let before = reader_answers(CASE, store, item_run.run).await;
+    // The run-scoped reads of an item run of the item the proposals are planted on, as well as of
+    // another's: the first is the one a proposal could leak into.
+    let ana_1_run = proposer(CASE, store, ids::PROJECT_HTUI, ids::HTUI_ANA_1, false).await;
+    let ana_2_run = ana_2(CASE, store).await;
+    let item_runs = [("ANA-1", ana_1_run.run), ("ANA-2", ana_2_run.run)];
+    let before = reader_answers(CASE, store, &item_runs).await;
 
     plant_coordinator_proposals(store, by.run, by.step).await;
 
@@ -2589,7 +2847,7 @@ where
         (1, 1, 2),
         "{CASE}: the close-out preview's three reads see what was planted"
     );
-    let after = reader_answers(CASE, store, item_run.run).await;
+    let after = reader_answers(CASE, store, &item_runs).await;
     assert_eq!(
         before, after,
         "{CASE}: no other read answers differently once the proposals are planted"

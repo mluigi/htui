@@ -13,7 +13,9 @@
 //! `revise_in`'s citation insert. That is MOD-135 M2's order (the close-out share-locks its
 //! requirements before it locks its item), so a close-out of the proposing item cannot close a
 //! cycle with this accept; `accept_draft`'s `key_share_item` before the mint is the order this
-//! module must not copy.
+//! module must not copy. The same close-out also rejects the pending drafts of the amend proposals
+//! it rejects (MOD-136 M2 review F1 1) and locks them first, before its requirements, in that
+//! same order.
 
 use std::collections::BTreeMap;
 

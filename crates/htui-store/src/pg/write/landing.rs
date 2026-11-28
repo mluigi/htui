@@ -1092,6 +1092,30 @@ impl PgStore {
             .await?;
         }
 
+        // MOD-136 M2 S5 (review F1 1): the requirement drafts of this item's pending amend
+        // proposals are locked `FOR UPDATE`, in id order, before the requirements and the item row.
+        // `requirement_draft::accept` locks its draft first, then its requirement `FOR UPDATE`
+        // and only then the item `FOR KEY SHARE`; this close-out rejects those drafts below, and
+        // taking them in that order keeps it out of a cycle with such an accept whose requirement is
+        // one of the re-confirms locked next. An accept that won commits its draft `accepted`
+        // first (the lock waits for it, and the statements below read it so); one that lost finds
+        // its draft rejected.
+        sqlx::query!(
+            "SELECT d.id
+               FROM requirement_draft d
+              WHERE d.status = 'pending'
+                AND d.id IN (SELECT p.requirement_draft_id
+                               FROM citation_proposal p
+                              WHERE p.item_id = $1 AND p.status = 'pending'
+                                AND p.requirement_draft_id IS NOT NULL)
+              ORDER BY d.id
+                FOR UPDATE",
+            item.as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
         // MOD-135 R1a (review F1): the accepted requirements are share-locked, in id order,
         // before the item row. `revise_requirement` (amend, withdraw) locks its requirement
         // `FOR UPDATE` and then, inserting its revision and citation, takes `FOR KEY SHARE` on the
@@ -1392,24 +1416,56 @@ impl PgStore {
         .await
         .map_err(map_sqlx)?;
 
+        // MOD-136 M2 S5, D6 (review F1 1): a still-pending requirement draft of an amend proposal
+        // this close rejects is rejected with it, by the closer, in the row update
+        // `requirement_draft::reject` makes (the status, the decider, the time and the reason). It
+        // is the drafts locked above, so no accept has decided one since; one decided before the
+        // close keeps its own decision. Before the proposals, which read the drafts' statuses (a
+        // pending draft is never accepted).
+        sqlx::query!(
+            "UPDATE requirement_draft d
+                SET status = 'rejected',
+                    decided_by = $2,
+                    decided_at = clock_timestamp(),
+                    reason = $3
+               FROM citation_proposal p
+              WHERE p.requirement_draft_id = d.id
+                AND p.item_id = $1 AND p.status = 'pending'
+                AND d.status = 'pending'",
+            item.as_uuid(),
+            written.created_by.as_uuid(),
+            rejected_reason,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
         // MOD-136 M2 S5, D6: settle every pending citation proposal of `item` in the same write,
         // by the closer: a `reconfirm` is accepted when this close re-stamped its
-        // `(requirement, kind)` (the two arrays are `accept.reconfirm`), an `amend` when its
-        // requirement draft is accepted, the rest rejected.
+        // `(requirement, kind)` at the version the proposal read (the three arrays are
+        // `accept.reconfirm`; review F1 2: a re-confirm of another version, the requirement having
+        // moved on since the proposal, decides it `rejected`), an `amend` when its requirement
+        // draft is accepted, the rest rejected.
         let reconfirmed_kinds: Vec<String> = accept
             .reconfirm
             .iter()
             .map(|accepted| accepted.kind.as_str().to_owned())
+            .collect();
+        let reconfirmed_versions: Vec<i32> = accept
+            .reconfirm
+            .iter()
+            .map(|accepted| accepted.version)
             .collect();
         sqlx::query!(
             "UPDATE citation_proposal p
                 SET status = CASE
                         WHEN (p.action = 'reconfirm'
                               AND EXISTS (SELECT 1
-                                            FROM UNNEST($3::uuid[], $4::text[])
-                                                   AS r(requirement_id, kind)
+                                            FROM UNNEST($3::uuid[], $4::text[], $5::int[])
+                                                   AS r(requirement_id, kind, version)
                                            WHERE r.requirement_id = p.requirement_id
-                                             AND r.kind = p.kind))
+                                             AND r.kind = p.kind
+                                             AND r.version = p.version_seen))
                           OR (p.action = 'amend'
                               AND EXISTS (SELECT 1
                                             FROM requirement_draft d
@@ -1425,6 +1481,7 @@ impl PgStore {
             written.created_by.as_uuid(),
             &reconfirmed[..],
             &reconfirmed_kinds[..],
+            &reconfirmed_versions[..],
         )
         .execute(&mut *tx)
         .await
