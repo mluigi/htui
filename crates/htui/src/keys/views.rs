@@ -1949,6 +1949,7 @@ mod tests {
         source!("ui/tabs/skills/attach.rs"),
         source!("ui/tabs/skills/agent_help.rs"),
         source!("ui/tabs/workspaces/requirements/mod.rs"),
+        source!("ui/tabs/workspaces/requirements/render.rs"),
         source!("ui/tabs/workspaces/requirements/forms.rs"),
         source!("ui/tabs/workspaces/requirements/new.rs"),
         source!("ui/tabs/backlog/mod.rs"),
