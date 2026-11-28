@@ -258,11 +258,13 @@ catches the defect. Review authority sits in one place, the review gate.
      A plan that is one lane but prints **waves** may take the same steps per wave (groups of one wave side by side,
      merged before the next wave) when a wave holds two groups of real size; for small tasks the worktree and merge
      cost more than they save, and it stays serial. `lanes.py --done T1,T2` recomputes after tasks have landed.
-   - **Verifier, by exception** (agents and workflow shapes). A task gets one read-only verifier (conformance and breakage in one agent, over
-     the task's own commit range) only when it is a **foundation** task that later tasks build on, or a
-     **fix round** (sub-step 6 below). Medium and high findings get one repair; a repaired high gets one re-check of the
-     repair's diff alone. Low findings are not repaired there: they go to the review gate's list. All other tasks
-     go to the lane's checks and the review unverified by design.
+   - **Verifier, by exception, after the lane** (agents and workflow shapes). Verification never runs between tasks:
+     a lane implements every task first, then one read-only verifier (conformance and breakage in one agent) reviews
+     the lane's whole range, covering only the tasks marked for it: a **foundation** task that later tasks build on, or
+     a **fix round** (sub-step 6 below). Medium and high findings get one repair; a repaired high gets one re-check of
+     the repair's diff alone. Low findings are not repaired there: they go to the review gate's list. Unmarked tasks
+     go to the lane's checks and the review unverified by design. The maintainer may drop the lane verifier
+     altogether ("no verifiers"), leaving the review gate as the one verify pass.
    - **Small tasks of the same kind are batched** into one brief and one implementer.
    - **Agents never run the workspace gate.** An implementer runs its task's check, clippy and rustfmt on the crates
      it touched, through `scripts/task-check.py` (one turn, failures only). A workflow agent's prompt cache lasts five minutes, so a long build inside an agent reloads its

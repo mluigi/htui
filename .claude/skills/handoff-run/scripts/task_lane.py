@@ -1,7 +1,7 @@
 # handoff-task-lane (agy twin of task-lane.js): run plan tasks serially on one branch: one TDD implementer per task
-# from a task brief; a single verifier only where the task asks for one.
+# from a task brief, then one verify pass over the lane for the tasks that ask for it.
 # Phases: Implement (one implementer per task, brief-only context, crate-scoped tests), Verify (one read-only
-# verifier, only for tasks marked verify), Repair (one repair of medium/high findings).
+# verifier after the last task, over the lane, for the tasks marked verify), Repair (one repair of medium/high findings).
 #
 # Run with run_workflow(ScriptPath="<repo>/.claude/skills/handoff-run/scripts/task_lane.py", Args={...}).
 # Keep the prompts, schemas and control flow in step with task-lane.js; they differ only where the engine does
@@ -15,12 +15,14 @@
 #   models: { implementer: 'flash', verifier: null }   optional; a missing, null or 'inherit' stage inherits the
 #                                   session model; values are agy tiers (inherit|pro|flash|flash_lite), anything
 #                                   else raises ValueError before the first agent
+#   base:   '<hash>'                optional: the lane's base commit (else the first implementer's base=)
 #   tasks: [{
 #     key:    'T1', title: '...',
 #     brief:  '.claude/plans/<name>.briefs/T1.md'   the ONLY planning text the agents read
 #     files:  'crates/x/src/a.rs, ...'              files the task owns
 #     test:   'cargo test -p htui-store --all-features --no-fail-fast -- --test-threads=1'
-#     verify: false | 'foundation' | 'fix-round'    default false: no verifier
+#     verify: false | 'foundation' | 'fix-round'    default false. Tasks marked share ONE verifier, run after every
+#                                                   task of the lane is implemented, over the lane's whole range
 #     attack: '...'                                 optional: what the verifier should try to break
 #     skipImpl: 'reason'                            optional: work already committed, go to verify
 #     resume: true                                  optional: a previous implementer was cut off
@@ -52,7 +54,8 @@ def common(t, pack=True):
         f"Start with ONE command, `python3 .claude/skills/handoff-run/scripts/brief-pack.py {t['brief']}`: it prints "
         "the brief and, under it, the current source of the symbols the brief names. Do not read again anything that "
         "output printed."
-        if pack else f"Its brief is `{t['brief']}`: read it once, in full."
+        if pack else ("Its briefs are " + ", ".join(f"`{b}`" for b in t["briefs"]) + ": read each once, in full."
+                      if t.get("briefs") else f"Its brief is `{t['brief']}`: read it once, in full.")
     )
     return f"""
 Repo: htui (Rust workspace). {A.get('env') or ''} Work ONLY in `{A['dir']}` (cd there first; branch `{A['branch']}`).
@@ -144,25 +147,30 @@ def base_of(rep):
     return next((d for d in rep.get("deviations", []) if d.startswith("base=")), "")[5:]
 
 
-async def verify(t, rng, rnd):
+async def verify(ts, rng, rnd):
     phase("Verify")  # noqa: F821
+    lane = {"key": "+".join(t["key"] for t in ts), "title": "the verify pass over " + ", ".join(t["key"] for t in ts),
+            "briefs": [t["brief"] for t in ts], "files": ", ".join(t["files"] for t in ts)}
+    attack = " ".join(f"{t['key']}: {t['attack']}" for t in ts if t.get("attack"))
     fix_round = ("This is a fix round: look hardest for behaviour the fix regressed next to the lines it touched."
-                 if t.get("verify") == "fix-round" else "")
+                 if any(t.get("verify") == "fix-round" for t in ts) else "")
     return await stage_agent(
-        f"""{common(t, False)}
-You are the VERIFIER for {t['key']}. STRICTLY no edits, no commits, no file writes inside the repo (scratch only under
-/tmp). Review exactly this range and nothing else: `git -C {A['dir']} diff {rng}` (write it to a /tmp file once and
-read that; do not re-run the diff).
-Check two things. Conformance: does the change do what the brief requires, are the tests asserting the behaviour they
-are named for, was anything changed that the brief did not ask for? Breakage: try to break it. {t.get('attack') or ''}
+        f"""{common(lane, False)}
+You are the VERIFIER for {lane['key']}. Every task of the lane is implemented; you are its one verify pass. STRICTLY no
+edits, no commits, no file writes inside the repo (scratch only under /tmp). Review exactly this range and nothing else:
+`git -C {A['dir']} diff {rng}` (write it to a /tmp file once and read that; do not re-run the diff).
+Check two things, per task. Conformance: does the change do what each brief requires, are the tests asserting the
+behaviour they are named for, was anything changed that no brief asked for? Breakage: try to break it. {attack}
 {fix_round}
 Run only the tests that cover the touched code. Report a defect only with evidence (file:line, a failing command, a
 quoted brief line); default to no finding when uncertain. Style, naming and wording points are not findings.""",
-        FINDINGS, f"verify:{t['key']}:r{rnd}", "verifier",
+        FINDINGS, f"verify:{lane['key']}:r{rnd}", "verifier",
     )
 
 
+# Implement every task first; verification is batched into one pass after the last task (below).
 results = []
+lane_base = A.get("base") or ""
 
 for t in A["tasks"]:
     phase("Implement")  # noqa: F821
@@ -186,50 +194,57 @@ Before you start, note the current commit (`git -C {A['dir']} rev-parse HEAD`) a
         results.append({"key": t["key"], "impl": None, "stopped": True})
         break
     log(f"{t['key']} implement: checks_passed={impl['checks_passed']} commits={len(impl['commits'])}")  # noqa: F821
-    out = {"key": t["key"], "impl": impl, "verify": "not requested", "remaining": [], "low": []}
+    if not lane_base:
+        lane_base = t.get("base") or base_of(impl)
+    results.append({"key": t["key"], "impl": impl})
+    if not impl["checks_passed"]:
+        log(f"{t['key']}: checks did not pass; lane stopped so later tasks do not build on it")  # noqa: F821
+        break
 
-    if t.get("verify"):
-        base = t.get("base") or base_of(impl)
-        if not base:
-            log(f"{t['key']}: no base commit known; verifier skipped, main thread reviews this task's diff")  # noqa: F821
-            out["verify"] = "skipped: no base"
+# One verify pass over the lane's whole range, covering every implemented task marked verify.
+done = {r["key"] for r in results if r.get("impl")}
+to_verify = [t for t in A["tasks"] if t.get("verify") and t["key"] in done]
+verdict = {"verify": "not requested", "remaining": [], "low": []}
+if to_verify:
+    if not lane_base:
+        log("no lane base commit known; verifier skipped, main thread reviews the lane diff")  # noqa: F821
+        verdict["verify"] = "skipped: no base"
+    else:
+        v1 = await verify(to_verify, f"{lane_base}..HEAD", 1)  # noqa: F704
+        if not v1:
+            log("lane verifier died; result is UNVERIFIED")  # noqa: F821
+            verdict["verify"] = "UNVERIFIED: verifier died"
         else:
-            v1 = await verify(t, f"{base}..HEAD", 1)  # noqa: F704
-            if not v1:
-                log(f"{t['key']}: verifier died; result is UNVERIFIED")  # noqa: F821
-                out["verify"] = "UNVERIFIED: verifier died"
-            else:
-                act = [f for f in v1["findings"] if f["severity"] != "low"]
-                out["low"] = [f for f in v1["findings"] if f["severity"] == "low"]
-                out["verify"] = v1["verdict"]
-                if act:
-                    phase("Repair")  # noqa: F821
-                    rep = await stage_agent(  # noqa: F704
-                        f"""{common(t)}
-You are the REPAIR agent for {t['key']}. For EACH finding below: first confirm it against the code (verifiers can be
+            act = [f for f in v1["findings"] if f["severity"] != "low"]
+            verdict["low"] = [f for f in v1["findings"] if f["severity"] == "low"]
+            verdict["verify"] = v1["verdict"]
+            if act:
+                phase("Repair")  # noqa: F821
+                owner = {"key": "+".join(t["key"] for t in to_verify), "title": "repair of the verify pass",
+                         "briefs": [t["brief"] for t in to_verify], "files": ", ".join(t["files"] for t in to_verify)}
+                gits = "\n".join(git(t) for t in to_verify)
+                rep = await stage_agent(  # noqa: F704
+                    f"""{common(owner, False)}
+You are the REPAIR agent for {owner['key']}. For EACH finding below: first confirm it against the code (verifiers can be
 wrong); fix only what you confirm, test-first where a test can pin it; list what you reject, with the reason, in
 "rejected_findings". Before you start, note the current commit and return it as the first entry of "deviations" in the
 form "base=<hash>".
 FINDINGS:
 {json.dumps(act, indent=2)}
-{git(t)}""",
-                        REPORT, f"repair:{t['key']}", "implementer",
-                    )
-                    out["repair"] = rep
-                    rep_base = base_of(rep) if rep else ""
-                    # One re-check, of the repair's own diff only, and only when a high finding was repaired.
-                    if rep and rep["commits"] and rep_base and any(f["severity"] == "high" for f in act):
-                        v2 = await verify({**t, "verify": "fix-round"}, f"{rep_base}..HEAD", 2)  # noqa: F704
-                        out["remaining"] = [f for f in v2["findings"] if f["severity"] != "low"] if v2 else []
-                        if not v2:
-                            out["verify"] = "UNVERIFIED: re-check died"
-                    elif not rep:
-                        out["remaining"] = act
-    if out["remaining"]:
-        log(f"{t['key']}: {len(out['remaining'])} finding(s) remain; main thread decides")  # noqa: F821
-    results.append(out)
-    if not impl["checks_passed"]:
-        log(f"{t['key']}: checks did not pass; lane stopped so later tasks do not build on it")  # noqa: F821
-        break
+{gits}""",
+                    REPORT, f"repair:{owner['key']}", "implementer",
+                )
+                verdict["repair"] = rep
+                rep_base = base_of(rep) if rep else ""
+                # One re-check, of the repair's own diff only, and only when a high finding was repaired.
+                if rep and rep["commits"] and rep_base and any(f["severity"] == "high" for f in act):
+                    v2 = await verify([{**t, "verify": "fix-round"} for t in to_verify], f"{rep_base}..HEAD", 2)  # noqa: F704
+                    verdict["remaining"] = [f for f in v2["findings"] if f["severity"] != "low"] if v2 else []
+                    if not v2:
+                        verdict["verify"] = "UNVERIFIED: re-check died"
+                elif not rep:
+                    verdict["remaining"] = act
+    if verdict["remaining"]:
+        log(f"{len(verdict['remaining'])} finding(s) remain; main thread decides")  # noqa: F821
 
-print(json.dumps({"item": A["item"], "results": results}, indent=2))
+print(json.dumps({"item": A["item"], "results": results, **verdict}, indent=2))

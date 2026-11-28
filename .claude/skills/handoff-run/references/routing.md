@@ -81,7 +81,7 @@ trigger. Phase triggers:
 | Phase | Recommend when |
 |---|---|
 | **research** (ANA path) | The question spans multiple repos, backends, or source families — multi-modal sweep (per-repo/per-backend readers + web survey in parallel). The ANA doc itself is still written by one agent from the sweep's returns. |
-| **implement** (PRD/plan paths) | The Shape line says **workflow**; the two lines always agree. The workflow is the lane script of `SKILL.md` step 4: one implementer per task, a verifier only for foundation tasks and fix rounds. |
+| **implement** (PRD/plan paths) | The Shape line says **workflow**; the two lines always agree. The workflow is the lane script of `SKILL.md` step 4: one implementer per task, then one verifier per lane after its last task, covering only foundation tasks and fix rounds. |
 | **review** | Never recommended by default: the configured reviewer runs once and its findings go to one fix round (`SKILL.md` step 4). Only the maintainer adds a verify fan-out over reviewer findings ("verify the review"). |
 
 No phase qualifies → `not needed`. A phase qualifies only when a scripted workflow is
