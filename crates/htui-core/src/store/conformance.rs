@@ -1528,7 +1528,8 @@ mod tests {
     /// is `conformance.rs` together with every `.rs` file under `src/store/conformance/` (the
     /// cases, one file per area); the table reads `mem.rs` the same way, with every `.rs` file
     /// under `src/store/mem/` (where the `MemStore` unit tests live, one file per topic), and two
-    /// `htui-store` integration tests, all at run time: `pg_criteria.rs` and, for MOD-7
+    /// `htui-store` integration tests, all at run time: `pg_criteria.rs` (with every file under
+    /// `pg_criteria/`) and, for MOD-7
     /// milestone 2's box editor, `box_identity.rs`.
     /// Spans that are not plain snake_case are skipped, which is what keeps this test's own message
     /// templates - compiled into the source it scans - from being read as references.
@@ -1554,24 +1555,17 @@ mod tests {
         /// failure below, because that shape reaches neither arm and was silently skipped.
         const PENDING: &[&str] = &[];
 
-        // Another crate's integration test binary, so it is read at run time rather than through
-        // `include_str!`: `htui-core` must not take a compile-time dependency on `htui-store`.
-        let pg_criteria = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../htui-store/tests/it/pg_criteria.rs"),
-        )
-        .expect("read crates/htui-store/tests/it/pg_criteria.rs");
         // The same, for MOD-7 milestone 2's Postgres-only box editor tests (D54).
         let box_identity = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../htui-store/tests/it/box_identity.rs"),
         )
         .expect("read crates/htui-store/tests/it/box_identity.rs");
-        // A module's text, read at run time as one body: `src/store/<stem>.rs` and every `.rs` file
-        // under `src/store/<stem>/` (recursive), in path order, joined with a newline. A directory
+        // A module's text, read at run time as one body: `<root>/<stem>.rs` and every `.rs` file
+        // under `<root>/<stem>/` (recursive), in path order, joined with a newline. A directory
         // that does not exist contributes nothing.
-        let module_text = |stem: &str| {
-            let store = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store");
+        let module_text_in = |root: &std::path::Path, stem: &str| {
+            let store = root.to_path_buf();
             let mut files = vec![store.join(format!("{stem}.rs"))];
             let mut dirs = vec![store.join(stem)];
             while let Some(dir) = dirs.pop() {
@@ -1599,9 +1593,22 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let module_text = |stem: &str| {
+            module_text_in(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store"),
+                stem,
+            )
+        };
         // This module's own text, doc comments included, and the sibling `MemStore` unit tests.
         let own = module_text("conformance");
         let mem = module_text("mem");
+        // Another crate's integration test binary, so it is read at run time rather than through
+        // `include_str!`: `htui-core` must not take a compile-time dependency on `htui-store`.
+        // `pg_criteria.rs` plus every file under `pg_criteria/`, the same way.
+        let pg_criteria = module_text_in(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../htui-store/tests/it"),
+            "pg_criteria",
+        );
 
         // `(` for a plain fn, `<` for a generic one: every case in this module is `fn name<S: ..>`.
         let defines = |source: &str, name: &str| {
