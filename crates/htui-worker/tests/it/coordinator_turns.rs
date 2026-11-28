@@ -544,6 +544,35 @@ async fn an_expired_turn_of_this_box_is_reaped_failed() {
     assert_eq!(run.failure, Some(coordinator_turn_interrupted()));
 }
 
+/// Reaping needs neither tools nor a coordinator root: a runtime with neither still moves its box's
+/// expired turn to `failed`, though it opens no checklist turn.
+#[tokio::test]
+async fn an_expired_turn_is_reaped_by_a_runtime_with_no_tools_and_no_root() {
+    let harness = Harness::new().await;
+    let (spec, _) = harness.live_turn(TimeDelta::milliseconds(1)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut factory = DriverFactory::new();
+    factory.register("acp", Box::new(harness.adapter.clone()));
+    let mut runtime = RunRuntime::with_parts(
+        Arc::new(FakeIsolator::new()) as Arc<dyn Isolator>,
+        Arc::new(FakeVerifier::new()),
+        factory,
+    )
+    .with_sweep_every(Duration::from_secs(3600))
+    .with_role(Role::Worker);
+
+    harness.sweep(&mut runtime).await;
+
+    let run = harness
+        .store
+        .run(spec.run_id)
+        .await
+        .expect("the read answers")
+        .expect("the turn");
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(run.failure, Some(coordinator_turn_interrupted()));
+}
+
 #[tokio::test]
 async fn a_tui_runtime_on_a_worker_box_opens_none() {
     let harness = Harness::new().await;

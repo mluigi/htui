@@ -78,17 +78,11 @@ impl<P: ReplySink> Drop for Swept<P> {
 
 /// S7: the sweep's checklist arm, once per sweep of the box's executing process (I-1 is
 /// `sweep_once`'s early return). Starts [`checklist_sweep_task`] on a tracked task of its own, so a
-/// turn that runs for minutes holds neither the claims nor the next tick; none while one runs,
-/// none without a coordinator root, none without a tool host (a turn without tools cannot
-/// propose).
+/// turn that runs for minutes holds neither the claims nor the next tick; none while one runs. The
+/// task reaps the box's expired turns whatever the runtime holds, but opens no checklist turn
+/// without a coordinator root or without a tool host (a turn without tools cannot propose).
 pub(super) fn checklist_sweep<H: WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>, box_id: BoxId) {
     let shared = &ctx.shared;
-    if shared.coordinator_root.is_none() || shared.tools.is_none() {
-        tracing::debug!(
-            "no checklist turns: this runtime has no coordinator directory or no tools"
-        );
-        return;
-    }
     if ctx.host.writer().is_none() || shared.walks.closed() {
         return;
     }
@@ -116,8 +110,9 @@ pub(super) fn checklist_sweep<H: WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>, 
     shared.track(tag, handle);
 }
 
-/// Reaps this box's expired turns, then opens one checklist turn per due row, in order, each
-/// driven to its end before the next (S7).
+/// Reaps this box's expired turns (which needs neither tools nor a root), then opens one checklist
+/// turn per due row, in order, each driven to its end before the next (S7); with no coordinator
+/// root or no tool host it stops after the reap.
 async fn checklist_sweep_task<H: WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>, box_id: BoxId) {
     let Some(writer) = ctx.host.writer() else {
         return;
@@ -137,6 +132,12 @@ async fn checklist_sweep_task<H: WorkerHost, P: ReplySink>(ctx: &TaskCtx<H, P>, 
             tracing::warn!(%err, "this box's coordinator turns were not reaped");
             return;
         }
+    }
+    if ctx.shared.coordinator_root.is_none() || ctx.shared.tools.is_none() {
+        tracing::debug!(
+            "no checklist turns: this runtime has no coordinator directory or no tools"
+        );
+        return;
     }
     let due = match writer.checklist_turns_due(box_id).await {
         Ok(due) => due,
