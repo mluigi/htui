@@ -1045,7 +1045,7 @@ items it follows are done.
   file crosses the cap, with a baseline allowlist that only shrinks so existing offenders do not block until they
   are split. To settle in the plan: whether the cap is 3K for tests too, and whether `store/traits.rs` and the
   conformance case lists count (CLEAN-13 kept those whole on purpose). Open branches that edit these files
-  conflict on every moved hunk, so run it when they have landed. Not blocked.
+  conflict on every moved hunk, so run it when they have landed. Not blocked. **Phase M1 landed (`48370fafa`..`cdfd0fa75`, 2026-11-28):** the `rust-file-size` rule (both copies, registered in the validator and hooks), the `file-size` gate step with `scripts/file-size-baseline.txt` (57 files), `scripts/snap-move.py`, and the `extensibility.rs` sweeps skipping `#![cfg(test)]` files; PRD `.claude/prds/clean-15-rust-file-size.prd.md`, plan `.claude/plans/clean-15-rust-file-size.plan.md` (M2-M5 open). The `.ps1` twins are unrun (no `pwsh` here): owed on Windows.
 
 ### Tooling findings
 
