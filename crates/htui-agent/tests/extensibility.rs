@@ -580,7 +580,18 @@ fn the_auth_flow_names_no_vendor_or_method() {
 /// wherever it lives; three of those names are in a `mod tests` under `src/` today (`tools.rs`'s
 /// glob fixture, `htui-core`'s seed contract), and a sweep that read them would be asserting the
 /// house layout rather than the rule.
+///
+/// A file whose first non-comment, non-blank line is the inner attribute `#![cfg(test)]` is all
+/// test code (an extracted `mod tests`), so it has no production half: the empty string, as
+/// `token_scan` reads it.
 fn production_half(text: &str) -> &str {
+    let first_item = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"));
+    if first_item == Some("#![cfg(test)]") {
+        return "";
+    }
     match text.find("\n#[cfg(test)]\nmod tests {") {
         Some(at) => &text[..at],
         None => text,
@@ -783,4 +794,48 @@ async fn the_resolved_token_reaches_no_persisted_row() {
         rendered.contains("[REDACTED]"),
         "it is masked in place, not silently dropped: {rendered}"
     );
+}
+
+/// Writes `text` to a temp file and reads it back, so each `production_half` case sees a real
+/// source file the way the sweeps do.
+fn temp_source(dir: &tempfile::TempDir, name: &str, text: &str) -> String {
+    let path = dir.path().join(name);
+    std::fs::write(&path, text).expect("the temp source is writable");
+    std::fs::read_to_string(&path).expect("the temp source is readable")
+}
+
+#[test]
+fn production_half_cuts_a_normal_file_at_the_in_module_test_block() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let text = temp_source(
+        &dir,
+        "normal.rs",
+        "fn live() {}\n#[cfg(test)]\nmod tests {\n    // ANTHROPIC_API_KEY\n}\n",
+    );
+    assert_eq!(production_half(&text), "fn live() {}");
+}
+
+#[test]
+fn production_half_leaves_a_normal_file_without_a_test_block_whole() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let text = temp_source(&dir, "plain.rs", "fn live() {}\n// ANTHROPIC_API_KEY\n");
+    assert_eq!(production_half(&text), text);
+}
+
+#[test]
+fn production_half_is_empty_for_an_inner_cfg_test_file() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let text = temp_source(
+        &dir,
+        "tests.rs",
+        "//! Tests of the thing.\n\n// a plain comment\n#![cfg(test)]\n\nuse super::*;\n// ANTHROPIC_API_KEY\n",
+    );
+    assert_eq!(production_half(&text), "");
+}
+
+#[test]
+fn production_half_ignores_an_inner_cfg_test_that_is_not_the_first_item() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let text = temp_source(&dir, "late.rs", "fn live() {}\n#![cfg(test)]\n");
+    assert_eq!(production_half(&text), text);
 }
