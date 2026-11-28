@@ -17,6 +17,11 @@
 //! wrong place. What a cursor does not promise is a stable order: `runs_below` sorts by attention
 //! state, which changes between calls, so a row whose state changes between two pages may repeat
 //! or move past the cursor and be skipped.
+//!
+//! [`seed`] gathers the first page of both reads, the project's memory and the previous turn's
+//! tail into the facts a turn's opening prompt is rendered from (MOD-136 M3 S6).
+
+pub mod seed;
 
 use std::collections::HashMap;
 

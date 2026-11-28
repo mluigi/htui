@@ -27,8 +27,10 @@
 //! both the engine's phase prompt and the Backlog preview run, and a caller with no readable root
 //! gets the empty audit from it. MOD-55 adds [`edit_help`], the fixed prompt and reply parser of
 //! the editors' agent help, and [`scrub_section`]. MOD-118 M3 adds [`requirement_rewrite`], the
-//! fixed prompt and reply parser of the new-requirement modal's rewrite turn.
+//! fixed prompt and reply parser of the new-requirement modal's rewrite turn. MOD-136 M3 adds
+//! [`coordinator`], the opening prompt of a coordinator turn, fitted to a byte budget.
 
+pub mod coordinator;
 pub mod defaults;
 pub mod digest;
 pub mod edit_help;
