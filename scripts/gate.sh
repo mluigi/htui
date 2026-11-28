@@ -10,7 +10,7 @@
 #   bash scripts/gate.sh [--only <step>] [--slow] [--detach] [--status] [--self-test]
 #
 #   --only <step>  run one step (fmt, clippy-all, clippy-bare, doc, postgres, qdrant, test,
-#                  abort-grep, migrations, workflow-docs, plugin)
+#                  abort-grep, migrations, file-size, workflow-docs, plugin)
 #   --slow         run the opt-in slow sweeps even when nothing they cover differs from main
 #   --detach       relaunch under setsid, log to target/gate/run.log, print the PID and return
 #   --status       print target/gate/last.json and exit
@@ -45,9 +45,11 @@ GATE_DIR="$REPO_ROOT/target/gate"
 LAST_JSON="$GATE_DIR/last.json"
 TEST_LOG="${GATE_TEST_LOG:-$GATE_DIR/test.log}"
 MIGRATIONS_DIR="${GATE_MIGRATIONS_DIR:-$REPO_ROOT/crates/htui-store/migrations}"
+FILE_SIZE_BASELINE="${GATE_FILE_SIZE_BASELINE:-$REPO_ROOT/scripts/file-size-baseline.txt}"
+FILE_SIZE_CAP="${GATE_FILE_SIZE_CAP:-3000}"
 PLUGIN_DIR="$REPO_ROOT/.claude/skills/htui-dev"
 MIN_CLAUDE="2.1.287"
-STEPS=(fmt clippy-all clippy-bare doc postgres qdrant test abort-grep migrations workflow-docs plugin)
+STEPS=(fmt clippy-all clippy-bare doc postgres qdrant test abort-grep migrations file-size workflow-docs plugin)
 # The pinned cargo-nextest (TOOL-17 D3): the test step prints its install line when none is on PATH.
 NEXTEST_VERSION="0.9.151"
 # The opt-in slow sweeps: `#[ignore]`d tests in a `slow_sweep` module, too slow for every run. The
@@ -249,6 +251,75 @@ step_migrations() {
     return "$bad"
 }
 
+step_file_size() {
+    # No Rust file under crates/ grows past the cap (rule rust-file-size). The files already over it
+    # are listed in the baseline with the line count they had; a listed file may not grow, and an
+    # entry whose file is missing or back at the cap is stale. The baseline only shrinks.
+    local cap="$FILE_SIZE_CAP" bad=0 over=0 line p f n b tab=$'\t'
+    local -A base=() now=()
+    local -a lower=()
+    if [[ ! -f "$FILE_SIZE_BASELINE" ]]; then
+        echo "file-size: no baseline at $FILE_SIZE_BASELINE"
+        return 1
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        if [[ ! "$line" =~ ^([0-9]+)"$tab"(.+)$ ]]; then
+            echo "file-size: malformed baseline line (want <lines><TAB><path>): $line"
+            bad=$((bad + 1))
+            continue
+        fi
+        p="${BASH_REMATCH[2]}"
+        if [[ -n "${base[$p]+x}" ]]; then
+            echo "file-size: $p is listed twice in the baseline"
+            bad=$((bad + 1))
+            continue
+        fi
+        base["$p"]=$((10#${BASH_REMATCH[1]}))
+    done < "$FILE_SIZE_BASELINE"
+    local listing
+    listing="$(git -C "$REPO_ROOT" ls-files -co --exclude-standard -- 'crates/*.rs')" \
+        || { echo "file-size: git ls-files failed in $REPO_ROOT"; return 1; }
+    while IFS= read -r f; do
+        [[ -n "$f" && -f "$REPO_ROOT/$f" ]] || continue
+        now["$f"]="$(awk 'END{print NR}' "$REPO_ROOT/$f")"
+    done <<< "$listing"
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        n="${now[$f]}"
+        [[ $n -gt $cap ]] || continue
+        over=$((over + 1))
+        if [[ -z "${base[$f]+x}" ]]; then
+            echo "file-size: $f has $n lines, over the cap of $cap: split it by area (rule rust-file-size)"
+            bad=$((bad + 1))
+        elif [[ $n -gt ${base[$f]} ]]; then
+            echo "file-size: $f grew from ${base[$f]} to $n lines: split before adding"
+            bad=$((bad + 1))
+        elif [[ $n -lt ${base[$f]} ]]; then
+            lower+=("$f can lower to $n")
+        fi
+    done < <(printf '%s\n' "${!now[@]}" | LC_ALL=C sort)
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        if [[ -z "${now[$f]+x}" ]]; then
+            echo "file-size: stale baseline entry $f: the file is missing, delete the entry"
+            bad=$((bad + 1))
+        elif [[ ${now[$f]} -le $cap ]]; then
+            echo "file-size: stale baseline entry $f: now ${now[$f]} lines, at most the cap of $cap, delete the entry"
+            bad=$((bad + 1))
+        fi
+    done < <(printf '%s\n' "${!base[@]}" | LC_ALL=C sort)
+    for b in "${lower[@]}"; do echo "file-size: $b (edit the baseline entry)"; done
+    if [[ $bad -gt 0 ]]; then
+        echo "file-size: $bad problem(s)"
+        return 1
+    fi
+    if [[ $over -eq 0 ]]; then echo "file-size: none over the cap"
+    else echo "file-size: $over files over the cap, all baselined and not growing"; fi
+    return 0
+}
+
 step_workflow_docs() {
     bash "$REPO_ROOT/.claude/skills/handoff-run/scripts/validate-workflow-docs.sh" --repo-root "$REPO_ROOT"
 }
@@ -338,6 +409,35 @@ run_self_test() {
 
     MIGRATIONS_DIR="$(mig empty)"
     step_migrations >/dev/null && failures+=('migrations: an empty directory passed')
+
+    # file-size: a temp repo holding a 10-line and a 30-line file, with the cap at 20.
+    local fs="$tmp/fsize" fb="$tmp/fsize-baseline.txt" tab=$'\t' fgit=(git -C "$tmp/fsize" -c user.name=gate -c user.email=gate@localhost)
+    mkdir -p "$fs/crates/a"
+    seq 10 > "$fs/crates/a/small.rs"; seq 30 > "$fs/crates/a/big.rs"
+    "${fgit[@]}" init -q -b main && "${fgit[@]}" add -A && "${fgit[@]}" commit -qm base
+    fsize() { ( REPO_ROOT="$fs"; FILE_SIZE_BASELINE="$fb"; FILE_SIZE_CAP=20; step_file_size >/dev/null ) }
+    printf '# c\n30%scrates/a/big.rs\n' "$tab" > "$fb"
+    fsize || failures+=('file-size: a baselined over-cap file was refused')
+    printf '# c\n' > "$fb"
+    fsize && failures+=('file-size: an unbaselined over-cap file passed')
+    printf '25%scrates/a/big.rs\n' "$tab" > "$fb"
+    fsize && failures+=('file-size: a grown baselined file passed')
+    printf '30%scrates/a/big.rs\n10%scrates/a/small.rs\n' "$tab" "$tab" > "$fb"
+    fsize && failures+=('file-size: a stale entry (file at most the cap) passed')
+    printf '30%scrates/a/big.rs\n30%scrates/a/gone.rs\n' "$tab" "$tab" > "$fb"
+    fsize && failures+=('file-size: an entry for a missing file passed')
+    printf '30%scrates/a/big.rs\nbig.rs 30\n' "$tab" > "$fb"
+    fsize && failures+=('file-size: a malformed baseline line passed')
+    printf '30%scrates/a/big.rs\n30%scrates/a/big.rs\n' "$tab" "$tab" > "$fb"
+    fsize && failures+=('file-size: a duplicate baseline path passed')
+    printf '35%scrates/a/big.rs\n' "$tab" > "$fb"
+    fsize || failures+=('file-size: a shrunk but still over-cap file was refused')
+    printf '30%scrates/a/big.rs\n' "$tab" > "$fb"
+    seq 30 > "$fs/crates/a/new.rs"
+    fsize && failures+=('file-size: an untracked over-cap file passed')
+    printf 'crates/a/new.rs\n' > "$fs/.gitignore"
+    fsize || failures+=('file-size: an ignored over-cap file was counted')
+    rm "$fs/.gitignore" "$fs/crates/a/new.rs"
 
     TEST_LOG="$tmp/clean.log"; echo "test result: ok. 3 passed" > "$TEST_LOG"
     step_abort_grep >/dev/null || failures+=('abort-grep: a clean log failed')

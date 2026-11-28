@@ -6,7 +6,7 @@
 #   pwsh -NoProfile -File scripts/gate.ps1 [-Only <step>] [-Slow] [-Detach] [-Status] [-SelfTest]
 #
 #   -Only <step>  run one step (fmt, clippy-all, clippy-bare, doc, postgres, qdrant, test,
-#                 abort-grep, migrations, workflow-docs, plugin)
+#                 abort-grep, migrations, file-size, workflow-docs, plugin)
 #   -Slow         run the opt-in slow sweeps even when nothing they cover differs from main
 #   -Detach       relaunch in a hidden process, log to target/gate/run.log, print the PID
 #   -Status       print target/gate/last.json and exit
@@ -23,7 +23,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('fmt', 'clippy-all', 'clippy-bare', 'doc', 'postgres', 'qdrant', 'test', 'abort-grep', 'migrations', 'workflow-docs', 'plugin')]
+    [ValidateSet('fmt', 'clippy-all', 'clippy-bare', 'doc', 'postgres', 'qdrant', 'test', 'abort-grep', 'migrations', 'file-size', 'workflow-docs', 'plugin')]
     [string]$Only,
     [switch]$Slow,
     [switch]$Detach,
@@ -39,9 +39,12 @@ $script:GateDir = Join-Path $RepoRoot 'target/gate'
 $script:LastJson = Join-Path $script:GateDir 'last.json'
 $script:TestLog = if ($env:GATE_TEST_LOG) { $env:GATE_TEST_LOG } else { Join-Path $script:GateDir 'test.log' }
 $script:MigrationsDir = if ($env:GATE_MIGRATIONS_DIR) { $env:GATE_MIGRATIONS_DIR } else { Join-Path $RepoRoot 'crates/htui-store/migrations' }
+$script:FileSizeRoot = $RepoRoot
+$script:FileSizeBaseline = if ($env:GATE_FILE_SIZE_BASELINE) { $env:GATE_FILE_SIZE_BASELINE } else { Join-Path $RepoRoot 'scripts/file-size-baseline.txt' }
+$script:FileSizeCap = if ($env:GATE_FILE_SIZE_CAP) { [int]$env:GATE_FILE_SIZE_CAP } else { 3000 }
 $PluginDir = Join-Path $RepoRoot '.claude/skills/htui-dev'
 $MinClaude = [version]'2.1.287'
-$Steps = @('fmt', 'clippy-all', 'clippy-bare', 'doc', 'postgres', 'qdrant', 'test', 'abort-grep', 'migrations', 'workflow-docs', 'plugin')
+$Steps = @('fmt', 'clippy-all', 'clippy-bare', 'doc', 'postgres', 'qdrant', 'test', 'abort-grep', 'migrations', 'file-size', 'workflow-docs', 'plugin')
 # The pinned cargo-nextest (TOOL-17 D3): the test step prints its install line when none is on PATH.
 $NextestVersion = '0.9.151'
 # The opt-in slow sweeps: `#[ignore]`d tests in a `slow_sweep` module, too slow for every run. The
@@ -265,6 +268,80 @@ function Step-Migrations {
     return $Pass
 }
 
+function Step-FileSize {
+    # No Rust file under crates/ grows past the cap (rule rust-file-size). The files already over it
+    # are listed in the baseline with the line count they had; a listed file may not grow, and an
+    # entry whose file is missing or back at the cap is stale. The baseline only shrinks.
+    $cap = $script:FileSizeCap
+    $bad = 0
+    $over = 0
+    if (-not (Test-Path -LiteralPath $script:FileSizeBaseline -PathType Leaf)) {
+        Write-Host "file-size: no baseline at $($script:FileSizeBaseline)"
+        return $Fail
+    }
+    $base = @{}
+    foreach ($line in [IO.File]::ReadAllLines($script:FileSizeBaseline)) {
+        if ($line -eq '' -or $line.StartsWith('#')) { continue }
+        if ($line -notmatch '^([0-9]+)\t(.+)$') {
+            Write-Host "file-size: malformed baseline line (want <lines><TAB><path>): $line"
+            $bad++
+            continue
+        }
+        $p = $Matches[2]
+        if ($base.ContainsKey($p)) {
+            Write-Host "file-size: $p is listed twice in the baseline"
+            $bad++
+            continue
+        }
+        $base[$p] = [int]$Matches[1]
+    }
+    $listing = @(& git -C $script:FileSizeRoot ls-files -co --exclude-standard -- 'crates/*.rs')
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "file-size: git ls-files failed in $($script:FileSizeRoot)"
+        return $Fail
+    }
+    $now = @{}
+    foreach ($f in $listing) {
+        $full = Join-Path $script:FileSizeRoot $f
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+        $now[$f] = [IO.File]::ReadAllLines($full).Length
+    }
+    $lower = @()
+    $nowKeys = [string[]]@($now.Keys); [Array]::Sort($nowKeys, [StringComparer]::Ordinal)
+    foreach ($f in $nowKeys) {
+        $n = $now[$f]
+        if ($n -le $cap) { continue }
+        $over++
+        if (-not $base.ContainsKey($f)) {
+            Write-Host "file-size: $f has $n lines, over the cap of $cap: split it by area (rule rust-file-size)"
+            $bad++
+        } elseif ($n -gt $base[$f]) {
+            Write-Host "file-size: $f grew from $($base[$f]) to $n lines: split before adding"
+            $bad++
+        } elseif ($n -lt $base[$f]) {
+            $lower += "$f can lower to $n"
+        }
+    }
+    $baseKeys = [string[]]@($base.Keys); [Array]::Sort($baseKeys, [StringComparer]::Ordinal)
+    foreach ($f in $baseKeys) {
+        if (-not $now.ContainsKey($f)) {
+            Write-Host "file-size: stale baseline entry $f: the file is missing, delete the entry"
+            $bad++
+        } elseif ($now[$f] -le $cap) {
+            Write-Host "file-size: stale baseline entry $f: now $($now[$f]) lines, at most the cap of $cap, delete the entry"
+            $bad++
+        }
+    }
+    foreach ($l in $lower) { Write-Host "file-size: $l (edit the baseline entry)" }
+    if ($bad -gt 0) {
+        Write-Host "file-size: $bad problem(s)"
+        return $Fail
+    }
+    if ($over -eq 0) { Write-Host 'file-size: none over the cap' }
+    else { Write-Host "file-size: $over files over the cap, all baselined and not growing" }
+    return $Pass
+}
+
 function Step-WorkflowDocs {
     Invoke-Native pwsh @('-NoProfile', '-File', (Join-Path $RepoRoot '.claude/skills/handoff-run/scripts/validate-workflow-docs.ps1'), '-RepoRoot', $RepoRoot)
 }
@@ -341,6 +418,45 @@ function Invoke-GateSelfTest {
         if ((Step-Migrations | Select-Object -Last 1) -eq $Pass) { $failures += 'migrations: a malformed name passed' }
         $script:MigrationsDir = New-Migs 'empty' @()
         if ((Step-Migrations | Select-Object -Last 1) -eq $Pass) { $failures += 'migrations: an empty directory passed' }
+
+        # file-size: a temp repo holding a 10-line and a 30-line file, with the cap at 20.
+        $fs = Join-Path $tmp 'fsize'
+        $fb = Join-Path $tmp 'fsize-baseline.txt'
+        $fgit = { & git -C $fs -c user.name=gate -c user.email=gate@localhost @args }
+        New-Item -ItemType Directory -Force (Join-Path $fs 'crates/a') | Out-Null
+        Set-Content -LiteralPath (Join-Path $fs 'crates/a/small.rs') (1..10)
+        Set-Content -LiteralPath (Join-Path $fs 'crates/a/big.rs') (1..30)
+        & $fgit init -q -b main; & $fgit add -A; & $fgit commit -qm base
+        $savedFs = @($script:FileSizeRoot, $script:FileSizeBaseline, $script:FileSizeCap)
+        $script:FileSizeRoot = $fs; $script:FileSizeBaseline = $fb; $script:FileSizeCap = 20
+        function Set-FsBaseline { param([string[]]$Lines) [IO.File]::WriteAllText($fb, (($Lines -join "`n") + "`n")) }
+        function Test-FileSize { (Step-FileSize | Select-Object -Last 1) -eq $Pass }
+        $t = "`t"
+        try {
+            Set-FsBaseline @('# c', "30${t}crates/a/big.rs")
+            if (-not (Test-FileSize)) { $failures += 'file-size: a baselined over-cap file was refused' }
+            Set-FsBaseline @('# c')
+            if (Test-FileSize) { $failures += 'file-size: an unbaselined over-cap file passed' }
+            Set-FsBaseline @("25${t}crates/a/big.rs")
+            if (Test-FileSize) { $failures += 'file-size: a grown baselined file passed' }
+            Set-FsBaseline @("30${t}crates/a/big.rs", "10${t}crates/a/small.rs")
+            if (Test-FileSize) { $failures += 'file-size: a stale entry (file at most the cap) passed' }
+            Set-FsBaseline @("30${t}crates/a/big.rs", "30${t}crates/a/gone.rs")
+            if (Test-FileSize) { $failures += 'file-size: an entry for a missing file passed' }
+            Set-FsBaseline @("30${t}crates/a/big.rs", 'big.rs 30')
+            if (Test-FileSize) { $failures += 'file-size: a malformed baseline line passed' }
+            Set-FsBaseline @("30${t}crates/a/big.rs", "30${t}crates/a/big.rs")
+            if (Test-FileSize) { $failures += 'file-size: a duplicate baseline path passed' }
+            Set-FsBaseline @("35${t}crates/a/big.rs")
+            if (-not (Test-FileSize)) { $failures += 'file-size: a shrunk but still over-cap file was refused' }
+            Set-FsBaseline @("30${t}crates/a/big.rs")
+            Set-Content -LiteralPath (Join-Path $fs 'crates/a/new.rs') (1..30)
+            if (Test-FileSize) { $failures += 'file-size: an untracked over-cap file passed' }
+            Set-Content -LiteralPath (Join-Path $fs '.gitignore') 'crates/a/new.rs'
+            if (-not (Test-FileSize)) { $failures += 'file-size: an ignored over-cap file was counted' }
+        } finally {
+            $script:FileSizeRoot, $script:FileSizeBaseline, $script:FileSizeCap = $savedFs
+        }
 
         $script:TestLog = Join-Path $tmp 'clean.log'; Set-Content $script:TestLog 'test result: ok. 3 passed'
         if ((Step-AbortGrep | Select-Object -Last 1) -ne $Pass) { $failures += 'abort-grep: a clean log failed' }
