@@ -938,7 +938,7 @@ mod tests {
         assert_eq!(
             texts(keys.help_lines(views::CHAT_LIVE, bare)),
             [
-                "Chat: i/Enter compose · a next agent · Esc end chat (twice) · t thoughts · g top \
+                "Chat: i/Enter compose · a next agent · c coordinator · Esc end chat (twice) · t thoughts · g top \
                  · G bottom",
                 "Answer: 1-9 answer",
                 "List: j/Down down · k/Up up",

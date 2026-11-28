@@ -1451,6 +1451,7 @@ pub const CHAT_LIVE: Stack<'static> = Stack::new(&[
         &[
             Act::ChatCompose,
             Act::ChatNextAgent,
+            Act::ChatCoordinator,
             Act::ChatEnd,
             Act::ChatThoughts,
             Act::ChatTop,

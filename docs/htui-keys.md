@@ -386,12 +386,13 @@ next_field   = ["tab", "down"]     # next field
 prev_field   = ["backtab", "up"]   # previous field
 
 [chat]
-compose    = ["i", "enter"]  # compose
-next_agent = ["a"]           # next agent
-end        = []              # end chat (twice); Esc always
-thoughts   = ["t"]           # thoughts
-top        = ["g"]           # top
-bottom     = ["G"]           # bottom
+compose     = ["i", "enter"]  # compose
+next_agent  = ["a"]           # next agent
+coordinator = ["c"]           # coordinator
+end         = []              # end chat (twice); Esc always
+thoughts    = ["t"]           # thoughts
+top         = ["g"]           # top
+bottom      = ["G"]           # bottom
 
 [logs]
 level  = ["v"]  # minimum level

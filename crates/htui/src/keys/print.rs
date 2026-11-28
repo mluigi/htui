@@ -168,12 +168,13 @@ close = []  # close; Esc always"#;
         // MOD-115 M2: the M2 tables follow the picker's, the answers last.
         assert!(
             printed.contains(
-                "[chat]\ncompose    = [\"i\", \"enter\"]  # compose\n\
-                       next_agent = [\"a\"]           # next agent\n\
-                       end        = []              # end chat (twice); Esc always\n\
-                       thoughts   = [\"t\"]           # thoughts\n\
-                       top        = [\"g\"]           # top\n\
-                       bottom     = [\"G\"]           # bottom\n\
+                "[chat]\ncompose     = [\"i\", \"enter\"]  # compose\n\
+                       next_agent  = [\"a\"]           # next agent\n\
+                       coordinator = [\"c\"]           # coordinator\n\
+                       end         = []              # end chat (twice); Esc always\n\
+                       thoughts    = [\"t\"]           # thoughts\n\
+                       top         = [\"g\"]           # top\n\
+                       bottom      = [\"G\"]           # bottom\n\
                        \n\
                        [logs]\n\
                        level  = [\"v\"]  # minimum level\n\

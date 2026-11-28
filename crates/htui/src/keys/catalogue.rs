@@ -868,6 +868,8 @@ pub enum Act {
     ChatNextAgent,
     /// `chat.end`: end the chat (pressed twice).
     ChatEnd,
+    /// `chat.coordinator`: talk to the scope's coordinator (MOD-136 M3 D7).
+    ChatCoordinator,
     /// `chat.thoughts`: show or hide the agent's thoughts.
     ChatThoughts,
     /// `chat.top`: the transcript's top.
@@ -2715,6 +2717,14 @@ pub static CATALOGUE: &[ActionSpec] = &[
     ),
     // chat/mod.rs:604.
     row(Act::ChatNextAgent, Chat, "next_agent", &["a"], "next agent"),
+    // chat/mod.rs: on_key (MOD-136 M3 D7).
+    row(
+        Act::ChatCoordinator,
+        Chat,
+        "coordinator",
+        &["c"],
+        "coordinator",
+    ),
     // chat/mod.rs:608.
     row(Act::ChatEnd, Chat, "end", &["esc"], "end chat (twice)"),
     // transcript.rs:492.
@@ -3622,6 +3632,7 @@ mod tests {
         Act::TargetsInstall,
         Act::TargetsCancel,
         Act::HierarchyArchive,
+        Act::ChatCoordinator,
     ];
 
     /// `act`'s index in [`ALL`]. No wildcard arm: a new variant fails to compile here until it is
@@ -3928,6 +3939,7 @@ mod tests {
             Act::TargetsInstall => 297,
             Act::TargetsCancel => 298,
             Act::HierarchyArchive => 299,
+            Act::ChatCoordinator => 300,
         }
     }
 
@@ -4111,7 +4123,8 @@ mod tests {
         // MOD-128 M2 D10: `skills.tools_probe`, 296.
         // MOD-131 M4 P60: `settings.targets.agents`, `install` and `cancel`, 299.
         // MOD-145 P21: `settings.hierarchy.archive`, 300.
-        assert_eq!(CATALOGUE.len(), 300);
+        // MOD-136 M3 D7: `chat.coordinator`, 301.
+        assert_eq!(CATALOGUE.len(), 301);
         let acts: HashSet<Act> = CATALOGUE.iter().map(|row| row.act).collect();
         assert_eq!(acts.len(), CATALOGUE.len(), "an act has two rows");
         for row in CATALOGUE {
