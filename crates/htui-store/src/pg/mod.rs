@@ -14,6 +14,7 @@ mod demo;
 mod draft;
 mod index_changes;
 mod indexer_lease;
+mod latest_runs;
 mod memory_neighbours;
 mod read;
 mod relay;

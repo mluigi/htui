@@ -486,95 +486,7 @@ impl ReadStore for PgStore {
         }
 
         let run_ids: Vec<Uuid> = runs.iter().map(|run| run.id.as_uuid()).collect();
-        let steps = sqlx::query_as!(
-            StepRow,
-            r#"
-            SELECT s.run_id       AS "run_id: RunId",
-                   s.id           AS "id: StepId",
-                   s.position,
-                   s.attempt,
-                   s.fanout_index,
-                   s.phase_name,
-                   s.agent_id     AS "agent_id: htui_core::model::AgentId",
-                   s.model,
-                   s.status       AS "status: htui_core::model::StepStatus",
-                   s.gate_outcome AS "gate_outcome: htui_core::model::GateOutcome",
-                   s.started_at,
-                   s.finished_at,
-                   -- Plan D106's two figures, derived from `trim_record` in SQL rather than
-                   -- returned whole: the record is a document the Runs pane has no room for, and
-                   -- §6.1 exposes neither it nor `prompt_digest`. `htui_core::model::prompt_summary`
-                   -- is the same derivation in Rust, and `MemStore` uses it, so the two agree by
-                   -- the `set_step_prompt` conformance case rather than by luck.
-                   --
-                   -- Guarded casts rather than casts (T68, F-52): `trim_record` is an untyped
-                   -- `JSONB` column, and a bare `(…->>'estimated_after')::int` *raises* on a
-                   -- string, a float or a number outside `i32`, as `jsonb_array_elements` does on
-                   -- a `sections` that is not an array and `::bool` on a `trimmed` that is not
-                   -- one. Any of those would fail the whole Runs read over one bad row, where
-                   -- `prompt_summary` answers `(None, false)`; a `CASE` whose guard fails yields
-                   -- SQL `NULL`, which is the same answer.
-                   --
-                   -- The guard is a **text** test and not a numeric one, because `Value::as_i64`
-                   -- rejects a float by its *type* and no numeric predicate can see that: `35988.0`
-                   -- is integral, is in `i32` range, and satisfies `@.floor() == @`, so the
-                   -- jsonpath this replaces admitted it and then handed `::int` the text
-                   -- `35988.0`, which raises (T68, F-52 review, H1). `jsonb` preserves the trailing
-                   -- `.0` a float was written with, so the regex sees the difference the numeric
-                   -- predicates cannot, and it also bounds the digits so the `::bigint` that
-                   -- range-checks cannot itself overflow. (A record whose wire text says `1e3`
-                   -- would normalise to `1000` and project as an integer where Rust reads a float;
-                   -- `set_step_prompt` takes a `serde_json::Value`, which never writes that form.)
-                   CASE WHEN jsonb_typeof(s.trim_record->'estimated_after') = 'number'
-                         AND (s.trim_record->>'estimated_after') ~ '^-?[0-9]{1,10}$'
-                         AND (s.trim_record->>'estimated_after')::bigint
-                             BETWEEN -2147483648 AND 2147483647
-                        THEN (s.trim_record->>'estimated_after')::int
-                   END                                              AS "prompt_tokens?",
-                   -- An `EXISTS` over the elements and not `jsonb_path_exists`, for the same
-                   -- reason: SQL/JSON's **lax** mode (the default) auto-wraps a non-array before
-                   -- `[*]` and unwraps a nested one, so `$.sections[*] ? (@.trimmed == true)`
-                   -- answered `true` for a `sections` that is one section rather than a list of
-                   -- them, for one nested an array too deep, and — because `==` unwraps its
-                   -- operand too — for a `trimmed` of `[true]`. Rust reads all three as `false`
-                   -- (`Value::as_array`, then `as_bool`), and so does the mirror (T68, F-52
-                   -- review, H2 and F-90).
-                   --
-                   -- The `jsonb_typeof` guard keeps this total where a bare
-                   -- `jsonb_array_elements` would raise on a non-array, and `e->'trimmed'` is
-                   -- `NULL` on a scalar element rather than an error. `jsonb` equality against
-                   -- `'true'` is exact — it rejects `1`, `"true"` and `[true]` — which is
-                   -- `Value::as_bool() == Some(true)` exactly.
-                   CASE WHEN jsonb_typeof(s.trim_record->'sections') = 'array'
-                        THEN EXISTS (SELECT 1
-                                       FROM jsonb_array_elements(s.trim_record->'sections') e
-                                      WHERE e->'trimmed' = 'true'::jsonb)
-                        ELSE false
-                   END                                              AS "trimmed!",
-                   -- MOD-4 milestone 1: the six `RunStepSummary` fields ANA-2 added, appended in
-                   -- the struct's order because `query_as!` binds positionally. `agent_name` is
-                   -- what `MemStore::run_steps` reads out of its agent map, so the projection
-                   -- joins the registry rather than leaving the Runs pane an id.
-                   s.usage,
-                   s.selected,
-                   s.exit_code,
-                   s.verify_outcome AS "verify_outcome: htui_core::model::VerifyOutcome",
-                   s.promoted_at,
-                   a.name                                           AS "agent_name?",
-                   -- Appended, positional: `run_step.gate_note`.
-                   s.gate_note,
-                   -- Appended, positional: `run_step.opening` (MOD-37 M5).
-                   s.opening AS "opening: htui_core::model::StepOpening"
-              FROM run_step s
-              LEFT JOIN agent a ON a.id = s.agent_id
-             WHERE s.run_id = ANY($1)
-             ORDER BY s.run_id, s.position, s.attempt, s.fanout_index
-            "#,
-            &run_ids[..],
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
+        let steps = self.step_rows(&run_ids).await?;
 
         Ok(runs
             .into_iter()
@@ -5252,6 +5164,103 @@ impl TryFrom<StepGraphRow> for StepGraph {
             created_at: row.created_at,
             updated_at: row.updated_at,
         })
+    }
+}
+
+impl PgStore {
+    /// The `run_step` rows of `run_ids` as [`RunSummary::steps`] projects them, ordered by
+    /// `(run_id, position, attempt, fanout_index)`: [`ReadStore::runs`]' second statement, shared
+    /// with `latest_graph_runs` (MOD-136 M4 S2) so the two cannot project a step differently.
+    pub(super) async fn step_rows(&self, run_ids: &[Uuid]) -> Result<Vec<StepRow>> {
+        sqlx::query_as!(
+            StepRow,
+            r#"
+            SELECT s.run_id       AS "run_id: RunId",
+                   s.id           AS "id: StepId",
+                   s.position,
+                   s.attempt,
+                   s.fanout_index,
+                   s.phase_name,
+                   s.agent_id     AS "agent_id: htui_core::model::AgentId",
+                   s.model,
+                   s.status       AS "status: htui_core::model::StepStatus",
+                   s.gate_outcome AS "gate_outcome: htui_core::model::GateOutcome",
+                   s.started_at,
+                   s.finished_at,
+                   -- Plan D106's two figures, derived from `trim_record` in SQL rather than
+                   -- returned whole: the record is a document the Runs pane has no room for, and
+                   -- §6.1 exposes neither it nor `prompt_digest`. `htui_core::model::prompt_summary`
+                   -- is the same derivation in Rust, and `MemStore` uses it, so the two agree by
+                   -- the `set_step_prompt` conformance case rather than by luck.
+                   --
+                   -- Guarded casts rather than casts (T68, F-52): `trim_record` is an untyped
+                   -- `JSONB` column, and a bare `(…->>'estimated_after')::int` *raises* on a
+                   -- string, a float or a number outside `i32`, as `jsonb_array_elements` does on
+                   -- a `sections` that is not an array and `::bool` on a `trimmed` that is not
+                   -- one. Any of those would fail the whole Runs read over one bad row, where
+                   -- `prompt_summary` answers `(None, false)`; a `CASE` whose guard fails yields
+                   -- SQL `NULL`, which is the same answer.
+                   --
+                   -- The guard is a **text** test and not a numeric one, because `Value::as_i64`
+                   -- rejects a float by its *type* and no numeric predicate can see that: `35988.0`
+                   -- is integral, is in `i32` range, and satisfies `@.floor() == @`, so the
+                   -- jsonpath this replaces admitted it and then handed `::int` the text
+                   -- `35988.0`, which raises (T68, F-52 review, H1). `jsonb` preserves the trailing
+                   -- `.0` a float was written with, so the regex sees the difference the numeric
+                   -- predicates cannot, and it also bounds the digits so the `::bigint` that
+                   -- range-checks cannot itself overflow. (A record whose wire text says `1e3`
+                   -- would normalise to `1000` and project as an integer where Rust reads a float;
+                   -- `set_step_prompt` takes a `serde_json::Value`, which never writes that form.)
+                   CASE WHEN jsonb_typeof(s.trim_record->'estimated_after') = 'number'
+                         AND (s.trim_record->>'estimated_after') ~ '^-?[0-9]{1,10}$'
+                         AND (s.trim_record->>'estimated_after')::bigint
+                             BETWEEN -2147483648 AND 2147483647
+                        THEN (s.trim_record->>'estimated_after')::int
+                   END                                              AS "prompt_tokens?",
+                   -- An `EXISTS` over the elements and not `jsonb_path_exists`, for the same
+                   -- reason: SQL/JSON's **lax** mode (the default) auto-wraps a non-array before
+                   -- `[*]` and unwraps a nested one, so `$.sections[*] ? (@.trimmed == true)`
+                   -- answered `true` for a `sections` that is one section rather than a list of
+                   -- them, for one nested an array too deep, and — because `==` unwraps its
+                   -- operand too — for a `trimmed` of `[true]`. Rust reads all three as `false`
+                   -- (`Value::as_array`, then `as_bool`), and so does the mirror (T68, F-52
+                   -- review, H2 and F-90).
+                   --
+                   -- The `jsonb_typeof` guard keeps this total where a bare
+                   -- `jsonb_array_elements` would raise on a non-array, and `e->'trimmed'` is
+                   -- `NULL` on a scalar element rather than an error. `jsonb` equality against
+                   -- `'true'` is exact — it rejects `1`, `"true"` and `[true]` — which is
+                   -- `Value::as_bool() == Some(true)` exactly.
+                   CASE WHEN jsonb_typeof(s.trim_record->'sections') = 'array'
+                        THEN EXISTS (SELECT 1
+                                       FROM jsonb_array_elements(s.trim_record->'sections') e
+                                      WHERE e->'trimmed' = 'true'::jsonb)
+                        ELSE false
+                   END                                              AS "trimmed!",
+                   -- MOD-4 milestone 1: the six `RunStepSummary` fields ANA-2 added, appended in
+                   -- the struct's order because `query_as!` binds positionally. `agent_name` is
+                   -- what `MemStore::run_steps` reads out of its agent map, so the projection
+                   -- joins the registry rather than leaving the Runs pane an id.
+                   s.usage,
+                   s.selected,
+                   s.exit_code,
+                   s.verify_outcome AS "verify_outcome: htui_core::model::VerifyOutcome",
+                   s.promoted_at,
+                   a.name                                           AS "agent_name?",
+                   -- Appended, positional: `run_step.gate_note`.
+                   s.gate_note,
+                   -- Appended, positional: `run_step.opening` (MOD-37 M5).
+                   s.opening AS "opening: htui_core::model::StepOpening"
+              FROM run_step s
+              LEFT JOIN agent a ON a.id = s.agent_id
+             WHERE s.run_id = ANY($1)
+             ORDER BY s.run_id, s.position, s.attempt, s.fanout_index
+            "#,
+            run_ids,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
     }
 }
 

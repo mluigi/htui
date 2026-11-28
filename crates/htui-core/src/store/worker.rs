@@ -64,12 +64,12 @@ use crate::model::{
     AgentBox, AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill,
     BoxId, BoxInfo, BoxProfile, BoxRow, CancelRequest, Claim, CommandLog, CommandRun, CommandRunId,
     CommandRunStatus, Document, DocumentHead, DocumentId, FollowUpSettle, GateOutcome, Item,
-    ItemCitation, ItemId, ItemKind, ItemSummary, MemoryEntry, MemoryEntryId, MemoryRevalidation,
-    MemoryState, MemoryUpdate, NewCommandRun, NewDocument, NewNote, NewRun, NewRunMemory,
-    NewRunPlan, NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice, PermissionId,
-    PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId, PromptScope,
-    PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo, RepoBoxPath,
-    RepoId, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
+    ItemCitation, ItemId, ItemKind, ItemSummary, LatestGraphRun, MemoryEntry, MemoryEntryId,
+    MemoryRevalidation, MemoryState, MemoryUpdate, NewCommandRun, NewDocument, NewNote, NewRun,
+    NewRunMemory, NewRunPlan, NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice,
+    PermissionId, PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId,
+    PromptScope, PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RelaySessionId, Repo,
+    RepoBoxPath, RepoId, ResolveScope, ResolvedGraph, ResolvedInput, Run, RunCommand, RunCommandId,
     RunCommandStatus, RunId, RunMemoryWrite, RunPlan, RunStatus, RunStep, RunStepCommit,
     RunStepTree, RunSummary, Scope, SessionEvent, SettleOutcome, Status, StepGraphId,
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
@@ -208,6 +208,20 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
     fn documents(&self, id: ItemId) -> impl Future<Output = Result<Vec<DocumentHead>>> + Send;
     /// [`ReadStore::runs`].
     fn runs(&self, id: ItemId) -> impl Future<Output = Result<Vec<RunSummary>>> + Send;
+    /// MOD-136 M4 S2: for each of `items` its newest non-cancelled graph run (the rule of
+    /// [`latest_graph_run`](crate::model::latest_graph_run) over `runs(item)`) as `runs` answers
+    /// it, with that run's [`integrations`](WorkerStore::integrations): one batch read in place of
+    /// two per item. Rows come in the order of `items` (a repeated item once, at its first place);
+    /// an item with no such run, or no row, is left out.
+    ///
+    /// # Errors
+    /// [`StoreError::Constraint`] with [`latest_graph_runs_too_many`](crate::model::latest_graph_runs_too_many)
+    /// for more than [`LATEST_GRAPH_RUNS_MAX`](crate::model::LATEST_GRAPH_RUNS_MAX) items, before
+    /// anything is read; the store's own failures.
+    fn latest_graph_runs(
+        &self,
+        items: &[ItemId],
+    ) -> impl Future<Output = Result<Vec<LatestGraphRun>>> + Send;
     /// [`ReadStore::step_events`].
     fn step_events(
         &self,
@@ -1203,6 +1217,9 @@ impl WorkerStore for MemStore {
     }
     async fn runs(&self, id: ItemId) -> Result<Vec<RunSummary>> {
         ReadStore::runs(self, id).await
+    }
+    async fn latest_graph_runs(&self, items: &[ItemId]) -> Result<Vec<LatestGraphRun>> {
+        self.read_latest_graph_runs(items)
     }
     async fn step_events(&self, step: StepId) -> Result<Option<Vec<SessionEvent>>> {
         ReadStore::step_events(self, step).await

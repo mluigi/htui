@@ -500,8 +500,8 @@ async fn pg_store_workspace_read_conformance() {
 
     assert_eq!(
         conformance::WORKSPACE_READ_CASES.len(),
-        7,
-        "MOD-112 M1-M2's seven workspace-read cases"
+        9,
+        "MOD-112 M1-M2's seven workspace-read cases and MOD-136 M4's two"
     );
     for name in conformance::WORKSPACE_READ_CASES {
         let Some(db) = Box::pin(common::demo_db()).await else {

@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use htui_core::model::LatestGraphRun;
 use htui_core::model::link::{
     DocumentLink, ItemLink, LinkGraph, ProposeDocumentLink, ProposeLink, WithdrawDocumentLink,
     WithdrawLink,
@@ -147,6 +148,9 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn runs(&self, id: ItemId) -> Result<Vec<RunSummary>> {
         ReadStore::runs(self, id).await
+    }
+    async fn latest_graph_runs(&self, items: &[ItemId]) -> Result<Vec<LatestGraphRun>> {
+        self.latest_graph_runs_impl(items).await
     }
     async fn step_events(&self, step: StepId) -> Result<Option<Vec<SessionEvent>>> {
         ReadStore::step_events(self, step).await
@@ -1010,6 +1014,14 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn runs(&self, id: ItemId) -> Result<Vec<RunSummary>> {
         ReadStore::runs(self, id).await
+    }
+    async fn latest_graph_runs(&self, items: &[ItemId]) -> Result<Vec<LatestGraphRun>> {
+        match self {
+            Self::Memory(store) => {
+                htui_core::store::WorkerStore::latest_graph_runs(store, items).await
+            }
+            Self::Online(pg) => htui_core::store::WorkerStore::latest_graph_runs(pg, items).await,
+        }
     }
     async fn step_events(&self, step: StepId) -> Result<Option<Vec<SessionEvent>>> {
         ReadStore::step_events(self, step).await

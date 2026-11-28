@@ -13,7 +13,7 @@ use crate::model::ids::{
     AgentId, BatchId, BoxId, CommandId, CommandRunId, EnvPresetId, ItemId, McpServerId, PersonaId,
     ProjectId, RepoId, RunId, RunPlanId, StepGraphId, StepId, TargetId, UserId, WorkspaceId,
 };
-use crate::model::integration::IntegrateMode;
+use crate::model::integration::{IntegrateMode, Integration};
 use crate::model::kind::{
     CommandQueue, EdgeKind, EdgePredicate, Gate, GraphScope, Isolation, PlanScope, Split,
     SubgraphSource,
@@ -2415,6 +2415,35 @@ pub struct RunSummary {
     pub steps: Vec<RunStepSummary>,
 }
 
+/// MOD-136 M4 S2: how many items one [`WorkerStore::latest_graph_runs`] read takes.
+///
+/// [`WorkerStore::latest_graph_runs`]: crate::store::WorkerStore::latest_graph_runs
+pub const LATEST_GRAPH_RUNS_MAX: usize = 100;
+
+/// MOD-136 M4 S2: [`WorkerStore::latest_graph_runs`] names more than [`LATEST_GRAPH_RUNS_MAX`]
+/// items. The sentence both stores refuse with, before anything is read.
+///
+/// [`WorkerStore::latest_graph_runs`]: crate::store::WorkerStore::latest_graph_runs
+#[must_use]
+pub fn latest_graph_runs_too_many() -> String {
+    format!("at most {LATEST_GRAPH_RUNS_MAX} items are read at once")
+}
+
+/// MOD-136 M4 S2: one row of [`WorkerStore::latest_graph_runs`]: an item's [`latest_graph_run`]
+/// as [`ReadStore::runs`](crate::store::ReadStore::runs) answers it, with that run's
+/// [`Integration`] records (`WorkerStore::integrations`, `repo_id` order).
+///
+/// [`WorkerStore::latest_graph_runs`]: crate::store::WorkerStore::latest_graph_runs
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatestGraphRun {
+    /// The item asked about.
+    pub item: ItemId,
+    /// Its newest non-cancelled graph run.
+    pub run: RunSummary,
+    /// That run's integration records, by `repo_id`; empty when it has none.
+    pub integrations: Vec<Integration>,
+}
+
 /// One row of [`crate::store::ReadStore::tool_call_counts`] (MOD-72 plan D3): how many `tool_call`
 /// events one step recorded of one `tool_kind`.
 ///
@@ -2452,6 +2481,16 @@ mod tests {
     };
     use serde_json::json;
     use uuid::Uuid;
+
+    /// MOD-136 M4 S2: the batch read's bound and the sentence both stores refuse with.
+    #[test]
+    fn latest_graph_runs_too_many_names_the_bound() {
+        assert_eq!(super::LATEST_GRAPH_RUNS_MAX, 100);
+        assert_eq!(
+            super::latest_graph_runs_too_many(),
+            "at most 100 items are read at once"
+        );
+    }
 
     /// MOD-136 M3 S2: every answer of `start_coordinator_turn` survives a round trip through
     /// serde, `Live`'s box included or absent.

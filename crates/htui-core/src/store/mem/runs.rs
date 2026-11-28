@@ -2,6 +2,15 @@
 //! commands.
 
 use super::*;
+use crate::model::{LATEST_GRAPH_RUNS_MAX, LatestGraphRun, latest_graph_runs_too_many};
+
+impl MemStore {
+    /// [`State::latest_graph_runs`] under the read lock: `WorkerStore`'s arm, which cannot reach
+    /// `MemStore::read` itself.
+    pub(crate) fn read_latest_graph_runs(&self, items: &[ItemId]) -> Result<Vec<LatestGraphRun>> {
+        self.read(|state| state.latest_graph_runs(items))
+    }
+}
 
 impl State {
     // ---- MOD-4 milestone 1: graph runs (ANA-2 §8) --------------------------------------------
@@ -62,6 +71,38 @@ impl State {
     /// `(queued_at, id)`: what the item's state derives from.
     pub(super) fn latest_graph_run_of(&self, item: ItemId) -> Option<&Run> {
         latest_graph_run(self.runs.values().filter(|run| run.item_id == Some(item)))
+    }
+
+    /// MOD-136 M4 S2 ([`WorkerStore::latest_graph_runs`](crate::store::WorkerStore::latest_graph_runs)):
+    /// each of `items`' latest graph run as `run_summaries` projects it, with its integration
+    /// records, in the order asked; a repeated item is read once.
+    pub(super) fn latest_graph_runs(&self, items: &[ItemId]) -> Result<Vec<LatestGraphRun>> {
+        if items.len() > LATEST_GRAPH_RUNS_MAX {
+            return Err(StoreError::Constraint(latest_graph_runs_too_many()));
+        }
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for &item in items {
+            if !seen.insert(item) {
+                continue;
+            }
+            let Some(latest) = self.latest_graph_run_of(item).map(|run| run.id) else {
+                continue;
+            };
+            let Some(run) = self
+                .run_summaries(item)
+                .into_iter()
+                .find(|summary| summary.id == latest)
+            else {
+                continue;
+            };
+            rows.push(LatestGraphRun {
+                item,
+                integrations: self.integration_rows(latest),
+                run,
+            });
+        }
+        Ok(rows)
     }
 
     /// MOD-144: the status of [`State::latest_graph_run_of`].

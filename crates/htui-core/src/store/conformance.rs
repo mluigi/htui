@@ -1387,6 +1387,8 @@ pub const WORKSPACE_READ_CASES: &[&str] = &[
     "item_text_matches_takes_percent_and_underscore_literally",
     "worker_items_answers_what_read_store_items_answers",
     "worker_requirement_and_owner_document_reads_answer_what_read_store_answers",
+    "latest_graph_runs_answer_each_items_newest_run_with_its_records",
+    "latest_graph_runs_refuses_more_than_a_hundred_items",
 ];
 
 /// Runs one [`WORKSPACE_READ_CASES`] case by name against an already-loaded store. Every arm is
@@ -1437,6 +1439,12 @@ where
                 worker_requirement_and_owner_document_reads_answer_what_read_store_answers(store),
             )
             .await;
+        }
+        "latest_graph_runs_answer_each_items_newest_run_with_its_records" => {
+            Box::pin(latest_graph_runs_answer_each_items_newest_run_with_its_records(store)).await;
+        }
+        "latest_graph_runs_refuses_more_than_a_hundred_items" => {
+            Box::pin(latest_graph_runs_refuses_more_than_a_hundred_items(store)).await;
         }
         other => panic!(
             "unknown workspace read case `{other}`; WORKSPACE_READ_CASES and \
@@ -1762,6 +1770,7 @@ mod hierarchy;
 mod index_feed;
 mod integrations;
 mod items;
+mod latest_runs;
 mod link_kinds;
 mod logs_activity;
 mod memory_entries;
@@ -1799,6 +1808,7 @@ use hierarchy::*;
 use index_feed::*;
 use integrations::*;
 use items::*;
+use latest_runs::*;
 use link_kinds::*;
 use logs_activity::*;
 use memory_entries::*;
