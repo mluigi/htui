@@ -45,14 +45,12 @@ def on(stage):
     return {"model": m} if m and m != "inherit" else {}
 
 
-def common(t, pack=True):
+def common(t):
     """Implementers start from brief-pack.py: the brief plus the source it names."""
     brief = (
         f"Start with ONE command, `python3 .claude/skills/handoff-run/scripts/brief-pack.py {t['brief']}`: it prints "
         "the brief and, under it, the current source of the symbols the brief names. Do not read again anything that "
         "output printed."
-        if pack else ("Its briefs are " + ", ".join(f"`{b}`" for b in t["briefs"]) + ": read each once, in full."
-                      if t.get("briefs") else f"Its brief is `{t['brief']}`: read it once, in full.")
     )
     return f"""
 Repo: htui (Rust workspace). {A.get('env') or ''} Work ONLY in `{A['dir']}` (cd there first; branch `{A['branch']}`).

@@ -34,11 +34,9 @@ const M = A.models || {}
 const on = stage => (M[stage] && M[stage] !== 'inherit' ? { model: M[stage] } : {})
 
 // Implementers start from brief-pack.py: the brief plus the source it names.
-const common = (t, pack = true) => `
+const common = t => `
 Repo: htui (Rust workspace). ${A.env || ''} Work ONLY in \`${A.dir}\` (cd there first; branch \`${A.branch}\`).
-Your task is **${t.key}: ${t.title}**. ${pack
-  ? 'Start with ONE command, \`python3 .claude/skills/handoff-run/scripts/brief-pack.py ' + t.brief + '\`: it prints the brief and, under it, the current source of the symbols the brief names. Do not read again anything that output printed.'
-  : t.briefs ? 'Its briefs are ' + t.briefs.map(b => '\`' + b + '\`').join(', ') + ': read each once, in full.' : 'Its brief is \`' + t.brief + '\`: read it once, in full.'}
+Your task is **${t.key}: ${t.title}**. Start with ONE command, \`python3 .claude/skills/handoff-run/scripts/brief-pack.py ${t.brief}\`: it prints the brief and, under it, the current source of the symbols the brief names. Do not read again anything that output printed.
 The brief is the complete specification for this task; do not open the plan, the PRD or any blueprint unless the brief
 names a section to read.
 Files this task owns (touch nothing else; if you must, say so in the report): ${t.files}.
