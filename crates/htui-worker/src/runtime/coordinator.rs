@@ -212,22 +212,24 @@ async fn turn_scrubber<S: WorkerStore, P: ReplySink>(
     }
 }
 
-/// S7: resolves the owner's coordinator, mints the turn under this process's lease and drives it.
-async fn host_turn<H: WorkerHost, P: ReplySink>(
-    ctx: &TaskCtx<H, P>,
-    box_id: BoxId,
-    due: &ChecklistDue,
-) -> Result<(), Skip> {
-    let shared = &ctx.shared;
-    if shared.coordinator_root.is_none() {
-        return Err(Skip::NoRoot);
-    }
-    let kit = Kit::read(shared, &ctx.host, false)
-        .await
-        .map_err(Skip::Unread)?;
-    let project = due.owner.project();
-    let settings: Value = ctx
-        .host
+/// What a turn of a project's coordinator needs before its mint: the project's settings, the
+/// coordinator it chose, the caps and the driver of its agent.
+struct Resolved {
+    settings: Value,
+    chosen: LightModel,
+    caps: ProjectCaps,
+    driver: Box<dyn AgentDriver>,
+}
+
+/// Resolves `project`'s coordinator on this box, shared by the checklist sweep's `host_turn` and the
+/// relayer: the setting, its agent (in the registry, enabled, not switched off here), the caps and
+/// the driver, refused in that order.
+async fn resolve_turn<H: WorkerHost>(
+    kit: &Kit<H>,
+    host: &H,
+    project: ProjectId,
+) -> Result<Resolved, Skip> {
+    let settings: Value = host
         .project_settings(project)
         .await
         .map_err(|err| Skip::Unread(err.to_string()))?
@@ -246,7 +248,42 @@ async fn host_turn<H: WorkerHost, P: ReplySink>(
         .drivers
         .driver_for(&summary.agent, summary.on_box.as_ref())
         .map_err(|err| Skip::NoDriver(err.to_string()))?;
-    let times = LeaseTimes::from_app(&kit.app);
+    Ok(Resolved {
+        settings,
+        chosen,
+        caps,
+        driver,
+    })
+}
+
+/// The lease a turn minted by this process holds on `box_id`.
+fn turn_lease<H: WorkerHost>(kit: &Kit<H>, box_id: BoxId) -> TurnLease {
+    TurnLease {
+        owner: kit.owner,
+        box_id,
+        ttl: LeaseTimes::from_app(&kit.app).ttl,
+    }
+}
+
+/// S7: resolves the owner's coordinator, mints the turn under this process's lease and drives it.
+async fn host_turn<H: WorkerHost, P: ReplySink>(
+    ctx: &TaskCtx<H, P>,
+    box_id: BoxId,
+    due: &ChecklistDue,
+) -> Result<(), Skip> {
+    let shared = &ctx.shared;
+    if shared.coordinator_root.is_none() {
+        return Err(Skip::NoRoot);
+    }
+    let kit = Kit::read(shared, &ctx.host, false)
+        .await
+        .map_err(Skip::Unread)?;
+    let Resolved {
+        settings,
+        chosen,
+        caps,
+        driver,
+    } = resolve_turn(&kit, &ctx.host, due.owner.project()).await?;
 
     let spec = CoordinatorRunSpec::mint(
         due.owner,
@@ -255,11 +292,7 @@ async fn host_turn<H: WorkerHost, P: ReplySink>(
         chosen.agent_id,
         chosen.model.clone(),
     );
-    let lease = TurnLease {
-        owner: kit.owner,
-        box_id,
-        ttl: times.ttl,
-    };
+    let lease = turn_lease(&kit, box_id);
     match kit
         .writer
         .start_coordinator_turn(&spec, lease, Some(due.run))
@@ -302,7 +335,10 @@ async fn host_turn<H: WorkerHost, P: ReplySink>(
 /// way out closes the turn the caller minted. It takes the shared state and not a `TaskCtx` because
 /// it uses only `shared` and `kit`, so `kit` can move into a spawned task; the summary agent is
 /// looked up in `kit` by `summary_agent`. `label` names the turn in the debug lines.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the two callers hold these apart: the sweep's row and the relayer's task share no struct"
+)]
 async fn drive_minted<H: WorkerHost, P: ReplySink>(
     shared: &Arc<Shared<P>>,
     kit: Kit<H>,
@@ -321,6 +357,7 @@ async fn drive_minted<H: WorkerHost, P: ReplySink>(
 ) {
     let project = owner.project();
     let times = LeaseTimes::from_app(&kit.app);
+    // An invariant guard: both callers checked the root and the agent before the mint.
     let (Some(root), Some(summary)) = (
         shared.coordinator_root.as_deref(),
         kit.agents.get(&summary_agent),
@@ -472,9 +509,49 @@ pub(super) struct RuntimeRelayer<H: WorkerHost, P: ReplySink> {
     pub(super) generation: u64,
 }
 
+/// A relayed turn's refusal in words: the setting, agent or driver a relay cannot use is "no agent"
+/// (the relayer's sentence names the project), a read or caps failure is its own sentence.
+fn relay_refusal(skip: Skip, slug: &str) -> String {
+    match skip {
+        Skip::Unread(why) | Skip::BadCaps(why) => why,
+        Skip::NoSetting
+        | Skip::NoAgent
+        | Skip::Disabled
+        | Skip::SwitchedOff
+        | Skip::NoDriver(_) => relay_has_no_agent(slug),
+        // Not answered by `resolve_turn`.
+        Skip::NoRoot | Skip::Live | Skip::Checklisted => skip.to_string(),
+    }
+}
+
 impl<H: WorkerHost, P: ReplySink> RuntimeRelayer<H, P> {
     fn moved(&self) -> bool {
         self.shared.server.load(Ordering::SeqCst) != self.generation
+    }
+
+    /// After the mint: when the server moved or the runtime closed, the minted turn is closed
+    /// `cancelled` here and the refusal is the sentence for why, so no turn is left `running` under
+    /// this process's lease with no task to end it.
+    async fn close_if_stale<S: WorkerStore>(
+        &self,
+        store: &S,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+    ) -> Result<(), String> {
+        let why = if self.moved() {
+            STARTER_SERVER_MOVED
+        } else if self.shared.walks.closed() {
+            PREEMPTED
+        } else {
+            return Ok(());
+        };
+        if let Err(err) = store
+            .finish_coordinator_turn(spec.run_id, lease.owner, RunStatus::Cancelled, None)
+            .await
+        {
+            tracing::warn!(%err, run = %spec.run_id, "a stale relayed turn was not closed");
+        }
+        Err(why.to_owned())
     }
 
     /// The refusals before the mint write nothing; the turn is driven after it, on its own task.
@@ -494,6 +571,10 @@ impl<H: WorkerHost, P: ReplySink> RuntimeRelayer<H, P> {
         if shared.coordinator_root.is_none() {
             return Err("this process has no coordinator directory".to_owned());
         }
+        // A turn without tools cannot propose (as the checklist sweep opens none).
+        if shared.tools.is_none() {
+            return Err("this process has no tool host".to_owned());
+        }
         let kit = Kit::read(shared, &self.host, false).await?;
         let row = kit
             .writer
@@ -501,23 +582,14 @@ impl<H: WorkerHost, P: ReplySink> RuntimeRelayer<H, P> {
             .await
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("project {project} is gone"))?;
-        let no_agent = || relay_has_no_agent(&row.slug);
-        let settings: Value = self
-            .host
-            .project_settings(project)
+        let Resolved {
+            settings,
+            chosen,
+            caps,
+            driver,
+        } = resolve_turn(&kit, &self.host, project)
             .await
-            .map_err(|err| err.to_string())?
-            .ok_or_else(no_agent)?;
-        let chosen = resolve_coordinator(Some(&settings)).ok_or_else(no_agent)?;
-        let summary = kit.agents.get(&chosen.agent_id).ok_or_else(no_agent)?;
-        if !summary.agent.enabled || summary.user_off {
-            return Err(no_agent());
-        }
-        let caps = ProjectCaps::from_settings(&settings).map_err(|err| err.to_string())?;
-        let driver = kit
-            .drivers
-            .driver_for(&summary.agent, summary.on_box.as_ref())
-            .map_err(|_| no_agent())?;
+            .map_err(|skip| relay_refusal(skip, &row.slug))?;
         let from_key = kit
             .writer
             .project(from.owner.project())
@@ -541,20 +613,22 @@ impl<H: WorkerHost, P: ReplySink> RuntimeRelayer<H, P> {
             chosen.model.clone(),
         )
         .relayed_by(from.run);
-        let lease = TurnLease {
-            owner: kit.owner,
-            box_id: kit.box_id,
-            ttl: LeaseTimes::from_app(&kit.app).ttl,
-        };
+        let lease = turn_lease(&kit, kit.box_id);
         match kit.writer.start_coordinator_turn(&spec, lease, None).await {
             Ok(TurnStart::Started) => {}
             Ok(TurnStart::Live { .. }) => return Err(relay_target_busy(&row.slug)),
-            // Only a checklist start names a graph run.
-            Ok(TurnStart::Checklisted { .. }) => return Err(Skip::Checklisted.to_string()),
+            // Only a checklist start names a graph run: a relay start is never answered with one.
+            Ok(TurnStart::Checklisted { .. }) => {
+                return Err("a relayed turn was answered as a checklist turn".to_owned());
+            }
             // A relay refusal is the store's sentence as it is (S2).
             Err(StoreError::Constraint(sentence)) => return Err(sentence),
             Err(err) => return Err(err.to_string()),
         }
+        // Minted: from here on every way out closes the turn. The runtime may have closed or the
+        // server moved while the parts were written; a task spawned now could be missed by
+        // shutdown's drain, so the turn is closed here instead of driven (review F1).
+        self.close_if_stale(&kit.writer, &spec, lease).await?;
 
         let opened = RelayedOpened {
             run: spec.run_id,
@@ -605,17 +679,20 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use chrono::TimeDelta;
     use htui_agent::registry::DriverFactory;
     use htui_core::fixtures::ids;
-    use htui_core::model::{CoordinatorOwner, RunId};
-    use htui_core::store::MemStore;
+    use htui_core::model::{
+        CoordinatorOwner, CoordinatorRunSpec, ProjectId, RunId, RunStatus, TurnLease, TurnStart,
+    };
+    use htui_core::store::{MemStore, ReadStore as _, WriteStore as _};
     use htui_orch::fake::{FakeIsolator, FakeToolHost, FakeVerifier};
     use htui_orch::tools::{RelayFrom, ToolHost};
     use htui_store::Backend;
 
-    use super::{Skip, checklist_sweep};
+    use super::{RuntimeRelayer, Skip, checklist_sweep, relay_refusal};
     use crate::runtime::{RunRuntime, TaskCtx};
-    use crate::{PREEMPTED, ReplySink, RunReply};
+    use crate::{PREEMPTED, ReplySink, RunReply, STARTER_SERVER_MOVED};
 
     /// The answers nobody reads.
     #[derive(Debug, Clone, Default)]
@@ -733,6 +810,143 @@ mod tests {
             Err(PREEMPTED.to_owned())
         );
         assert_eq!(tracked(&closed), 0, "no task was started");
+    }
+
+    /// Review F11: a runtime with a coordinator directory but no tool host opens no relayed turn
+    /// (it could not propose), and refuses before it reads or writes anything.
+    #[tokio::test]
+    async fn a_relayer_without_a_tool_host_refuses_before_minting() {
+        let root = tempfile::tempdir().expect("a root");
+        let toolless = runtime().with_coordinator_root(root.path().to_owned());
+        let store = MemStore::demo();
+        let relayer = toolless.turn_relayer(Backend::memory(store.clone()));
+        let from = RelayFrom {
+            run: RunId::new(),
+            owner: CoordinatorOwner::Workspace {
+                workspace: ids::WORKSPACE_PLATFORM,
+                scope_row: ids::PROJECT_SCOPE_PLATFORM,
+            },
+            user: ids::USER,
+        };
+        assert_eq!(
+            relayer
+                .relay(from, ids::PROJECT_HTUI, "hi".to_owned())
+                .await,
+            Err("this process has no tool host".to_owned())
+        );
+        assert_eq!(tracked(&toolless), 0, "no task was started");
+        assert!(
+            store
+                .relayed_turns(ids::PROJECT_SCOPE_PLATFORM, 5)
+                .await
+                .expect("the read answers")
+                .is_empty(),
+            "nothing was minted"
+        );
+    }
+
+    /// Review F1: the check after the mint. A runtime that closed, or a server that moved, between
+    /// the refusals and the mint leaves no turn `running`: it is closed `cancelled` and the
+    /// refusal says why. (The window is between two store awaits of `open`, which a test cannot
+    /// force; this pins what the check does when it fires.)
+    #[tokio::test]
+    async fn a_turn_minted_into_a_closed_runtime_or_a_moved_server_is_closed_cancelled() {
+        async fn minted(store: &MemStore, project: ProjectId) -> (CoordinatorRunSpec, TurnLease) {
+            let spec = CoordinatorRunSpec::mint(
+                CoordinatorOwner::Project(project),
+                ids::BOX,
+                ids::USER,
+                ids::AGENT_CLAUDE,
+                "sonnet".to_owned(),
+            );
+            let lease = TurnLease {
+                owner: uuid::Uuid::now_v7(),
+                box_id: ids::BOX,
+                ttl: TimeDelta::minutes(10),
+            };
+            assert_eq!(
+                store
+                    .start_coordinator_turn(&spec, lease, None)
+                    .await
+                    .expect("the turn starts"),
+                TurnStart::Started
+            );
+            (spec, lease)
+        }
+        async fn status(store: &MemStore, spec: &CoordinatorRunSpec) -> RunStatus {
+            store
+                .run(spec.run_id)
+                .await
+                .expect("the read answers")
+                .expect("the run")
+                .status
+        }
+        let store = MemStore::demo();
+        let host = Backend::memory(store.clone());
+
+        // Nothing stale: the turn stays running.
+        let live = runtime();
+        let relayer = RuntimeRelayer {
+            shared: Arc::clone(&live.shared),
+            host: host.clone(),
+            generation: live.shared.server.load(Ordering::SeqCst),
+        };
+        let (spec, lease) = minted(&store, ids::PROJECT_HTUI).await;
+        assert_eq!(relayer.close_if_stale(&store, &spec, lease).await, Ok(()));
+        assert_eq!(status(&store, &spec).await, RunStatus::Running);
+
+        // The server moved.
+        let mut moved = runtime();
+        let relayer = RuntimeRelayer {
+            shared: Arc::clone(&moved.shared),
+            host: host.clone(),
+            generation: moved.shared.server.load(Ordering::SeqCst),
+        };
+        moved.forget_server();
+        let (spec, lease) = minted(&store, ids::PROJECT_AGY).await;
+        assert_eq!(
+            relayer.close_if_stale(&store, &spec, lease).await,
+            Err(STARTER_SERVER_MOVED.to_owned())
+        );
+        assert_eq!(status(&store, &spec).await, RunStatus::Cancelled);
+
+        // The runtime closed.
+        let mut closed = runtime();
+        let relayer = RuntimeRelayer {
+            shared: Arc::clone(&closed.shared),
+            host,
+            generation: closed.shared.server.load(Ordering::SeqCst),
+        };
+        closed.shutdown(Duration::from_secs(1)).await;
+        let (spec, lease) = minted(&store, ids::PROJECT_VULKAN).await;
+        assert_eq!(
+            relayer.close_if_stale(&store, &spec, lease).await,
+            Err(PREEMPTED.to_owned())
+        );
+        assert_eq!(status(&store, &spec).await, RunStatus::Cancelled);
+    }
+
+    /// Review F2, F9: a relayed turn's refusal for each reason `resolve_turn` gives.
+    #[test]
+    fn a_relay_refusal_names_the_project_for_an_unusable_agent_and_passes_a_read_through() {
+        let no_agent = htui_orch::tools::relay_has_no_agent("api");
+        for skip in [
+            Skip::NoSetting,
+            Skip::NoAgent,
+            Skip::Disabled,
+            Skip::SwitchedOff,
+            Skip::NoDriver("no adapter".to_owned()),
+        ] {
+            assert_eq!(relay_refusal(skip, "api"), no_agent);
+        }
+        assert_eq!(
+            relay_refusal(Skip::Unread("down".to_owned()), "api"),
+            "down"
+        );
+        assert_eq!(
+            relay_refusal(Skip::BadCaps("a cap".to_owned()), "api"),
+            "a cap"
+        );
     }
 
     #[test]

@@ -1573,6 +1573,44 @@ async fn a_workspace_coordinators_enqueue_names_its_workspace() {
     assert_eq!(starter.calls(), [(item, Some(ids::WORKSPACE_PLATFORM))]);
 }
 
+/// MOD-136 M4 review F3: the widened below set (`projects_below`) widens `item_enqueue` with it. A
+/// workspace coordinator asks to start a run of any member project's item, and the starter is called
+/// with the workspace; a person still allows the permission card first. A project outside the
+/// workspace stays refused, and the starter is never called for it.
+#[tokio::test]
+async fn a_workspace_coordinators_enqueue_reaches_a_member_projects_item_and_no_other() {
+    let store = MemStore::demo();
+    let starter = Recording::answering(Ok(RunId::new()));
+    let host = host_with_starter(&store, &starter);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, PLATFORM).await).await;
+
+    let answer = ok(&call(
+        &mut client,
+        "item_enqueue",
+        json!({"key": "agy:ANA-1", "reason": "Start it."}),
+    )
+    .await);
+    assert_eq!(answer["item"], "agy:ANA-1");
+    assert_eq!(
+        starter.calls(),
+        [(ids::AGY_ANA_1, Some(ids::WORKSPACE_PLATFORM))],
+        "a member project's item is started with the workspace"
+    );
+
+    let outside = call(
+        &mut client,
+        "item_enqueue",
+        json!({"key": "vulkan-tutorials:FEAT-1", "reason": "Start it."}),
+    )
+    .await;
+    let said = refused(&outside).to_owned();
+    assert!(
+        said.contains("vulkan-tutorials"),
+        "a project outside the workspace is refused by name: {said}"
+    );
+    assert_eq!(starter.calls().len(), 1, "the starter was not called again");
+}
+
 /// S9: the starter's refusal is the engine's sentence, answered as `refused: <sentence>`.
 #[tokio::test]
 async fn item_enqueue_answers_the_starters_refusal_as_it_wrote_it() {

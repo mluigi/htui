@@ -421,27 +421,38 @@ pub(super) async fn relayed_turns_list_the_owners_relays_newest_first_and_no_pro
         Vec::new(),
         "{CASE}: a project's own coordinator relayed to nobody"
     );
-    // S7: a turn's listing is ids, status, times and one sentence; its field set is the whole answer.
-    let shown = format!("{:?}", all[0]);
-    for field in [
-        "run",
-        "step",
-        "project",
-        "origin",
-        "status",
-        "started_at",
-        "finished_at",
-        "failure",
-    ] {
-        assert!(
-            shown.contains(&format!("{field}:")),
-            "{CASE}: the listing names `{field}`: {shown}"
-        );
-    }
+    // S7: a turn's listing is ids, status, times and one sentence. The destructuring names every
+    // field of `RelayedTurn`, so a field that could carry proposal text breaks this build, and the
+    // two rows show what each field holds for a running relay and for a failed one.
+    let RelayedTurn {
+        run,
+        step,
+        project,
+        origin: from,
+        status,
+        started_at: _,
+        finished_at,
+        failure,
+    } = &all[0];
     assert_eq!(
-        shown.matches(": ").count(),
-        8,
-        "{CASE}: and nothing else: {shown}"
+        (*run, *step, *project, *from, *status),
+        (
+            third.run_id,
+            third.step_id,
+            ids::PROJECT_HTUI,
+            origin.run_id,
+            RunStatus::Running
+        ),
+        "{CASE}: a running relay lists its ids and status"
+    );
+    assert_eq!(
+        (finished_at.is_some(), failure.as_deref()),
+        (false, None),
+        "{CASE}: a running relay has no end and no sentence"
+    );
+    assert!(
+        failed.finished_at.is_some(),
+        "{CASE}: a failed relay lists when it ended"
     );
 }
 

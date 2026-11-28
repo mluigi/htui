@@ -6,6 +6,9 @@
 //! `WorkerStore::create_run` itself, which skips the engine's checks: it resolves the key below
 //! the coordinator ([`below`]) and hands the item to the host's
 //! [`RunStarter`](htui_orch::tools::RunStarter), whose refusal sentence it answers as written.
+//! The below set is the coordinator's reach: a workspace coordinator's covers its scope row and
+//! every member project (MOD-136 M4), so it may ask for a run of a member project's item, with the
+//! workspace; a person still allows each request.
 //!
 //! Advertised to a coordinator turn on a host built with a starter alone
 //! ([`McpHost::with_starter`](crate::McpHost::with_starter)); no production host sets one before
