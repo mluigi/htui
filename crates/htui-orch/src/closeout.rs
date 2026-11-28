@@ -132,7 +132,9 @@ impl fmt::Debug for ProposedCitation {
 
 /// MOD-136 M2 S5: of `proposals`, the newest pending one (by `(created_at, id)`) of each
 /// `suspect` citation's `(requirement, kind)`, in `suspect`'s order. A proposal for a citation
-/// that is no longer suspect, or that is decided, is dropped.
+/// that is no longer suspect, or that is decided, is dropped, and so is one read at another
+/// version than the one the citation's requirement stands at now (`version_seen`): the checklist
+/// would show a re-confirm of a text the coordinator never read.
 #[must_use]
 pub fn proposed_citations(
     suspect: &[ItemCitation],
@@ -147,6 +149,7 @@ pub fn proposed_citations(
                     proposal.status == DraftStatus::Pending
                         && proposal.requirement_id == citation.requirement.id
                         && proposal.kind == citation.kind
+                        && proposal.version_seen == citation.requirement.version
                 })
                 .max_by_key(|proposal| (proposal.created_at, proposal.id))
                 .map(|proposal| ProposedCitation {
@@ -1680,6 +1683,52 @@ mod tests {
         assert!(
             proposed_citations(&suspect, &[]).is_empty(),
             "nothing proposed"
+        );
+    }
+
+    /// MOD-136 M2 F2: a proposal read at another version than the one the citation's requirement
+    /// stands at now is dropped; of two pending proposals the newest read at that version wins, a
+    /// stale one newer than it or not.
+    #[test]
+    fn a_proposal_read_at_another_version_is_dropped() {
+        use htui_core::fixtures::ids;
+        let suspect = [suspect_citation(ids::REQ_ENT_1, CitationKind::Addresses)];
+        let head = suspect[0].requirement.version;
+        let read_at = |n: u128, hour: u32, version: i32| CitationProposal {
+            version_seen: version,
+            ..citation_proposal(
+                n,
+                ids::REQ_ENT_1,
+                CitationKind::Addresses,
+                hour,
+                DraftStatus::Pending,
+            )
+        };
+        for version in [head - 1, head + 1] {
+            assert!(
+                proposed_citations(&suspect, &[read_at(1, 9, version)]).is_empty(),
+                "read at {version}, the requirement stands at {head}"
+            );
+        }
+        let rationales = |proposals: &[CitationProposal]| -> Vec<String> {
+            proposed_citations(&suspect, proposals)
+                .into_iter()
+                .map(|shown| shown.rationale)
+                .collect()
+        };
+        assert_eq!(
+            rationales(&[read_at(1, 9, head), read_at(2, 12, head - 1)]),
+            ["rationale 1"],
+            "the stale one is newer, and still dropped"
+        );
+        assert_eq!(
+            rationales(&[
+                read_at(1, 9, head),
+                read_at(2, 12, head - 1),
+                read_at(3, 11, head),
+            ]),
+            ["rationale 3"],
+            "the newest of those read at the head"
         );
     }
 

@@ -1358,6 +1358,86 @@ async fn close_out_preview_drops_a_proposal_for_a_citation_no_longer_suspect() {
     );
 }
 
+/// MOD-136 M2 F2 (S5): a proposal read at a version the requirement has since left is not shown,
+/// the checklist would present a re-confirm of a text the coordinator never read; one read at the
+/// new head is.
+#[tokio::test]
+async fn close_out_preview_drops_a_proposal_read_at_a_version_the_requirement_has_left() {
+    let harness = Harness::new().await;
+    let step = coordinator_step(&harness).await;
+    harness_engine!(harness.orch, engine);
+    let version = ana_1_ent_1(&harness).await.requirement.version;
+    harness
+        .orch
+        .store
+        .propose_citation(
+            StepFence::Unleased,
+            ent_1_proposal(step, CitationAction::Reconfirm, version, "the old text"),
+        )
+        .await
+        .expect("a suspect citation read at its head");
+    let amended = harness
+        .orch
+        .store
+        .amend_requirement(
+            ids::REQ_ENT_1,
+            version,
+            htui_core::model::RequirementPatch {
+                body: Some("Every entity carries a key.".to_owned()),
+                rationale: None,
+                priority: None,
+                author_id: ids::USER,
+                box_id: Some(ids::BOX),
+                reason: "amended".to_owned(),
+            },
+            ids::HTUI_FEAT_3,
+        )
+        .await
+        .expect("the amend answers");
+    assert!(matches!(
+        amended,
+        htui_core::model::RequirementUpdate::Updated(_)
+    ));
+
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(
+        preview.checklist.suspect.len(),
+        1,
+        "the citation is still suspect"
+    );
+    assert!(
+        preview.citation_proposals.is_empty(),
+        "{:?}",
+        preview.citation_proposals
+    );
+
+    harness
+        .orch
+        .store
+        .propose_citation(
+            StepFence::Unleased,
+            ent_1_proposal(step, CitationAction::Reconfirm, version + 1, "the new text"),
+        )
+        .await
+        .expect("a suspect citation read at its head");
+    let preview = engine
+        .close_out_preview(ids::HTUI_ANA_1)
+        .await
+        .expect("an open item with no live run");
+    assert_eq!(
+        preview
+            .citation_proposals
+            .iter()
+            .map(|shown| shown.rationale.as_str())
+            .collect::<Vec<_>>(),
+        ["the new text"],
+        "the one read at the head the requirement stands at"
+    );
+}
+
 /// MOD-136 M2 T4 (S5): an amend proposal carries its requirement draft's reference.
 #[tokio::test]
 async fn close_out_preview_names_an_amend_proposals_draft() {

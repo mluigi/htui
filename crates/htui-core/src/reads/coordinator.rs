@@ -12,8 +12,11 @@
 //! answers through `scrubbed_read`.
 //!
 //! Paging is by an opaque cursor that names the last row handed out (`r:<item>`, `w:<row>`), not
-//! by an offset: both lists move as runs finish, and a cursor that names a row no longer listed is
-//! refused as `item_read`'s `runs:<id>` cursor is, so a page never repeats or skips silently.
+//! by an offset: both lists move as runs finish. A cursor that names a row no longer listed is
+//! refused as `item_read`'s `runs:<id>` cursor is, so a page never restarts silently at the
+//! wrong place. What a cursor does not promise is a stable order: `runs_below` sorts by attention
+//! state, which changes between calls, so a row whose state changes between two pages may repeat
+//! or move past the cursor and be skipped.
 
 use std::collections::HashMap;
 
