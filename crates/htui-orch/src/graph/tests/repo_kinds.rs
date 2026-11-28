@@ -1,4 +1,5 @@
 //! The `repo_kinds` module of `tests`.
+#![cfg(test)]
 
 use htui_core::fixtures::ids;
 use htui_core::model::{

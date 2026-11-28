@@ -1,4 +1,5 @@
 //! Release and reacquire of a step's guards.
+#![cfg(test)]
 
 use super::*;
 

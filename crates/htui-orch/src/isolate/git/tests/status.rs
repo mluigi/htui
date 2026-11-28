@@ -1,4 +1,5 @@
 //! The `status` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

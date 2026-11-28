@@ -1,4 +1,5 @@
 //! The `library_graphs` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

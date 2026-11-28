@@ -1,4 +1,5 @@
 //! The `refs` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

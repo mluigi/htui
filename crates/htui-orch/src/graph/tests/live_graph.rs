@@ -1,4 +1,5 @@
 //! The `live_graph` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

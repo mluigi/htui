@@ -1,4 +1,5 @@
 //! The `worktrees` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

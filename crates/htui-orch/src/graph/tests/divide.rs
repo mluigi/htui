@@ -1,4 +1,5 @@
 //! The `divide` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

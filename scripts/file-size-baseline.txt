@@ -17,6 +17,13 @@
 3372	crates/htui-orch/src/command.rs
 3923	crates/htui-orch/src/gate.rs
 6318	crates/htui-orch/tests/it/gix_isolator.rs
+4311	crates/htui-store/src/vector.rs
+3353	crates/htui-store/src/writer.rs
+5721	crates/htui-store/tests/it/cache.rs
+16106	crates/htui-store/tests/it/migrations.rs
+17461	crates/htui-store/tests/it/pg_criteria.rs
+4787	crates/htui-worker/src/views.rs
+3023	crates/htui-worker/tests/it/auto_queue.rs
 4354	crates/htui/src/app/state.rs
 3375	crates/htui/src/app/update.rs
 4681	crates/htui/src/concepts.rs
@@ -34,11 +41,6 @@
 3071	crates/htui/src/ui/tabs/skills/templates.rs
 3304	crates/htui/src/ui/tabs/workspaces/mod.rs
 3758	crates/htui/src/ui/tabs/workspaces/requirements/new.rs
-4311	crates/htui-store/src/vector.rs
-3353	crates/htui-store/src/writer.rs
-5721	crates/htui-store/tests/it/cache.rs
-16106	crates/htui-store/tests/it/migrations.rs
-17461	crates/htui-store/tests/it/pg_criteria.rs
 4541	crates/htui/tests/it/backlog.rs
 4836	crates/htui/tests/it/box_settings.rs
 5632	crates/htui/tests/it/hierarchy.rs
@@ -48,5 +50,3 @@
 7108	crates/htui/tests/it/settings.rs
 3744	crates/htui/tests/it/skills.rs
 3891	crates/htui/tests/it/target_settings.rs
-4787	crates/htui-worker/src/views.rs
-3023	crates/htui-worker/tests/it/auto_queue.rs

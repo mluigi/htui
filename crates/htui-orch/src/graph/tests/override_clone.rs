@@ -1,4 +1,5 @@
 //! The `override_clone` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

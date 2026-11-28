@@ -1,4 +1,5 @@
 //! The per-repo admin lock and concurrent prepares.
+#![cfg(test)]
 
 use super::*;
 

@@ -1,4 +1,5 @@
 //! Tests of `git`.
+#![cfg(test)]
 
 use std::ffi::OsStr;
 use std::path::PathBuf;

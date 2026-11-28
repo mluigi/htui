@@ -1,4 +1,5 @@
 //! Tests of `vector_sync`.
+#![cfg(test)]
 
 use super::*;
 use crate::vector::{MemVectorStore, SearchQuery, memory_point_id, note_point_id, plan_point_id};

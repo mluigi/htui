@@ -1,4 +1,5 @@
 //! The `toolbox_freeze` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

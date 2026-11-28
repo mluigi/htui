@@ -1,4 +1,5 @@
 //! Premerge in a worktree, a copy or in place, and the unmerged check.
+#![cfg(test)]
 
 use super::*;
 

@@ -1,4 +1,5 @@
 //! The `fan_out` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

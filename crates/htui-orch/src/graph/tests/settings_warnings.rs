@@ -1,4 +1,5 @@
 //! The `settings_warnings` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

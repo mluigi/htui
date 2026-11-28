@@ -1,4 +1,5 @@
 //! The `override_adoption` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

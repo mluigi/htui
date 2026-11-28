@@ -1,4 +1,5 @@
 //! Reconcile of a winner into the primary.
+#![cfg(test)]
 
 use super::*;
 

@@ -1,4 +1,5 @@
 //! Reset of a run's trees back to a base.
+#![cfg(test)]
 
 use super::*;
 

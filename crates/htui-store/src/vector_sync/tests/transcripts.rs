@@ -1,4 +1,5 @@
 //! The `transcripts` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

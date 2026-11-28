@@ -1,4 +1,5 @@
 //! Tests of the in-memory fakes.
+#![cfg(test)]
 
 use std::collections::BTreeMap;
 

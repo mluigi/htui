@@ -1,4 +1,5 @@
 //! The `resolve_chain` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

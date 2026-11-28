@@ -1,4 +1,5 @@
 //! The `frozen_bounds` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

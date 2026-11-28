@@ -1,4 +1,5 @@
 //! The `process` topic of `tests`.
+#![cfg(test)]
 
 use super::*;
 

@@ -1,4 +1,5 @@
 //! Prepare, capture and cleanup of worktree, copy and local steps.
+#![cfg(test)]
 
 use super::*;
 

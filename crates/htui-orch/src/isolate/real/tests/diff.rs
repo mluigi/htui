@@ -1,4 +1,5 @@
 //! The diff of a step across repos.
+#![cfg(test)]
 
 use super::*;
 

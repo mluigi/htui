@@ -1,4 +1,5 @@
 //! Slot bases, candidates and shared-serialized siblings.
+#![cfg(test)]
 
 use super::*;
 

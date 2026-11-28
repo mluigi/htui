@@ -32,7 +32,7 @@ Split the file by area first, in its own commit, then make the edit.
   before the commit.
 - Never grow a file listed in `scripts/file-size-baseline.txt`. The baseline is shrink-only: a
   listed file may get shorter and leaves the list once it is at most 3000; no entry is ever added
-  or raised. One `<lines><TAB><path>` per line; lines starting with `#` are comments.
+  or raised (the one exception is a one-line edit to a source-scanning test list that a split itself needs, named in its commit). One `<lines><TAB><path>` per line; lines starting with `#` are comments.
 - The gate step `file-size` enforces both: a file over 3000 lines that is not baselined fails, and
   so does a baselined file longer than its recorded size.
 

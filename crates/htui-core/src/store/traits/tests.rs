@@ -1,4 +1,5 @@
 //! Tests of `traits`.
+#![cfg(test)]
 
 use super::{
     LIVE_RUN_STATUSES, checklist_turn_needs_a_graph_run, coordinator_turn_interrupted,
