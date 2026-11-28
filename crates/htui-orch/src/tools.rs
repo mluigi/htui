@@ -174,11 +174,13 @@ impl ToolLease {
 /// MOD-152 D9: `command_start` runs one too and `command_cancel` ends one, so both ask;
 /// `command_wait` and `command_output_read` run nothing and are pre-approved.
 /// MOD-136 M2 S9: `item_enqueue` starts a run, so a person allows it (ANA-34 §7.1).
-pub const ASKING_TOOLS: [&str; 5] = [
+/// MOD-136 M4 S5: `coordinator_relay` opens a turn in another project, so a person allows it.
+pub const ASKING_TOOLS: [&str; 6] = [
     "command_run",
     "command_start",
     "command_cancel",
     "item_enqueue",
+    "coordinator_relay",
     "permission_prompt",
 ];
 
@@ -238,6 +240,89 @@ impl RunStarter for LateStarter {
             None => Box::pin(async { Err(STARTER_NOT_READY.to_owned()) }),
         }
     }
+}
+
+/// MOD-136 M4 S5: who relays: the workspace coordinator turn whose `coordinator_relay` call it is,
+/// from the tool's scope (I-1), never from its arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayFrom {
+    /// The relaying turn's run.
+    pub run: RunId,
+    /// The relaying turn's owner (a workspace's coordinator).
+    pub owner: CoordinatorOwner,
+    /// The user the relaying turn runs for.
+    pub user: UserId,
+}
+
+/// MOD-136 M4 S5: the turn a relay opened in the target project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayedOpened {
+    /// The new turn's run.
+    pub run: RunId,
+    /// The new turn's step.
+    pub step: StepId,
+}
+
+/// MOD-136 M4 S5: what [`TurnRelayer::relay`] answers: the opened turn, or the refusal sentence.
+pub type RelayFuture<'a> = Pin<Box<dyn Future<Output = Result<RelayedOpened, String>> + Send + 'a>>;
+
+/// MOD-136 M4 S5: the host's way to open a turn in a member project's coordinator for
+/// `coordinator_relay`, so the tool server never reaches the store or a driver. Object-safe,
+/// `Send + Sync`.
+pub trait TurnRelayer: Send + Sync {
+    /// Opens a turn of `project`'s coordinator that reads `text` as information and no consent,
+    /// answering as soon as the turn is minted.
+    ///
+    /// # Errors
+    ///
+    /// The refusal sentence, which `coordinator_relay` answers as `refused: <sentence>`.
+    fn relay(&self, from: RelayFrom, project: ProjectId, text: String) -> RelayFuture<'_>;
+}
+
+/// MOD-136 M4 S5: the `TurnRelayer` a production tool host is built with before the run runtime
+/// exists ([`LateStarter`]'s shape). [`bind`](Self::bind) sets the real one; until then the relay
+/// is refused with [`STARTER_NOT_READY`].
+#[derive(Default)]
+pub struct LateRelayer(std::sync::OnceLock<std::sync::Arc<dyn TurnRelayer>>);
+
+impl LateRelayer {
+    /// Binds `relayer`; `false` (and `relayer` dropped) when one is bound already, which stays.
+    pub fn bind(&self, relayer: std::sync::Arc<dyn TurnRelayer>) -> bool {
+        self.0.set(relayer).is_ok()
+    }
+}
+
+impl core::fmt::Debug for LateRelayer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("LateRelayer")
+            .field(&if self.0.get().is_some() {
+                "bound"
+            } else {
+                "unbound"
+            })
+            .finish()
+    }
+}
+
+impl TurnRelayer for LateRelayer {
+    fn relay(&self, from: RelayFrom, project: ProjectId, text: String) -> RelayFuture<'_> {
+        match self.0.get() {
+            Some(relayer) => relayer.relay(from, project, text),
+            None => Box::pin(async { Err(STARTER_NOT_READY.to_owned()) }),
+        }
+    }
+}
+
+/// MOD-136 M4 S5: the relayer's refusal when `slug`'s project has no usable coordinator agent.
+#[must_use]
+pub fn relay_has_no_agent(slug: &str) -> String {
+    format!("`{slug}` has no coordinator agent: Settings sets one")
+}
+
+/// MOD-136 M4 S5: the relayer's refusal when `slug`'s coordinator has a live turn.
+#[must_use]
+pub fn relay_target_busy(slug: &str) -> String {
+    format!("the `{slug}` coordinator is in a turn: relay again when it ends")
 }
 
 /// MOD-11 R1 M2: `tool` of the MCP server `server` as an agent calls it — and as both transports
@@ -762,9 +847,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        ASKING_TOOLS, EnvPlan, ExtraDirRefusal, McpPlan, McpTools, RunStarter, StartFuture,
-        ToolLease, ToolScope, apply_mcp_tools, frozen_commands, plan_env, plan_mcp, pre_approve,
-        pre_approve_server,
+        ASKING_TOOLS, EnvPlan, ExtraDirRefusal, LateRelayer, McpPlan, McpTools, RelayFrom,
+        RelayFuture, RelayedOpened, RunStarter, STARTER_NOT_READY, StartFuture, ToolLease,
+        ToolScope, TurnRelayer, apply_mcp_tools, frozen_commands, plan_env, plan_mcp, pre_approve,
+        pre_approve_server, relay_has_no_agent, relay_target_busy,
     };
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -927,11 +1013,13 @@ mod tests {
         );
     }
 
-    /// MOD-152 D9, MOD-136 M2 S9: the asking set is exactly the tools that run or stop a command,
-    /// the CLI's own permission channel and the request to start a run (ANA-34 §7.1: a person
-    /// allows it); the two read-only command tools are pre-approved.
+    /// MOD-152 D9, MOD-136 M2 S9, M4 S5: the asking set is exactly the tools that run or stop a
+    /// command, the CLI's own permission channel, the request to start a run and the request to
+    /// open a turn in another project (ANA-34 §7.1: a person allows both); the two read-only
+    /// command tools are pre-approved.
     #[test]
-    fn the_asking_tools_are_the_command_runners_the_permission_channel_and_the_enqueue_request() {
+    fn the_asking_tools_are_the_command_runners_the_permission_channel_the_enqueue_and_the_relay_requests()
+     {
         assert_eq!(
             ASKING_TOOLS,
             [
@@ -939,8 +1027,112 @@ mod tests {
                 "command_start",
                 "command_cancel",
                 "item_enqueue",
+                "coordinator_relay",
                 "permission_prompt"
             ]
+        );
+    }
+
+    /// MOD-136 M4 S5: `coordinator_relay` opens a turn in another project, so a lease that
+    /// advertises it still leaves it to ask while its neighbours are pre-approved.
+    #[test]
+    fn pre_approve_leaves_coordinator_relay_asking() {
+        let mut policy = PermissionPolicy::default();
+        pre_approve(
+            &mut policy,
+            &advertising(&["run_query", "coordinator_relay"]),
+        );
+        let named: Vec<Option<&str>> = policy
+            .rules
+            .iter()
+            .map(|rule| rule.matcher.tool_name.as_deref())
+            .collect();
+        assert_eq!(named, [Some("mcp__htui__run_query")]);
+        assert_eq!(
+            evaluate(
+                &policy,
+                Some(&call("mcp__htui__coordinator_relay")),
+                &options()
+            ),
+            None,
+            "the relay asks"
+        );
+    }
+
+    fn relay_from() -> RelayFrom {
+        RelayFrom {
+            run: htui_core::fixtures::ids::RUN_1,
+            owner: htui_core::model::CoordinatorOwner::Workspace {
+                workspace: htui_core::fixtures::ids::WORKSPACE_PLATFORM,
+                scope_row: htui_core::fixtures::ids::PROJECT_HTUI,
+            },
+            user: htui_core::fixtures::ids::USER,
+        }
+    }
+
+    /// MOD-136 M4 S5: `TurnRelayer` is object safe; a [`LateRelayer`] refuses with
+    /// [`STARTER_NOT_READY`] until bound, then delegates, and a second `bind` answers `false`
+    /// and keeps the first.
+    #[tokio::test]
+    async fn a_late_relayer_refuses_until_bound_then_delegates_and_keeps_the_first() {
+        use htui_core::fixtures::ids;
+
+        struct Opening(htui_core::model::RunId);
+        impl TurnRelayer for Opening {
+            fn relay(
+                &self,
+                from: RelayFrom,
+                project: htui_core::model::ProjectId,
+                text: String,
+            ) -> RelayFuture<'_> {
+                let run = self.0;
+                Box::pin(async move {
+                    assert_eq!(from, relay_from());
+                    assert_eq!(project, ids::PROJECT_HTUI);
+                    assert_eq!(text, "hello");
+                    Ok(RelayedOpened {
+                        run,
+                        step: ids::STEP_PRD,
+                    })
+                })
+            }
+        }
+
+        let late = LateRelayer::default();
+        assert_eq!(format!("{late:?}"), "LateRelayer(\"unbound\")");
+        assert_eq!(
+            late.relay(relay_from(), ids::PROJECT_HTUI, "hello".to_owned())
+                .await,
+            Err(STARTER_NOT_READY.to_owned())
+        );
+
+        assert!(late.bind(Arc::new(Opening(ids::RUN_2))));
+        assert_eq!(format!("{late:?}"), "LateRelayer(\"bound\")");
+        assert!(
+            !late.bind(Arc::new(Opening(ids::RUN_3))),
+            "a second bind is refused"
+        );
+        assert_eq!(
+            late.relay(relay_from(), ids::PROJECT_HTUI, "hello".to_owned())
+                .await,
+            Ok(RelayedOpened {
+                run: ids::RUN_2,
+                step: ids::STEP_PRD
+            }),
+            "the first binding stays"
+        );
+    }
+
+    /// MOD-136 M4 S5: the relayer's two refusal sentences.
+    #[test]
+    fn the_relay_sentences_are_pinned() {
+        assert_eq!(
+            relay_has_no_agent("htui"),
+            "`htui` has no coordinator agent: Settings sets one"
+        );
+        assert_eq!(
+            relay_target_busy("htui"),
+            "the `htui` coordinator is in a turn: relay again when it ends"
         );
     }
 
