@@ -871,7 +871,8 @@ pub trait WriteStore: ReadStore {
     /// `lease_owner = lease.owner`, `lease_box_id = lease.box_id`, `lease_expires_at = <store now> +
     /// lease.ttl` and `checklist_of` on the run. A turn is leased from its first row, so the host
     /// refreshes the lease with [`refresh_lease`](WriteStore::refresh_lease) and fences its writes on
-    /// it, and a host that died leaves a turn the next start or [`reap_coordinator_turns`] closes.
+    /// it, and a host that died leaves a turn the next start or
+    /// [`reap_coordinator_turns`](WriteStore::reap_coordinator_turns) closes.
     ///
     /// Answers, in this order: [`TurnStart::Started`] when the spec's rows are stored, written now or
     /// by an earlier attempt of the same spec; [`TurnStart::Checklisted`] with the turn that names

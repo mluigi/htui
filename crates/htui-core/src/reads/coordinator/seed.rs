@@ -122,7 +122,7 @@ pub async fn seed_facts<S: WorkerStore>(
 /// is skipped, as is every other kind.
 ///
 /// A turn records its whole opening (header, seed, `## ask`) as its `prompt` row, so a `prompt`
-/// row's line is [`ask_of`] that opening, not the opening itself.
+/// row's line is `ask_of` that opening, not the opening itself.
 #[must_use]
 pub fn tail_lines(events: &[SessionEvent]) -> Vec<TailLine> {
     let mut rows: Vec<(i32, TailAuthor, &str)> = events
