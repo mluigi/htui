@@ -6,8 +6,8 @@ boundaries are. This file **explains**; it never legislates. The law lives in
 `SKILL.md`. On any conflict, those win.
 
 This repo is the source of truth for this file, `.claude/rules/workflow-docs.md`,
-`.claude/rules/concept-docs.md` and the two skill directories: edit them here. The two rule files
-have Cline copies under `.clinerules/` (see *Enforcement* below).
+`.claude/rules/concept-docs.md` and the two skill directories: edit them here. Each rule file
+has a Cline copy under `.clinerules/` (see *Enforcement* below).
 
 ## The two commands
 

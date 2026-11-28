@@ -279,7 +279,7 @@ step_file_size() {
         base["$p"]=$((10#${BASH_REMATCH[1]}))
     done < "$FILE_SIZE_BASELINE"
     local listing
-    listing="$(git -C "$REPO_ROOT" ls-files -co --exclude-standard -- 'crates/*.rs')" \
+    listing="$(git -C "$REPO_ROOT" -c core.quotePath=false ls-files -co --exclude-standard -- 'crates/*.rs')" \
         || { echo "file-size: git ls-files failed in $REPO_ROOT"; return 1; }
     while IFS= read -r f; do
         [[ -n "$f" && -f "$REPO_ROOT/$f" ]] || continue

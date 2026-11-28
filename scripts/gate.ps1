@@ -279,7 +279,7 @@ function Step-FileSize {
         Write-Host "file-size: no baseline at $($script:FileSizeBaseline)"
         return $Fail
     }
-    $base = @{}
+    $base = [hashtable]::new([StringComparer]::Ordinal)
     foreach ($line in [IO.File]::ReadAllLines($script:FileSizeBaseline)) {
         if ($line -eq '' -or $line.StartsWith('#')) { continue }
         if ($line -notmatch '^([0-9]+)\t(.+)$') {
@@ -295,12 +295,12 @@ function Step-FileSize {
         }
         $base[$p] = [int]$Matches[1]
     }
-    $listing = @(& git -C $script:FileSizeRoot ls-files -co --exclude-standard -- 'crates/*.rs')
+    $listing = @(& git -C $script:FileSizeRoot -c core.quotePath=false ls-files -co --exclude-standard -- 'crates/*.rs')
     if ($LASTEXITCODE -ne 0) {
         Write-Host "file-size: git ls-files failed in $($script:FileSizeRoot)"
         return $Fail
     }
-    $now = @{}
+    $now = [hashtable]::new([StringComparer]::Ordinal)
     foreach ($f in $listing) {
         $full = Join-Path $script:FileSizeRoot $f
         if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
@@ -313,7 +313,7 @@ function Step-FileSize {
         if ($n -le $cap) { continue }
         $over++
         if (-not $base.ContainsKey($f)) {
-            Write-Host "file-size: $f has $n lines, over the cap of $cap: split it by area (rule rust-file-size)"
+            Write-Host "file-size: $f has $n lines, over the cap of ${cap}: split it by area (rule rust-file-size)"
             $bad++
         } elseif ($n -gt $base[$f]) {
             Write-Host "file-size: $f grew from $($base[$f]) to $n lines: split before adding"
@@ -325,10 +325,10 @@ function Step-FileSize {
     $baseKeys = [string[]]@($base.Keys); [Array]::Sort($baseKeys, [StringComparer]::Ordinal)
     foreach ($f in $baseKeys) {
         if (-not $now.ContainsKey($f)) {
-            Write-Host "file-size: stale baseline entry $f: the file is missing, delete the entry"
+            Write-Host "file-size: stale baseline entry ${f}: the file is missing, delete the entry"
             $bad++
         } elseif ($now[$f] -le $cap) {
-            Write-Host "file-size: stale baseline entry $f: now $($now[$f]) lines, at most the cap of $cap, delete the entry"
+            Write-Host "file-size: stale baseline entry ${f}: now $($now[$f]) lines, at most the cap of $cap, delete the entry"
             $bad++
         }
     }
