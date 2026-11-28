@@ -119,6 +119,7 @@ and the gate step green; after M5 the baseline is empty.
   is untouched (nothing is inlined across a module boundary at `opt-level = 0`); a stack overflow seen in a check is compared against the base first.
 - **D9 — An indivisible item over 2,500 lines** (one function, one trait body, one table) cannot be cut by area. The task stops at its last commit and
   reports the item, its size and the nearest seam; the maintainer decides (PRD Q2 allows no exemption).
+  **Decision (maintainer, 2026-11-28, T12):** `WriteStore` in `htui-core/src/store/traits.rs` is one trait of about 3,700 lines. It moves whole to `store/traits/write_store.rs` and is the one baseline entry that stays after M5 (a comment line above it gives the reason). A follow-up item decomposes it into area subtraits. The rule `rust-file-size.md` gains a sentence naming this single exception.
 - **D10 — Commits.** One per file: `refactor(<crate>): CLEAN-15 M<m> T<k> split <file> by area`. A task does **not** touch
   `scripts/file-size-baseline.txt`: the main thread deletes the cleared entries once per milestone, so lanes never share that file.
 - **D11 — Checks.** Each split task: its `verify` runs, then the task's tests, clippy with and without `--all-features` and `cargo fmt --check` on its crate
@@ -305,7 +306,7 @@ scripts/split-rs.py :: L1-60
 ```
 
 ### Task T12: split htui-core store/traits.rs
-- **Action**: Cut each file below to ≤ 3000 lines by area (D1–D11). Per file: `outline` it, choose the areas, cut with `split-rs.py`, prove with `verify`, run the task check, commit (D10).
+- **Action**: **Amended 2026-11-28 (D9 stop, maintainer decision).** `WriteStore` (L485-4193, one trait of about 3,700 lines of method declarations) cannot be cut by area, and splitting it into subtraits is a public API change owned by a follow-up item. So: move *everything else* out of `traits.rs` by area (`ReadStore`, the refusal/check functions, the `TransitionLaw` impls, the inline tests) and move `WriteStore` **unchanged, as a whole item**, to `crates/htui-core/src/store/traits/write_store.rs` (about 3.7K lines, the one permanent over-cap file of this item; `pub use` keeps `crate::store::WriteStore`). `traits.rs` itself ends ≤ 3000. Prove with `verify` as usual. Do not edit the baseline (the main thread keeps the `write_store.rs` entry with a reason comment). Per D9 report the exact size of `write_store.rs`.
   - `crates/htui-core/src/store/traits.rs`; 7767 lines; inline `mod tests` from line 7079 (689 lines); 16 test attrs. Trait definitions are single items: a trait cannot be split across files. If one trait body is over 2,500 lines, D9 applies. Public paths stay through `pub use` (D4).
 - **Mirror**: CLEAN-13's cuts of the same kind (`docs/decisions/clean/clean-13.md`); `crates/htui-orch/src/engine.rs` + `engine/`, `crates/htui-core/src/store/mem.rs` + `mem/`.
 - **Validate**: `verify` per file (its last line in the commit body); the check below.
@@ -687,5 +688,5 @@ Per milestone close (above). After M5 on the host: the full gate (`bash scripts/
 ## Acceptance
 - [ ] M1: rule (two copies), gate step (two twins), baseline of 57, `snap-move.py` — self-tests green
 - [ ] M2–M5: every task's `verify` and checks green; each milestone's baseline entries deleted; reviewer findings applied
-- [ ] `git ls-files '*.rs' | xargs wc -l | awk '$1>3000'` prints nothing; `scripts/file-size-baseline.txt` has no entries
+- [ ] `git ls-files '*.rs' | xargs wc -l | awk '$1>3000'` prints only `crates/htui-core/src/store/traits/write_store.rs` (D9 decision); `scripts/file-size-baseline.txt` has that one entry and a reason comment
 - [ ] No `.snap` body changed (`git diff -M --stat -- '*.snap'` shows renames only)
