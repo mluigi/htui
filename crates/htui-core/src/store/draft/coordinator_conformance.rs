@@ -46,7 +46,7 @@ use crate::store::{
 /// [`STATUS_REQUEST_CASES`](super::status_request_conformance::STATUS_REQUEST_CASES), bound to
 /// `WriteStore + WorkerStore + DraftStore`. Cases write, so [`run_all_coordinator_drafts`]
 /// builds a fresh store per case.
-pub const COORDINATOR_DRAFT_CASES: [&str; 15] = [
+pub const COORDINATOR_DRAFT_CASES: [&str; 20] = [
     "a_coordinator_turn_proposes_a_follow_up_for_an_item_below",
     "a_follow_up_names_an_item_below_its_coordinator",
     "a_coordinator_turn_may_propose_an_untargeted_draft",
@@ -62,6 +62,11 @@ pub const COORDINATOR_DRAFT_CASES: [&str; 15] = [
     "close_out_settles_the_items_citation_proposals",
     "close_out_accepts_a_reconfirm_only_at_the_version_it_was_read_at",
     "coordinator_proposals_reach_no_reader",
+    "a_workspace_coordinator_proposes_a_follow_up_for_a_member_projects_item",
+    "a_workspace_coordinators_target_is_a_member_or_the_scope_row",
+    "a_follow_up_in_a_sibling_project_lands_there_and_links_origin_to_the_item_it_is_for",
+    "deleting_a_member_project_drops_the_follow_ups_proposed_for_its_items",
+    "a_workspace_coordinators_proposals_reach_no_reader",
 ];
 
 /// Runs one [`COORDINATOR_DRAFT_CASES`] case by name against an already-loaded store. Every arm is
@@ -134,6 +139,30 @@ where
         "coordinator_proposals_reach_no_reader" => {
             Box::pin(coordinator_proposals_reach_no_reader(store)).await;
         }
+        "a_workspace_coordinator_proposes_a_follow_up_for_a_member_projects_item" => {
+            Box::pin(
+                a_workspace_coordinator_proposes_a_follow_up_for_a_member_projects_item(store),
+            )
+            .await;
+        }
+        "a_workspace_coordinators_target_is_a_member_or_the_scope_row" => {
+            Box::pin(a_workspace_coordinators_target_is_a_member_or_the_scope_row(store)).await;
+        }
+        "a_follow_up_in_a_sibling_project_lands_there_and_links_origin_to_the_item_it_is_for" => {
+            Box::pin(
+                a_follow_up_in_a_sibling_project_lands_there_and_links_origin_to_the_item_it_is_for(
+                    store,
+                ),
+            )
+            .await;
+        }
+        "deleting_a_member_project_drops_the_follow_ups_proposed_for_its_items" => {
+            Box::pin(deleting_a_member_project_drops_the_follow_ups_proposed_for_its_items(store))
+                .await;
+        }
+        "a_workspace_coordinators_proposals_reach_no_reader" => {
+            Box::pin(a_workspace_coordinators_proposals_reach_no_reader(store)).await;
+        }
         other => panic!(
             "unknown coordinator draft case `{other}`; COORDINATOR_DRAFT_CASES and \
              run_coordinator_draft_case disagree"
@@ -186,6 +215,21 @@ where
         step: spec.step_id,
         fence: StepFence::Unleased,
     }
+}
+
+/// The workspace `platform`'s coordinator: its owner, the scope row `@platform` with `htui` and
+/// `agy` below it (`vulkan-tutorials` is in the other workspace).
+const PLATFORM: CoordinatorOwner = CoordinatorOwner::Workspace {
+    workspace: ids::WORKSPACE_PLATFORM,
+    scope_row: ids::PROJECT_SCOPE_PLATFORM,
+};
+
+/// A turn of `platform`'s coordinator.
+async fn platform_turn<S>(case: &str, store: &S) -> Proposer
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    turn(case, store, PLATFORM).await
 }
 
 /// The turn of `htui`'s own coordinator.
@@ -2649,7 +2693,11 @@ where
                 .expect(case)
         ),
     )];
-    for (name, item) in [("ANA-1", ids::HTUI_ANA_1), ("ANA-2", ids::HTUI_ANA_2)] {
+    for (name, item) in [
+        ("ANA-1", ids::HTUI_ANA_1),
+        ("ANA-2", ids::HTUI_ANA_2),
+        ("agy ANA-1", ids::AGY_ANA_1),
+    ] {
         answers.push((
             "item",
             format!(
@@ -2846,6 +2894,414 @@ where
         ),
         (1, 1, 2),
         "{CASE}: the close-out preview's three reads see what was planted"
+    );
+    let after = reader_answers(CASE, store, &item_runs).await;
+    assert_eq!(
+        before, after,
+        "{CASE}: no other read answers differently once the proposals are planted"
+    );
+}
+
+// ------------------------------------------------------------------------------------------
+// MOD-136 M4 T2: a workspace's members are below its coordinator
+// ------------------------------------------------------------------------------------------
+
+/// S3: a workspace coordinator's turn (on the scope row) proposes a follow-up for an item of a
+/// member project, written in another member: the draft is pending, in that item's follow-ups, and
+/// the waiting list shows it under the scope row as the workspace's coordinator, keyed to the scope
+/// row's slug. A project's own turn still names only its own project's items.
+async fn a_workspace_coordinator_proposes_a_follow_up_for_a_member_projects_item<S>(store: &S)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str = "a_workspace_coordinator_proposes_a_follow_up_for_a_member_projects_item";
+    let by = platform_turn(CASE, store).await;
+    let htui = htui_turn(CASE, store).await;
+    let scope_slug = slug_of(CASE, store, ids::PROJECT_SCOPE_PLATFORM).await;
+    assert_eq!(scope_slug, "@platform", "{CASE}: the scope row's slug");
+
+    let draft = store
+        .propose_follow_up(
+            by.fence,
+            new_draft(
+                by,
+                ids::PROJECT_AGY,
+                ids::KIND_AGY_FEAT,
+                "a sibling follow-up",
+            ),
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (draft.status, draft.run_id, draft.project_id, draft.item_id),
+        (DraftStatus::Pending, by.run, ids::PROJECT_AGY, None),
+        "{CASE}: a pending draft of the workspace turn, for agy, minting nothing yet"
+    );
+    assert_eq!(
+        store.follow_ups_for(ids::HTUI_ANA_2).await.expect(CASE),
+        vec![draft.clone()],
+        "{CASE}: the htui item's follow-ups hold it"
+    );
+    assert!(
+        store
+            .follow_ups_for(ids::AGY_ANA_1)
+            .await
+            .expect(CASE)
+            .is_empty(),
+        "{CASE}: no other item's do"
+    );
+    let rows = waiting_of(CASE, store, &[ids::PROJECT_SCOPE_PLATFORM], by.run).await;
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                &row.proposer,
+                row.project,
+                row.draft,
+                row.target_slug.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(
+            &WaitingSubject::Coordinator(PLATFORM),
+            ids::PROJECT_SCOPE_PLATFORM,
+            draft.reference(),
+            "agy"
+        )],
+        "{CASE}: listed under the scope row as the workspace's coordinator"
+    );
+    assert!(
+        waiting_of(CASE, store, &[ids::PROJECT_HTUI, ids::PROJECT_AGY], by.run)
+            .await
+            .is_empty(),
+        "{CASE}: and under no member"
+    );
+    let for_agy = store
+        .propose_follow_up(
+            by.fence,
+            new_draft(
+                by,
+                ids::PROJECT_HTUI,
+                ids::KIND_HTUI_FEAT,
+                "for an agy item",
+            ),
+            ids::AGY_ANA_1,
+        )
+        .await
+        .expect(CASE);
+    assert_eq!(
+        store.follow_ups_for(ids::AGY_ANA_1).await.expect(CASE),
+        vec![for_agy],
+        "{CASE}: an agy item is below it as well"
+    );
+
+    // A project's own turn is still bounded by its project.
+    let agy_key = key_of(CASE, store, ids::AGY_ANA_1).await;
+    assert_refused(
+        CASE,
+        store
+            .propose_follow_up(
+                htui.fence,
+                new_draft(htui, ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, "refused"),
+                ids::AGY_ANA_1,
+            )
+            .await,
+        &coordinator_target_not_below(&agy_key, "htui"),
+        "a project turn's item of a sibling project",
+    );
+}
+
+/// S3: what is below a workspace's coordinator is the workspace's members and its scope row, and
+/// no other workspace's project; a closed item is refused as everywhere.
+async fn a_workspace_coordinators_target_is_a_member_or_the_scope_row<S>(store: &S)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str = "a_workspace_coordinators_target_is_a_member_or_the_scope_row";
+    let by = platform_turn(CASE, store).await;
+    let scope_item = WriteStore::mint_item(
+        store,
+        new_item(
+            ids::PROJECT_SCOPE_PLATFORM,
+            ids::KIND_SCOPE_PLATFORM_WS,
+            "a workspace item",
+        ),
+    )
+    .await
+    .expect(CASE);
+    let vulkan_key = key_of(CASE, store, ids::VULKAN_FEAT_1).await;
+    let draft = |title: &str| new_draft(by, ids::PROJECT_HTUI, ids::KIND_HTUI_FEAT, title);
+
+    assert_refused(
+        CASE,
+        store
+            .propose_follow_up(by.fence, draft("refused"), ids::VULKAN_FEAT_1)
+            .await,
+        &coordinator_target_not_below(&vulkan_key, "@platform"),
+        "an item of another workspace's project",
+    );
+    assert!(
+        store.run_drafts(by.run).await.expect(CASE).is_empty(),
+        "{CASE}: the refusal wrote nothing"
+    );
+    for (item, what) in [
+        (scope_item.id, "the scope row's own item"),
+        (ids::HTUI_ANA_2, "a member's item"),
+        (ids::AGY_ANA_1, "another member's item"),
+    ] {
+        let written = store
+            .propose_follow_up(by.fence, draft(what), item)
+            .await
+            .unwrap_or_else(|err| panic!("{CASE}: {what} is accepted, got {err:?}"));
+        assert_eq!(
+            store.follow_ups_for(item).await.expect(CASE),
+            vec![written],
+            "{CASE}: {what} lists its follow-up"
+        );
+    }
+    close_ana_1(CASE, store).await;
+    assert_refused(
+        CASE,
+        store
+            .propose_follow_up(by.fence, draft("closed"), ids::HTUI_ANA_1)
+            .await,
+        &status_request_item_closed("ANA-1"),
+        "a closed member item",
+    );
+    assert_eq!(
+        store.run_drafts(by.run).await.expect(CASE).len(),
+        3,
+        "{CASE}: only the three accepted proposals were written"
+    );
+}
+
+/// S3: a follow-up written in a sibling project lands there when a person accepts it, with its
+/// `origin` linked to the item it is for: through the close-out of that item, and through the
+/// waiting list.
+async fn a_follow_up_in_a_sibling_project_lands_there_and_links_origin_to_the_item_it_is_for<S>(
+    store: &S,
+) where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str =
+        "a_follow_up_in_a_sibling_project_lands_there_and_links_origin_to_the_item_it_is_for";
+    let by = platform_turn(CASE, store).await;
+    let at_close = store
+        .propose_follow_up(
+            by.fence,
+            new_draft(
+                by,
+                ids::PROJECT_AGY,
+                ids::KIND_AGY_FEAT,
+                "lands in agy at close",
+            ),
+            ids::HTUI_ANA_1,
+        )
+        .await
+        .expect(CASE);
+    let from_list = store
+        .propose_follow_up(
+            by.fence,
+            new_draft(
+                by,
+                ids::PROJECT_AGY,
+                ids::KIND_AGY_FEAT,
+                "lands in agy from the list",
+            ),
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect(CASE);
+
+    // Through the close-out of ANA-1.
+    let minted = ItemId::new();
+    let accept = ana_1_accept(CASE, store).await;
+    let written = store
+        .close_out_with_follow_ups(
+            ids::HTUI_ANA_1,
+            &accept,
+            &follow_ups([(at_close.id, minted)]),
+            ana_1_summary(),
+            &[],
+        )
+        .await
+        .expect(CASE);
+    assert_eq!(
+        written.follow_ups.len(),
+        1,
+        "{CASE}: one follow-up accepted"
+    );
+    let landed = &written.follow_ups[0];
+    assert_eq!(
+        (landed.item.id, landed.item.project_id),
+        (minted, ids::PROJECT_AGY),
+        "{CASE}: the item is minted in agy"
+    );
+    let origin = landed.origin.as_ref().expect(CASE);
+    assert_eq!(
+        (origin.from_item_id, origin.to_item_id, origin.kind),
+        (minted, ids::HTUI_ANA_1, LinkKind::Origin),
+        "{CASE}: new --origin--> ANA-1, the htui item it was for"
+    );
+
+    // Through the waiting list.
+    let rows = waiting_of(CASE, store, &[ids::PROJECT_SCOPE_PLATFORM], by.run).await;
+    assert_eq!(
+        rows.iter().map(|row| row.draft).collect::<Vec<_>>(),
+        vec![from_list.reference()],
+        "{CASE}: the waiting list shows what is left"
+    );
+    let accepted = store
+        .accept_draft(AcceptDraft {
+            draft: from_list.id,
+            item: new_item(
+                ids::PROJECT_AGY,
+                ids::KIND_AGY_FEAT,
+                "accepted from the list",
+            ),
+        })
+        .await
+        .expect(CASE);
+    assert_eq!(
+        accepted.item.project_id,
+        ids::PROJECT_AGY,
+        "{CASE}: the item is minted in agy"
+    );
+    let origin = accepted.origin.as_ref().expect(CASE);
+    assert_eq!(
+        (origin.from_item_id, origin.to_item_id, origin.kind),
+        (accepted.item.id, ids::HTUI_ANA_2, LinkKind::Origin),
+        "{CASE}: new --origin--> ANA-2, the htui item it was for"
+    );
+}
+
+/// S3, the M2 leftover: a follow-up goes with the item it is for, also when a workspace turn
+/// proposed it for a member's item and that member is deleted: the turn lives on the scope row, so
+/// it stays, with the follow-ups for the items of the member that stays.
+async fn deleting_a_member_project_drops_the_follow_ups_proposed_for_its_items<S>(store: &S)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str = "deleting_a_member_project_drops_the_follow_ups_proposed_for_its_items";
+    let by = platform_turn(CASE, store).await;
+    let doomed = store
+        .propose_follow_up(
+            by.fence,
+            new_draft(
+                by,
+                ids::PROJECT_HTUI,
+                ids::KIND_HTUI_FEAT,
+                "for an agy item",
+            ),
+            ids::AGY_ANA_1,
+        )
+        .await
+        .expect(CASE);
+    let kept = store
+        .propose_follow_up(
+            by.fence,
+            new_draft(
+                by,
+                ids::PROJECT_HTUI,
+                ids::KIND_HTUI_FEAT,
+                "for an htui item",
+            ),
+            ids::HTUI_ANA_2,
+        )
+        .await
+        .expect(CASE);
+    let listed = |rows: Vec<WaitingDraft>| rows.iter().map(|row| row.draft).collect::<Vec<_>>();
+    assert_eq!(
+        listed(waiting_of(CASE, store, &[ids::PROJECT_SCOPE_PLATFORM], by.run).await).len(),
+        2,
+        "{CASE}: both are waiting before the delete"
+    );
+
+    WriteStore::delete_project(store, ids::PROJECT_AGY)
+        .await
+        .expect(CASE);
+
+    assert_eq!(
+        listed(waiting_of(CASE, store, &[ids::PROJECT_SCOPE_PLATFORM], by.run).await),
+        vec![kept.reference()],
+        "{CASE}: only the htui item's follow-up is waiting"
+    );
+    assert!(
+        store
+            .follow_ups_for(ids::AGY_ANA_1)
+            .await
+            .expect(CASE)
+            .is_empty(),
+        "{CASE}: the deleted item has no follow-up"
+    );
+    assert_eq!(
+        store.draft(doomed.id).await.expect(CASE),
+        None,
+        "{CASE}: the draft went with the item it was for"
+    );
+    assert_eq!(
+        store.follow_ups_for(ids::HTUI_ANA_2).await.expect(CASE),
+        vec![kept.clone()],
+        "{CASE}: the htui item keeps its follow-up"
+    );
+    assert_eq!(
+        store.run_drafts(by.run).await.expect(CASE),
+        vec![kept],
+        "{CASE}: the turn lists the one that is left"
+    );
+}
+
+/// S7, R-ID-6: a workspace turn's proposals for a member's items are read by the close-out preview
+/// and the waiting list alone: with a follow-up, an untargeted draft, a resolution and two citation
+/// proposals planted for `ANA-1`, every other read of both members answers what it did before.
+async fn a_workspace_coordinators_proposals_reach_no_reader<S>(store: &S)
+where
+    S: WriteStore + WorkerStore + DraftStore,
+{
+    const CASE: &str = "a_workspace_coordinators_proposals_reach_no_reader";
+    let by = platform_turn(CASE, store).await;
+    let ana_1_run = proposer(CASE, store, ids::PROJECT_HTUI, ids::HTUI_ANA_1, false).await;
+    let ana_2_run = ana_2(CASE, store).await;
+    let item_runs = [("ANA-1", ana_1_run.run), ("ANA-2", ana_2_run.run)];
+    let before = reader_answers(CASE, store, &item_runs).await;
+
+    plant_coordinator_proposals(store, by.run, by.step).await;
+
+    assert_eq!(
+        (
+            store
+                .follow_ups_for(ids::HTUI_ANA_1)
+                .await
+                .expect(CASE)
+                .len(),
+            store
+                .item_pending_status_requests(ids::HTUI_ANA_1)
+                .await
+                .expect(CASE)
+                .len(),
+            store
+                .item_citation_proposals(ids::HTUI_ANA_1)
+                .await
+                .expect(CASE)
+                .len()
+        ),
+        (1, 1, 2),
+        "{CASE}: the close-out preview's three reads see what was planted"
+    );
+    assert_eq!(
+        waiting_of(CASE, store, &[ids::PROJECT_SCOPE_PLATFORM], by.run)
+            .await
+            .len(),
+        2,
+        "{CASE}: the waiting list shows the follow-up and the untargeted draft"
+    );
+    assert_eq!(
+        store
+            .pending_status_requests(&scope(&[ids::PROJECT_HTUI]))
+            .await
+            .expect(CASE)
+            .len(),
+        1,
+        "{CASE}: and the status request, under the item's project"
     );
     let after = reader_answers(CASE, store, &item_runs).await;
     assert_eq!(

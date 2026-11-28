@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT q.project_id AS \"project_id!: ProjectId\"\n             FROM (SELECT s.id AS project_id, 0 AS grp, 0 AS position, ''::text AS slug\n                     FROM project s\n                    WHERE s.id = $1\n                   UNION ALL\n                   SELECT wp.project_id, 1, wp.position, m.slug\n                     FROM project s\n                     JOIN workspace_project wp ON wp.workspace_id = s.owner_workspace_id\n                     JOIN project m            ON m.id = wp.project_id\n                    WHERE s.id = $1) q\n            ORDER BY q.grp, q.position, q.slug",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id!: ProjectId",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0bc577fa16cf2441dde061a167dd39731eb9a8f42187e22d59243091104f0aa3"
+}

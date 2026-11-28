@@ -69,11 +69,11 @@ async fn coordinator_draft_cases_pass_on_mem_store() {
 }
 
 #[test]
-fn coordinator_draft_case_list_is_fifteen() {
+fn coordinator_draft_case_list_is_twenty() {
     assert_eq!(
         COORDINATOR_DRAFT_CASES.len(),
-        15,
-        "MOD-136 M2 T2's eight, T3's six and review fix round F1's one coordinator draft cases"
+        20,
+        "MOD-136 M2 T2's eight, T3's six, review fix round F1's one and M4 T2's five coordinator draft cases"
     );
     assert_eq!(
         COORDINATOR_DRAFT_CASES

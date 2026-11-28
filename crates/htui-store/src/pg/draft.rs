@@ -122,9 +122,37 @@ pub(super) async fn coordinator_of(
         }))
 }
 
+/// MOD-136 M4 S3: the projects below a coordinator turn that runs in `turn_project`: the
+/// project itself, and, when it is a workspace's scope row, its `workspace_project` members after
+/// it, by position (ties by slug). Mem's `State::coordinator_below` is the same set.
+pub(super) async fn coordinator_below(
+    conn: &mut sqlx::PgConnection,
+    turn_project: ProjectId,
+) -> Result<Vec<ProjectId>> {
+    let rows = sqlx::query!(
+        r#"SELECT q.project_id AS "project_id!: ProjectId"
+             FROM (SELECT s.id AS project_id, 0 AS grp, 0 AS position, ''::text AS slug
+                     FROM project s
+                    WHERE s.id = $1
+                   UNION ALL
+                   SELECT wp.project_id, 1, wp.position, m.slug
+                     FROM project s
+                     JOIN workspace_project wp ON wp.workspace_id = s.owner_workspace_id
+                     JOIN project m            ON m.id = wp.project_id
+                    WHERE s.id = $1) q
+            ORDER BY q.grp, q.position, q.slug"#,
+        turn_project.as_uuid(),
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(rows.into_iter().map(|row| row.project_id).collect())
+}
+
 /// MOD-136 M2 S4, after the step and fence: the run is a coordinator's turn
 /// ([`proposal_for_needs_a_coordinator`]), and `for_item` exists (`NotFound item`), is below the
-/// coordinator (in M2: in the project the turn runs in, [`coordinator_target_not_below`]) and is
+/// coordinator (the project the turn runs in and, for a scope row's turn, the workspace's members,
+/// [`coordinator_below`]; else [`coordinator_target_not_below`]) and is
 /// not closed ([`status_request_item_closed`]). The item is read `FOR SHARE`, so it cannot be
 /// deleted before the proposal commits.
 pub(super) async fn require_coordinator_target(
@@ -151,7 +179,10 @@ pub(super) async fn require_coordinator_target(
         entity: "item",
         id: for_item.to_string(),
     })?;
-    if item.project_id != turn_project {
+    if !coordinator_below(&mut *conn, turn_project)
+        .await?
+        .contains(&item.project_id)
+    {
         let slug = sqlx::query_scalar!(
             r#"SELECT slug FROM project WHERE id = $1"#,
             turn_project.as_uuid(),

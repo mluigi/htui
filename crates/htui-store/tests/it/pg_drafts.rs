@@ -2206,9 +2206,9 @@ async fn pg_store_coordinator_draft_conformance() {
 fn coordinator_draft_case_list_matches_mem_store() {
     assert_eq!(
         COORDINATOR_DRAFT_CASES.len(),
-        15,
-        "MOD-136 M2 T2's eight, T3's six and review fix round F1's one coordinator draft cases, the \
-         count htui-core's draft_store pins for MemStore"
+        20,
+        "MOD-136 M2 T2's eight, T3's six, review fix round F1's one and M4 T2's five coordinator \
+         draft cases, the count htui-core's draft_store pins for MemStore"
     );
 }
 
@@ -2754,6 +2754,53 @@ async fn coordinator_proposals_leave_the_queue_reads_alone() {
         before,
         reads().await,
         "the queue reads do not see a proposal"
+    );
+    db.drop_db().await;
+}
+
+/// M4 T2, S7: a workspace coordinator's proposals for its members' items leave the queue reads
+/// alone as a project turn's do.
+#[tokio::test]
+async fn a_workspace_coordinators_proposals_leave_the_queue_reads_alone() {
+    let Some(db) = Box::pin(common::demo_db()).await else {
+        return;
+    };
+    let store = &db.store;
+    let spec = htui_core::model::CoordinatorRunSpec::mint(
+        htui_core::model::CoordinatorOwner::Workspace {
+            workspace: ids::WORKSPACE_PLATFORM,
+            scope_row: ids::PROJECT_SCOPE_PLATFORM,
+        },
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    WriteStore::start_coordinator_run(store, &spec)
+        .await
+        .expect("start the workspace coordinator's turn");
+    let scope = Scope {
+        workspace_id: ids::WORKSPACE_PLATFORM,
+        project_ids: vec![ids::PROJECT_HTUI, ids::PROJECT_AGY],
+    };
+    let reads = || async {
+        (
+            format!(
+                "{:?}",
+                store.ready_items(&scope, ids::BOX).await.expect("ready")
+            ),
+            format!(
+                "{:?}",
+                store.queue_rows(ids::BOX).await.expect("queue rows")
+            ),
+        )
+    };
+    let before = reads().await;
+    plant_coordinator_proposals(store, spec.run_id, spec.step_id).await;
+    assert_eq!(
+        before,
+        reads().await,
+        "the queue reads do not see a workspace turn's proposal"
     );
     db.drop_db().await;
 }

@@ -305,9 +305,31 @@ impl State {
             .or_else(|| self.draft_for.get(&draft).copied())
     }
 
+    /// MOD-136 M4 S3: the projects below a coordinator turn that runs in `turn_project`: the
+    /// project itself, and, when it is a workspace's scope row, its `workspace_project` members
+    /// after it by position.
+    fn coordinator_below(&self, turn_project: ProjectId) -> Vec<ProjectId> {
+        let mut below = vec![turn_project];
+        let Some(workspace) = self
+            .projects
+            .get(&turn_project)
+            .and_then(|project| project.owner_workspace_id)
+        else {
+            return below;
+        };
+        let mut members: Vec<_> = self
+            .workspace_projects
+            .iter()
+            .filter(|link| link.workspace_id == workspace)
+            .collect();
+        members.sort_by_key(|link| link.position);
+        below.extend(members.into_iter().map(|link| link.project_id));
+        below
+    }
+
     /// MOD-136 M2 S4, in `PgStore`'s order after the step and fence: the run is a coordinator's
-    /// turn; `for_item` exists (`NotFound item`), is below the coordinator (in M2: in the project
-    /// the turn runs in) and is not closed.
+    /// turn; `for_item` exists (`NotFound item`), is below the coordinator (the project the turn
+    /// runs in, and, for a scope row's turn, the workspace's members: M4 S3) and is not closed.
     fn require_coordinator_target(&self, run: RunId, for_item: ItemId) -> Result<()> {
         let Some(turn) = self
             .runs
@@ -323,7 +345,10 @@ impl State {
                 entity: "item",
                 id: for_item.to_string(),
             })?;
-        if item.project_id != turn.project_id {
+        if !self
+            .coordinator_below(turn.project_id)
+            .contains(&item.project_id)
+        {
             let slug = self
                 .projects
                 .get(&turn.project_id)
@@ -1491,6 +1516,29 @@ mod tests {
         let store = MemStore::demo();
         let settled = settle_reconfirms_by_the_version_they_were_read_at(&store).await;
         assert_settled(&store, &settled);
+    }
+
+    /// MOD-136 M4 T2, S3: below a project's coordinator is the project; below a workspace's, its
+    /// scope row and its members, never another workspace's project.
+    #[test]
+    fn coordinator_below_is_the_project_or_the_scope_row_and_its_members() {
+        let store = MemStore::demo();
+        let below = |project| store.read(|state| state.coordinator_below(project));
+        assert_eq!(below(ids::PROJECT_HTUI), vec![ids::PROJECT_HTUI], "htui");
+        assert_eq!(
+            below(ids::PROJECT_SCOPE_PLATFORM),
+            vec![
+                ids::PROJECT_SCOPE_PLATFORM,
+                ids::PROJECT_HTUI,
+                ids::PROJECT_AGY
+            ],
+            "the scope row, then its members"
+        );
+        assert_eq!(
+            below(ids::PROJECT_VULKAN),
+            vec![ids::PROJECT_VULKAN],
+            "vulkan-tutorials is a project of the other workspace and below only itself"
+        );
     }
 
     /// Plan D8: a pending draft is not an item, so the scheduler's read never lists one.
