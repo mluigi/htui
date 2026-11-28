@@ -1080,6 +1080,21 @@ items it follows are done.
   in a `tests/it` common module and one in `crate::testkit` for unit tests; leave production `create_repo` calls
   (`hierarchy`, `workspace_setup`) alone. Test-only, no behaviour change. Not blocked.
 
+- [ ] **CLEAN-15 - Re-split the Rust files over 3K lines and add a file-size rule so they stay split**
+  (from CLEAN-13, `docs/decisions/clean/clean-13.md`). No behaviour change. CLEAN-13 took seven files to
+  ≤ 3K lines, but 57 files are over 3K again (39 src, 18 tests; 18 over 5K). The largest are
+  `ui/tabs/backlog/detail/runs.rs` (11.3K), `htui-orch/src/graph.rs` (10.1K), `htui-worker/src/runtime.rs`
+  (8.4K), `isolate/real.rs` (8.0K), `store/traits.rs` (7.8K), `orch/fake.rs` (7.3K), and the tests
+  `pg_criteria.rs` (17.5K) and `migrations.rs` (16.1K). Two parts. (1) Re-split by area with
+  `scripts/split-rs.py`, each cut proved by `verify`, most-changed first, in milestones (production files, then
+  test files). (2) A rule so it cannot recur: a `rust-file-size` rule in `.claude/rules/` plus its `.clinerules/` copy
+  (path-scoped to `crates/**/*.rs`: a 3K-line cap, what to do at the cap, split by area and not by line), a
+  pointer in `AGENTS.md`, and a ratcheting `file-size` gate step in `gate.sh`/`gate.ps1` that fails when a
+  file crosses the cap, with a baseline allowlist that only shrinks so existing offenders do not block until they
+  are split. To settle in the plan: whether the cap is 3K for tests too, and whether `store/traits.rs` and the
+  conformance case lists count (CLEAN-13 kept those whole on purpose). Open branches that edit these files
+  conflict on every moved hunk, so run it when they have landed. Not blocked.
+
 ### Tooling findings
 
 - [ ] **TOOL-12 - hr sandbox: settings.json, agents, commands and hooks in ~/.claude stay writable from a run**
@@ -1144,5 +1159,5 @@ items it follows are done.
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
 | MOD-N   | 67 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-136 coordinator turns, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
-| CLEAN-N | 1 (CLEAN-14 shared add_repo test helper) |
+| CLEAN-N | 2 (CLEAN-14 shared add_repo test helper, CLEAN-15 re-split + file-size rule) |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |
