@@ -120,6 +120,9 @@ pub async fn seed_facts<S: WorkerStore>(
 /// (a [`TailAuthor::Coordinator`]) rows of `events`, in `seq` order, each text cut to
 /// [`TAIL_LINE_BYTES`] on a char boundary. The text is the row's `payload["text"]`; a row with none
 /// is skipped, as is every other kind.
+///
+/// A turn records its whole opening (header, seed, `## ask`) as its `prompt` row, so a `prompt`
+/// row's line is [`ask_of`] that opening, not the opening itself.
 #[must_use]
 pub fn tail_lines(events: &[SessionEvent]) -> Vec<TailLine> {
     let mut rows: Vec<(i32, TailAuthor, &str)> = events
@@ -131,6 +134,11 @@ pub fn tail_lines(events: &[SessionEvent]) -> Vec<TailLine> {
                 _ => return None,
             };
             let text = row.payload.get("text")?.as_str()?;
+            let text = if row.kind == EventKind::Prompt {
+                ask_of(text)?
+            } else {
+                text
+            };
             Some((row.seq, author, text))
         })
         .collect();
@@ -143,6 +151,28 @@ pub fn tail_lines(events: &[SessionEvent]) -> Vec<TailLine> {
             text: cut_bytes(text, TAIL_LINE_BYTES).to_owned(),
         })
         .collect()
+}
+
+/// The line a `prompt` row contributes to the tail: the person's ask in the turn's opening, which
+/// is the text after the `## ask` heading up to the section that follows it (`render` puts the
+/// `## checklist target` or the `## waiting below` section next, whichever it writes first), so
+/// the fixed header and the seed never take the line's bytes.
+///
+/// `None` for a checklist turn's opening: its ask is htui's own sentence, not a person's. A text
+/// with no `## ask` heading is no opening of a turn, so it is kept whole.
+fn ask_of(opening: &str) -> Option<&str> {
+    const ASK: &str = "\n## ask\n";
+    const CHECKLIST: &str = "\n\n## checklist target\n";
+    const WAITING: &str = "\n\n## waiting below\n";
+    let Some(at) = opening.find(ASK) else {
+        return Some(opening);
+    };
+    let ask = &opening[at + ASK.len()..];
+    match (ask.find(CHECKLIST), ask.find(WAITING)) {
+        (Some(checklist), waiting) if waiting.is_none_or(|waiting| checklist < waiting) => None,
+        (_, Some(waiting)) => Some(&ask[..waiting]),
+        (_, None) => Some(ask.trim_end_matches('\n')),
+    }
 }
 
 /// `text` cut to at most `max` bytes, on a char boundary.
@@ -341,6 +371,53 @@ mod tests {
             };
             assert_eq!(line.author, want, "{}", line.text);
         }
+    }
+
+    /// A turn's `prompt` row is its whole opening: the tail line is the person's ask alone, so a
+    /// message past the header's size keeps its end, a heading inside it is no cut, and a checklist
+    /// turn's opening (htui's own ask) adds no person line.
+    #[test]
+    fn a_prompt_rows_tail_line_is_the_ask_not_the_opening() {
+        use crate::prompt::coordinator::{CoordinatorAsk, SeedPart, render};
+        let facts = SeedFacts {
+            coordinator: "htui coordinator".to_owned(),
+            runs: RunsBelow {
+                runs: Vec::new(),
+                total: 0,
+                next_cursor: None,
+            },
+            waiting: WaitingBelow {
+                waiting: Vec::new(),
+                total: 0,
+                next_cursor: None,
+            },
+            memory: Vec::new(),
+            tail: Vec::new(),
+        };
+        let opening = |ask: CoordinatorAsk| render(&facts, &ask, SeedPart::Full);
+
+        // Past the header's ~480 bytes: the whole ask survives, headed or not.
+        let long = format!("{}\n## notes\nand the end", "w".repeat(900));
+        let lines = tail_lines(&[row(
+            0,
+            EventKind::Prompt,
+            Some(&opening(CoordinatorAsk::Message(long.clone()))),
+        )]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, long);
+        assert_eq!(lines[0].author, TailAuthor::Person);
+
+        // A checklist turn's ask is htui's sentence: no person line.
+        let checklist = opening(CoordinatorAsk::Checklist {
+            item: ids::HTUI_ANA_1,
+            key: "ANA-1".to_owned(),
+        });
+        assert!(checklist.contains("## checklist target"), "{checklist}");
+        assert!(tail_lines(&[row(0, EventKind::Prompt, Some(&checklist))]).is_empty());
+
+        // A prompt text that is no opening is kept whole.
+        let plain = tail_lines(&[row(0, EventKind::Prompt, Some("just words"))]);
+        assert_eq!(plain[0].text, "just words");
     }
 
     /// S6: a 3 KiB text is cut to 1 KiB on a char boundary.
