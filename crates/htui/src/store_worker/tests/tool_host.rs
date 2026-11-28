@@ -215,6 +215,7 @@ async fn the_loop_closes_the_shared_tool_host_after_both_runtimes() {
         Some(Arc::clone(&host)),
         None,
         None,
+        None,
     );
 
     drop(req_tx);
@@ -313,10 +314,30 @@ async fn try_serve_refuses_the_scope_check_without_a_runtime() {
 /// A coordinator turn of `htui` on `store` and the scope of its one step: no item, no
 /// reach beyond its project, a lease of its own (MOD-136 M3 S11).
 async fn coordinator_tool_scope(store: &MemStore) -> htui_orch::tools::ToolScope {
-    use htui_core::model::{CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart};
+    coordinator_scope_of(store, CoordinatorOwner::Project(ids::PROJECT_HTUI)).await
+}
+
+/// A workspace coordinator's turn (the Platform workspace's) and the scope of its one step: the
+/// owner `coordinator_relay` is advertised to (MOD-136 M4 S4, S5).
+async fn workspace_coordinator_tool_scope(store: &MemStore) -> htui_orch::tools::ToolScope {
+    coordinator_scope_of(
+        store,
+        CoordinatorOwner::Workspace {
+            workspace: ids::WORKSPACE_PLATFORM,
+            scope_row: ids::PROJECT_SCOPE_PLATFORM,
+        },
+    )
+    .await
+}
+
+/// A coordinator turn of `owner` on `store` and the scope of its one step.
+async fn coordinator_scope_of(
+    store: &MemStore,
+    owner: CoordinatorOwner,
+) -> htui_orch::tools::ToolScope {
+    use htui_core::model::{CoordinatorRunSpec, CoordinatorStart};
     use htui_core::store::WriteStore as _;
 
-    let owner = CoordinatorOwner::Project(ids::PROJECT_HTUI);
     let spec = CoordinatorRunSpec::mint(
         owner,
         ids::BOX,
@@ -431,6 +452,7 @@ async fn enqueue_through_a_hosted_spawn(
         Some(Arc::clone(&host)),
         None,
         starter,
+        None,
     );
     let mut client = host
         .client(&lease.spec.env[htui_mcp::ENV_TOKEN])
@@ -491,4 +513,94 @@ async fn a_hosted_spawn_without_a_starter_leaves_item_enqueue_not_ready() {
         answer.text
     );
     assert_eq!(format!("{late:?}"), "LateStarter(\"unbound\")");
+}
+
+/// `coordinator_relay` of `agy` through a host built `with_relayer(late)` over `store` and hosted by
+/// `spawn_hosted` with `relayer`; the call's answer. The loop is left running until the call is over.
+async fn relay_through_a_hosted_spawn(
+    store: &MemStore,
+    late: &Arc<htui_orch::tools::LateRelayer>,
+    relayer: Option<Arc<htui_orch::tools::LateRelayer>>,
+) -> htui_mcp::protocol::CallResult {
+    use htui_orch::tools::ToolHost as _;
+
+    let host = Arc::new(
+        htui_mcp::McpHost::new(Backend::memory(store.clone()))
+            .expect("a tool host")
+            .with_relayer(Arc::clone(late) as Arc<dyn htui_orch::tools::TurnRelayer>),
+    );
+    let scope = workspace_coordinator_tool_scope(store).await;
+    let lease = host.open(scope).expect("a lease");
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (rep_tx, _rep_rx) = mpsc::unbounded_channel();
+    let worker = spawn_hosted(
+        Started::detached(Backend::memory(store.clone())),
+        req_rx,
+        rep_tx,
+        AgentRuntime::production(),
+        Some(Arc::clone(&host)),
+        None,
+        None,
+        relayer,
+    );
+    let mut client = host
+        .client(&lease.spec.env[htui_mcp::ENV_TOKEN])
+        .expect("a live session");
+    client.initialize().await.expect("initialize");
+    let answer = client
+        .call(
+            "coordinator_relay",
+            serde_json::json!({"project": "agy", "message": "The driver should halt on request."}),
+        )
+        .await
+        .expect("the call");
+    drop(client);
+    drop(lease);
+    drop(req_tx);
+    worker.await.expect("the loop ends");
+    answer
+}
+
+/// MOD-136 M4 T8 (S5): a hosted spawn given the late relayer binds the run runtime's relayer, so a
+/// `coordinator_relay` through the tool host reaches it: on the memory backend (no coordinator
+/// directory) the answer is the runtime's own refusal, not `STARTER_NOT_READY`.
+#[tokio::test]
+async fn spawn_hosted_with_a_relayer_binds_it() {
+    let store = MemStore::demo();
+    let late = Arc::new(htui_orch::tools::LateRelayer::default());
+
+    let answer = relay_through_a_hosted_spawn(&store, &late, Some(Arc::clone(&late))).await;
+
+    assert!(answer.is_error, "{}", answer.text);
+    assert!(
+        answer
+            .text
+            .contains("this process has no coordinator directory"),
+        "{}",
+        answer.text
+    );
+    assert!(
+        !answer.text.contains(htui_orch::tools::STARTER_NOT_READY),
+        "{}",
+        answer.text
+    );
+    assert_eq!(format!("{late:?}"), "LateRelayer(\"bound\")");
+}
+
+/// MOD-136 M4 T8 (S5): with no relayer given nothing is bound, and `coordinator_relay` answers the
+/// late relayer's own sentence.
+#[tokio::test]
+async fn spawn_hosted_without_a_relayer_leaves_it_unbound() {
+    let store = MemStore::demo();
+    let late = Arc::new(htui_orch::tools::LateRelayer::default());
+
+    let answer = relay_through_a_hosted_spawn(&store, &late, None).await;
+
+    assert!(answer.is_error, "{}", answer.text);
+    assert!(
+        answer.text.contains(htui_orch::tools::STARTER_NOT_READY),
+        "{}",
+        answer.text
+    );
+    assert_eq!(format!("{late:?}"), "LateRelayer(\"unbound\")");
 }

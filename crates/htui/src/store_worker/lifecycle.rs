@@ -89,6 +89,15 @@ pub fn spawn_with(
 /// coordinator's `item_enqueue` reaches the engine; `None` binds nothing. Unless the backend is a
 /// memory one (`--demo`), the run runtime also gets htui's config root as its coordinator root,
 /// where a checklist turn runs; a demo opens no checklist turn.
+///
+/// MOD-136 M4 T8 (S5): with `relayer` (the late relayer `tools` was built with), the run runtime's
+/// production `TurnRelayer` is bound to it the same way, so a workspace coordinator's
+/// `coordinator_relay` opens a turn of a project's coordinator; `None` binds nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the loop is handed the one late seam per tool host builder (starter, relayer) beside \
+              its channels and runtimes; a struct would rename the arity, not reduce it"
+)]
 pub fn spawn_hosted(
     started: Started,
     rx: mpsc::UnboundedReceiver<RequestEnvelope>,
@@ -97,6 +106,7 @@ pub fn spawn_hosted(
     tools: Option<Arc<htui_mcp::McpHost<Backend>>>,
     secrets: Option<Arc<dyn SecretSource>>,
     starter: Option<Arc<htui_orch::tools::LateStarter>>,
+    relayer: Option<Arc<htui_orch::tools::LateRelayer>>,
 ) -> tokio::task::JoinHandle<()> {
     let mut runtime = runtime;
     let mut runs = crate::run_worker::production_for(&started.backend);
@@ -121,6 +131,11 @@ pub fn spawn_hosted(
     // builder (claim 15).
     if let Some(late) = &starter {
         late.bind(runs.run_starter(started.backend.clone()));
+    }
+    // `turn_relayer` holds the shared state alone too, so it follows the last builder (the
+    // coordinator root above included).
+    if let Some(late) = &relayer {
+        late.bind(runs.turn_relayer(started.backend.clone()));
     }
     spawn_with_concepts(
         started,

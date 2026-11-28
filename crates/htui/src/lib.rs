@@ -292,13 +292,16 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
     // MOD-136 M3 T8 (S9): the host is built before the run runtime exists, so `item_enqueue` starts
     // runs through a late starter that `spawn_hosted` binds once the runtime is configured.
     let late = Arc::new(htui_orch::tools::LateStarter::default());
+    // MOD-136 M4 T8 (S5): the same for `coordinator_relay`'s relayer.
+    let late_relay = Arc::new(htui_orch::tools::LateRelayer::default());
     let tools = match htui_mcp::McpHost::new(started.backend.clone()) {
         Ok(host) => Some(Arc::new(
             match mcp_search::production() {
                 Some(search) => host.with_search(search),
                 None => host,
             }
-            .with_starter(late.clone()),
+            .with_starter(late.clone())
+            .with_relayer(late_relay.clone()),
         )),
         Err(err) => {
             tracing::warn!(%err, "htui's MCP tools are not hosted this session");
@@ -317,6 +320,7 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
         // provider's login latch; none under `--demo` (M4 blueprint A-5).
         secret_source(args.demo),
         Some(late),
+        Some(late_relay),
     );
 
     let mut app = App::new(request_tx);

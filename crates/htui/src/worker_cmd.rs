@@ -150,6 +150,10 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
     // the runtime binds below, once its last builder has run.
     let late = Arc::new(htui_orch::tools::LateStarter::default());
     let tools = tools.with_starter(late.clone());
+    // MOD-136 M4 T8 (S5): `coordinator_relay` opens a turn of a project's coordinator through a
+    // late relayer, bound the same way.
+    let relay = Arc::new(htui_orch::tools::LateRelayer::default());
+    let tools = tools.with_relayer(relay.clone());
     let runtime = with_secrets_and_components(
         RunRuntime::<PgStore, Unaddressed>::production()
             .with_role(Role::Worker)
@@ -159,6 +163,7 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
     );
     // `configure()` takes the shared state alone, so the starter comes after the last builder.
     late.bind(runtime.run_starter(pg.clone()));
+    relay.bind(runtime.turn_relayer(pg.clone()));
     tracing::info!(box_id = %pg.this_box(), pool = pool.get(), "htui worker ready");
     htui_worker::worker::run(pg, runtime, WorkerConfig::PRODUCTION, shutdown).await;
     // MOD-159 M1 plan D7: the job ends and lets go of its leases, so another process indexes on
