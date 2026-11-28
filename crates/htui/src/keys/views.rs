@@ -1974,6 +1974,7 @@ mod tests {
         source!("ui/tabs/workspaces/delete.rs"),
         source!("ui/tabs/workspaces/components.rs"),
         source!("ui/tabs/workspaces/wizard.rs"),
+        source!("ui/tabs/workspaces/setup.rs"),
         source!("ui/shell/activity.rs"),
         source!("ui/kit/compose.rs"),
     ];
