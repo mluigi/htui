@@ -2,7 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-136-coordinator-turns.prd.md`
 **Selected Milestone**: 3 - Turn hosting: TUI messages and checklist turns
-**Status**: fact-checked (13 claims amended), builds on M1 (5315ae8c5..f500bd68d) and M2 (791297874..30729afe5)
+**Status**: complete (6edd3d368..6c72ae7d8, 2026-11-28; 13 claims amended at fact-check; review approve, fix round F1 applied), builds on M1 (5315ae8c5..f500bd68d) and M2 (791297874..30729afe5)
 **Complexity**: Large (one Postgres migration, no cache migration; eight tasks over htui-core, htui-store,
 htui-agent (spies only), htui-orch, htui-worker, htui)
 

@@ -345,6 +345,19 @@ items it follows are done.
   hosting (a production `RunStarter`; its permission card must scrub what it shows), M4 workspace relay (also: a Mem
   conformance case for the `draft_for` cascade once a target can sit outside the turn's project, and a batch read
   for `runs_below` across member projects).
+  **Phase 3 landed (6edd3d368..6c72ae7d8, 2026-11-28):** M3 turn hosting per
+  `.claude/plans/mod-136-m3-turn-hosting.plan.md`: migration 0064 (`run.checklist_of`, one checklist turn per graph
+  run); every coordinator turn holds a lease (`start_coordinator_turn`/`finish_coordinator_turn`/`reap_coordinator_turns`,
+  Pg `request_follow_up` widened to `kind <> 'chat'`); the seed (`reads::coordinator::seed`, 24 KiB budget, a prior
+  turn's ask as its tail); one turn driver for both hosts (`htui_orch::coordinator::drive_turn`, resume on the same box
+  and agent, else reseed) and the late-bound production `RunStarter` (`LateStarter`, refuses after a server swap); the
+  executor opens checklist turns under a lease; the TUI hosts a person's turn (`CoordinatorSend`/`Ask`/`Answer`), the
+  Chat tab's coordinator mode (`c`), the checklist's re-ask (`t`). Review: approve, six lows, four fixed (F1), one
+  script cleanup; a user key file binding `[choice] toggle = "t"` now collides in the Runs checklist. Migration 0064
+  renumbers if another branch lands one first. Owed on the host: the full gate on the merged tree; one live agent
+  smoke (resume across turns, a checklist turn surviving a TUI exit, a scrubbed enqueue card); the executor host's
+  secret resolution and `plan_opening` still run before the turn's heartbeat starts. Remaining: M4 workspace relay
+  (plus the M2 leftovers above).
 - [ ] **MOD-148 - Per-type seeds and the type picker** (from ANA-35, `docs/ANA-35.md` §7.4, §7.2).
   `R-ENT-3`, `R-ENT-6`, `R-ORCH-8`, `R-TUI-8`. Per-type kinds, graphs, phases, `needs_repo`, default
   isolation (`settings.default_isolation`: `worktree` for software, `local` otherwise) and templates,
