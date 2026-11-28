@@ -1,10 +1,8 @@
 export const meta = {
   name: 'handoff-task-lane',
-  description: 'Run plan tasks serially on one branch: one TDD implementer per task from a task brief, then one verify pass over the lane for the tasks that ask for it',
+  description: 'Run plan tasks serially on one branch: one TDD implementer per task from a task brief; no verifier (the item reviewer is the one verify pass)',
   phases: [
     { title: 'Implement', detail: 'one implementer per task, brief-only context, crate-scoped tests' },
-    { title: 'Verify', detail: 'one read-only verifier after the last task, over the lane, for the tasks marked verify' },
-    { title: 'Repair', detail: 'one repair of medium/high findings' },
   ],
 }
 
@@ -15,20 +13,19 @@ export const meta = {
 //   branch: 'hr/MOD-150'
 //   env:    'hr sandbox: ...'       one or two lines of environment facts (database, sandbox, no push)
 //   notes:  '...'                   repo gotchas that apply to this item (from memory), a few lines
-//   models: { implementer: 'sonnet', verifier: null }   optional; a missing or null stage inherits the session model
+//   models: { implementer: 'sonnet' }   optional; a missing or null stage inherits the session model
 //   base:   '<hash>'                optional: the lane's base commit (else the first implementer's base=)
 //   tasks: [{
 //     key:    'T1', title: '...',
 //     brief:  '.claude/plans/<name>.briefs/T1.md'   the ONLY planning text the agents read
 //     files:  'crates/x/src/a.rs, ...'              files the task owns
 //     test:   'cargo test -p htui-store --all-features --no-fail-fast -- --test-threads=1'
-//     verify: false | 'foundation' | 'fix-round'    default false. Tasks marked share ONE verifier, run after every
-//                                                   task of the lane is implemented, over the lane's whole range
-//     attack: '...'                                 optional: what the verifier should try to break
-//     skipImpl: 'reason'                            optional: work already committed, go to verify
+//     fixRound: true                                optional: the brief lists reviewer findings to confirm, then fix
+//     skipImpl: 'reason'                            optional: work already committed, skip the task
 //     resume: true                                  optional: a previous implementer was cut off
 //   }]
 // }
+// No verifier runs here: the item's configured reviewer is the one verify pass, after every lane has merged.
 // The full gate is NOT run here at all: the main thread runs targeted checks once per lane, and the full gate is the
 // maintainer's on the merged tree.
 const A = args
@@ -36,8 +33,7 @@ const M = A.models || {}
 // Spread into agent() options: no `model` key at all when the stage inherits.
 const on = stage => (M[stage] && M[stage] !== 'inherit' ? { model: M[stage] } : {})
 
-// pack: implementers and repairs start from brief-pack.py (the brief plus the source it names); a verifier reads the
-// brief alone, its code is the diff.
+// Implementers start from brief-pack.py: the brief plus the source it names.
 const common = (t, pack = true) => `
 Repo: htui (Rust workspace). ${A.env || ''} Work ONLY in \`${A.dir}\` (cd there first; branch \`${A.branch}\`).
 Your task is **${t.key}: ${t.title}**. ${pack
@@ -90,50 +86,10 @@ const REPORT = {
   required: ['commits', 'checks_passed', 'summary', 'deviations'],
 }
 
-const FINDINGS = {
-  type: 'object',
-  properties: {
-    findings: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          severity: { type: 'string', enum: ['high', 'medium', 'low'] },
-          file: { type: 'string' },
-          line: { type: 'number' },
-          claim: { type: 'string' },
-          evidence: { type: 'string' },
-          fix: { type: 'string' },
-        },
-        required: ['severity', 'file', 'claim', 'evidence'],
-      },
-    },
-    verdict: { type: 'string' },
-  },
-  required: ['findings', 'verdict'],
-}
-
-const verify = (ts, range, round) => {
-  const lane = { key: ts.map(t => t.key).join('+'), title: 'the verify pass over ' + ts.map(t => t.key).join(', '),
-    briefs: ts.map(t => t.brief), files: ts.map(t => t.files).join(', ') }
-  const attack = ts.map(t => t.attack ? t.key + ': ' + t.attack : '').filter(Boolean).join(' ')
-  return agent(
-    `${common(lane, false)}
-You are the VERIFIER for ${lane.key}. Every task of the lane is implemented; you are its one verify pass. STRICTLY no
-edits, no commits, no file writes inside the repo (scratch only under /tmp). Review exactly this range and nothing else:
-\`git -C ${A.dir} diff ${range}\` (write it to a /tmp file once and read that; do not re-run the diff).
-Check two things, per task. Conformance: does the change do what each brief requires, are the tests asserting the
-behaviour they are named for, was anything changed that no brief asked for? Breakage: try to break it. ${attack}
-${ts.some(t => t.verify === 'fix-round') ? 'This is a fix round: look hardest for behaviour the fix regressed next to the lines it touched.' : ''}
-Run only the tests that cover the touched code. Report a defect only with evidence (file:line, a failing command, a
-quoted brief line); default to no finding when uncertain. Style, naming and wording points are not findings.`,
-    { label: `verify:${lane.key}:r${round}`, phase: 'Verify', schema: FINDINGS, ...on('verifier') },
-  )
-}
-
 const baseOf = rep => (rep && rep.deviations.find(d => d.startsWith('base=')) || '').slice(5)
 
-// Implement every task first; verification is batched into one pass after the last task (below).
+// Implement only. No verifier runs here: the configured reviewer, once over the item's merged range, is the one
+// verify pass (conformance to the briefs, breakage and quality), and its findings go to one fix round.
 const results = []
 let laneBase = A.base || ''
 
@@ -143,7 +99,9 @@ for (const t of A.tasks) {
     ? { commits: [], checks_passed: true, summary: 'implement skipped: ' + t.skipImpl, deviations: [] }
     : await agent(
       `${common(t)}
-You are the IMPLEMENTER for ${t.key}. Implement the brief test-first: write the tests, watch them fail, then implement.
+You are the IMPLEMENTER for ${t.key}. ${t.fixRound
+  ? 'This is a review fix round: the brief lists the reviewer\'s findings. For EACH one, first confirm it against the code (reviewers can be wrong); fix only what you confirm, test-first where a test can pin it, and list what you reject, with the reason, in "rejected_findings". Look hardest for behaviour your fix could regress next to the lines it touches.'
+  : 'Implement the brief test-first: write the tests, watch them fail, then implement.'}
 ${t.resume ? 'RESUME: a previous implementer was cut off. Read `git -C ' + A.dir + ' log --oneline -15` and `git -C ' + A.dir + ' status`, then continue; do not restart.' : ''}
 Before you start, note the current commit (\`git -C ${A.dir} rev-parse HEAD\`) and return it as the first entry of
 "deviations" in the form "base=<hash>".
@@ -164,52 +122,4 @@ ${git(t)}`,
   }
 }
 
-// One verify pass over the lane's whole range, covering every implemented task marked verify.
-const done = new Set(results.filter(r => r.impl).map(r => r.key))
-const toVerify = A.tasks.filter(t => t.verify && done.has(t.key))
-const verdict = { verify: 'not requested', remaining: [], low: [] }
-if (toVerify.length) {
-  if (!laneBase) {
-    log('no lane base commit known; verifier skipped, main thread reviews the lane diff')
-    verdict.verify = 'skipped: no base'
-  } else {
-    const v1 = await verify(toVerify, `${laneBase}..HEAD`, 1)
-    if (!v1) {
-      log('lane verifier died; result is UNVERIFIED')
-      verdict.verify = 'UNVERIFIED: verifier died'
-    } else {
-      const act = v1.findings.filter(f => f.severity !== 'low')
-      verdict.low = v1.findings.filter(f => f.severity === 'low')
-      verdict.verify = v1.verdict
-      if (act.length) {
-        phase('Repair')
-        const owner = { key: toVerify.map(t => t.key).join('+'), title: 'repair of the verify pass',
-          brief: toVerify.map(t => t.brief).join(' '), files: toVerify.map(t => t.files).join(', ') }
-        const rep = await agent(
-          `${common({ ...owner, briefs: toVerify.map(t => t.brief) }, false)}
-You are the REPAIR agent for ${owner.key}. For EACH finding below: first confirm it against the code (verifiers can be
-wrong); fix only what you confirm, test-first where a test can pin it; list what you reject, with the reason, in
-"rejected_findings". Before you start, note the current commit and return it as the first entry of "deviations" in the
-form "base=<hash>".
-FINDINGS:
-${JSON.stringify(act, null, 2)}
-${toVerify.map(t => git(t)).join('\n')}`,
-          { label: `repair:${owner.key}`, phase: 'Repair', schema: REPORT, ...on('implementer') },
-        )
-        verdict.repair = rep
-        const repBase = baseOf(rep)
-        // One re-check, of the repair's own diff only, and only when a high finding was repaired.
-        if (rep && rep.commits.length && repBase && act.some(f => f.severity === 'high')) {
-          const v2 = await verify(toVerify.map(t => ({ ...t, verify: 'fix-round' })), `${repBase}..HEAD`, 2)
-          verdict.remaining = v2 ? v2.findings.filter(f => f.severity !== 'low') : []
-          if (!v2) verdict.verify = 'UNVERIFIED: re-check died'
-        } else if (!rep) {
-          verdict.remaining = act
-        }
-      }
-    }
-  }
-  if (verdict.remaining.length) log(`${verdict.remaining.length} finding(s) remain; main thread decides`)
-}
-
-return { item: A.item, results, ...verdict }
+return { item: A.item, base: laneBase, results }

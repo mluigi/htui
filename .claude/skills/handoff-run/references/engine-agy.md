@@ -80,7 +80,7 @@ python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["status"
 The findings are `.response`. `status` other than `"SUCCESS"` (or no JSON at all) means the stage failed:
 report it and stop as for a stage that fails on its model; never substitute a subagent or another model.
 Never write `agy -p --output-format json …`: `-p` would take `--output-format` as the prompt (exit 2).
-The fix round is unchanged: one implementer per affected area as a `verify: 'fix-round'` task of
+The fix round is unchanged: one implementer per affected area as a `fixRound: true` task of
 `task_lane.py` (or `invoke_subagent` under the agents shape); the inline shape fixes on the main thread.
 
 Verified form: the prompt prefix above (no-tool probe: `status` `SUCCESS`, response `REVIEWER-OK Rust`).

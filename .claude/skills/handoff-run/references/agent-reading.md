@@ -2,7 +2,7 @@
 
 Paste the block below, as it is, into the prompt of every agent the main thread starts by hand: the planner, the
 fact-check agents, the architect and the reviewer. (`task-lane.js` and `task_lane.py` carry their own copy for
-implementers, verifiers and repairs.) Without it an agent learns the rule by being refused: in the 2026-11-26
+implementers and fix rounds.) Without it an agent learns the rule by being refused: in the 2026-11-26
 transcripts planner and fact-check agents were refused 10 to 30 times each, one wasted turn at full context per
 refusal.
 

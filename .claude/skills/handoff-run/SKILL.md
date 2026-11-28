@@ -16,17 +16,17 @@ waits for a plain confirm of the selection, the route or the plan.
 /handoff-run ANA-5 --dry-run  # routing verdict only, nothing executes
 /handoff-run next --dry-run   # selection block + routing verdict only, nothing executes
 /handoff-run MOD-4 --model implementer=sonnet                      # one stage on another model, this run only
-/handoff-run MOD-4 --model implementer=sonnet --model verifier=haiku
+/handoff-run MOD-4 --model implementer=sonnet --model factcheck=haiku
 ```
 
 ## Stage models
 
 Each stage runs on the session model unless a model is set for it. Stages: `plan` (plan drafting),
-`factcheck` (the plan fact-check of step 3.5), `architect`, `implementer` (implementers and repairs), `verifier`, `reviewer`. Values: `sonnet`,
+`factcheck` (the plan fact-check of step 3.5), `architect`, `implementer` (implementers and fix rounds), `reviewer`. Values: `sonnet`,
 `opus`, `haiku`, or `inherit`. Resolution, first hit wins:
 
 1. `--model <stage>=<model>` on the command (repeatable) — this run only.
-2. The `HR_MODELS` environment variable, same pairs comma-separated (`implementer=sonnet,verifier=haiku`).
+2. The `HR_MODELS` environment variable, same pairs comma-separated (`implementer=sonnet,factcheck=haiku`).
    `scripts/hr attach` forwards it into a sandbox, so `HR_MODELS=implementer=sonnet scripts/hr up MOD-4` sets a
    run's models from the host.
 3. `.claude/workflow-config.json`, key `models` (`{"implementer": "sonnet"}`; `null` or absent = inherit) — the
@@ -219,8 +219,7 @@ catches the defect. Review authority sits in one place, the review gate.
    A settled shape that differs from the predicted one says why in the same line. Not waited on.
 3. **Task briefs** (agents and workflow shapes; inline writes none). For each task write
    `.claude/plans/<name>.briefs/<KEY>.md`: the shared-decisions section plus that task's section, cut out of the
-   plan (and blueprint) mechanically, not re-written. The brief is the only planning text an implementer or
-   verifier reads. A task whose brief exceeds ~300 lines is split. Once the briefs are written, run
+   plan (and blueprint) mechanically, not re-written. The brief is the only planning text an implementer reads. A task whose brief exceeds ~300 lines is split. Once the briefs are written, run
    `python3 .claude/skills/handoff-run/scripts/brief-pack.py --check .claude/plans/<name>.briefs/*.md` and fix every
    `NOT FOUND` (a wrong name or path) in the brief and the plan; a brief with no `context` block gets one.
 4. **Implement.** TDD per repo convention (tests first). Independence is decided by the fact-checked file sets from
@@ -229,7 +228,7 @@ catches the defect. Review authority sits in one place, the review gate.
    - **Inline shape**: the main thread implements the tasks itself, in order, from the plan it already holds:
      tests first, the task's check, clippy and rustfmt on the touched crates (one `scripts/task-check.py` call), and a
      commit per task. No briefs,
-     no implementer and no verifier agent. Read only the code the plan names; an inline task that grows past
+     no implementer agent. Read only the code the plan names; an inline task that grows past
      the inline limits mid-way (files keep appearing, a snapshot sweep surfaces) stops at its last commit and
      the rest goes out as agents or workflow, from briefs, with the switch and its reason printed.
    - **Agents shape**: one implementer per task as a plain `Agent` call from its brief. No workflow. Its prompt starts
@@ -239,7 +238,7 @@ catches the defect. Review authority sits in one place, the review gate.
      run `scripts/task-lane.js` through the Workflow tool with `scriptPath` and `args` (the header of the script
      documents them). One run takes one lane of serial tasks on one checkout; parallel lanes are concurrent runs in
      separate worktrees (**Parallel lanes** below). The accepted verdict is the orchestration opt-in; one implementer per task, never more
-     agents than the plan has tasks plus the verifiers below.
+     agents than the plan has tasks.
    - **Parallel lanes** (workflow and agents shapes). Run
      `python3 .claude/skills/handoff-run/scripts/lanes.py .claude/plans/<name>.briefs/T*.md` (the briefs of the round
      about to run, not a later fix round's) and print its output. One lane, no waves: serial, as above. Otherwise:
@@ -258,13 +257,9 @@ catches the defect. Review authority sits in one place, the review gate.
      A plan that is one lane but prints **waves** may take the same steps per wave (groups of one wave side by side,
      merged before the next wave) when a wave holds two groups of real size; for small tasks the worktree and merge
      cost more than they save, and it stays serial. `lanes.py --done T1,T2` recomputes after tasks have landed.
-   - **Verifier, by exception, after the lane** (agents and workflow shapes). Verification never runs between tasks:
-     a lane implements every task first, then one read-only verifier (conformance and breakage in one agent) reviews
-     the lane's whole range, covering only the tasks marked for it: a **foundation** task that later tasks build on, or
-     a **fix round** (sub-step 6 below). Medium and high findings get one repair; a repaired high gets one re-check of
-     the repair's diff alone. Low findings are not repaired there: they go to the review gate's list. Unmarked tasks
-     go to the lane's checks and the review unverified by design. The maintainer may drop the lane verifier
-     altogether ("no verifiers"), leaving the review gate as the one verify pass.
+   - **No verifier.** Implementation runs no verifier agent, between tasks or after a lane: the review gate (sub-step 6)
+     is the one verify pass, once over the item's merged range, and checks conformance to the briefs, breakage and
+     quality together. Until then a task is held only by its own checks and the lane's targeted checks (sub-step 5).
    - **Small tasks of the same kind are batched** into one brief and one implementer.
    - **Agents never run the workspace gate.** An implementer runs its task's check, clippy and rustfmt on the crates
      it touched, through `scripts/task-check.py` (one turn, failures only). A workflow agent's prompt cache lasts five minutes, so a long build inside an agent reloads its
@@ -281,16 +276,18 @@ catches the defect. Review authority sits in one place, the review gate.
    review authority and nothing replaces it. Resolve it from the repo's `.claude/workflow-config.json`, key
    `reviewer` (agent name, e.g. `"cpp-reviewer"`). File or key missing → propose a reviewer from the repo's dominant
    language, confirm with the maintainer, write the file, then run it.
-   Its prompt carries: the exact range (`git diff <base>..HEAD`), the plan path with the instruction to check the
-   change against the plan's tasks as well as for quality, and the low findings carried from sub-step 4. One reviewer
-   run per item; split it into parallel area instances only when the diff exceeds ~5,000 lines.
+   It is the item's one verify pass (no verifier ran before it), so its prompt carries: the exact range
+   (`git diff <base>..HEAD`); the plan path and the briefs directory, with the instruction to check, task by task,
+   that the change does what the brief requires and that each test asserts the behaviour it is named for
+   (conformance); to try to break it, running the tests that cover the touched code (breakage); and to review it for
+   quality. Findings carry a severity and evidence. One reviewer run per item; split it into parallel area instances
+   only when the diff exceeds ~5,000 lines.
    Findings are applied (or explicitly deferred with the maintainer) before close-out, in **one fix round**: the
-   findings go to one implementer per affected area as a `verify: 'fix-round'` task, whose prompt tells it to
-   confirm each finding against the code before acting. The fix round's verifier reads the fix diff only. There is
-   no verifier per finding, and no second reviewer pass, unless the maintainer asks for one.
+   findings go to one implementer per affected area as a `fixRound: true` task, whose prompt tells it to
+   confirm each finding against the code before acting. The fix round is held by its checks and the targeted checks
+   of sub-step 5; there is no verifier over it and no second reviewer pass, unless the maintainer asks for one.
    Under the inline shape the main thread runs the fix round itself, confirming each finding against the code
-   first, and spawns the fix-round verifier over the fix diff only when a high finding was fixed. The reviewer
-   still runs under every shape: inline code has had no other reader.
+   first. The reviewer still runs under every shape: inline code has had no other reader.
 
 ### 5. Close-out
 
@@ -354,9 +351,9 @@ review gate included — is unchanged.
   sibling-title question, a stage that fails on its model, and a deliberate push.
 - Implementation starts only from a fact-checked plan (step 3.5); implementer fan-out never trusts prose independence —
   file-set intersection decides.
-- Implementers and verifiers read their task brief, not the plan; nothing in an item run (agent or main thread)
+- Implementers read their task brief, not the plan; nothing in an item run (agent or main thread)
   runs the full gate, only targeted checks (step 4); the configured
-  reviewer is the one review authority and runs once per item (step 4).
+  reviewer is the one review authority and the one verify pass, and runs once per item (step 4); no verifier agent runs.
 - The implementation shape (inline, agents, workflow) is the cheapest one the Shape table in `references/routing.md`
   allows, settled from the fact-checked plan; small work is never sent to agents or a workflow by default, and
   inline work still gets its tests, checks and the reviewer.

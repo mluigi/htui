@@ -5,7 +5,6 @@
     "factcheck": "sonnet",
     "architect": null,
     "implementer": "sonnet",
-    "verifier": "sonnet",
     "reviewer": null
   }
 }

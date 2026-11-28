@@ -57,7 +57,7 @@ task and file counts and prints the settled line before any code is written.
 
 | Shape | Who implements | Take it when |
 |---|---|---|
-| **inline** | The main thread itself: no briefs, no implementer or verifier agents. | **All** of: plan path with no criterion fired except a C3 the plan resolved; at most two tasks, run serially; about six touched files or fewer, tests included, in one crate (plus docs); no expected snapshot sweep (more than ~10 `.snap` files moved); no `implementer` model set other than `inherit`. |
+| **inline** | The main thread itself: no briefs, no implementer agents. | **All** of: plan path with no criterion fired except a C3 the plan resolved; at most two tasks, run serially; about six touched files or fewer, tests included, in one crate (plus docs); no expected snapshot sweep (more than ~10 `.snap` files moved); no `implementer` model set other than `inherit`. |
 | **agents** | One plain `Agent` implementer per task, from its brief. | Inline fails, but the plan has at most two tasks or touches about five files or fewer (most often: two tasks worth running in parallel worktrees, or an `implementer` model override). |
 | **workflow** | `scripts/task-lane.js` through the Workflow tool. | Everything larger: C4 fired, ≥3 criteria fired, the item asks for an exhaustive sweep/audit/migration, or the plan has more tasks or files than **agents** allows. |
 
@@ -81,7 +81,7 @@ trigger. Phase triggers:
 | Phase | Recommend when |
 |---|---|
 | **research** (ANA path) | The question spans multiple repos, backends, or source families — multi-modal sweep (per-repo/per-backend readers + web survey in parallel). The ANA doc itself is still written by one agent from the sweep's returns. |
-| **implement** (PRD/plan paths) | The Shape line says **workflow**; the two lines always agree. The workflow is the lane script of `SKILL.md` step 4: one implementer per task, then one verifier per lane after its last task, covering only foundation tasks and fix rounds. |
+| **implement** (PRD/plan paths) | The Shape line says **workflow**; the two lines always agree. The workflow is the lane script of `SKILL.md` step 4: one implementer per task and no verifier; the configured reviewer, once over the merged range, is the one verify pass. |
 | **review** | Never recommended by default: the configured reviewer runs once and its findings go to one fix round (`SKILL.md` step 4). Only the maintainer adds a verify fan-out over reviewer findings ("verify the review"). |
 
 No phase qualifies → `not needed`. A phase qualifies only when a scripted workflow is
