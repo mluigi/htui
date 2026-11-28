@@ -331,6 +331,20 @@ items it follows are done.
   `ToolScope.coordinator`, and the project-rung `coordinator` agent/model setting. Coordinator drafts moved to M2
   (`propose_draft` refuses item-less runs). Migration 0062 renumbers if another branch lands one first. Owed on the
   host: the full gate on the merged tree. Remaining: M2 MCP tools, M3 turn hosting, M4 workspace relay.
+  **Phase 2 landed (791297874..30729afe5, 2026-11-28):** M2 coordinator MCP tools per
+  `.claude/plans/mod-136-m2-coordinator-tools.plan.md`: migration 0063 (`for_item_id` on `item_draft` and
+  `requirement_draft`, D5; the online-only `citation_proposal` table, D6); `DraftStore` `propose_follow_up`,
+  `propose_resolution`, `propose_citation`, `follow_ups_for`, `item_citation_proposals` (a coordinator turn's drafts
+  are item-less waiting rows, `propose_draft`/`propose_requirement_draft` relaxed for coordinator runs only); the
+  close-out preview and checklist show a coordinator's follow-ups, resolution and re-confirm proposals (current
+  version only), and close-out settles them (a re-confirm is accepted only at the version it read, a rejected
+  amend's draft is rejected with it); six coordinator-only tools (`run_query`, `waiting_query`,
+  `follow_up_propose`, `resolution_propose`, `citation_propose`, `item_enqueue`, the last an asking tool through
+  the `RunStarter` seam, which no host provides until M3); `R-ID-6` conformance over both stores. Migration 0063
+  renumbers if another branch lands one first. Owed on the host: the full gate on the merged tree. Remaining: M3 turn
+  hosting (a production `RunStarter`; its permission card must scrub what it shows), M4 workspace relay (also: a Mem
+  conformance case for the `draft_for` cascade once a target can sit outside the turn's project, and a batch read
+  for `runs_below` across member projects).
 - [ ] **MOD-148 - Per-type seeds and the type picker** (from ANA-35, `docs/ANA-35.md` §7.4, §7.2).
   `R-ENT-3`, `R-ENT-6`, `R-ORCH-8`, `R-TUI-8`. Per-type kinds, graphs, phases, `needs_repo`, default
   isolation (`settings.default_isolation`: `worktree` for software, `local` otherwise) and templates,

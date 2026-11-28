@@ -2,7 +2,7 @@
 
 **Source PRD**: `.claude/prds/mod-136-coordinator-turns.prd.md`
 **Selected Milestone**: 2 - Coordinator MCP tools
-**Status**: fact-checked (2026-11-27; claims 11, 19, 20, 32, 33 amended), builds on M1 (5315ae8c5..f500bd68d)
+**Status**: complete (791297874..30729afe5, 2026-11-28; claims 11, 19, 20, 32, 33 amended at fact-check; review fix round F1/F2 applied), builds on M1 (5315ae8c5..f500bd68d)
 **Complexity**: Large (one Postgres migration, no cache migration; ten tasks over htui-core, htui-store, htui-orch,
 htui-mcp, htui-worker, htui)
 
@@ -378,7 +378,7 @@ crates/htui-store/tests/it/pg_drafts.rs :: L130-165, L1740-1765
   `crates/htui-store/src/pg/requirement_draft.rs`, `crates/htui-store/src/pg/write/landing.rs`, `crates/htui-store/src/writer.rs`,
   `crates/htui-store/.sqlx/` (new entries; the replaced requirement-draft insert and `lock_pending` entries go),
   `crates/htui-core/tests/it/draft_store.rs`, `crates/htui-store/tests/it/pg_drafts.rs`
-- **Check**: `cargo test -p htui-core --all-features --test it draft_store:: mem_store::`,
+- **Check**: `cargo test -p htui-core --all-features --test it -- draft_store:: mem_store::`,
   `cargo test -p htui-core --all-features --lib -- store::draft:: store::mem::`,
   `cargo nextest run -p htui-store --all-features -E 'binary(it) and test(/^(pg_drafts|pg_conformance)::/)'`,
   `cargo sqlx prepare --check -- --all-targets --all-features` (as T2),
@@ -697,7 +697,7 @@ coordinator's unaccepted proposal:
 ## Validation
 ```bash
 cargo test -p htui-core --all-features --lib -- model:: store:: reads::
-cargo test -p htui-core --all-features --test it draft_store:: mem_store::
+cargo test -p htui-core --all-features --test it -- draft_store:: mem_store::
 cargo nextest run -p htui-store --all-features -E 'binary(it) and test(/^(migrations|connect|pg_drafts|pg_conformance)::/)'
 cargo test -p htui-worker --all-features --lib -- views::
 cargo test -p htui-orch --all-features --lib -- tools:: closeout:: engine::tests::close_out::
