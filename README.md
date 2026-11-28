@@ -49,7 +49,7 @@ to quit.
 
 You need:
 
-- **Rust 1.100.0.** The exact version is pinned in `rust-toolchain.toml`, so `rustup` downloads it
+- **Rust 1.100.1.** The exact version is pinned in `rust-toolchain.toml`, so `rustup` downloads it
   on your first build.
 - **On Linux:** nothing extra to build. The keyring integration uses the pure-Rust Secret Service
   client (`zbus`), so no `libdbus-1` development files are needed (`Cargo.lock` has no `dbus` or
@@ -90,29 +90,29 @@ checkable is the one everybody actually builds with. Keep all three in step when
 
 ### Command-line options
 
-| Option | What it does |
-|---|---|
-| `--demo` | Start with the built-in sample data in memory instead of connecting to a database. |
-| `--offline` | Open from the local copy only and never try to connect. |
-| `--set-dsn` | Read a Postgres connection string from standard input, save it in the OS keyring and exit. |
-| `--clear-dsn` | Remove the saved connection string from the OS keyring and exit. |
-| `--dsn-stdin` | Read the connection string for this session from standard input; it is never stored. For a TUI over `ssh -t` on a machine with no keyring. |
-| `--keys <PATH>` | Read key bindings from this file instead of `keys.toml`. See [Changing keys](#changing-keys). |
-| `--default-keys` | Ignore `keys.toml` for this run and use the default keys. |
-| `--print-keys` | Print every key binding in force as a commented `keys.toml` and exit. With an invalid file, print its errors and exit with status 2. |
-| `--index-items` | Update the search index from the database, then exit. See [Search](#search). |
-| `--search-items <QUERY>` | Search items, their documents, notes and run transcripts, and requirements, print the results and exit. Exits 3 when the database or the search index cannot be reached, 2 on a refusal (for example no index address or connection string saved) and 1 on any other failure. |
-| `--project <SLUG>` | With `--index-items` or `--search-items`: only this project. `status` and `waiting` take their own `--project`, after the subcommand. |
-| `--decisions` | With `--search-items`: only decisions, meaning items closed as done, concluded or rejected, and their documents. |
-| `--limit <N>` | With `--search-items`: how many results to print, from 1 to 1000 (default 10). |
-| `--json` | With `--search-items`: print one JSON document instead of lines. See [Scripting htui](#scripting-htui). |
-| `--cwd <PATH>` | With `--search-items`: only the project whose repository, registered on this machine, contains `PATH`. Cannot be combined with `--project`. |
-| `--log <PATH>` | Append logs to a file. Also read from `HTUI_LOG`; `HTUI_LOG_FILTER` changes the level (default `info`). Logs never go to the terminal, since the terminal is the app (`htui worker`, which has none, logs to standard error without it). The TUI keeps its log in memory either way, and **Settings › Logging** sets the filter and a log file while it runs; `--log` and `HTUI_LOG_FILTER` win over those for the session. |
-| `worker [--pool-size N] [--dsn-stdin] [--log PATH]` | Run this machine's runs with no terminal, so they outlive the TUI: `htui worker`. Needs the box's executor set to `worker` in **Settings › Boxes**; no other option may be given beside it, and `--log` goes after `worker`. See [`docs/htui-worker.md`](docs/htui-worker.md). |
-| `provision <DESTINATION> [--dsn-stdin] [--replace-credential] [--log PATH]` | Install this build as the `htui-worker` service on another Linux machine over `ssh`, with the DSN encrypted there by `systemd-creds`, and set that box's executor to `worker`. See [`docs/htui-worker.md`](docs/htui-worker.md#provisioning-a-remote-box). |
-| `status [--json] [--project SLUG \| --cwd PATH] [--log PATH]` | Print the top bar's facts and exit: the workspace, this machine, and how many runs are working and how many things wait on you. Reads only. See [Scripting htui](#scripting-htui). |
-| `waiting [--json] [--project SLUG \| --cwd PATH] [--log PATH]` | Print what waits on you, as the waiting-on-you list shows it (agents' item drafts included), with how long each has waited, and exit. Reads only. See [Scripting htui](#scripting-htui). |
-| `--help`, `--version` | Print usage or the version and exit. |
+| Option                                                                      | What it does                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--demo`                                                                    | Start with the built-in sample data in memory instead of connecting to a database.                                                                                                                                                                                                                                                                                                                                          |
+| `--offline`                                                                 | Open from the local copy only and never try to connect.                                                                                                                                                                                                                                                                                                                                                                     |
+| `--set-dsn`                                                                 | Read a Postgres connection string from standard input, save it in the OS keyring and exit.                                                                                                                                                                                                                                                                                                                                  |
+| `--clear-dsn`                                                               | Remove the saved connection string from the OS keyring and exit.                                                                                                                                                                                                                                                                                                                                                            |
+| `--dsn-stdin`                                                               | Read the connection string for this session from standard input; it is never stored. For a TUI over `ssh -t` on a machine with no keyring.                                                                                                                                                                                                                                                                                  |
+| `--keys <PATH>`                                                             | Read key bindings from this file instead of `keys.toml`. See [Changing keys](#changing-keys).                                                                                                                                                                                                                                                                                                                               |
+| `--default-keys`                                                            | Ignore `keys.toml` for this run and use the default keys.                                                                                                                                                                                                                                                                                                                                                                   |
+| `--print-keys`                                                              | Print every key binding in force as a commented `keys.toml` and exit. With an invalid file, print its errors and exit with status 2.                                                                                                                                                                                                                                                                                        |
+| `--index-items`                                                             | Update the search index from the database, then exit. See [Search](#search).                                                                                                                                                                                                                                                                                                                                                |
+| `--search-items <QUERY>`                                                    | Search items, their documents, notes and run transcripts, and requirements, print the results and exit. Exits 3 when the database or the search index cannot be reached, 2 on a refusal (for example no index address or connection string saved) and 1 on any other failure.                                                                                                                                               |
+| `--project <SLUG>`                                                          | With `--index-items` or `--search-items`: only this project. `status` and `waiting` take their own `--project`, after the subcommand.                                                                                                                                                                                                                                                                                       |
+| `--decisions`                                                               | With `--search-items`: only decisions, meaning items closed as done, concluded or rejected, and their documents.                                                                                                                                                                                                                                                                                                            |
+| `--limit <N>`                                                               | With `--search-items`: how many results to print, from 1 to 1000 (default 10).                                                                                                                                                                                                                                                                                                                                              |
+| `--json`                                                                    | With `--search-items`: print one JSON document instead of lines. See [Scripting htui](#scripting-htui).                                                                                                                                                                                                                                                                                                                     |
+| `--cwd <PATH>`                                                              | With `--search-items`: only the project whose repository, registered on this machine, contains `PATH`. Cannot be combined with `--project`.                                                                                                                                                                                                                                                                                 |
+| `--log <PATH>`                                                              | Append logs to a file. Also read from `HTUI_LOG`; `HTUI_LOG_FILTER` changes the level (default `info`). Logs never go to the terminal, since the terminal is the app (`htui worker`, which has none, logs to standard error without it). The TUI keeps its log in memory either way, and **Settings › Logging** sets the filter and a log file while it runs; `--log` and `HTUI_LOG_FILTER` win over those for the session. |
+| `worker [--pool-size N] [--dsn-stdin] [--log PATH]`                         | Run this machine's runs with no terminal, so they outlive the TUI: `htui worker`. Needs the box's executor set to `worker` in **Settings › Boxes**; no other option may be given beside it, and `--log` goes after `worker`. See [`docs/htui-worker.md`](docs/htui-worker.md).                                                                                                                                              |
+| `provision <DESTINATION> [--dsn-stdin] [--replace-credential] [--log PATH]` | Install this build as the `htui-worker` service on another Linux machine over `ssh`, with the DSN encrypted there by `systemd-creds`, and set that box's executor to `worker`. See [`docs/htui-worker.md`](docs/htui-worker.md#provisioning-a-remote-box).                                                                                                                                                                  |
+| `status [--json] [--project SLUG \| --cwd PATH] [--log PATH]`               | Print the top bar's facts and exit: the workspace, this machine, and how many runs are working and how many things wait on you. Reads only. See [Scripting htui](#scripting-htui).                                                                                                                                                                                                                                          |
+| `waiting [--json] [--project SLUG \| --cwd PATH] [--log PATH]`              | Print what waits on you, as the waiting-on-you list shows it (agents' item drafts included), with how long each has waited, and exit. Reads only. See [Scripting htui](#scripting-htui).                                                                                                                                                                                                                                    |
+| `--help`, `--version`                                                       | Print usage or the version and exit.                                                                                                                                                                                                                                                                                                                                                                                        |
 
 ## Connecting to your database
 
@@ -153,11 +153,11 @@ TLS follows whatever your DSN asks for, for example `?sslmode=require`.
 `htui` opens from its local copy first and connects in the background. The top bar shows where it
 stands:
 
-| Top bar | Meaning |
-|---|---|
-| `memory` | Running with `--demo`. No server and no local copy. |
-| `connecting` | The first connection attempt has not answered yet. |
-| `online` | Connected. The local copy is kept up to date in the background. |
+| Top bar        | Meaning                                                                                                                           |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `memory`       | Running with `--demo`. No server and no local copy.                                                                               |
+| `connecting`   | The first connection attempt has not answered yet.                                                                                |
+| `online`       | Connected. The local copy is kept up to date in the background.                                                                   |
 | `offline · 3m` | No connection for three minutes. You can browse what was copied locally, but nothing can be changed and no chat or run can start. |
 
 While offline, `htui` retries every 30 seconds and goes back online on its own. Use `--offline` to
@@ -175,7 +175,7 @@ y apply · n / Esc stay offline
 ```
 
 Press `y` to upgrade and go online, or `n` / `Esc` to leave the database untouched and keep
-browsing the local copy. If the database is *newer* than your copy of `htui`, `htui` stays offline
+browsing the local copy. If the database is _newer_ than your copy of `htui`, `htui` stays offline
 and says why on the status line; update `htui` to connect.
 
 ## Using htui
@@ -186,29 +186,29 @@ press `N` on the Workspaces tab to create one.
 
 `htui` has six tabs. Switch with `Ctrl+PgDn` / `Ctrl+PgUp` or the number keys `1` to `6`.
 
-| Tab | What it is for |
-|---|---|
+| Tab              | What it is for                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **1 Workspaces** | Every workspace with its state (open, in the background, stopping, stopped) and an overview of each, its runs and its projects; `o` opens one, `s` stops its runs, `r` resumes them, `N` creates a workspace or a project (an existing git folder, a git URL it clones, or a new repo; a project's further repos, added in Settings › Hierarchy, may be git checkouts or plain folders), `e` edits a workspace, `d` deletes it, `T` sets its default target. Its **requirements** sub-tab (`l`) shows the workspace's and each project's requirements, nested, with which items cover them. |
-| **2 Backlog** | The workspace's items, grouped by project, with details on the right. This is also where you drive runs. |
-| **3 Skills** | Your skill library and prompt templates: browse versions, compare them, edit, import, and attach skills to projects and repositories. |
-| **4 Settings** | Agents, workspaces and projects, item kinds, prompt settings, the database connection, the search server, this machine's profile, agent personas and logging. |
-| **5 Chat** | A live conversation with an agent, and replays of recorded ones. |
-| **6 Logs** | htui's own log as it runs, by source (store, orchestrator, agents and so on), with a minimum level and follow, and the log each headless worker ships to the database. |
+| **2 Backlog**    | The workspace's items, grouped by project, with details on the right. This is also where you drive runs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| **3 Skills**     | Your skill library and prompt templates: browse versions, compare them, edit, import, and attach skills to projects and repositories.                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| **4 Settings**   | Agents, workspaces and projects, item kinds, prompt settings, the database connection, the search server, this machine's profile, agent personas and logging.                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| **5 Chat**       | A live conversation with an agent, and replays of recorded ones.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| **6 Logs**       | htui's own log as it runs, by source (store, orchestrator, agents and so on), with a minimum level and follow, and the log each headless worker ships to the database.                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 **Press `?` on any screen for its full list of keys.** The ones below are the essentials.
 
 ### Everywhere
 
-| Key | Action |
-|---|---|
-| `q` / `Ctrl+c` | Leave htui: a dialog lists every live workspace; `Enter` or a second `Ctrl+c` leaves, `S` stops them gracefully first, `Esc` stays |
-| `Tab` / `Shift+Tab` | Next / previous pane |
-| `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous tab |
-| `1` … `6` | Go to a tab |
-| `w` | Go to the Workspaces tab (`o` there opens the selected workspace) |
-| `Ctrl+w` | What waits on you: gates, permission requests, blocked items and agents' item drafts; `Enter` opens the row |
-| `?` | Show or hide the key help |
-| `Esc` | Close the open pop-up |
+| Key                       | Action                                                                                                                             |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `q` / `Ctrl+c`            | Leave htui: a dialog lists every live workspace; `Enter` or a second `Ctrl+c` leaves, `S` stops them gracefully first, `Esc` stays |
+| `Tab` / `Shift+Tab`       | Next / previous pane                                                                                                               |
+| `Ctrl+PgDn` / `Ctrl+PgUp` | Next / previous tab                                                                                                                |
+| `1` … `6`                 | Go to a tab                                                                                                                        |
+| `w`                       | Go to the Workspaces tab (`o` there opens the selected workspace)                                                                  |
+| `Ctrl+w`                  | What waits on you: gates, permission requests, blocked items and agents' item drafts; `Enter` opens the row                        |
+| `?`                       | Show or hide the key help                                                                                                          |
+| `Esc`                     | Close the open pop-up                                                                                                              |
 
 Most lists use `j` / `k` (or the arrow keys) to move, and `h` / `l` (or `[` / `]`) to switch
 between sub-tabs or sections.
@@ -327,18 +327,18 @@ The detail under the graph is the selected box's own requirement, and `e`, `W` a
 it; on another project's (or workspace's) box they are refused, and `Enter` goes there instead.
 `v` again goes back to the tree on the same row.
 
-| Key | Action |
-|---|---|
-| `Tab` | Move into the tree (`j` / `k` then move in it) |
-| `j` / `k`, `g` / `G` | Move, jump to the first / last row |
-| `Enter` | On a `↳` row, open the item in the Backlog; on a `⇢` or `↑` row, go to that requirement; on an area or a requirement with nested ones, fold or unfold it. `Backspace` comes back |
-| `J` / `K`, `PageUp` / `PageDown` | Scroll the detail pane |
-| `/` | Filter the tree as you type (`Enter` keeps the filter, `Esc` clears it) |
-| `v` | Switch between the tree and the graph |
-| `a` | Add an area |
-| `n` | On an area, write a new requirement in it; on a requirement, a nested one under it |
-| `e` | Amend the requirement |
-| `W` | Withdraw the requirement (asks you to type its key to confirm) |
+| Key                              | Action                                                                                                                                                                           |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Tab`                            | Move into the tree (`j` / `k` then move in it)                                                                                                                                   |
+| `j` / `k`, `g` / `G`             | Move, jump to the first / last row                                                                                                                                               |
+| `Enter`                          | On a `↳` row, open the item in the Backlog; on a `⇢` or `↑` row, go to that requirement; on an area or a requirement with nested ones, fold or unfold it. `Backspace` comes back |
+| `J` / `K`, `PageUp` / `PageDown` | Scroll the detail pane                                                                                                                                                           |
+| `/`                              | Filter the tree as you type (`Enter` keeps the filter, `Esc` clears it)                                                                                                          |
+| `v`                              | Switch between the tree and the graph                                                                                                                                            |
+| `a`                              | Add an area                                                                                                                                                                      |
+| `n`                              | On an area, write a new requirement in it; on a requirement, a nested one under it                                                                                               |
+| `e`                              | Amend the requirement                                                                                                                                                            |
+| `W`                              | Withdraw the requirement (asks you to type its key to confirm)                                                                                                                   |
 
 In the forms, `Tab` moves between fields and `Ctrl+s` saves. An amend or a withdraw names the
 item that decided it, and that item then cites the requirement.
@@ -354,17 +354,17 @@ Select an item on the left to see it on the right. The detail pane has seven sub
 **Runs**, **Graph** (linked items), **Docs**, **Notes**, **Prompt** and **Reqs** (the requirements
 the item cites).
 
-| Key | Action |
-|---|---|
-| `j` / `k`, `g` / `G` | Move, jump to the first / last row |
-| `Enter` on a project | Fold or unfold the project |
-| `h` / `l` | Previous / next detail sub-tab |
+| Key                              | Action                                                                                                                                    |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `j` / `k`, `g` / `G`             | Move, jump to the first / last row                                                                                                        |
+| `Enter` on a project             | Fold or unfold the project                                                                                                                |
+| `h` / `l`                        | Previous / next detail sub-tab                                                                                                            |
 | `J` / `K`, `PageUp` / `PageDown` | Scroll the detail pane; in Runs, Graph, Docs and Reqs `J` / `K` move the pane's cursor, and in Graph `PageUp` / `PageDown` move it a page |
-| `f` / `F` | Filter the list / clear the filter |
-| `N` / `e` | New item / edit the item |
-| `m` | Open the Graph sub-tab |
-| `Q` / `P` | Queue or dequeue the item / pause or resume this box's queue |
-| `?` | Every key of the pane you are in |
+| `f` / `F`                        | Filter the list / clear the filter                                                                                                        |
+| `N` / `e`                        | New item / edit the item                                                                                                                  |
+| `m`                              | Open the Graph sub-tab                                                                                                                    |
+| `Q` / `P`                        | Queue or dequeue the item / pause or resume this box's queue                                                                              |
+| `?`                              | Every key of the pane you are in                                                                                                          |
 
 The row above the status line names the keys of the focused sub-tab, then the list's when they
 fit. `Ctrl+q` opens this box's queue: `j` / `k` move, `J` / `K` reorder, `P` pauses or resumes,
@@ -380,24 +380,24 @@ See [drafts](docs/htui-mcp.md#drafts).
 **Runs.** The Runs sub-tab lists an item's runs and their steps. Move between steps with `J` / `K`.
 If an action isn't allowed right now, the status line says why and nothing happens.
 
-| Key | Action |
-|---|---|
-| `R` | Start a run on the item |
-| `O` | Start a run on a box you pick: each box shows its executor, when it was last seen and the tags or repository checkouts it lacks; a box that lacks either cannot be chosen |
-| `a` / `x` | Approve / reject the step (rejecting asks for a note) |
-| `r` | Retry the step |
-| `s` | Pick this step as the winner of a fan-out |
-| `A` | Accept the step's output |
-| `o` | Read the step's output document |
-| `p` | Continue the step as a chat |
-| `i` | Send a running step's agent a follow-up; it is sent when the current turn ends |
-| `Enter` | Replay the step's conversation in the Chat tab |
-| `c` | Cancel the run |
-| `T` | Retry the run's cleanup |
-| `u` | Unblock the item |
-| `C` | Close out the item: pick how it ends with `←` / `→`, press `y`, then type the item's key to confirm |
-| `v` | Switch between the list and the flow view |
-| `+` / `-`, `=` | In the flow view: zoom in / out, fit the whole run |
+| Key            | Action                                                                                                                                                                    |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `R`            | Start a run on the item                                                                                                                                                   |
+| `O`            | Start a run on a box you pick: each box shows its executor, when it was last seen and the tags or repository checkouts it lacks; a box that lacks either cannot be chosen |
+| `a` / `x`      | Approve / reject the step (rejecting asks for a note)                                                                                                                     |
+| `r`            | Retry the step                                                                                                                                                            |
+| `s`            | Pick this step as the winner of a fan-out                                                                                                                                 |
+| `A`            | Accept the step's output                                                                                                                                                  |
+| `o`            | Read the step's output document                                                                                                                                           |
+| `p`            | Continue the step as a chat                                                                                                                                               |
+| `i`            | Send a running step's agent a follow-up; it is sent when the current turn ends                                                                                            |
+| `Enter`        | Replay the step's conversation in the Chat tab                                                                                                                            |
+| `c`            | Cancel the run                                                                                                                                                            |
+| `T`            | Retry the run's cleanup                                                                                                                                                   |
+| `u`            | Unblock the item                                                                                                                                                          |
+| `C`            | Close out the item: pick how it ends with `←` / `→`, press `y`, then type the item's key to confirm                                                                       |
+| `v`            | Switch between the list and the flow view                                                                                                                                 |
+| `+` / `-`, `=` | In the flow view: zoom in / out, fit the whole run                                                                                                                        |
 
 The flow view draws the run under the cursor as a graph. Fan-out candidates sit side by side, the
 judge goes below them, and a retry follows the attempt it replaces. It uses the same cursor as the
@@ -424,30 +424,30 @@ assembled text, its token budget, what was trimmed to fit, and which files were 
 context. `n` / `p` switch between the project's templates. Looking at a prompt changes nothing and
 starts nothing.
 
-**Reqs.** The Reqs sub-tab lists the requirements the item cites, and how: it *addresses* a
-requirement, *reserves* it for later, or is the item that *amends* or *withdraws* it. A citation is
+**Reqs.** The Reqs sub-tab lists the requirements the item cites, and how: it _addresses_ a
+requirement, _reserves_ it for later, or is the item that _amends_ or _withdraws_ it. A citation is
 marked `! suspect` when the requirement has changed since the item cited it.
 
-| Key | Action |
-|---|---|
-| `J` / `K` | Move between citations |
-| `r` | Re-confirm a suspect citation against the requirement as it reads now |
-| `c` | Cite another requirement of the item's project (`Enter` picks it, then `a` addresses or `v` reserves) |
-| `u` | Remove the citation (asks you to confirm with `y`) |
+| Key       | Action                                                                                                |
+| --------- | ----------------------------------------------------------------------------------------------------- |
+| `J` / `K` | Move between citations                                                                                |
+| `r`       | Re-confirm a suspect citation against the requirement as it reads now                                 |
+| `c`       | Cite another requirement of the item's project (`Enter` picks it, then `a` addresses or `v` reserves) |
+| `u`       | Remove the citation (asks you to confirm with `y`)                                                    |
 
 A citation made by amending or withdrawing a requirement is part of that decision and stays.
 Citing needs a connection to the database.
 
 ### Chat
 
-| Key | Action |
-|---|---|
-| `i` / `Enter` | Write a message (`Enter` sends, `Esc` stops writing) |
-| `a` | Pick another agent (before the first message) |
-| `1` … `9` | Answer the agent's permission request |
-| `Esc` `Esc` | End the conversation |
-| `t` | Show or hide the agent's thinking |
-| `j` / `k`, `g` / `G` | Scroll |
+| Key                  | Action                                               |
+| -------------------- | ---------------------------------------------------- |
+| `i` / `Enter`        | Write a message (`Enter` sends, `Esc` stops writing) |
+| `a`                  | Pick another agent (before the first message)        |
+| `1` … `9`            | Answer the agent's permission request                |
+| `Esc` `Esc`          | End the conversation                                 |
+| `t`                  | Show or hide the agent's thinking                    |
+| `j` / `k`, `g` / `G` | Scroll                                               |
 
 The header shows the agent, the model and the project. If the agent can't do something, such as
 ask for permission or propose edits, a banner says so before you start typing.
@@ -460,12 +460,12 @@ conversation exactly as it was.
 
 ### Logs
 
-| Key | Action |
-|---|---|
-| `j` / `k` | Pick a source in the list, or scroll the lines when they have focus |
-| `v` | Raise the minimum level: trace, debug, info, warn, error, then trace again |
-| `F` | Follow the newest line, or pause where you are |
-| `G` | Jump to the newest line and follow again |
+| Key       | Action                                                                     |
+| --------- | -------------------------------------------------------------------------- |
+| `j` / `k` | Pick a source in the list, or scroll the lines when they have focus        |
+| `v`       | Raise the minimum level: trace, debug, info, warn, error, then trace again |
+| `F`       | Follow the newest line, or pause where you are                             |
+| `G`       | Jump to the newest line and follow again                                   |
 
 The list shows `all` first, then each part of htui, with how many lines it holds and how many of
 them are warnings or errors. htui keeps the last 10 000 lines its log filter lets through in memory,
@@ -479,18 +479,18 @@ Settings › Boxes. `all` stays this process's own lines only.
 
 ### Settings
 
-| Section | What you do there |
-|---|---|
-| **Agents** | See which agents work on this machine (`r` checks again), install an agent's adapter (`i`), and log in (`a`). |
-| **Hierarchy** | The open workspace's projects and repositories (`n` creates, `e` edits), and where each repository lives on this machine (`b` picks a directory, or `i` detects them). The workspace heads the tree, read only: workspaces are created, edited and deleted on the Workspaces tab. |
-| **Kinds** | Item kinds, their phases and step graphs; a phase's `persona` field binds a persona to it. |
-| **Prompt** | Prompt settings such as the token budget. |
-| **Connection** | The database connection string (`e` edit, `c` clear) and rebuilding the local copy (`R`). |
-| **Qdrant** | The search server's address and API key (`e` edit, `c` clear). |
-| **Boxes** | This machine's profile: tags (`t`), quirks (`e`), who runs its runs, the TUI or [`htui worker`](docs/htui-worker.md) (`w`), how much of its log that worker sends to the database, the `worker level` row (`v` cycles `off`, `error`, `warn`, `info`, `debug`; default `warn`), and a fresh check of its tools (`p`). |
-| **Personas** | Agent personas: create (`n`), edit the fields (`e`), the body (`b`) and the permission rules (`r`), delete (`d`), and import `.md` persona files (`I`). See [`docs/personas.md`](docs/personas.md). |
-| **Logging** | Which lines `htui` keeps (the filter, an `EnvFilter` directive such as `info` or `htui=debug`) and a file to append its log to (`e` edits; `~/` is your home directory, and a path that is not a regular file, such as a pipe, is refused). Both apply at once and are kept in `ui-state.toml`; a field set by `--log` or `HTUI_LOG_FILTER` says so and cannot be changed here for that session. |
-| **Targets** | Where runs execute: this machine's own target and [docker targets](docs/htui-docker.md), an item's agents in a container on this machine (Linux). `n` adds a docker target from an image, `p` probes it from this machine and shows how to log its agents in, `d` retires it. A workspace's default target is picked with `T` on the Workspaces tab. |
+| Section        | What you do there                                                                                                                                                                                                                                                                                                                                                                                |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Agents**     | See which agents work on this machine (`r` checks again), install an agent's adapter (`i`), and log in (`a`).                                                                                                                                                                                                                                                                                    |
+| **Hierarchy**  | The open workspace's projects and repositories (`n` creates, `e` edits), and where each repository lives on this machine (`b` picks a directory, or `i` detects them). The workspace heads the tree, read only: workspaces are created, edited and deleted on the Workspaces tab.                                                                                                                |
+| **Kinds**      | Item kinds, their phases and step graphs; a phase's `persona` field binds a persona to it.                                                                                                                                                                                                                                                                                                       |
+| **Prompt**     | Prompt settings such as the token budget.                                                                                                                                                                                                                                                                                                                                                        |
+| **Connection** | The database connection string (`e` edit, `c` clear) and rebuilding the local copy (`R`).                                                                                                                                                                                                                                                                                                        |
+| **Qdrant**     | The search server's address and API key (`e` edit, `c` clear).                                                                                                                                                                                                                                                                                                                                   |
+| **Boxes**      | This machine's profile: tags (`t`), quirks (`e`), who runs its runs, the TUI or [`htui worker`](docs/htui-worker.md) (`w`), how much of its log that worker sends to the database, the `worker level` row (`v` cycles `off`, `error`, `warn`, `info`, `debug`; default `warn`), and a fresh check of its tools (`p`).                                                                            |
+| **Personas**   | Agent personas: create (`n`), edit the fields (`e`), the body (`b`) and the permission rules (`r`), delete (`d`), and import `.md` persona files (`I`). See [`docs/personas.md`](docs/personas.md).                                                                                                                                                                                              |
+| **Logging**    | Which lines `htui` keeps (the filter, an `EnvFilter` directive such as `info` or `htui=debug`) and a file to append its log to (`e` edits; `~/` is your home directory, and a path that is not a regular file, such as a pipe, is refused). Both apply at once and are kept in `ui-state.toml`; a field set by `--log` or `HTUI_LOG_FILTER` says so and cannot be changed here for that session. |
+| **Targets**    | Where runs execute: this machine's own target and [docker targets](docs/htui-docker.md), an item's agents in a container on this machine (Linux). `n` adds a docker target from an image, `p` probes it from this machine and shows how to log its agents in, `d` retires it. A workspace's default target is picked with `T` on the Workspaces tab.                                             |
 
 Deleting a project in **Hierarchy** or a workspace on the Workspaces tab shows what would be removed
 and asks you to type a confirmation, because it cannot be undone.
@@ -499,11 +499,11 @@ and asks you to type a confirmation, because it cannot be undone.
 
 `htui` comes with three agents:
 
-| Agent | What it is |
-|---|---|
-| `claude` | Claude Code over ACP, the Agent Client Protocol. **The recommended choice.** |
+| Agent        | What it is                                                                                                |
+| ------------ | --------------------------------------------------------------------------------------------------------- |
+| `claude`     | Claude Code over ACP, the Agent Client Protocol. **The recommended choice.**                              |
 | `claude-cli` | Claude Code through its command-line JSON stream. A fallback for when the ACP adapter can't be installed. |
-| `agy` | Google Antigravity, through Google's ACP server. |
+| `agy`        | Google Antigravity, through Google's ACP server.                                                          |
 
 Check **Settings › Agents** to see which ones work on this machine. `n` adds an agent and `e`
 edits the selected one.
@@ -613,6 +613,7 @@ also starts.
 
    When another htui (a TUI or `htui worker`) is already indexing a workspace, this run asks it to
    reindex that workspace instead, and prints a line naming the box it runs on.
+
 3. Search:
 
    ```
@@ -659,12 +660,12 @@ contains `PATH`. `--search-items` still searches every workspace unless you narr
 
 With `--json`, each prints exactly one JSON document on one line. The exit code says how it ended:
 
-| Exit | Meaning |
-|---|---|
-| 0 | Answered. |
-| 3 | The database (or, for a search, the search index) could not be reached. |
-| 2 | Refused, for example no connection string saved or an unknown project. |
-| 1 | Any other failure. |
+| Exit | Meaning                                                                 |
+| ---- | ----------------------------------------------------------------------- |
+| 0    | Answered.                                                               |
+| 3    | The database (or, for a search, the search index) could not be reached. |
+| 2    | Refused, for example no connection string saved or an unknown project.  |
+| 1    | Any other failure.                                                      |
 
 None of them writes anything: the database session is read-only, and nothing is created on this
 machine, with one exception: the first `--search-items` on a machine downloads the embedding model
@@ -695,10 +696,10 @@ and the Claude Code version it needs are in [`docs/htui-claude-plugin.md`](docs/
 Everything local lives in your user configuration directory: `~/.config/htui` on Linux,
 `~/Library/Application Support/htui` on macOS, `%APPDATA%\htui` on Windows.
 
-| Path | What it is |
-|---|---|
-| `box.toml` | This machine's identity. It survives a hostname change. |
-| `keys.toml` | Your key bindings, if you change any. htui only reads it. See [Changing keys](#changing-keys). |
+| Path                      | What it is                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `box.toml`                | This machine's identity. It survives a hostname change.                                                        |
+| `keys.toml`               | Your key bindings, if you change any. htui only reads it. See [Changing keys](#changing-keys).                 |
 | `cache/<id>/cache.sqlite` | The local copy of one database. Each server gets its own folder, and the name never contains your credentials. |
 
 Deleting `cache/` is safe: it is refilled from the server. You can also rebuild it from
@@ -707,7 +708,7 @@ Deleting `cache/` is safe: it is refilled from the server. You can also rebuild 
 ## Troubleshooting
 
 **Logging in an agent on a remote machine.** When `htui` runs on a server, the agent's login link
-redirects your browser to `127.0.0.1` on *your* computer, where nothing is listening. Copy the
+redirects your browser to `127.0.0.1` on _your_ computer, where nothing is listening. Copy the
 failed address (`http://127.0.0.1:<port>/?code=…&state=…`) from the browser's address bar and
 open it on the server:
 

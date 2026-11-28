@@ -50,9 +50,9 @@ USER ${HR_UID}:${HR_GID}
 ENV RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo PATH=/opt/rust/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # Pin = rust-toolchain.toml; its components omit rust-analyzer (serena's Rust LSP), added here.
 RUN curl --proto '=https' --tlsv1.2 -sSfo /tmp/rustup-init.sh https://sh.rustup.rs \
- && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain 1.100.0 \
+ && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain 1.100.1 \
  && rm /tmp/rustup-init.sh \
- && rustup component add rustfmt clippy rust-analyzer --toolchain 1.100.0
+ && rustup component add rustfmt clippy rust-analyzer --toolchain 1.100.1
 # Versions match Cargo.lock: sqlx 0.9.0, insta 1.48.0.
 RUN cargo install sqlx-cli --version 0.9.0 --locked --no-default-features --features postgres,rustls \
  && cargo install cargo-insta --version 1.48.0 --locked \
@@ -66,6 +66,6 @@ RUN f="$(mktemp)" \
  && rm "$f"
 # Runtime CARGO_HOME = shared htui-hr-cargo volume (whole, incl. .package-cache locks).
 ENV CARGO_HOME=${HR_HOME}/.cargo HOME=${HR_HOME} USER=${HR_USER} SHELL=/bin/bash
-LABEL hr.uid=${HR_UID} hr.gid=${HR_GID} hr.home=${HR_HOME} hr.toolchain=1.100.0 hr.sqlx-cli=0.9.0 hr.cargo-insta=1.48.0 hr.cargo-nextest=0.9.151
+LABEL hr.uid=${HR_UID} hr.gid=${HR_GID} hr.home=${HR_HOME} hr.toolchain=1.100.1 hr.sqlx-cli=0.9.0 hr.cargo-insta=1.48.0 hr.cargo-nextest=0.9.151
 WORKDIR ${HR_HOME}
 CMD ["sleep", "infinity"]
