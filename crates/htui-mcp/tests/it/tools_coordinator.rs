@@ -21,11 +21,15 @@ use htui_core::model::{
     STATUS_REQUEST_REASON_MAX, SnapshotGraph, SnapshotSettings, Status, StatusRequestId, StepId,
     StepRole, StepStatus, Transport, Vcs, WorkspaceId,
 };
+use htui_core::prompt::coordinator::RELAY_TEXT_MAX;
 use htui_core::prompt::render::HostnameLine;
 use htui_core::store::{DraftStore, MemStore, ReadStore, StepFence, WriteStore};
 use htui_mcp::protocol::CallResult;
 use htui_mcp::{ENV_TOKEN, McpClient, McpHost};
-use htui_orch::tools::{ASKING_TOOLS, RunStarter, StartFuture, ToolHost, ToolLease, ToolScope};
+use htui_orch::tools::{
+    ASKING_TOOLS, RelayFrom, RelayFuture, RelayedOpened, RunStarter, StartFuture, ToolHost,
+    ToolLease, ToolScope, TurnRelayer,
+};
 use htui_store::Backend;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -36,6 +40,12 @@ use uuid::Uuid;
 
 /// `htui`'s own coordinator: the owner every case but the workspace one uses.
 const HTUI: CoordinatorOwner = CoordinatorOwner::Project(ids::PROJECT_HTUI);
+
+/// The Platform workspace's coordinator (its scope row and, since M4, its member projects).
+const PLATFORM: CoordinatorOwner = CoordinatorOwner::Workspace {
+    workspace: ids::WORKSPACE_PLATFORM,
+    scope_row: ids::PROJECT_SCOPE_PLATFORM,
+};
 
 /// A phase step's scope in `htui` on `item`; the run and step need not exist for a read.
 fn step_scope(item: ItemId) -> ToolScope {
@@ -569,38 +579,68 @@ async fn run_query_pages_by_cursor_and_refuses_what_it_did_not_hand_out() {
     );
 }
 
-/// S8, S10: a workspace's coordinator reads its scope row's items, bare; the demo's `htui` and `agy`
-/// beside it are not below it in M2.
+/// S8, S10, MOD-136 M4 S3: a workspace's coordinator reads its scope row's items, bare, and its
+/// member projects' items beside them, qualified by project, in attention order; the waiting list
+/// names a member's coordinator draft by its reference alone.
 #[tokio::test]
-async fn a_workspace_coordinator_reads_its_scope_rows_items() {
+async fn a_workspace_coordinator_reads_its_members_items() {
+    const TITLE: &str = "TITLE-MARKER-71ce";
     let store = MemStore::demo();
-    let (item, key) = mint(
+    let (scope_item, scope_key) = mint(
         &store,
         ids::PROJECT_SCOPE_PLATFORM,
         ids::KIND_SCOPE_PLATFORM_WS,
     )
     .await;
-    finished_run(
-        &store,
-        ids::PROJECT_SCOPE_PLATFORM,
-        item,
-        &[],
-        RunStatus::Failed,
-    )
-    .await;
-    let owner = CoordinatorOwner::Workspace {
-        workspace: ids::WORKSPACE_PLATFORM,
-        scope_row: ids::PROJECT_SCOPE_PLATFORM,
-    };
+    let (member_item, member_key) = mint(&store, ids::PROJECT_AGY, ids::KIND_AGY_FEAT).await;
+    for (project, item) in [
+        (ids::PROJECT_SCOPE_PLATFORM, scope_item),
+        (ids::PROJECT_AGY, member_item),
+    ] {
+        finished_run(&store, project, item, &[], RunStatus::Failed).await;
+    }
+    let member = format!("agy:{member_key}");
     let host = host(&store);
-    let (_lease, mut client) = open(&host, coordinator_scope(&store, owner).await).await;
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, PLATFORM).await).await;
 
-    let answer = ok(&call(&mut client, "run_query", json!({})).await);
-    assert_eq!(keys(&answer, "runs"), std::slice::from_ref(&key));
-    assert_eq!(row(&answer, "runs", &key)["state"], "failed");
-    let waiting = ok(&call(&mut client, "waiting_query", json!({})).await);
-    assert_eq!(keys(&waiting, "waiting"), std::slice::from_ref(&key));
-    assert_eq!(row(&waiting, "waiting", &key)["reason"], "failed");
+    let answer = ok(&call(&mut client, "run_query", json!({"limit": 50})).await);
+    let listed = keys(&answer, "runs");
+    assert!(listed.contains(&scope_key), "{listed:?}");
+    assert!(listed.contains(&member), "{listed:?}");
+    assert!(
+        listed.iter().any(|key| key.starts_with("htui:")),
+        "every member's items, qualified: {listed:?}"
+    );
+    assert_eq!(row(&answer, "runs", &scope_key)["state"], "failed");
+    assert_eq!(row(&answer, "runs", &member)["state"], "failed");
+    let at = |key: &str| listed.iter().position(|listed| listed == key).expect(key);
+    assert!(
+        at(&scope_key) < at(&member),
+        "the scope row's, then the member's, among equals: {listed:?}"
+    );
+
+    let draft = ok(&call(
+        &mut client,
+        "follow_up_propose",
+        json!({"for": member, "title": TITLE, "kind": "feat"}),
+    )
+    .await);
+    let waiting = call(&mut client, "waiting_query", json!({})).await;
+    assert!(!waiting.text.contains(TITLE), "{}", waiting.text);
+    let waiting = ok(&waiting);
+    assert_eq!(row(&waiting, "waiting", &member)["reason"], "failed");
+    // The coordinator's own draft is listed by the coordinator's name and its reference, never
+    // its text.
+    let rows = waiting["waiting"]
+        .as_array()
+        .expect("waiting")
+        .iter()
+        .filter(|line| line["reason"] == "draft")
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1, "{waiting}");
+    assert_eq!(rows[0]["key"], "@platform coordinator");
+    assert_eq!(rows[0]["by"], "@platform coordinator");
+    assert_eq!(rows[0]["draft"], draft["draft"]);
 }
 
 /// S8, S10: the waiting list names an item by the state a person acts on, and the proposals of an
@@ -1660,4 +1700,323 @@ async fn item_enqueue_refuses_before_it_starts_anything() {
         assert!(text.starts_with(reason), "{text}");
     }
     assert!(starter.calls().is_empty(), "{:?}", starter.calls());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The widened below set and the relay (MOD-136 M4 T6)
+// ---------------------------------------------------------------------------------------------
+
+/// MOD-136 M4 S3: a workspace coordinator proposes a follow-up for an item of one member project
+/// in another member project: pending, on the `for` item's follow-ups; a project outside the
+/// workspace is out of scope.
+#[tokio::test]
+async fn a_workspace_coordinator_proposes_a_follow_up_in_a_sibling_project() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, PLATFORM).await).await;
+
+    let answer = ok(&call(
+        &mut client,
+        "follow_up_propose",
+        json!({"for": "htui:ANA-2", "title": "Halt the driver", "kind": "feature", "project": "agy"}),
+    )
+    .await);
+    let drafts = DraftStore::follow_ups_for(&store, ids::HTUI_ANA_2)
+        .await
+        .expect("follow-ups");
+    assert_eq!(drafts.len(), 1, "{drafts:?}");
+    assert_eq!(drafts[0].project_id, ids::PROJECT_AGY);
+    assert_eq!(drafts[0].status, htui_core::model::DraftStatus::Pending);
+    assert_eq!(answer["for"], "htui:ANA-2");
+    assert_eq!(answer["project"], "agy");
+    assert_eq!(answer["status"], "pending");
+
+    let outside = refused(
+        &call(
+            &mut client,
+            "follow_up_propose",
+            json!({"for": "htui:ANA-2", "title": "Elsewhere", "kind": "FEAT", "project": "vulkan-tutorials"}),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(outside.starts_with("out of scope: "), "{outside}");
+    assert_eq!(
+        DraftStore::follow_ups_for(&store, ids::HTUI_ANA_2)
+            .await
+            .expect("follow-ups")
+            .len(),
+        1,
+        "the refusal wrote nothing"
+    );
+}
+
+/// MOD-136 M4 S3: a project coordinator's below set is its own project: it still cannot name its
+/// workspace's sibling as the target.
+#[tokio::test]
+async fn a_project_coordinator_still_cannot_name_a_sibling() {
+    let store = MemStore::demo();
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, HTUI).await).await;
+
+    let text = refused(
+        &call(
+            &mut client,
+            "follow_up_propose",
+            json!({"for": "ANA-2", "title": "Halt the driver", "kind": "FEAT", "project": "agy"}),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(text.starts_with("out of scope: "), "{text}");
+    assert!(
+        DraftStore::follow_ups_for(&store, ids::HTUI_ANA_2)
+            .await
+            .expect("follow-ups")
+            .is_empty()
+    );
+}
+
+/// A [`TurnRelayer`] that records what it was asked and answers `answer` every time.
+struct Relaying {
+    calls: Mutex<Vec<(RelayFrom, ProjectId, String)>>,
+    answer: Result<RelayedOpened, String>,
+}
+
+impl Relaying {
+    fn answering(answer: Result<RelayedOpened, String>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            answer,
+        })
+    }
+
+    /// What `relay` was called with, in order.
+    fn calls(&self) -> Vec<(RelayFrom, ProjectId, String)> {
+        self.calls.lock().expect("the calls").clone()
+    }
+}
+
+impl TurnRelayer for Relaying {
+    fn relay(&self, from: RelayFrom, project: ProjectId, text: String) -> RelayFuture<'_> {
+        self.calls
+            .lock()
+            .expect("the calls")
+            .push((from, project, text));
+        let answer = self.answer.clone();
+        Box::pin(async move { answer })
+    }
+}
+
+/// `host` with `relayer` as the way a turn is relayed.
+fn host_with_relayer(store: &MemStore, relayer: &Arc<Relaying>) -> McpHost<Backend> {
+    let relayer: Arc<dyn TurnRelayer> = relayer.clone();
+    host(store).with_relayer(relayer)
+}
+
+/// S4, S5: `coordinator_relay` is offered to a workspace coordinator on a host with a relayer, last
+/// in the table, and never pre-approved; not to an item step, a project coordinator (so a relayed
+/// turn, whose owner is a project, cannot relay again) or a workspace coordinator on a host with
+/// none. `requirement_propose` is offered to the workspace coordinator and not to a project one.
+#[tokio::test]
+async fn coordinator_relay_is_offered_to_a_workspace_coordinator_with_a_relayer_alone() {
+    let store = MemStore::demo();
+    let relayer = Relaying::answering(Ok(RelayedOpened {
+        run: RunId::new(),
+        step: StepId::new(),
+    }));
+    let with = host_with_relayer(&store, &relayer);
+    let other = MemStore::demo();
+    let without = host(&other);
+
+    let (lease, mut workspace) = open(&with, coordinator_scope(&store, PLATFORM).await).await;
+    let names = workspace.tool_names().await.expect("tools/list");
+    assert_eq!(
+        names.last().map(String::as_str),
+        Some("coordinator_relay"),
+        "the table's last: {names:?}"
+    );
+    assert!(
+        names.contains(&"requirement_propose".to_owned()),
+        "{names:?}"
+    );
+    assert!(
+        lease.tools.iter().any(|tool| tool == "coordinator_relay"),
+        "{:?}",
+        lease.tools
+    );
+    assert!(ASKING_TOOLS.contains(&"coordinator_relay"));
+
+    let (_project, mut project_turn) = open(&with, coordinator_scope(&store, HTUI).await).await;
+    let (_step, mut item_step) = open(&with, step_scope(ids::HTUI_ANA_2)).await;
+    let (_bare, mut no_relayer) = open(&without, coordinator_scope(&other, PLATFORM).await).await;
+    for (shape, client, propose) in [
+        ("project coordinator, a relayer", &mut project_turn, false),
+        ("item step, a relayer", &mut item_step, false),
+        ("workspace coordinator, no relayer", &mut no_relayer, true),
+    ] {
+        let names = client.tool_names().await.expect("tools/list");
+        assert!(
+            !names.iter().any(|name| name == "coordinator_relay"),
+            "{shape}: {names:?}"
+        );
+        if shape.starts_with("project") || shape.starts_with("workspace") {
+            assert_eq!(
+                names.iter().any(|name| name == "requirement_propose"),
+                propose,
+                "{shape}: {names:?}"
+            );
+        }
+        assert_eq!(
+            refused(
+                &call(
+                    client,
+                    "coordinator_relay",
+                    json!({"project": "agy", "message": "x"})
+                )
+                .await
+            ),
+            "unknown tool: coordinator_relay",
+            "{shape}"
+        );
+    }
+    assert!(relayer.calls().is_empty());
+}
+
+/// S5, I-1: the relayer is handed the scope's run, owner and user, the project the slug names and
+/// the trimmed text; the answer is the opened run, the project and `opened`.
+#[tokio::test]
+async fn coordinator_relay_hands_the_relayer_the_scopes_run_owner_and_user() {
+    let store = MemStore::demo();
+    let opened = RelayedOpened {
+        run: RunId::new(),
+        step: StepId::new(),
+    };
+    let relayer = Relaying::answering(Ok(opened));
+    let host = host_with_relayer(&store, &relayer);
+    let scope = coordinator_scope(&store, PLATFORM).await;
+    let (run, user) = (scope.run_id, scope.user);
+    let (_lease, mut client) = open(&host, scope).await;
+
+    let answer = ok(&call(
+        &mut client,
+        "coordinator_relay",
+        json!({"project": "agy", "message": "  The driver should halt on request.  \n"}),
+    )
+    .await);
+    assert_eq!(
+        answer,
+        json!({"project": "agy", "run_id": opened.run, "status": "opened"})
+    );
+    assert_eq!(
+        relayer.calls(),
+        [(
+            RelayFrom {
+                run,
+                owner: PLATFORM,
+                user,
+            },
+            ids::PROJECT_AGY,
+            "The driver should halt on request.".to_owned(),
+        )]
+    );
+}
+
+/// S5, S7: what is not a member project, an empty, over-long or credential-bearing message and an
+/// argument naming a run or an owner are refused before the relayer is called; the relayer's own
+/// refusal is answered as `refused: <sentence>`.
+#[tokio::test]
+async fn coordinator_relay_refuses_before_it_relays() {
+    let store = MemStore::demo();
+    let relayer = Relaying::answering(Err(
+        "`agy` has no coordinator agent: Settings sets one".to_owned()
+    ));
+    let host = host_with_relayer(&store, &relayer);
+    let (_lease, mut client) = open(&host, coordinator_scope(&store, PLATFORM).await).await;
+    let relay = |extra: Value| {
+        let mut args = json!({"project": "agy", "message": "Halt."});
+        for (field, value) in extra.as_object().expect("an object") {
+            args[field] = value.clone();
+        }
+        args
+    };
+
+    for project in ["vulkan-tutorials", "@platform", "nope"] {
+        let text = refused(
+            &call(
+                &mut client,
+                "coordinator_relay",
+                relay(json!({"project": project})),
+            )
+            .await,
+        )
+        .to_owned();
+        assert!(text.starts_with("out of scope: "), "{project}: {text}");
+    }
+    for message in ["", "   \n\t"] {
+        assert_eq!(
+            refused(
+                &call(
+                    &mut client,
+                    "coordinator_relay",
+                    relay(json!({"message": message}))
+                )
+                .await
+            ),
+            "invalid arguments: message is empty",
+            "{message:?}"
+        );
+    }
+    assert_eq!(
+        refused(
+            &call(
+                &mut client,
+                "coordinator_relay",
+                relay(json!({"message": "x".repeat(RELAY_TEXT_MAX + 1)}))
+            )
+            .await
+        ),
+        format!(
+            "refused: message is {} bytes, the limit is {RELAY_TEXT_MAX}",
+            RELAY_TEXT_MAX + 1
+        )
+    );
+    let credential = refused(
+        &call(
+            &mut client,
+            "coordinator_relay",
+            relay(json!({"message": "Use sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa"})),
+        )
+        .await,
+    )
+    .to_owned();
+    assert!(
+        credential.starts_with("refused: the text matched credential rule ")
+            && credential.ends_with("nothing was written"),
+        "{credential}"
+    );
+    for (args, reason) in [
+        (
+            json!({"project": "agy"}),
+            "invalid arguments: missing field `message`",
+        ),
+        (
+            relay(json!({"run_id": "0190a5b6-0000-7000-8000-000000000000"})),
+            "invalid arguments: unknown field `run_id`",
+        ),
+        (
+            relay(json!({"owner": "htui"})),
+            "invalid arguments: unknown field `owner`",
+        ),
+    ] {
+        let text = refused(&call(&mut client, "coordinator_relay", args).await).to_owned();
+        assert!(text.starts_with(reason), "{text}");
+    }
+    assert!(relayer.calls().is_empty(), "{:?}", relayer.calls());
+
+    assert_eq!(
+        refused(&call(&mut client, "coordinator_relay", relay(json!({}))).await),
+        "refused: `agy` has no coordinator agent: Settings sets one"
+    );
+    assert_eq!(relayer.calls().len(), 1);
 }

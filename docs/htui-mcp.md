@@ -95,6 +95,7 @@ Code CLI may add keys to its call: an extra key there is ignored.
 | `transcript_read` | `step` (a step `id` from `item_read`), `cursor` (optional) | `{"step", "phase", "attempt", "fanout", "status", "agent", "events": [{"seq", "turn", "kind", "role", "text", "truncated"}…], "next_cursor"}` ([below](#step-transcripts)) |
 | `item_create` | `title` (at most 256 bytes), `body` (optional, at most 16384 bytes; empty when omitted), `kind` (a kind of the target project by prefix or name, any case: `FEAT`, `feature`), `project` (optional, a slug of the workspace: `api`, `@shop`; the run's own project when omitted) | `{"draft": "draft:7", "draft_id", "project", "kind", "title", "status": "pending"}`: a draft, not an item ([below](#drafts)) |
 | `requirement_propose` | `kind` (`new`, `amend`, `withdraw` or `split`), `why` (at most 2048 bytes), `key` and `version` (an `amend` or `withdraw`: the requirement and the version `requirement_read` answered; a `split` names `key` only), `scope` (a `new`'s, a slug of the workspace: `api`, `@shop`; the run's own project when omitted), `area` (a `new`'s area code), `refines` (a requirement key a `new` refines), `body`, `rationale` and `priority` (`must` or `later`; a `new`'s or an `amend`'s), `parts` (a `split`'s one to eight `{"project", "area", "body", "rationale"?, "priority"?}`) | `{"draft": "draft:9", "draft_id", "kind", "status": "pending", "scope", "key"?, "version"?, "parts"?: [{"project", "area"}]}`: a requirement draft, not a change ([below](#requirement-drafts)) |
+| `coordinator_relay` | `project` (a member project of the coordinator's workspace by slug, never its scope row), `message` (at most 4096 bytes, scrubbed first) | `{"project", "run_id", "status": "opened"}`: opens a turn in that project's coordinator that reads the message as information and no consent; its reply reaches the workspace coordinator at its next turn. A person allows the call first; a refusal reads `refused: <sentence>` |
 
 **`box_profile`** describes the box the session runs on. When the project's `box_hostname` switch
 is off, the JSON has no `hostname` key and the text starts at `os:`, exactly like the prompt's
@@ -216,7 +217,11 @@ JSON-RPC error (`-32602`, `unknown tool: <name>`).
 | `item_query`, `item_read` | always |
 | `document_read`, `requirement_query`, `requirement_read` | always |
 | `transcript_read` | the session has an item |
-| `item_create`, `requirement_propose` | the session has an item |
+| `item_create` | the session has an item |
+| `requirement_propose` | the session has an item, or is a workspace coordinator's turn (a `new` or a `split`; its `amend` and `withdraw` are refused, it amends through `citation_propose` of an item) |
+| `run_query`, `waiting_query`, `follow_up_propose`, `resolution_propose`, `citation_propose` | a coordinator's turn; its below set is its own project, or a workspace's scope row and its member projects |
+| `item_enqueue` | a coordinator's turn on a host with a run starter; asks a person |
+| `coordinator_relay` | a workspace coordinator's turn on a host with a turn relayer (the TUI and `htui worker`); asks a person |
 
 What that gives each kind of session:
 
@@ -800,7 +805,7 @@ ordinary permission request:
 
 **htui's own tools are pre-approved.** On both transports, in a step and in a chat, the session's
 policy answers `allow_once` for every htui tool the session is offered except `command_run`,
-`command_start` and `command_cancel` (and `permission_prompt`, the channel itself), so
+`command_start`, `command_cancel`, `item_enqueue` and `coordinator_relay` (and `permission_prompt`, the channel itself), so
 `document_write`, `note_add`, `command_wait` or `command_output_read` never waits for you.
 These rules come after the R-MCP-4 refusals, the persona's rules and the agent's own, just ahead of
 the remembered choices and the default, so they only replace the default `ask`: a persona that
@@ -808,7 +813,7 @@ rejects the kind htui's tools carry (`other`), or a rule of yours that names one
 wins. A policy whose default is not `ask` gets none of them: under a persona's or an agent's
 `deny` default htui's tools stay rejected, and under `allow` the default already allows them.
 `command_run` and `command_start` run any command, and `command_cancel` stops one, so under the
-default `ask` they still ask; `command_wait` and `command_output_read` run nothing.
+default `ask` they still ask, as do `item_enqueue`, which starts a run, and `coordinator_relay`, which opens a turn in another project; `command_wait` and `command_output_read` run nothing.
 
 The options are **Allow** and **Reject**. An allow lets the call run with its input unchanged; a
 reject answers the CLI `denied in htui`. A cancel answers every pending prompt

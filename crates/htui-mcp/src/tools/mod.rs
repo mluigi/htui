@@ -1,11 +1,12 @@
-//! The tool table (MOD-11 blueprint §2.10): twenty-seven tools, fixed here once (MOD-127 M3 D11
+//! The tool table (MOD-11 blueprint §2.10): twenty-eight tools, fixed here once (MOD-127 M3 D11
 //! adds `toolbox_add`; MOD-112 M1 D11 appends the workspace reads `item_query` and `item_read`;
 //! MOD-112 M2 appends `document_read`, `requirement_query`, `requirement_read` and
 //! `transcript_read`; MOD-112 M5 appends `item_create`; MOD-118 M4 D6 appends
 //! `requirement_propose`; MOD-136 M2 S7 appends the coordinator's reads `run_query` and
 //! `waiting_query` and its proposals `follow_up_propose`, `resolution_propose` and
 //! `citation_propose`, offered to a coordinator turn alone; MOD-136 M2 S9 appends its enqueue
-//! request `item_enqueue`, offered to a coordinator turn on a host with a run starter).
+//! request `item_enqueue`, offered to a coordinator turn on a host with a run starter; MOD-136 M4 S5
+//! appends `coordinator_relay`, offered to a workspace coordinator's turn on a host with a relayer).
 //!
 //! [`ALL`]'s order is `tools/list`'s order and a pin. Each file exports a [`ToolDef`] named `DEF`
 //! and an `async fn call`; a tool's owning task replaces both in its own file and never edits this
@@ -28,6 +29,7 @@ mod citation_propose;
 mod command;
 mod command_async;
 mod command_log;
+mod coordinator_relay;
 mod document;
 mod document_read;
 mod follow_up_propose;
@@ -68,10 +70,12 @@ pub(crate) struct HostCaps {
     pub(crate) search: bool,
     /// MOD-136 M2 S9: a run starter is attached: `item_enqueue` can be offered.
     pub(crate) enqueue: bool,
+    /// MOD-136 M4 S5: a turn relayer is attached: `coordinator_relay` can be offered.
+    pub(crate) relay: bool,
 }
 
 /// Table order is `tools/list` order and a pin.
-pub(crate) const ALL: [&ToolDef; 27] = [
+pub(crate) const ALL: [&ToolDef; 28] = [
     &box_profile::DEF,
     &document::DEF,
     &note::DEF,
@@ -99,6 +103,7 @@ pub(crate) const ALL: [&ToolDef; 27] = [
     &resolution_propose::DEF,
     &citation_propose::DEF,
     &item_enqueue::DEF,
+    &coordinator_relay::DEF,
 ];
 
 /// What a call sees: its session (scope, store, fence), the host it reads through, and the
@@ -160,6 +165,8 @@ pub(crate) async fn dispatch<H: htui_core::store::WorkerHost>(
         "citation_propose" => Box::pin(citation_propose::call(ctx, args)).await,
         // MOD-136 M2 S9: boxed as the proposals are, it awaits the key's reads and the starter.
         "item_enqueue" => Box::pin(item_enqueue::call(ctx, args)).await,
+        // MOD-136 M4 S8: boxed as `item_enqueue` is, it awaits a store read and the relayer.
+        "coordinator_relay" => Box::pin(coordinator_relay::call(ctx, args)).await,
         other => Err(ToolError(format!("unknown tool: {other}"))),
     }
 }
@@ -448,6 +455,7 @@ mod tests {
                 "resolution_propose",
                 "citation_propose",
                 "item_enqueue",
+                "coordinator_relay",
             ]
         );
     }

@@ -13,10 +13,10 @@ use htui_agent::driver::PermissionPolicy;
 use htui_agent::event::PermissionOptionKind;
 use htui_core::fixtures::ids;
 use htui_core::model::{
-    AcceptRequirementDraft, Claim, DraftStatus, GraphSnapshot, Isolation, ItemId, NewRun,
-    NewRunStep, Priority, ProjectId, RequirementDraftOp, RequirementDraftText, RunId, RunMode,
-    SnapshotGraph, SnapshotSettings, StepId, StepRole, StoredRequirementDraft, Transport,
-    WorkspaceId,
+    AcceptRequirementDraft, Claim, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart,
+    DraftStatus, GraphSnapshot, Isolation, ItemId, NewRun, NewRunStep, Priority, ProjectId,
+    RequirementDraftOp, RequirementDraftText, RunId, RunMode, SnapshotGraph, SnapshotSettings,
+    StepId, StepRole, StoredRequirementDraft, Transport, WorkspaceId,
 };
 use htui_core::prompt::render::HostnameLine;
 use htui_core::store::{DraftStore, MemStore, StepFence, WriteStore};
@@ -801,4 +801,152 @@ async fn the_cap_and_a_lost_fence_read_as_refused_and_fenced() {
         json!({"title": "An item draft", "kind": "feat"}),
     )
     .await);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A workspace coordinator's turn (MOD-136 M4 T6, S4)
+// ---------------------------------------------------------------------------------------------
+
+/// The Platform workspace's coordinator.
+const PLATFORM: CoordinatorOwner = CoordinatorOwner::Workspace {
+    workspace: ids::WORKSPACE_PLATFORM,
+    scope_row: ids::PROJECT_SCOPE_PLATFORM,
+};
+
+/// A coordinator turn of `owner` started on the store, and the scope of its one step: no item, no
+/// lease, the reach of its owner's project and workspace.
+async fn coordinator_scope(store: &MemStore, owner: CoordinatorOwner) -> ToolScope {
+    let spec = CoordinatorRunSpec::mint(
+        owner,
+        ids::BOX,
+        ids::USER,
+        ids::AGENT_CLAUDE,
+        "sonnet".to_owned(),
+    );
+    assert_eq!(
+        store
+            .start_coordinator_run(&spec)
+            .await
+            .expect("the turn starts"),
+        CoordinatorStart::Started
+    );
+    ToolScope {
+        run_id: spec.run_id,
+        step_id: spec.step_id,
+        project_id: owner.project(),
+        workspace_id: owner.workspace(),
+        item_id: None,
+        output_kind: None,
+        fence: StepFence::Unleased,
+        coordinator: Some(owner),
+        ..platform_step()
+    }
+}
+
+/// S4: a workspace coordinator splits a workspace requirement across its member projects: one
+/// pending requirement draft with both parts, written by the turn's step.
+#[tokio::test]
+async fn a_workspace_coordinator_proposes_a_split_of_a_workspace_requirement() {
+    let store = MemStore::demo();
+    let scope = coordinator_scope(&store, PLATFORM).await;
+    let (run, step) = (scope.run_id, scope.step_id);
+    let host = host(&store);
+    let (lease, mut client) = open(&host, scope).await;
+    assert!(
+        lease.tools.iter().any(|tool| tool == "requirement_propose"),
+        "{:?}",
+        lease.tools
+    );
+
+    let split = ok(&call(
+        &mut client,
+        "requirement_propose",
+        json!({
+            "kind": "split",
+            "why": "Two projects carry it.",
+            "key": "W-PLT-1",
+            "parts": [
+                {"project": "agy", "area": "DRV", "body": "The driver halts."},
+                {"project": "htui", "area": "ent", "body": "The TUI halts.", "priority": "later"},
+            ],
+        }),
+    )
+    .await);
+    let drafts = requirement_drafts(&store, run).await;
+    assert_eq!(drafts.len(), 1, "{drafts:?}");
+    assert_eq!(
+        split,
+        json!({
+            "draft": drafts[0].reference().to_string(),
+            "draft_id": drafts[0].id,
+            "kind": "split",
+            "status": "pending",
+            "scope": "@platform",
+            "key": "W-PLT-1",
+            "parts": [
+                {"project": "agy", "area": "DRV"},
+                {"project": "htui", "area": "ENT"},
+            ],
+        })
+    );
+    assert_eq!(drafts[0].op, RequirementDraftOp::Split);
+    assert_eq!(drafts[0].status, DraftStatus::Pending);
+    assert_eq!(drafts[0].step_id, Some(step));
+    let projects: Vec<ProjectId> = drafts[0].parts.iter().map(|part| part.project_id).collect();
+    assert_eq!(projects, [ids::PROJECT_AGY, ids::PROJECT_HTUI]);
+}
+
+/// S4: a workspace coordinator proposes a `new` requirement in its scope row.
+#[tokio::test]
+async fn a_workspace_coordinator_proposes_a_new_requirement_in_its_scope_row() {
+    let store = MemStore::demo();
+    let scope = coordinator_scope(&store, PLATFORM).await;
+    let run = scope.run_id;
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, scope).await;
+
+    let new = ok(&call(
+        &mut client,
+        "requirement_propose",
+        json!({
+            "kind": "new",
+            "why": "The workspace has no requirement for halting.",
+            "scope": "@platform",
+            "area": "PLT",
+            "body": "Every project halts a session on request.",
+        }),
+    )
+    .await);
+    let drafts = requirement_drafts(&store, run).await;
+    assert_eq!(drafts.len(), 1, "{drafts:?}");
+    assert_eq!(new["kind"], "new");
+    assert_eq!(new["status"], "pending");
+    assert_eq!(new["scope"], "@platform");
+    assert_eq!(drafts[0].project_id, ids::PROJECT_SCOPE_PLATFORM);
+    assert_eq!(drafts[0].op, RequirementDraftOp::New);
+}
+
+/// S4: a workspace coordinator's amend or withdraw is the store's refusal, in the store's
+/// sentence: it amends through a citation of an item, and nothing is written.
+#[tokio::test]
+async fn a_workspace_coordinators_amend_is_refused_with_the_stores_sentence() {
+    let store = MemStore::demo();
+    let scope = coordinator_scope(&store, PLATFORM).await;
+    let run = scope.run_id;
+    let host = host(&store);
+    let (_lease, mut client) = open(&host, scope).await;
+
+    for args in [
+        json!({"kind": "amend", "why": "w", "key": "W-PLT-1", "version": 1, "body": "b"}),
+        json!({"kind": "withdraw", "why": "w", "key": "W-PLT-1", "version": 1}),
+    ] {
+        assert_eq!(
+            refused(&call(&mut client, "requirement_propose", args).await),
+            format!(
+                "refused: {}",
+                htui_core::store::draft::coordinator_amend_needs_an_item()
+            )
+        );
+    }
+    assert!(requirement_drafts(&store, run).await.is_empty());
 }

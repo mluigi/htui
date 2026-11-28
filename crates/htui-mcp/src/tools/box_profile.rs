@@ -56,12 +56,15 @@ mod tests {
     use std::sync::Arc;
 
     use htui_core::model::{
-        BoxId, CoordinatorOwner, ItemId, NewChildBox, NewTarget, TargetId, TargetKind, Transport,
-        WorkspaceId,
+        BoxId, CoordinatorOwner, ItemId, NewChildBox, NewTarget, ProjectId, TargetId, TargetKind,
+        Transport, WorkspaceId,
     };
     use htui_core::prompt::render::{self, HostnameLine};
     use htui_core::store::{MemStore, WriteStore as _};
-    use htui_orch::tools::{RunStarter, StartFuture, ToolHost, ToolLease, ToolScope};
+    use htui_orch::tools::{
+        RelayFrom, RelayFuture, RunStarter, StartFuture, ToolHost, ToolLease, ToolScope,
+        TurnRelayer,
+    };
     use htui_store::Backend;
     use serde_json::{Value, json};
 
@@ -233,6 +236,15 @@ mod tests {
         }
     }
 
+    /// A relayer that relays nothing: only its presence on the host matters to `tools/list`.
+    struct DecliningRelayer;
+
+    impl TurnRelayer for DecliningRelayer {
+        fn relay(&self, _: RelayFrom, _: ProjectId, _: String) -> RelayFuture<'_> {
+            Box::pin(async { Err("not relayed".to_owned()) })
+        }
+    }
+
     #[tokio::test]
     async fn tools_list_per_scope_shape() {
         let item = Some(ItemId::new());
@@ -256,21 +268,49 @@ mod tests {
             coordinator: Some(CoordinatorOwner::Project(ids::PROJECT_HTUI)),
             ..scope(Transport::Acp)
         };
+        let workspace_turn = ToolScope {
+            coordinator: Some(CoordinatorOwner::Workspace {
+                workspace: ids::WORKSPACE_PLATFORM,
+                scope_row: ids::PROJECT_SCOPE_PLATFORM,
+            }),
+            ..scope(Transport::Acp)
+        };
         let mut lists = serde_json::Map::new();
-        for (shape, on, starter) in [
-            ("fresh chat", fresh_chat, false),
-            ("promoted chat", promoted_chat, false),
-            ("phase step", phase_step, false),
-            ("CLI phase step", cli_phase_step, false),
-            ("coordinator turn", coordinator_turn.clone(), false),
+        for (shape, on, starter, relayer) in [
+            ("fresh chat", fresh_chat, false, false),
+            ("promoted chat", promoted_chat, false, false),
+            ("phase step", phase_step, false, false),
+            ("CLI phase step", cli_phase_step, false, false),
+            ("coordinator turn", coordinator_turn.clone(), false, false),
             // MOD-136 M2 S9: a host built `with_starter` offers `item_enqueue` to a coordinator.
-            ("coordinator turn, run starter", coordinator_turn, true),
+            (
+                "coordinator turn, run starter",
+                coordinator_turn,
+                true,
+                false,
+            ),
+            // MOD-136 M4 S4: a workspace coordinator holds `requirement_propose`, and with a relayer
+            // `coordinator_relay`.
+            (
+                "workspace coordinator turn",
+                workspace_turn.clone(),
+                false,
+                false,
+            ),
+            (
+                "workspace coordinator turn, relayer",
+                workspace_turn,
+                false,
+                true,
+            ),
         ] {
-            let host = if starter {
-                demo_host().with_starter(Arc::new(Declining))
-            } else {
-                demo_host()
-            };
+            let mut host = demo_host();
+            if starter {
+                host = host.with_starter(Arc::new(Declining));
+            }
+            if relayer {
+                host = host.with_relayer(Arc::new(DecliningRelayer));
+            }
             let (_live, mut client) = session_on(host, on).await;
             let answer = client
                 .request("tools/list", json!({}))

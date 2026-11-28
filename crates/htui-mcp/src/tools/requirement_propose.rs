@@ -12,8 +12,13 @@
 //! the item drafts' number space; the draft stays off every read, prompt, index and status move
 //! but the proposing run's own `item_read` until a person decides it (`R-ID-6`). The tool needs
 //! no approval of its own: a person decides on the draft itself.
+//!
+//! MOD-136 M4 S4: a workspace coordinator's turn proposes too, a `new` or a `split` over the
+//! workspace's reach (its parts each in a project of the workspace, never its scope row); the
+//! store refuses its `amend` and `withdraw` (`coordinator_amend_needs_an_item`), which it makes
+//! through `citation_propose` of an item.
 
-use htui_core::model::{DraftId, RequirementDraftOp};
+use htui_core::model::{CoordinatorOwner, DraftId, RequirementDraftOp};
 use htui_core::reads::requirement_propose::{Proposal, ProposalPart, ProposeRefusal, proposal};
 use htui_core::store::{DraftStore, WorkerHost, WorkerStore};
 use serde_json::{Value, json};
@@ -113,7 +118,10 @@ struct PartArgs {
 }
 
 /// Advertised when the scope has an item, as `item_create` is (plan D6): a draft needs a
-/// proposing item, and a fresh chat has a person at hand to edit the requirements.
+/// proposing item, and a fresh chat has a person at hand to edit the requirements. MOD-136 M4 S4:
+/// also to a workspace coordinator's turn, whose reach is the workspace's: it proposes a `new`
+/// or a `split` (the store refuses its `amend` and `withdraw`); a project coordinator is not
+/// offered it.
 pub(crate) const DEF: ToolDef = ToolDef {
     name: "requirement_propose",
     description: "Proposes a requirement change \u{2014} new, amend, withdraw or split \u{2014} as \
@@ -121,7 +129,10 @@ pub(crate) const DEF: ToolDef = ToolDef {
                   reference. Read the requirement with requirement_read first: amend and \
                   withdraw name its version.",
     schema: schema_of::<ProposeArgs>,
-    advertised: |scope, _| scope.item_id.is_some(),
+    advertised: |scope, _| {
+        scope.item_id.is_some()
+            || matches!(scope.coordinator, Some(CoordinatorOwner::Workspace { .. }))
+    },
 };
 
 /// A proposal's refusal as the agent reads it: its own prefix, or the store's wording.

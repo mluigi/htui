@@ -765,11 +765,13 @@ mod tests {
             cancel: CancellationToken::new(),
             search: None,
             starter: None,
+            relayer: None,
             scrubber: Arc::new(scrubber()),
             clock: Arc::new(SystemClock),
             caps: HostCaps {
                 search: false,
                 enqueue: false,
+                relay: false,
             },
             command_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             commands: LiveCommands::default(),
