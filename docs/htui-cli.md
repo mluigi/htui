@@ -291,13 +291,18 @@ workspace's own coordinator; with either, that one project's only.
 | `run_id` | uuid or `null` | The turn's run, which is the proposing turn's for a draft row. A coordinator row always carries it. |
 | `step_id` | uuid or `null` | The step the row is about. |
 | `step` | string or `null` | The step as the Runs pane labels it, `coordinator 0.1`. |
+| `draft` | string | A `draft` row's draft, by reference: `draft:7`. Absent on a `permission` row. |
+| `draft_id` | uuid | A `draft` row's draft id. Absent on a `permission` row. |
+| `draft_of` | string | `requirement` on the `draft` row of a requirement draft. Absent on an item draft's row and on a `permission` row. |
 | `text` | string | The tool the request asks for; a draft row's `draft:7 · <project> · <KIND> · <title>`, or `draft:9 · <owner> · <what> · <why's first line>` for a requirement draft, as on `rows`. |
 | `since` | timestamp | The request's or the draft's `created_at`. |
 | `age_seconds` | integer | Whole seconds from `since` to now, never below 0. |
 
-There is no `item_key`, `qualified_key` or `item_id`: the row names no item. A draft row has no
-`draft`, `draft_id` or `draft_of` either: its `text` names the draft, and `Enter` on its row in
-the TUI opens it to accept or reject. A reader of `rows` sees only item rows, as before.
+There is no `item_key`, `qualified_key` or `item_id`: the row names no item. A draft row names its
+draft as an item's does, in `draft` and `draft_id`, and says in `draft_of` when it is a requirement
+draft's, so a reader need not parse `text` to tell the two apart; `Enter` on its row in the TUI
+opens the draft to accept or reject. A permission row carries none of the three, so it reads as it
+did. A reader of `rows` sees only item rows, as before.
 
 The `reason` values:
 

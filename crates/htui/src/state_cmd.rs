@@ -1051,6 +1051,17 @@ pub struct WaitingCoordinatorRowDoc {
     pub step_id: Option<StepId>,
     /// The step as the Runs pane reads it (`coordinator 0.1`); `null` when there is none.
     pub step: Option<String>,
+    /// A `draft` row's reference, `draft:7`, as [`WaitingRowDoc::draft`] names it; absent on a
+    /// permission row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    /// A `draft` row's draft id; absent on a permission row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<DraftId>,
+    /// `requirement` on a requirement draft's `draft` row, as [`WaitingRowDoc::draft_of`]; absent
+    /// on an item draft's and on a permission row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_of: Option<&'static str>,
     /// The reason's text.
     pub text: String,
     /// When the row began waiting, RFC 3339 UTC, whole seconds.
@@ -1421,6 +1432,7 @@ fn coordinator_row_doc(
     let WaitingSubject::Coordinator(owner) = &row.subject else {
         return None;
     };
+    let (draft, draft_id, draft_of) = draft_fields(row.reason);
     Some(WaitingCoordinatorRowDoc {
         project: keys.slug(row.project).unwrap_or_default().to_owned(),
         coordinator: keys.slug(owner.project()).unwrap_or_default().to_owned(),
@@ -1428,6 +1440,9 @@ fn coordinator_row_doc(
         run_id: row.run,
         step_id: row.step,
         step: (!row.step_label.is_empty()).then(|| row.step_label.clone()),
+        draft,
+        draft_id,
+        draft_of,
         text: row.text.clone(),
         since: rfc3339(row.since),
         age_seconds: age_seconds(now, row.since),
@@ -1436,15 +1451,24 @@ fn coordinator_row_doc(
     })
 }
 
+/// A draft row's reference, draft id and what it is a draft of (`requirement` for a requirement
+/// draft's, none for an item draft's), as an item row and a coordinator row both name them; all
+/// three are `None` on any other row.
+fn draft_fields(reason: WaitingReason) -> (Option<String>, Option<DraftId>, Option<&'static str>) {
+    match reason {
+        WaitingReason::Draft(draft) => (Some(draft.to_string()), Some(draft.id), None),
+        WaitingReason::RequirementDraft(draft) => {
+            (Some(draft.to_string()), Some(draft.id), Some("requirement"))
+        }
+        _ => (None, None, None),
+    }
+}
+
 /// An item row's document; `None` for a coordinator row, which has no item
 /// ([`coordinator_row_doc`] answers it).
 fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Option<WaitingRowDoc> {
     let item = row.item()?;
-    let (draft, draft_of) = match row.reason {
-        WaitingReason::Draft(draft) => (Some(draft), None),
-        WaitingReason::RequirementDraft(draft) => (Some(draft), Some("requirement")),
-        _ => (None, None),
-    };
+    let (draft, draft_id, draft_of) = draft_fields(row.reason);
     let status_request_id = match row.reason {
         WaitingReason::StatusRequest(id) => Some(id),
         _ => None,
@@ -1459,8 +1483,8 @@ fn row_doc(row: &WaitingRow, now: DateTime<Utc>, keys: &KeyQualifier) -> Option<
         run_id: row.run,
         step_id: row.step,
         step: (!row.step_label.is_empty()).then(|| row.step_label.clone()),
-        draft: draft.map(|draft| draft.to_string()),
-        draft_id: draft.map(|draft| draft.id),
+        draft,
+        draft_id,
         draft_of,
         status_request_id,
         text: row.text.clone(),
@@ -2592,9 +2616,11 @@ mod tests {
         }
     }
 
-    /// MOD-136 M2 S6: a coordinator turn's draft rows (an item draft's and a requirement draft's)
-    /// are in `coordinator_rows` with reason `draft` and the turn's run and step, and in no
-    /// item row; the human form prints their display key in the list's order.
+    /// MOD-136 M2 S6, F2: a coordinator turn's draft rows (an item draft's and a requirement
+    /// draft's) are in `coordinator_rows` with reason `draft`, the turn's run and step, and the
+    /// draft fields an item row carries (`draft`, `draft_id`, and `draft_of` on a requirement
+    /// draft's alone), and in no item row; the human form prints their display key in the list's
+    /// order. A permission row has none of the three, as before.
     #[test]
     fn a_coordinator_draft_row_is_listed_in_coordinator_rows() {
         let workspaces = [workspace()];
@@ -2631,6 +2657,8 @@ mod tests {
                     "run_id": RunId::from_uuid(Uuid::from_u128(0x20c)),
                     "step_id": StepId::from_uuid(Uuid::from_u128(0x30c)),
                     "step": "coordinator 0.1",
+                    "draft": "draft:1",
+                    "draft_id": Uuid::nil().to_string(),
                     "text": "draft:1 \u{b7} agy \u{b7} MOD \u{b7} Title",
                     "since": "2026-09-03T23:00:00Z",
                     "age_seconds": 3_600,
@@ -2642,6 +2670,9 @@ mod tests {
                     "run_id": RunId::from_uuid(Uuid::from_u128(0x20d)),
                     "step_id": StepId::from_uuid(Uuid::from_u128(0x30d)),
                     "step": "coordinator 0.1",
+                    "draft": "draft:1",
+                    "draft_id": Uuid::nil().to_string(),
+                    "draft_of": "requirement",
                     "text": "draft:1 \u{b7} api \u{b7} new in ENT \u{b7} Why",
                     "since": "2026-09-03T23:00:00Z",
                     "age_seconds": 3_600,
