@@ -1665,6 +1665,46 @@ pub(super) async fn run_case_inline<S: WriteStore>(name: &str, store: &S) {
         "open_permissions_list_a_coordinator_turns_request" => {
             boxed(open_permissions_list_a_coordinator_turns_request, store).await;
         }
+        "a_coordinator_turn_starts_under_its_hosts_lease" => {
+            boxed(a_coordinator_turn_starts_under_its_hosts_lease, store).await;
+        }
+        "an_expired_turn_is_reaped_when_the_owner_opens_another" => {
+            boxed(
+                an_expired_turn_is_reaped_when_the_owner_opens_another,
+                store,
+            )
+            .await;
+        }
+        "a_checklist_turn_is_opened_once_per_graph_run" => {
+            boxed(a_checklist_turn_is_opened_once_per_graph_run, store).await;
+        }
+        "finish_coordinator_turn_is_fenced_on_the_lease" => {
+            boxed(finish_coordinator_turn_is_fenced_on_the_lease, store).await;
+        }
+        "reap_coordinator_turns_fails_only_this_boxs_expired_turns" => {
+            boxed(
+                reap_coordinator_turns_fails_only_this_boxs_expired_turns,
+                store,
+            )
+            .await;
+        }
+        "checklist_turns_due_lists_a_settled_item_of_a_coordinated_project_once" => {
+            boxed(
+                checklist_turns_due_lists_a_settled_item_of_a_coordinated_project_once,
+                store,
+            )
+            .await;
+        }
+        "last_coordinator_turn_is_the_owners_newest_settled_turn" => {
+            boxed(
+                last_coordinator_turn_is_the_owners_newest_settled_turn,
+                store,
+            )
+            .await;
+        }
+        "a_follow_up_reaches_a_leased_coordinator_turn" => {
+            boxed(a_follow_up_reaches_a_leased_coordinator_turn, store).await;
+        }
         other => panic!("unknown conformance case `{other}`; CASES and run_case disagree"),
     }
 }

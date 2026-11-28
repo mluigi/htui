@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH dead AS (\n                   UPDATE run SET status = 'failed', finished_at = $2, failure = $3,\n                                  lease_owner = NULL, lease_expires_at = $2\n                    WHERE kind = 'coordinator' AND status = 'running' AND executing_box_id = $1\n                      AND (lease_expires_at IS NULL OR lease_expires_at <= $2)\n                    RETURNING id, queued_at),\n               steps AS (\n                   UPDATE run_step SET status = 'failed', finished_at = $2\n                    WHERE status = 'running' AND run_id IN (SELECT id FROM dead))\n               SELECT id AS \"id!: RunId\" FROM dead ORDER BY queued_at, id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0f24b3827c35cd9a6d5c584f7e2710bb63fc5a87d06a1b07ea3312210e314584"
+}

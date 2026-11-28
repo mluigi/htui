@@ -693,6 +693,9 @@ impl State {
                 && !row.step_id.is_some_and(|step| gone.steps.contains(&step))
         });
         self.lease_owners.retain(|id, _| !gone.runs.contains(id));
+        // MOD-136 M3 S1: a checklist turn goes with its graph run, and the other way round.
+        self.checklist_turns
+            .retain(|graph, turn| !gone.runs.contains(graph) && !gone.runs.contains(turn));
         // MOD-42 plan D1: both relay tables go with their run (`ON DELETE CASCADE`, F-18).
         self.permissions
             .retain(|_, p| !gone.runs.contains(&p.row.run_id));

@@ -96,6 +96,7 @@ use crate::model::{
     UserId, WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId,
     WorkspacePatch, WorkspaceProject, WorkspaceRunCounts, WorkspaceStop,
 };
+use crate::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{EdgeId, EdgeKind, GraphBody, GraphScope, PhasePart, Split, StepGraphEdge};
@@ -861,6 +862,87 @@ pub trait WriteStore: ReadStore {
     /// row, and with [`coordinator_owner_not_the_scope_row`] for a `Workspace` owner whose
     /// `scope_row` is not that workspace's.
     async fn start_coordinator_run(&self, spec: &CoordinatorRunSpec) -> Result<CoordinatorStart>;
+
+    /// Starts a coordinator turn under its host's lease (MOD-136 M3 S2, S3): in one transaction,
+    /// first the owner's live coordinator turn is reaped when its lease has expired (`failed`, with
+    /// its running step, [`coordinator_turn_interrupted`]'s words, the lease released; the spec's own
+    /// run is never the one reaped), then everything
+    /// [`start_coordinator_run`](WriteStore::start_coordinator_run) checks and writes, with
+    /// `lease_owner = lease.owner`, `lease_box_id = lease.box_id`, `lease_expires_at = <store now> +
+    /// lease.ttl` and `checklist_of` on the run. A turn is leased from its first row, so the host
+    /// refreshes the lease with [`refresh_lease`](WriteStore::refresh_lease) and fences its writes on
+    /// it, and a host that died leaves a turn the next start or [`reap_coordinator_turns`] closes.
+    ///
+    /// Answers, in this order: [`TurnStart::Started`] when the spec's rows are stored, written now or
+    /// by an earlier attempt of the same spec; [`TurnStart::Checklisted`] with the turn that names
+    /// `checklist_of` already (`uq_run_checklist_of`: one turn per graph run, whatever its status;
+    /// nothing written); [`TurnStart::Live`] with the owner's live turn, its step and its
+    /// `lease_box_id` (nothing written).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) for everything
+    /// [`start_coordinator_run`](WriteStore::start_coordinator_run) refuses, and with
+    /// [`checklist_turn_needs_a_graph_run`] when `checklist_of` names no `graph` run of the owner's
+    /// project; a `ttl` out of range, as [`take_lease`](WriteStore::take_lease) refuses it.
+    async fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> Result<TurnStart>;
+
+    /// Ends a coordinator turn its host leased (MOD-136 M3 S2), fenced on `lease_owner = owner`: the
+    /// run and its running step move to `status` (`done`, `failed` or `cancelled`), `failure` is
+    /// written to `run.failure` and the lease is released, in one transaction. `Ok(false)` when
+    /// another owner holds the lease, none does, or the run is already terminal: nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) for a `status` that is not
+    /// `done`, `failed` or `cancelled` ([`not_a_terminal_status`]);
+    /// [`StoreError::NotFound`](crate::store::StoreError::NotFound) `{ entity: "run" }` for no such
+    /// run.
+    async fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> Result<bool>;
+
+    /// The sweep of a box's dead turns (MOD-136 M3 S2, S3): every `running` coordinator turn with
+    /// `executing_box_id = box_id` and no lease or one that expired by `now` moves to `failed`
+    /// with its running step, `failure` = [`coordinator_turn_interrupted`]'s words and the lease
+    /// released. Answers the runs it moved, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn reap_coordinator_turns(&self, box_id: BoxId, now: DateTime<Utc>)
+    -> Result<Vec<RunId>>;
+
+    /// The checklists waiting for a turn on `box_id` (MOD-136 M3 S2, S7, D2): the items whose
+    /// close-out row shows ([`ItemState::Done`] by the `items` projection's own rule: `open`, the
+    /// latest non-cancelled graph run `done`, every record of it landed), whose latest graph
+    /// run's `executing_box_id` is `box_id`, whose project's `settings` hold a non-null
+    /// `coordinator` key, and that run no turn names in `checklist_of`; by `(run.finished_at,
+    /// item.id)`, at most [`CHECKLIST_TURNS_DUE_MAX`]. The host validates the key
+    /// (`resolve_coordinator`).
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn checklist_turns_due(&self, box_id: BoxId) -> Result<Vec<ChecklistDue>>;
+
+    /// The owner's newest terminal coordinator turn by `(started_at, id)` (MOD-136 M3 S2, S5), with
+    /// its step's agent; `project` is [`CoordinatorOwner::project`](crate::model::CoordinatorOwner::project), the scope row for a workspace's.
+    /// `None` for an owner with no finished turn. A live turn is never answered.
+    ///
+    /// # Errors
+    ///
+    /// The backend's own failures only.
+    async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>>;
 
     /// Writes `run_step.prompt_digest` and `run_step.trim_record`, both, and nothing else
     /// (`docs/ANA-5.md` §4.4): the pre-flight audit of `R-PRM-3` / `R-ORCH-11`, written at stage 3
@@ -5511,6 +5593,23 @@ pub fn coordinator_owner_is_a_scope_row(slug: &str) -> String {
     format!("`{slug}` is a workspace's scope row: its coordinator is the workspace's")
 }
 
+/// MOD-136 M3 S2: the `checklist_of` of a turn start names no `graph` run of the owner's project.
+#[must_use]
+pub fn checklist_turn_needs_a_graph_run() -> String {
+    "a checklist turn is opened for a graph run of the coordinator's project".to_owned()
+}
+
+/// MOD-136 M3 S2, S3: what the next start or the box's sweep writes to `run.failure` of a turn whose
+/// host stopped without ending it.
+#[must_use]
+pub fn coordinator_turn_interrupted() -> String {
+    "interrupted: the process hosting this coordinator turn stopped".to_owned()
+}
+
+/// MOD-136 M3 S2: how many due checklists one [`checklist_turns_due`](WriteStore::checklist_turns_due)
+/// answers.
+pub const CHECKLIST_TURNS_DUE_MAX: usize = 20;
+
 /// MOD-136 S3: a coordinator turn names `slug` as the scope row of `workspace`, and it is not.
 #[must_use]
 pub fn coordinator_owner_not_the_scope_row(slug: &str, workspace: WorkspaceId) -> String {
@@ -6918,12 +7017,26 @@ pub fn queue_token_refusal(
 #[cfg(test)]
 mod tests {
     use super::{
-        LIVE_RUN_STATUSES, not_startable, project_slug_is_reserved, project_slug_refusal,
-        run_workspace_for, scope_row_is_deleted_with_its_workspace, startable, workspace_gone,
-        workspace_has_live_run, workspace_has_stopped_run,
+        LIVE_RUN_STATUSES, checklist_turn_needs_a_graph_run, coordinator_turn_interrupted,
+        not_startable, project_slug_is_reserved, project_slug_refusal, run_workspace_for,
+        scope_row_is_deleted_with_its_workspace, startable, workspace_gone, workspace_has_live_run,
+        workspace_has_stopped_run,
     };
     use crate::model::{ItemState, RunStatus, Status, WorkspaceId};
     use crate::store::StoreError;
+
+    /// MOD-136 M3 S2: the two sentences a turn's store writes and refuses with, word for word.
+    #[test]
+    fn the_coordinator_turn_sentences_are_pinned() {
+        assert_eq!(
+            checklist_turn_needs_a_graph_run(),
+            "a checklist turn is opened for a graph run of the coordinator's project"
+        );
+        assert_eq!(
+            coordinator_turn_interrupted(),
+            "interrupted: the process hosting this coordinator turn stopped"
+        );
+    }
 
     /// MOD-147 D8: a scope row's runs carry its workspace (`None` filled, another refused); a
     /// user project keeps whatever was asked.

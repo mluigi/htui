@@ -70,6 +70,7 @@ use htui_core::model::{
 };
 use htui_core::model::{COMMAND_LOG_STORE_MAX, CommandLog, StoredCommandLog};
 use htui_core::model::{COORDINATOR_PHASE, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart};
+use htui_core::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
 use htui_core::model::{CloseOutAccept, IntegrateMode, Integration, IntegrationState, LandOutcome};
 use htui_core::model::{
     Command, CommandId, CommandPatch, EnvPreset, EnvPresetId, EnvPresetPatch, NewCommand,
@@ -623,6 +624,47 @@ impl WriteStore for PgStore {
         spec: &CoordinatorRunSpec,
     ) -> impl Future<Output = Result<CoordinatorStart>> {
         self.start_coordinator_run_impl(spec)
+    }
+
+    fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> impl Future<Output = Result<TurnStart>> {
+        self.start_coordinator_turn_impl(spec, lease, checklist_of)
+    }
+
+    fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> impl Future<Output = Result<bool>> {
+        self.finish_coordinator_turn_impl(run, owner, status, failure)
+    }
+
+    fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Vec<RunId>>> {
+        self.reap_coordinator_turns_impl(box_id, now)
+    }
+
+    fn checklist_turns_due(
+        &self,
+        box_id: BoxId,
+    ) -> impl Future<Output = Result<Vec<ChecklistDue>>> {
+        self.checklist_turns_due_impl(box_id)
+    }
+
+    fn last_coordinator_turn(
+        &self,
+        project: ProjectId,
+    ) -> impl Future<Output = Result<Option<CoordinatorTurn>>> {
+        self.last_coordinator_turn_impl(project)
     }
 
     fn set_step_prompt(
@@ -2144,6 +2186,7 @@ impl PgStore {
 }
 
 mod catalogue;
+mod coordinator_turns;
 mod graphs;
 mod hierarchy;
 mod items_agents;

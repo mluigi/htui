@@ -113,7 +113,7 @@ use htui_store::testkit as common;
 /// and MOD-145 F1's three `files_changed` and folder-write precondition cases make it 491,
 /// and MOD-136 M1 T2's five coordinator-turn cases (S3-S5) make it 496,
 /// and MOD-136 M1 T3's coordinator-turn permission-listing case (S7, S8) makes it 497.
-const EXPECTED_CASES: usize = 497;
+const EXPECTED_CASES: usize = 505;
 
 #[test]
 fn case_list_matches_mem_store() {

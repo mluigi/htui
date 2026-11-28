@@ -1,6 +1,11 @@
 //! `State`'s reads and item writes: step events, agents, boxes and chat runs.
 
 use super::*;
+use crate::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
+use crate::store::traits::{
+    CHECKLIST_TURNS_DUE_MAX, checklist_turn_needs_a_graph_run, coordinator_turn_interrupted,
+    lease_ttl_micros,
+};
 
 impl State {
     /// [`MemStore::batch_spend`]'s body, `PgStore::batch_spend`'s rule (review R1 L1): `as_i64`
@@ -1614,6 +1619,40 @@ impl State {
         &mut self,
         spec: &CoordinatorRunSpec,
     ) -> Result<CoordinatorStart> {
+        self.check_coordinator_spec(spec)?;
+        let project = spec.owner.project();
+
+        if !self.runs.contains_key(&spec.run_id) {
+            let live = self
+                .runs
+                .values()
+                .find(|run| {
+                    run.kind == RunKind::Coordinator
+                        && run.project_id == project
+                        && !run.status.is_terminal()
+                })
+                .map(|run| run.id);
+            if let Some(run) = live {
+                let step = self
+                    .steps
+                    .values()
+                    .find(|step| step.run_id == run && step.position == 0)
+                    .map(|step| step.id)
+                    .ok_or_else(|| StoreError::NotFound {
+                        entity: "run_step",
+                        id: run.to_string(),
+                    })?;
+                return Ok(CoordinatorStart::Live { run, step });
+            }
+            self.insert_coordinator_run(spec);
+        }
+        self.insert_coordinator_step(spec);
+        Ok(CoordinatorStart::Started)
+    }
+
+    /// The checks every coordinator start makes, in this order: the project, the owner (S3), the box,
+    /// the author and the agent (MOD-136 S4).
+    fn check_coordinator_spec(&self, spec: &CoordinatorRunSpec) -> Result<()> {
         let project = spec.owner.project();
         let Some(row) = self.projects.get(&project) else {
             return Err(StoreError::Constraint(format!(
@@ -1648,8 +1687,54 @@ impl State {
                 spec.agent_id
             )));
         }
+        Ok(())
+    }
+
+    /// A coordinator turn's `run` / `run_step` pair under its host's lease (MOD-136 M3 S2, S3), with
+    /// `PgStore`'s steps in its order: the `ttl`, the spec's checks, `checklist_of` (a `graph` run
+    /// of the owner's project), the reaping of the owner's live turn whose lease expired by `now`
+    /// (never the spec's own run), then the run: an id already stored is a replay, which writes the
+    /// step only if it is missing and answers `Started`; a graph run that has a turn answers
+    /// `Checklisted`; the owner's live turn answers `Live`; else the rows are written.
+    pub(super) fn start_coordinator_turn(
+        &mut self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+        now: DateTime<Utc>,
+    ) -> Result<TurnStart> {
+        let ttl = TimeDelta::microseconds(lease_ttl_micros(lease.ttl)?);
+        self.check_coordinator_spec(spec)?;
+        let project = spec.owner.project();
+        if let Some(graph) = checklist_of
+            && !self
+                .runs
+                .get(&graph)
+                .is_some_and(|run| run.kind == RunKind::Graph && run.project_id == project)
+        {
+            return Err(StoreError::Constraint(checklist_turn_needs_a_graph_run()));
+        }
+
+        let expired: Vec<RunId> = self
+            .runs
+            .values()
+            .filter(|run| {
+                run.kind == RunKind::Coordinator
+                    && run.project_id == project
+                    && matches!(run.status, RunStatus::Running | RunStatus::AwaitingApproval)
+                    && run.id != spec.run_id
+                    && run.lease_expires_at.is_some_and(|until| until <= now)
+            })
+            .map(|run| run.id)
+            .collect();
+        for run in expired {
+            self.interrupt_coordinator_turn(run, now);
+        }
 
         if !self.runs.contains_key(&spec.run_id) {
+            if let Some(turn) = checklist_of.and_then(|graph| self.checklist_turns.get(&graph)) {
+                return Ok(TurnStart::Checklisted { run: *turn });
+            }
             let live = self
                 .runs
                 .values()
@@ -1658,8 +1743,8 @@ impl State {
                         && run.project_id == project
                         && !run.status.is_terminal()
                 })
-                .map(|run| run.id);
-            if let Some(run) = live {
+                .map(|run| (run.id, run.lease_box_id));
+            if let Some((run, box_id)) = live {
                 let step = self
                     .steps
                     .values()
@@ -1669,37 +1754,207 @@ impl State {
                         entity: "run_step",
                         id: run.to_string(),
                     })?;
-                return Ok(CoordinatorStart::Live { run, step });
+                return Ok(TurnStart::Live { run, step, box_id });
             }
-            self.runs.insert(
-                spec.run_id,
-                Run {
-                    workspace_id: spec.owner.workspace(),
-                    id: spec.run_id,
-                    project_id: project,
-                    item_id: None,
-                    kind: RunKind::Coordinator,
-                    mode: RunMode::Manual,
-                    status: RunStatus::Running,
-                    target_box_id: spec.target_box_id,
-                    executing_box_id: Some(spec.target_box_id),
-                    graph_snapshot: None,
-                    started_by: spec.started_by,
-                    queued_at: spec.started_at,
-                    started_at: Some(spec.started_at),
-                    finished_at: None,
-                    failure: None,
-                    repo_scope: Vec::new(),
-                    lease_box_id: None,
-                    lease_expires_at: None,
-                    updated_at: spec.started_at,
-                    target_id: None,
-                    target_source: None,
-                    parent_run_id: None,
-                    parent_step_id: None,
-                },
-            );
+            self.insert_coordinator_run(spec);
+            if let Some(row) = self.runs.get_mut(&spec.run_id) {
+                row.lease_box_id = Some(lease.box_id);
+                row.lease_expires_at = Some(now + ttl);
+            }
+            self.lease_owners.insert(spec.run_id, lease.owner);
+            if let Some(graph) = checklist_of {
+                self.checklist_turns.insert(graph, spec.run_id);
+            }
         }
+        self.insert_coordinator_step(spec);
+        Ok(TurnStart::Started)
+    }
+
+    /// Fails a live coordinator turn whose host is gone, with its running steps and the words of
+    /// [`coordinator_turn_interrupted`]; its lease is released as [`State::release_lease`]
+    /// releases it.
+    fn interrupt_coordinator_turn(&mut self, run: RunId, now: DateTime<Utc>) {
+        self.lease_owners.remove(&run);
+        if let Some(row) = self.runs.get_mut(&run) {
+            row.status = RunStatus::Failed;
+            row.finished_at = Some(now);
+            row.failure = Some(coordinator_turn_interrupted());
+            row.lease_expires_at = Some(now);
+            row.updated_at = now;
+        }
+        self.close_running_steps(run, StepStatus::Failed, now);
+    }
+
+    /// Moves every `running` step of `run` to `to`, finished at `now`.
+    fn close_running_steps(&mut self, run: RunId, to: StepStatus, now: DateTime<Utc>) {
+        for step in self
+            .steps
+            .values_mut()
+            .filter(|step| step.run_id == run && step.status == StepStatus::Running)
+        {
+            step.status = to;
+            step.finished_at = Some(now);
+            step.updated_at = now;
+        }
+    }
+
+    /// [`WriteStore::finish_coordinator_turn`]: fenced on the lease owner, and `false` for a turn
+    /// already terminal or a run that is not a coordinator turn.
+    pub(super) fn finish_coordinator_turn(
+        &mut self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let step_status = chat_step_status(status)
+            .ok_or_else(|| StoreError::Constraint(not_a_terminal_status(status)))?;
+        let row = self.runs.get(&run).ok_or_else(|| StoreError::NotFound {
+            entity: "run",
+            id: run.to_string(),
+        })?;
+        if row.kind != RunKind::Coordinator
+            || row.status.is_terminal()
+            || self.lease_owners.get(&run) != Some(&owner)
+        {
+            return Ok(false);
+        }
+        self.lease_owners.remove(&run);
+        if let Some(row) = self.runs.get_mut(&run) {
+            row.status = status;
+            row.finished_at = Some(now);
+            row.failure = failure.map(str::to_owned);
+            row.lease_expires_at = Some(now);
+            row.updated_at = now;
+        }
+        self.close_running_steps(run, step_status, now);
+        Ok(true)
+    }
+
+    /// [`WriteStore::reap_coordinator_turns`], oldest first by `(queued_at, id)`.
+    pub(super) fn reap_coordinator_turns(
+        &mut self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Vec<RunId> {
+        let mut dead: Vec<(DateTime<Utc>, RunId)> = self
+            .runs
+            .values()
+            .filter(|run| {
+                run.kind == RunKind::Coordinator
+                    && run.status == RunStatus::Running
+                    && run.executing_box_id == Some(box_id)
+                    && run.lease_expires_at.is_none_or(|until| until <= now)
+            })
+            .map(|run| (run.queued_at, run.id))
+            .collect();
+        dead.sort_unstable();
+        for (_, run) in &dead {
+            self.interrupt_coordinator_turn(*run, now);
+        }
+        dead.into_iter().map(|(_, run)| run).collect()
+    }
+
+    /// [`WriteStore::checklist_turns_due`] over the `items` projection's own summaries.
+    pub(super) fn checklist_turns_due(&self, box_id: BoxId) -> Vec<ChecklistDue> {
+        let mut due: Vec<(Option<DateTime<Utc>>, ChecklistDue)> = Vec::new();
+        for item in self.items.values() {
+            if self.summary_of(item).state() != ItemState::Done {
+                continue;
+            }
+            let Some(run) = self.latest_graph_run_of(item.id) else {
+                continue;
+            };
+            let coordinated = self
+                .projects
+                .get(&item.project_id)
+                .and_then(|project| project.settings.get("coordinator"))
+                .is_some_and(|value| !value.is_null());
+            if run.executing_box_id != Some(box_id)
+                || !coordinated
+                || self.checklist_turns.contains_key(&run.id)
+            {
+                continue;
+            }
+            due.push((
+                run.finished_at,
+                ChecklistDue {
+                    item: item.id,
+                    item_key: item.key.clone(),
+                    project: item.project_id,
+                    owner: CoordinatorOwner::Project(item.project_id),
+                    run: run.id,
+                    started_by: run.started_by,
+                },
+            ));
+        }
+        // `ORDER BY run.finished_at, item.id`: a run with no finish time sorts last, as NULLs do.
+        due.sort_by_key(|(finished, due)| (finished.is_none(), *finished, due.item));
+        due.truncate(CHECKLIST_TURNS_DUE_MAX);
+        due.into_iter().map(|(_, due)| due).collect()
+    }
+
+    /// [`WriteStore::last_coordinator_turn`]: the newest terminal turn of `project` by
+    /// `(started_at, id)`.
+    pub(super) fn last_coordinator_turn(&self, project: ProjectId) -> Option<CoordinatorTurn> {
+        let run = self
+            .runs
+            .values()
+            .filter(|run| {
+                run.kind == RunKind::Coordinator
+                    && run.project_id == project
+                    && run.status.is_terminal()
+            })
+            .max_by_key(|run| (run.started_at, run.id))?;
+        let step = self
+            .steps
+            .values()
+            .find(|step| step.run_id == run.id && step.position == 0)?;
+        Some(CoordinatorTurn {
+            run: run.id,
+            step: step.id,
+            status: run.status,
+            agent_id: step.agent_id,
+            executing_box: run.executing_box_id,
+            finished_at: run.finished_at,
+        })
+    }
+
+    /// The coordinator run row of `spec`: running, on its target box, holding no lease.
+    fn insert_coordinator_run(&mut self, spec: &CoordinatorRunSpec) {
+        self.runs.insert(
+            spec.run_id,
+            Run {
+                workspace_id: spec.owner.workspace(),
+                id: spec.run_id,
+                project_id: spec.owner.project(),
+                item_id: None,
+                kind: RunKind::Coordinator,
+                mode: RunMode::Manual,
+                status: RunStatus::Running,
+                target_box_id: spec.target_box_id,
+                executing_box_id: Some(spec.target_box_id),
+                graph_snapshot: None,
+                started_by: spec.started_by,
+                queued_at: spec.started_at,
+                started_at: Some(spec.started_at),
+                finished_at: None,
+                failure: None,
+                repo_scope: Vec::new(),
+                lease_box_id: None,
+                lease_expires_at: None,
+                updated_at: spec.started_at,
+                target_id: None,
+                target_source: None,
+                parent_run_id: None,
+                parent_step_id: None,
+            },
+        );
+    }
+
+    /// The one step of `spec`, if it is not stored yet.
+    fn insert_coordinator_step(&mut self, spec: &CoordinatorRunSpec) {
         self.steps.entry(spec.step_id).or_insert_with(|| RunStep {
             id: spec.step_id,
             run_id: spec.run_id,
@@ -1729,6 +1984,5 @@ impl State {
             node_key: None,
             updated_at: spec.started_at,
         });
-        Ok(CoordinatorStart::Started)
     }
 }

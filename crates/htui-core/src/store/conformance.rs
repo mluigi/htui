@@ -750,6 +750,15 @@ pub const CASES: &[&str] = &[
     "workspace_delete_refuses_while_a_coordinator_turn_is_live",
     // MOD-136 M1 T3: a coordinator turn's permission request is listed with no item (S7, S8)
     "open_permissions_list_a_coordinator_turns_request",
+    // MOD-136 M3 T1: coordinator turns under their host's lease (S2, S3, S8)
+    "a_coordinator_turn_starts_under_its_hosts_lease",
+    "an_expired_turn_is_reaped_when_the_owner_opens_another",
+    "a_checklist_turn_is_opened_once_per_graph_run",
+    "finish_coordinator_turn_is_fenced_on_the_lease",
+    "reap_coordinator_turns_fails_only_this_boxs_expired_turns",
+    "checklist_turns_due_lists_a_settled_item_of_a_coordinated_project_once",
+    "last_coordinator_turn_is_the_owners_newest_settled_turn",
+    "a_follow_up_reaches_a_leased_coordinator_turn",
 ];
 
 /// Runs one case by name against an already-loaded store.
@@ -1735,6 +1744,7 @@ mod child_waits;
 mod close_out;
 mod collects;
 mod coordinator;
+mod coordinator_turns;
 mod dispatch;
 mod divided_fanout;
 mod graph_writers;
@@ -1770,6 +1780,7 @@ use child_waits::*;
 use close_out::*;
 use collects::*;
 use coordinator::*;
+use coordinator_turns::*;
 use dispatch::*;
 use divided_fanout::*;
 use graph_writers::*;

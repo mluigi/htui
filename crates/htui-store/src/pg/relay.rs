@@ -877,7 +877,7 @@ pub(super) async fn request_follow_up(
                  JOIN run r      ON r.id = s.run_id
                 WHERE w.run_step_id = $2
                   AND w.closed_at IS NULL
-                  AND r.kind = 'graph'
+                  AND r.kind <> 'chat'
                   AND s.fanout_index >= 0
                   AND s.status = 'running'
                   AND r.lease_owner = w.owner

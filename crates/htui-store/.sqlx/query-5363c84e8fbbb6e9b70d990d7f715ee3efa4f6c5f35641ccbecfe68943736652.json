@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.id         AS \"item: ItemId\",\n                      i.key        AS \"item_key!\",\n                      i.project_id AS \"project: ProjectId\",\n                      lr.id        AS \"run: RunId\",\n                      lr.started_by AS \"started_by: UserId\"\n                 FROM item i\n                 JOIN project p ON p.id = i.project_id\n                 JOIN LATERAL (\n                       SELECT r.id, r.status, r.started_by, r.executing_box_id, r.finished_at\n                         FROM run r\n                        WHERE r.item_id = i.id AND r.kind = 'graph' AND r.status <> 'cancelled'\n                        ORDER BY r.queued_at DESC, r.id DESC\n                        LIMIT 1\n                      ) lr ON true\n                WHERE i.status = 'open'\n                  AND lr.status = 'done'\n                  AND lr.executing_box_id = $1\n                  AND NOT EXISTS (SELECT 1 FROM integration g\n                                   WHERE g.run_id = lr.id\n                                     AND g.state NOT IN ('landed', 'pr_merged'))\n                  AND jsonb_typeof(p.settings -> 'coordinator') <> 'null'\n                  AND NOT EXISTS (SELECT 1 FROM run t WHERE t.checklist_of = lr.id)\n                ORDER BY lr.finished_at, i.id\n                LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "item: ItemId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "item_key!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project: ProjectId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "item",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "run: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "started_by: UserId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "started_by"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5363c84e8fbbb6e9b70d990d7f715ee3efa4f6c5f35641ccbecfe68943736652"
+}

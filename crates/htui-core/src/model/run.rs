@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, SubsecRound as _, Utc};
+use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::model::command::Command;
 use crate::model::env_preset::EnvPreset;
@@ -638,6 +639,80 @@ pub enum CoordinatorStart {
         /// Its step.
         step: StepId,
     },
+}
+
+/// The lease a host mints a coordinator turn under (MOD-136 M3 S2, S3): the process that hosts it
+/// (`run.lease_owner`), the box that process runs on (`run.lease_box_id`) and how long one beat
+/// holds it (`run.lease_expires_at` = the store's clock + `ttl`). The host refreshes it each
+/// heartbeat; a host that dies leaves it to expire, and the next start or the box's sweep reaps the
+/// turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnLease {
+    /// `run.lease_owner`: one id per hosting process.
+    pub owner: Uuid,
+    /// `run.lease_box_id`.
+    pub box_id: BoxId,
+    /// How far past the store's clock one beat extends the lease.
+    pub ttl: TimeDelta,
+}
+
+/// What [`WriteStore::start_coordinator_turn`](crate::store::WriteStore) answers (MOD-136 M3 S2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnStart {
+    /// The turn's rows are stored: written now, or by an earlier attempt of the same spec.
+    Started,
+    /// The owner already has a live coordinator turn, named here; nothing was written.
+    Live {
+        /// The live turn's run.
+        run: RunId,
+        /// Its step.
+        step: StepId,
+        /// The live turn's `lease_box_id`: the box whose process hosts it, `None` for a turn that
+        /// holds no lease.
+        box_id: Option<BoxId>,
+    },
+    /// A turn already exists for the graph run the start named as its `checklist_of`; nothing was
+    /// written.
+    Checklisted {
+        /// That turn's run.
+        run: RunId,
+    },
+}
+
+/// One settled graph run whose close-out checklist has no turn yet (MOD-136 M3 S2, S7): what
+/// [`WriteStore::checklist_turns_due`](crate::store::WriteStore) lists for the box that drove it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecklistDue {
+    /// The item the graph run settled.
+    pub item: ItemId,
+    /// `item.key`, as the checklist ask names it.
+    pub item_key: String,
+    /// `item.project_id`.
+    pub project: ProjectId,
+    /// The coordinator that owns the turn: always `Project(project)`, an item's project is never a
+    /// workspace's scope row.
+    pub owner: CoordinatorOwner,
+    /// The graph run: the turn's `checklist_of`.
+    pub run: RunId,
+    /// `run.started_by` of the graph run: the person the turn is opened for.
+    pub started_by: UserId,
+}
+
+/// A coordinator's settled turn, as the next turn reads it to resume or reseed (MOD-136 M3 S2, S5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorTurn {
+    /// The turn's run.
+    pub run: RunId,
+    /// Its one step.
+    pub step: StepId,
+    /// `run.status`: `done`, `failed` or `cancelled`.
+    pub status: RunStatus,
+    /// `run_step.agent_id`.
+    pub agent_id: Option<AgentId>,
+    /// `run.executing_box_id`: the box the turn ran on.
+    pub executing_box: Option<BoxId>,
+    /// `run.finished_at`.
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 impl ChatRunSpec {
@@ -2317,11 +2392,38 @@ impl ToolCallCount {
 #[cfg(test)]
 mod tests {
     use super::{
-        RunStatus, SnapshotJudge, SnapshotTemplate, StepId, StepStatus, ToolCallCount,
-        prompt_summary,
+        BoxId, RunId, RunStatus, SnapshotJudge, SnapshotTemplate, StepId, StepStatus,
+        ToolCallCount, TurnStart, prompt_summary,
     };
     use serde_json::json;
     use uuid::Uuid;
+
+    /// MOD-136 M3 S2: every answer of `start_coordinator_turn` survives a round trip through
+    /// serde, `Live`'s box included or absent.
+    #[test]
+    fn a_turn_start_round_trips_through_serde() {
+        for start in [
+            TurnStart::Started,
+            TurnStart::Live {
+                run: RunId::new(),
+                step: StepId::new(),
+                box_id: Some(BoxId::new()),
+            },
+            TurnStart::Live {
+                run: RunId::new(),
+                step: StepId::new(),
+                box_id: None,
+            },
+            TurnStart::Checklisted { run: RunId::new() },
+        ] {
+            let text = serde_json::to_string(&start).expect("a turn start serialises");
+            assert_eq!(
+                serde_json::from_str::<TurnStart>(&text).expect("it reads back"),
+                start,
+                "{text}"
+            );
+        }
+    }
 
     /// Every row of ANA-2 §4.3's `run` transition table (`docs/ANA-2.md:653-687`), transcribed
     /// from the document rather than from [`RunStatus::can_move_to`].

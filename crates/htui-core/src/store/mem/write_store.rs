@@ -1,6 +1,7 @@
 //! `impl WriteStore for MemStore`: each trait member locks the state and calls `State`.
 
 use super::*;
+use crate::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
 
 impl WriteStore for MemStore {
     async fn mint_item(&self, new: NewItem) -> Result<Item> {
@@ -131,6 +132,43 @@ impl WriteStore for MemStore {
 
     async fn start_coordinator_run(&self, spec: &CoordinatorRunSpec) -> Result<CoordinatorStart> {
         self.write(|state| state.start_coordinator_run(spec))
+    }
+
+    async fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> Result<TurnStart> {
+        let now = self.now();
+        self.write(|state| state.start_coordinator_turn(spec, lease, checklist_of, now))
+    }
+
+    async fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> Result<bool> {
+        let now = self.now();
+        self.write(|state| state.finish_coordinator_turn(run, owner, status, failure, now))
+    }
+
+    async fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RunId>> {
+        self.write(|state| Ok(state.reap_coordinator_turns(box_id, now)))
+    }
+
+    async fn checklist_turns_due(&self, box_id: BoxId) -> Result<Vec<ChecklistDue>> {
+        Ok(self.read(|state| state.checklist_turns_due(box_id)))
+    }
+
+    async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
+        Ok(self.read(|state| state.last_coordinator_turn(project)))
     }
 
     async fn set_step_prompt(

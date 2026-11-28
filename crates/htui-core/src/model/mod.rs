@@ -307,20 +307,20 @@ pub use requirement_draft::{
 };
 pub use run::{
     CAPTURE_KEY, CAPTURE_POSITION, COLLECT_KEY, COLLECT_POSITION, COMMAND_LOG_CAP,
-    COMMAND_LOG_STORE_MAX, COORDINATOR_PHASE, ChatRunSpec, CommandLog, CommandRun,
-    CommandRunStatus, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart, GateOutcome,
-    GraphSnapshot, IntegrateSnapshot, McpPick, NewCommandRun, NewRun, NewRunPlan, NewRunStep,
-    NodeRole, PLAN_SUFFIX, PREPARE_KEY, PREPARE_POSITION, PartMerge, PartPremerge, PlanAdmission,
-    PlanStatus, PlanToAdmit, PremergeReport, REVALIDATE_KEY, REVALIDATE_KIND, REVALIDATE_POSITION,
-    RepoPremerge, Run, RunFacts, RunKind, RunMode, RunPlan, RunStatus, RunStep, RunStepCommit,
-    RunStepSummary, RunStepTree, RunSummary, RuntimeChanges, STAGE_KEYS, SnapshotCandidate,
-    SnapshotCapture, SnapshotCaptureModel, SnapshotCommand, SnapshotDivide, SnapshotEdge,
-    SnapshotEnvPreset, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPart,
+    COMMAND_LOG_STORE_MAX, COORDINATOR_PHASE, ChatRunSpec, ChecklistDue, CommandLog, CommandRun,
+    CommandRunStatus, CoordinatorOwner, CoordinatorRunSpec, CoordinatorStart, CoordinatorTurn,
+    GateOutcome, GraphSnapshot, IntegrateSnapshot, McpPick, NewCommandRun, NewRun, NewRunPlan,
+    NewRunStep, NodeRole, PLAN_SUFFIX, PREPARE_KEY, PREPARE_POSITION, PartMerge, PartPremerge,
+    PlanAdmission, PlanStatus, PlanToAdmit, PremergeReport, REVALIDATE_KEY, REVALIDATE_KIND,
+    REVALIDATE_POSITION, RepoPremerge, Run, RunFacts, RunKind, RunMode, RunPlan, RunStatus,
+    RunStep, RunStepCommit, RunStepSummary, RunStepTree, RunSummary, RuntimeChanges, STAGE_KEYS,
+    SnapshotCandidate, SnapshotCapture, SnapshotCaptureModel, SnapshotCommand, SnapshotDivide,
+    SnapshotEdge, SnapshotEnvPreset, SnapshotGraph, SnapshotJudge, SnapshotMcpServer, SnapshotPart,
     SnapshotPhase, SnapshotSeat, SnapshotSettings, SnapshotSource, SnapshotSubgraph,
     SnapshotTemplate, SnapshotToolbox, SourceHow, StepOpening, StepOutcome, StepRole, StepStatus,
-    StoredCommandLog, TIMESTAMPTZ_DIGITS, TogglePick, ToolCallCount, VerifyOutcome,
-    default_snapshot_edges, edge_sort_key, latest_graph_run, latest_live_graph_run, prompt_summary,
-    sort_snapshot_edges,
+    StoredCommandLog, TIMESTAMPTZ_DIGITS, TogglePick, ToolCallCount, TurnLease, TurnStart,
+    VerifyOutcome, default_snapshot_edges, edge_sort_key, latest_graph_run, latest_live_graph_run,
+    prompt_summary, sort_snapshot_edges,
 };
 pub use scope::{PromptScope, Scope};
 pub use skill::{

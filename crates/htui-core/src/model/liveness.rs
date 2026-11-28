@@ -654,6 +654,23 @@ mod tests {
         );
     }
 
+    /// MOD-136 M3 S3: a coordinator turn holds a lease, but the lease rule is a graph run's (claim 7):
+    /// a running turn whose lease has expired is labelled as a chat is, never `Unknown`. A turn's
+    /// health is its run status and the reaping of its expired lease.
+    #[test]
+    fn a_coordinator_turn_skips_the_lease_rule() {
+        let mut turn = run(RunStatus::Running);
+        turn.kind = RunKind::Coordinator;
+        turn.lease_held = false;
+        turn.lease_expires_at = None;
+        assert_eq!(label(&turn, &step()), Liveness::Working { ago: secs(30) });
+        assert_eq!(
+            run_liveness(&read(vec![turn.clone()]), &turn),
+            None,
+            "a turn with no running step and no lease is not labelled either"
+        );
+    }
+
     #[test]
     fn open_requests_name_the_oldest_and_count_them_all() {
         let run = run(RunStatus::Running);

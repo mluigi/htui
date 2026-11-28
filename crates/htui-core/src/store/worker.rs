@@ -75,6 +75,7 @@ use crate::model::{
     StepGraphPhase, StepId, StepOpening, StepOutcome, StepPermission, StepStatus, UpstreamEntry,
     UserId, WorkspaceBoxPath, WorkspaceId, WorkspaceStop, WorkspaceSummary,
 };
+use crate::model::{ChecklistDue, CoordinatorRunSpec, CoordinatorTurn, TurnLease, TurnStart};
 use crate::model::{CloseOutAccept, CloseOutChecklist};
 use crate::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use crate::model::{
@@ -393,6 +394,42 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
         &self,
         box_id: BoxId,
     ) -> impl Future<Output = Result<crate::model::Target>> + Send;
+    /// [`WriteStore::start_coordinator_turn`].
+    fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> impl Future<Output = Result<TurnStart>> + Send;
+
+    /// [`WriteStore::finish_coordinator_turn`].
+    fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> impl Future<Output = Result<bool>> + Send;
+
+    /// [`WriteStore::reap_coordinator_turns`].
+    fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Vec<RunId>>> + Send;
+
+    /// [`WriteStore::checklist_turns_due`].
+    fn checklist_turns_due(
+        &self,
+        box_id: BoxId,
+    ) -> impl Future<Output = Result<Vec<ChecklistDue>>> + Send;
+
+    /// [`WriteStore::last_coordinator_turn`].
+    fn last_coordinator_turn(
+        &self,
+        project: ProjectId,
+    ) -> impl Future<Output = Result<Option<CoordinatorTurn>>> + Send;
+
     /// [`WriteStore::refresh_lease`].
     fn refresh_lease(
         &self,
@@ -1304,6 +1341,36 @@ impl WorkerStore for MemStore {
     }
     async fn box_target(&self, box_id: BoxId) -> Result<crate::model::Target> {
         WriteStore::box_target(self, box_id).await
+    }
+    async fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> Result<TurnStart> {
+        WriteStore::start_coordinator_turn(self, spec, lease, checklist_of).await
+    }
+    async fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> Result<bool> {
+        WriteStore::finish_coordinator_turn(self, run, owner, status, failure).await
+    }
+    async fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RunId>> {
+        WriteStore::reap_coordinator_turns(self, box_id, now).await
+    }
+    async fn checklist_turns_due(&self, box_id: BoxId) -> Result<Vec<ChecklistDue>> {
+        WriteStore::checklist_turns_due(self, box_id).await
+    }
+    async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
+        WriteStore::last_coordinator_turn(self, project).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await

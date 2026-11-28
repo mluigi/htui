@@ -28,6 +28,7 @@ use htui_core::model::{
     StepStatus, UpstreamEntry, UserId, WorkspaceBoxPath, WorkspaceId, WorkspaceStop,
     WorkspaceSummary,
 };
+use htui_core::model::{ChecklistDue, CoordinatorRunSpec, CoordinatorTurn, TurnLease, TurnStart};
 use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{
@@ -297,6 +298,36 @@ impl htui_core::store::WorkerStore for PgStore {
     }
     async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
         WriteStore::box_target(self, box_id).await
+    }
+    async fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> Result<TurnStart> {
+        WriteStore::start_coordinator_turn(self, spec, lease, checklist_of).await
+    }
+    async fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> Result<bool> {
+        WriteStore::finish_coordinator_turn(self, run, owner, status, failure).await
+    }
+    async fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RunId>> {
+        WriteStore::reap_coordinator_turns(self, box_id, now).await
+    }
+    async fn checklist_turns_due(&self, box_id: BoxId) -> Result<Vec<ChecklistDue>> {
+        WriteStore::checklist_turns_due(self, box_id).await
+    }
+    async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
+        WriteStore::last_coordinator_turn(self, project).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await
@@ -1124,6 +1155,36 @@ impl htui_core::store::WorkerStore for Writer {
     }
     async fn box_target(&self, box_id: BoxId) -> Result<htui_core::model::Target> {
         WriteStore::box_target(self, box_id).await
+    }
+    async fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> Result<TurnStart> {
+        WriteStore::start_coordinator_turn(self, spec, lease, checklist_of).await
+    }
+    async fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> Result<bool> {
+        WriteStore::finish_coordinator_turn(self, run, owner, status, failure).await
+    }
+    async fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RunId>> {
+        WriteStore::reap_coordinator_turns(self, box_id, now).await
+    }
+    async fn checklist_turns_due(&self, box_id: BoxId) -> Result<Vec<ChecklistDue>> {
+        WriteStore::checklist_turns_due(self, box_id).await
+    }
+    async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
+        WriteStore::last_coordinator_turn(self, project).await
     }
     async fn refresh_lease(&self, run: RunId, owner: Uuid, ttl: TimeDelta) -> Result<bool> {
         WriteStore::refresh_lease(self, run, owner, ttl).await

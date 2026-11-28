@@ -512,6 +512,10 @@ struct State {
     /// and a reader has no use for another process's liveness token (blueprint F-S). Kept beside
     /// the run so [`WriteStore::refresh_lease`] can compare against it.
     lease_owners: HashMap<RunId, Uuid>,
+    /// `run.checklist_of` (MOD-136 M3 S1): a graph run to the coordinator turn that is its close-out
+    /// checklist. Beside `runs` as `lease_owners` is, because it is no [`Run`] field: nothing
+    /// reads it off a run. It goes with either run, as `ON DELETE CASCADE` takes the turn.
+    checklist_turns: BTreeMap<RunId, RunId>,
     /// `run_step.opening` (MOD-37 M5), beside `steps` as `lease_owners` sits beside `runs`: the
     /// column is a [`RunStepSummary`] field and not a [`RunStep`] one.
     openings: HashMap<StepId, StepOpening>,

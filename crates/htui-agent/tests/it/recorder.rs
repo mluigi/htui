@@ -53,6 +53,7 @@ use htui_core::model::{
     WaitingCandidate, WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch,
     WorkspaceProject, normalize,
 };
+use htui_core::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
 use htui_core::prompt::settings::SettingKey;
 use htui_core::scrub::{MinimalScrubber, Scrubber as _};
@@ -731,6 +732,44 @@ impl WriteStore for SpyStore {
         spec: &CoordinatorRunSpec,
     ) -> StoreResult<CoordinatorStart> {
         self.inner.start_coordinator_run(spec).await
+    }
+
+    async fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> StoreResult<TurnStart> {
+        self.inner
+            .start_coordinator_turn(spec, lease, checklist_of)
+            .await
+    }
+    async fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> StoreResult<bool> {
+        self.inner
+            .finish_coordinator_turn(run, owner, status, failure)
+            .await
+    }
+    async fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Vec<RunId>> {
+        self.inner.reap_coordinator_turns(box_id, now).await
+    }
+    async fn checklist_turns_due(&self, box_id: BoxId) -> StoreResult<Vec<ChecklistDue>> {
+        self.inner.checklist_turns_due(box_id).await
+    }
+    async fn last_coordinator_turn(
+        &self,
+        project: ProjectId,
+    ) -> StoreResult<Option<CoordinatorTurn>> {
+        self.inner.last_coordinator_turn(project).await
     }
     async fn set_step_prompt(
         &self,

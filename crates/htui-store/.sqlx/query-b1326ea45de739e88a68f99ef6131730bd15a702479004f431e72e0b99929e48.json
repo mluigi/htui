@@ -1,0 +1,88 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id        AS \"run: RunId\",\n                      s.id        AS \"step: StepId\",\n                      r.status    AS \"status: RunStatus\",\n                      s.agent_id  AS \"agent_id?: AgentId\",\n                      r.executing_box_id AS \"executing_box?: BoxId\",\n                      r.finished_at\n                 FROM run r\n                 JOIN run_step s ON s.run_id = r.id AND s.position = 0\n                WHERE r.project_id = $1\n                  AND r.kind = 'coordinator'\n                  AND r.status IN ('done', 'failed', 'cancelled')\n                ORDER BY r.started_at DESC NULLS LAST, r.id DESC, s.attempt, s.fanout_index\n                LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run: RunId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "step: StepId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "status: RunStatus",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "agent_id?: AgentId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_step",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "executing_box?: BoxId",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "executing_box_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "run",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "b1326ea45de739e88a68f99ef6131730bd15a702479004f431e72e0b99929e48"
+}

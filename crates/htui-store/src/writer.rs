@@ -49,6 +49,7 @@ use htui_core::model::{
     WaitingPermission, Workspace, WorkspaceBoxPath, WorkspaceId, WorkspacePatch, WorkspaceProject,
     WorkspaceRunCounts, WorkspaceStop,
 };
+use htui_core::model::{ChecklistDue, CoordinatorTurn, TurnLease, TurnStart};
 use htui_core::model::{CloseOutAccept, CloseOutChecklist};
 use htui_core::model::{CollectConsent, CollectSettle, NewRunCollect, RequestCollect, RunCollect};
 use htui_core::model::{EdgeId, GraphBody, PhasePart, StepGraphEdge};
@@ -754,6 +755,67 @@ impl WriteStore for Writer {
         match self {
             Self::Memory(store) => store.start_coordinator_run(spec).await,
             Self::Online(pg) => pg.start_coordinator_run(spec).await,
+        }
+    }
+
+    async fn start_coordinator_turn(
+        &self,
+        spec: &CoordinatorRunSpec,
+        lease: TurnLease,
+        checklist_of: Option<RunId>,
+    ) -> Result<TurnStart> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .start_coordinator_turn(spec, lease, checklist_of)
+                    .await
+            }
+            Self::Online(pg) => pg.start_coordinator_turn(spec, lease, checklist_of).await,
+        }
+    }
+
+    async fn finish_coordinator_turn(
+        &self,
+        run: RunId,
+        owner: Uuid,
+        status: RunStatus,
+        failure: Option<&str>,
+    ) -> Result<bool> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .finish_coordinator_turn(run, owner, status, failure)
+                    .await
+            }
+            Self::Online(pg) => {
+                pg.finish_coordinator_turn(run, owner, status, failure)
+                    .await
+            }
+        }
+    }
+
+    async fn reap_coordinator_turns(
+        &self,
+        box_id: BoxId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RunId>> {
+        match self {
+            Self::Memory(store) => store.reap_coordinator_turns(box_id, now).await,
+            Self::Online(pg) => pg.reap_coordinator_turns(box_id, now).await,
+        }
+    }
+
+    async fn checklist_turns_due(&self, box_id: BoxId) -> Result<Vec<ChecklistDue>> {
+        match self {
+            Self::Memory(store) => store.checklist_turns_due(box_id).await,
+            Self::Online(pg) => pg.checklist_turns_due(box_id).await,
+        }
+    }
+
+    async fn last_coordinator_turn(&self, project: ProjectId) -> Result<Option<CoordinatorTurn>> {
+        match self {
+            Self::Memory(store) => store.last_coordinator_turn(project).await,
+            Self::Online(pg) => pg.last_coordinator_turn(project).await,
         }
     }
 

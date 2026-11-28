@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE run SET status = $3, finished_at = clock_timestamp(), failure = $4, lease_owner = NULL, lease_expires_at = clock_timestamp() WHERE id = $1 AND kind = 'coordinator' AND lease_owner = $2 AND status NOT IN ('done', 'failed', 'cancelled')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5d5332b660300b2ebb8f5a699794e3b53f543d42d90e733bb1099510f3e30e57"
+}
