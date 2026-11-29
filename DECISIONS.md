@@ -2,6 +2,7 @@
 
 > One line per resolved item, newest first. Write-ups live at
 > `docs/decisions/<prefix>/<prefix>-N.md`. Format per `.claude/rules/workflow-docs.md`.
+- **[MOD-162](docs/decisions/mod/mod-162.md)** - Retrieval benchmark in the repo; rerun at workspace scale (done, 2026-11-29)
 - **[CLEAN-15](docs/decisions/clean/clean-15.md)** - Re-split the Rust files over 3K lines and add a file-size rule (done, 2026-11-28)
 - **[MOD-136](docs/decisions/mod/mod-136.md)** - Coordinator turns and the workspace scope (done, 2026-11-28)
 - **[MOD-167](docs/decisions/mod/mod-167.md)** - Memory in Qdrant: point type and near-duplicate candidates (done, 2026-11-27)

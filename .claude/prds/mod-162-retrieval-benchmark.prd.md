@@ -89,13 +89,13 @@ statistics above, and a report. Search goes through the production search code, 
 |---|---|---|---|---|
 | 1 | Harness and reproduction | One command rebuilds the `d15e9fea` corpus, checks the frozen query hash, runs every backend through htui's real search and prints a report that reproduces ANA-37's duplicate headline | in-progress (code done 2026-11-11 on hr/MOD-162; the two reference runs and the live Qdrant tests owed on the host, `docs/benchmarks/mod-162-m1-2026-11-11.md`) | `.claude/plans/mod-162-m1-retrieval-benchmark.plan.md` |
 | 2 | Workspace corpus from Postgres | The harness builds its corpus from a workspace's Postgres rows (several projects, notes, transcripts) and carries cross-project duplicate and question queries; tested on seeded fixtures; the real run owed on the host once ≥2 projects hold content | done (2026-11-29; fixture-tested on MemStore, Postgres 5440 & Qdrant 6336; real host run owed once ≥2 projects hold content) | `.claude/plans/mod-162-m2-workspace-corpus.plan.md` |
-| 3 | Agent trial at workspace scale | The A/B trial reruns on a corpus that does not fit one read, lexical arm = MCP read tools with a text filter; design deferred | pending (blocked on MOD-112 (1), M2) | — |
+| 3 | Agent trial at workspace scale | The A/B trial reruns on a corpus that does not fit one read, lexical arm = MCP read tools with a text filter; design deferred | done (2026-11-29; `htui-bench trial` + `htui-mcp` `CallObserver` + 136-item >1-read fixture + deterministic grader + live PG 5440 & Qdrant 6336 wiring; live LLM trial run manual) | `.claude/plans/mod-162-m3-agent-trial.plan.md` |
 
 ## Open Questions
 
 - [ ] M2: which host projects make up the first multi-project corpus — TBD, needs validation on the host
   database (htui had one project at ANA-37).
-- [ ] M3: number of runs per arm and the grading protocol beyond ANA-37 §5.6 — deferred with M3.
+- [x] M3: number of runs per arm and the grading protocol beyond ANA-37 §5.6 — decided 2026-11-29: default 3 runs per arm (`--runs`), deterministic grader on structured JSON (`lenient`/`strict`/`trap_hit`), host-counted MCP calls via `CallObserver`, optional `grades-override.json`.
 
 ## Risks
 
@@ -109,4 +109,4 @@ statistics above, and a report. Search goes through the production search code, 
 | The harness drifts from production search as `vector.rs` changes | Medium | Medium | Link the production search path, never a copy; the harness compiles in the gate |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning pending via /plan.*
+*Status: COMPLETE — M1, M2, and M3 code/tests landed (`docs/decisions/mod/mod-162.md`); manual reference/workspace/LLM runs run on host.*

@@ -15,6 +15,8 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-11-29):** **MOD-162 is done** (`docs/decisions/mod/mod-162.md`; three milestones): `crates/htui-bench` holds the reproducible `d15e9fea` retrieval benchmark (M1), read-only multi-project Postgres workspace corpus builder with slug-qualified `HitResolver` (M2), and the workspace-scale MCP agent A/B trial harness (`htui-bench trial`, host-side `htui-mcp` `CallObserver`, 136-item >1-read fixture, 18 frozen tasks, deterministic grader + overrides, `--runs 3`, M3). Owed on the host: `bash scripts/gate.sh` on the merged tree, and the manual host benchmark/workspace/LLM trial runs (`docs/htui-bench.md`).
+
 **Current status (2026-11-28):** **CLEAN-15 is done** (`docs/decisions/clean/clean-15.md`; five milestones, 57 files): no Rust file under
 `crates/` is over 3000 lines but `htui-core/src/store/traits/write_store.rs` (one trait of 3,713 lines, CLEAN-16). The
 `rust-file-size` rule (both copies), the ratcheting `file-size` gate step with `scripts/file-size-baseline.txt` (shrink-only,
@@ -35,15 +37,7 @@ relay from the TUI and from `htui worker`); the executor host's secret resolutio
 turn's heartbeat; a release note that a user key file binding `[choice] toggle = "t"` collides with the Runs checklist's
 re-ask; a renumber of 0062-0065 if another branch lands a migration first.
 
-**Current status (2026-11-27):** **MOD-167 is done** (`docs/decisions/mod/mod-167.md`; two milestones): active project
-and workspace memory entries are a `memory` point type indexed by the lease holder, found by agents through
-`search_concepts` (`types: ["memory"]`, whole entry in the hit) and by the TUI and CLI searches; the prompt's left-out
-line points at the tool when a Qdrant URL was configured at resolve. The lease holder records each entry version's top 5
-nearest entries by raw cosine in `memory_neighbour_check` (migration `0061`, not mirrored), shown in the Memory pane's
-detail as candidates; nothing acts on a score. Global entries wait for MOD-168. Owed on the host: the full gate on the
-merged tree, and a renumber of `0061` if another branch lands a migration first.
-
-## Parallel runs (2026-11-28)
+## Parallel runs (2026-11-29)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
@@ -54,7 +48,6 @@ items it follows are done.
 
 **Wave 1 (together)**
 
-- MOD-162: sonnet
 - MOD-47: sonnet
 - MOD-108: sonnet
 - MOD-129: sonnet
@@ -64,6 +57,7 @@ items it follows are done.
 - MOD-114: sonnet
 - MOD-148: sonnet
 - MOD-151: sonnet
+- MOD-153: sonnet
 
 **Wave 2**
 
@@ -394,7 +388,7 @@ items it follows are done.
   benchmark. `R-ENT-13` is "must" as a whole (2026-10-20), so this measures and tunes rather than
   deciding whether memory stays. MOD-163 and MOD-164 are done; MOD-164's caps are
   `CAPTURE_INPUT_TOKEN_CAP`, `CAPTURE_OUTPUT_TOKEN_CAP` (`htui-core/src/capture.rs`) and `MEMORY_RUN_WRITE_CAP`.
-  Better after MOD-162 and MOD-165 (MOD-167 done, `docs/decisions/mod/mod-167.md`).
+  Better after MOD-162 (done, `docs/decisions/mod/mod-162.md`) and MOD-165 (MOD-167 done, `docs/decisions/mod/mod-167.md`).
 
 - [ ] **MOD-75 - Agent question tool: an MCP tool that parks the step for a person** (from MOD-69,
   `.claude/prds/mod-69-waiting-on-you.prd.md`). `R-MCP-1..4`, `R-TUI-11`. A step's agent that
@@ -635,28 +629,6 @@ items it follows are done.
   done (`docs/decisions/mod/mod-112.md`: drafts in `item_draft`, `DraftStore`), so the `item_create` part is not blocked
   either; MOD-135 is done (`docs/decisions/mod/mod-135.md`: follow-up drafts on the close-out checklist), so the
   follow-up part is not blocked; the importer part waits on MOD-8.
-- [ ] **MOD-162 - Retrieval benchmark in the repo; rerun at workspace scale** (from ANA-37,
-  `docs/ANA-37.md` §5, §11). `R-STO-8`. Move the ANA-37 harness (corpus builder, frozen queries with
-  their hash, metrics, McNemar) from `/tmp` into the repo as a dev tool against a scratch Qdrant; build
-  a workspace corpus from Postgres (several projects, notes, transcripts); add cross-project duplicate
-  and question queries; report dense-only beside the hybrid; rerun the agent trial on a corpus that does
-  not fit one read. The workspace-scale gain stays unmeasured until it runs. MOD-169 runs its memory
-  measurements on this harness. Not blocked; the workspace rerun needs MOD-8 (MOD-112 (4), notes and transcripts in the index, is done).
-  **Phase 1 landed (hr/MOD-162, 2026-11-11):** M1 harness in the repo as the dev-tool crate
-  `crates/htui-bench` (`docs/htui-bench.md`): corpus from a pinned commit (`d15e9fea`, 1,099 points), every
-  ANA-37 backend plus htui's own no-Qdrant search (H), re-authored 72-query set frozen with its sha256
-  (`e533bb66`; the ANA-37 originals were lost), statistics, report; `htui-store` gains
-  `QdrantStore::search_arms` (dense-only, sparse-only; the hybrid request unchanged, unit-pinned). Owed on the
-  host: `qdrant_live`, the bench's live wiring test and the two reference runs
-  (`docs/benchmarks/mod-162-m1-2026-11-11.md`; the sandbox Qdrant times out).
-  **Phase 2 landed (`da0fe811c`, 2026-11-29):** M2 workspace corpus from Postgres (`workspace_corpus.rs`,
-  `--workspace` / `--source-database-url`) using production `vector_sync` builders across scope rows (`@<slug>`),
-  items/docs, requirements, latest owner docs, indexable notes and item-run transcripts (`expected_transcript_keys`),
-  slug-qualified `CorpusId`s disambiguated by `HitResolver`, `QuerySetKind::Workspace` with frozen
-  `queries/workspace-fixture.json` (`168efede`, validated against `seed_workspace_fixture`, Postgres `:5440`, and
-  Qdrant `:6336`). Owed on the host: the full gate, and the real multi-project host run once ≥2 projects hold
-  content; M3 (agent trial; MOD-112's read tools are done) stays open: PRD
-  `.claude/prds/mod-162-retrieval-benchmark.prd.md`.
 - [ ] **MOD-113 - Prompt library: templates and skills** (from the 2026-10-15 requirements review).
   `R-PRM-4`, `R-SKL-1`, `R-SKL-2`, `R-SKL-4`, `R-TUI-1`, `R-TUI-7`. (1) A **template library**
   shared across projects and workspaces, with per-project overrides, as a **group of the Toolbox
@@ -1115,6 +1087,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 66 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-162 retrieval benchmark, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 65 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 2 (CLEAN-14 shared add_repo test helper, CLEAN-16 decompose WriteStore) |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |
