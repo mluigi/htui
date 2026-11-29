@@ -26,9 +26,10 @@ use crate::metrics;
 use crate::pg_fts;
 use crate::queries::{self, Query, QuerySet};
 use crate::types::{
-    Backend, CorpusId, DocKind, LVariant, QueryClass, RANK_DEPTH, Ranked, S_LIMIT, S10_LIMIT,
-    ranked_from_hits,
+    Backend, CorpusId, DocKind, HitResolver, LVariant, QueryClass, RANK_DEPTH, Ranked, S_LIMIT,
+    S10_LIMIT, ranked_from_hits_with,
 };
+use crate::workspace_corpus;
 
 /// `results.json`'s `schema`.
 pub const RESULTS_SCHEMA: u32 = 1;
@@ -36,12 +37,47 @@ pub const RESULTS_SCHEMA: u32 = 1;
 /// Points per `VectorStore::upsert` call.
 const UPSERT_CHUNK: usize = 64;
 
+/// Where the benchmark corpus is loaded from. `Debug` is hand-written and prints
+/// `source_database_url` as `<redacted>`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CorpusSource {
+    /// M1: markdown files from a git commit or work tree.
+    Git {
+        /// The repository the corpus is read from.
+        repo: PathBuf,
+        /// A commit, or [`crate::corpus::WORKTREE`].
+        corpus_ref: String,
+    },
+    /// M2: a workspace's projects, scope row, notes and transcripts from Postgres.
+    Workspace {
+        /// Read-only source Postgres DSN. Never printed.
+        source_database_url: String,
+        /// Workspace slug or UUID.
+        workspace: String,
+    },
+}
+
+impl std::fmt::Debug for CorpusSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Git { repo, corpus_ref } => f
+                .debug_struct("Git")
+                .field("repo", repo)
+                .field("corpus_ref", corpus_ref)
+                .finish(),
+            Self::Workspace { workspace, .. } => f
+                .debug_struct("Workspace")
+                .field("source_database_url", &"<redacted>")
+                .field("workspace", workspace)
+                .finish(),
+        }
+    }
+}
+
 /// Where and what to run. `Debug` is hand-written and prints `database_url` as `<redacted>`.
 pub struct RunConfig {
-    /// The repository the corpus is read from.
-    pub repo: PathBuf,
-    /// A commit, or [`crate::corpus::WORKTREE`].
-    pub corpus_ref: String,
+    /// Where the corpus comes from (git commit/worktree or Postgres workspace).
+    pub source: CorpusSource,
     /// The frozen query file; its sidecar is `<file>.sha256`.
     pub queries: PathBuf,
     /// Where `results.json` and `report.md` go.
@@ -59,8 +95,7 @@ pub struct RunConfig {
 impl std::fmt::Debug for RunConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunConfig")
-            .field("repo", &self.repo)
-            .field("corpus_ref", &self.corpus_ref)
+            .field("source", &self.source)
             .field("queries", &self.queries)
             .field("out", &self.out)
             .field("qdrant", &self.qdrant)
@@ -241,12 +276,30 @@ pub async fn run(config: &RunConfig) -> anyhow::Result<Results> {
         frozen.set.queries.len(),
         frozen.sha256
     ));
-    let corpus = corpus::build(&config.repo, &config.corpus_ref)?;
+    let corpus = match &config.source {
+        CorpusSource::Git { repo, corpus_ref } => {
+            let corpus = corpus::build(repo, corpus_ref)?;
+            if let Some(warning) = ref_warning(repo, &frozen.set.corpus_ref, corpus_ref) {
+                note(&warning);
+            }
+            corpus
+        }
+        CorpusSource::Workspace {
+            source_database_url,
+            workspace,
+        } => {
+            let corpus = workspace_corpus::load_from_pg(source_database_url, workspace).await?;
+            if frozen.set.corpus_ref != corpus.corpus_ref {
+                note(&format!(
+                    "warning: the query set was written against {}, the corpus is {}",
+                    frozen.set.corpus_ref, corpus.corpus_ref
+                ));
+            }
+            corpus
+        }
+    };
     note_corpus(&corpus);
     check_targets(&corpus, &frozen.set)?;
-    if let Some(warning) = ref_warning(&config.repo, &frozen.set.corpus_ref, &config.corpus_ref) {
-        note(&warning);
-    }
 
     let services = Services::connect(config).await?;
     let clock = Instant::now();
@@ -626,12 +679,12 @@ async fn measure<E: DenseEmbedder>(
                 Backend::S10 => {
                     let (hits, latency) =
                         timed_hits(store, corpus, query, SearchArms::Hybrid, S10_LIMIT).await;
-                    let outcome = ranked(&hits, true);
+                    let outcome = ranked(&hits, &corpus.resolver, true);
                     s10 = Some((hits, latency));
                     (outcome, latency)
                 }
                 Backend::SPoints => match &s10 {
-                    Some((hits, latency)) => (ranked(hits, false), *latency),
+                    Some((hits, latency)) => (ranked(hits, &corpus.resolver, false), *latency),
                     None => (Err("S10 did not run".to_owned()), 0.0),
                 },
                 Backend::SDense => {
@@ -659,9 +712,10 @@ async fn measure<E: DenseEmbedder>(
                 }
                 Backend::H => {
                     let clock = Instant::now();
-                    let rows = lexical::htui_filter(
+                    let rows = lexical::htui_filter_with(
                         &corpus.items,
                         &corpus.requirements,
+                        &corpus.resolver,
                         &query.text,
                         RANK_DEPTH,
                     );
@@ -720,12 +774,16 @@ async fn qdrant<E: DenseEmbedder>(
     collapse: bool,
 ) -> (Result<Vec<Ranked>, String>, f64) {
     let (hits, latency) = timed_hits(store, corpus, query, arms, limit).await;
-    (ranked(&hits, collapse), latency)
+    (ranked(&hits, &corpus.resolver, collapse), latency)
 }
 
-fn ranked(hits: &Result<Vec<Hit>, String>, collapse: bool) -> Result<Vec<Ranked>, String> {
+fn ranked(
+    hits: &Result<Vec<Hit>, String>,
+    resolver: &HitResolver,
+    collapse: bool,
+) -> Result<Vec<Ranked>, String> {
     match hits {
-        Ok(hits) => Ok(ranked_from_hits(hits, collapse, RANK_DEPTH)),
+        Ok(hits) => Ok(ranked_from_hits_with(hits, resolver, collapse, RANK_DEPTH)),
         Err(message) => Err(message.clone()),
     }
 }
@@ -814,8 +872,10 @@ mod tests {
 
     fn config(database_url: &str) -> RunConfig {
         RunConfig {
-            repo: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
-            corpus_ref: "fixture".into(),
+            source: CorpusSource::Git {
+                repo: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")),
+                corpus_ref: "fixture".into(),
+            },
             queries: PathBuf::from("fixture.json"),
             out: std::env::temp_dir().join("htui-bench-unit"),
             qdrant: settings(),
@@ -900,6 +960,18 @@ mod tests {
         assert!(shown.contains("<redacted>"), "{shown}");
         assert!(shown.contains("htui_bench_fixture"), "{shown}");
         assert!(shown.contains("fixture"), "{shown}");
+
+        let ws_cfg = RunConfig {
+            source: CorpusSource::Workspace {
+                source_database_url: "postgres://ro:top-s3cret@pg.example:5432/prod".into(),
+                workspace: "platform".into(),
+            },
+            ..config(dsn)
+        };
+        let ws_shown = format!("{ws_cfg:?}");
+        assert!(!ws_shown.contains("top-s3cret"), "{ws_shown}");
+        assert!(!ws_shown.contains("s3cret-pw"), "{ws_shown}");
+        assert!(ws_shown.contains("platform"), "{ws_shown}");
     }
 
     #[test]

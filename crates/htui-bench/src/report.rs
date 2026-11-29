@@ -543,7 +543,26 @@ pub fn render_markdown(results: &Results, summary: &Summary) -> String {
     );
 
     md.push_str("## Run\n\n| field | value |\n|---|---|\n");
-    let points_total = meta.points.item + meta.points.requirement + meta.points.document;
+    let points_total = meta.points.item
+        + meta.points.requirement
+        + meta.points.document
+        + meta.points.note
+        + meta.points.transcript;
+    let points_summary = if meta.points.note > 0 || meta.points.transcript > 0 {
+        format!(
+            "item {}, requirement {}, document {}, note {}, transcript {} (total {points_total})",
+            meta.points.item,
+            meta.points.requirement,
+            meta.points.document,
+            meta.points.note,
+            meta.points.transcript
+        )
+    } else {
+        format!(
+            "item {}, requirement {}, document {} (total {points_total})",
+            meta.points.item, meta.points.requirement, meta.points.document
+        )
+    };
     let points_per_s = if meta.timings_ms.index > 0.0 {
         format!(
             "{:.1}",
@@ -569,13 +588,7 @@ pub fn render_markdown(results: &Results, summary: &Summary) -> String {
                 .unwrap_or_else(|| "work tree".into()),
         ),
         ("docs", docs.join(", ")),
-        (
-            "points",
-            format!(
-                "item {}, requirement {}, document {} (total {points_total})",
-                meta.points.item, meta.points.requirement, meta.points.document
-            ),
-        ),
+        ("points", points_summary),
         ("points/s (index)", points_per_s),
         ("query_set", meta.query_set.clone()),
         ("query_file", meta.query_file.clone()),
@@ -1967,5 +1980,28 @@ mod tests {
             md.contains("| a01 | S-points | qdrant down (repeats S10's failed call) |"),
             "{md}"
         );
+    }
+
+    #[test]
+    fn render_markdown_reports_workspace_note_and_transcript_points() {
+        let mut results = fixture();
+        results.meta.corpus_ref = "workspace:platform".into();
+        results.meta.corpus_commit = None;
+        results.meta.points = PointCounts {
+            item: 5,
+            requirement: 2,
+            document: 3,
+            note: 2,
+            transcript: 4,
+        };
+        let s = summarize(&results);
+        let md = render_markdown(&results, &s);
+        assert!(
+            md.contains(
+                "| points | item 5, requirement 2, document 3, note 2, transcript 4 (total 16) |"
+            ),
+            "{md}"
+        );
+        assert!(md.contains("| points/s (index) | 8.0 |"), "{md}");
     }
 }

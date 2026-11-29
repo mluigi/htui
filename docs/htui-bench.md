@@ -10,12 +10,22 @@ Origin: `docs/ANA-37.md` P5; PRD `.claude/prds/mod-162-retrieval-benchmark.prd.m
 
 ## What it measures
 
-**Corpus.** Built from a pinned commit through `git show` (default `d15e9fea`, ANA-37's exact corpus), or from
-the files on disk with `--corpus-ref WORKTREE`: the open items of `HANDOFF.md` (71 at the pin), the requirement
-bullets of `docs/REQUIREMENTS.md` (121) and the decision files under `docs/decisions/` (130, each a closed item
-plus a `summary` document). Rows are real `htui-core` values, and points come from `htui-store`'s own builders
-(`item_point`, `requirement_point`, `document_points`). At the pin that is 1,099 points: 201 item,
-121 requirement, 777 document (ANA-37 counted 759 document points; see "Threats").
+**Corpus.** Two modes:
+
+- **Git / markdown (M1, default):** built from a pinned commit through `git show` (default `d15e9fea`, ANA-37's exact
+  corpus), or from the files on disk with `--corpus-ref WORKTREE`: the open items of `HANDOFF.md` (71 at the pin),
+  the requirement bullets of `docs/REQUIREMENTS.md` (121) and the decision files under `docs/decisions/` (130, each a
+  closed item plus a `summary` document). Rows are real `htui-core` values, and points come from `htui-store`'s own
+  builders (`item_point`, `requirement_point`, `document_points`). At the pin that is 1,099 points: 201 item, 121
+  requirement, 777 document (ANA-37 counted 759 document points; see "Threats").
+- **Workspace from Postgres (M2, `--workspace <SLUG_OR_ID>`):** connects read-only to `--source-database-url` (or
+  `HTUI_BENCH_SOURCE_DATABASE_URL` / `HTUI_BENCH_DATABASE_URL` / `HTUI_TEST_DATABASE_URL`), expands the workspace via
+  `workspace_search_scope` (`@<slug>` scope row plus member projects), and reads items, latest item documents,
+  requirements, latest owner documents (`owner_document_points`), indexable notes (`note_points`, blank and
+  credential-matched notes omitted), and item-run transcripts (`transcript_points`, newest plan per turn, chat runs
+  omitted). Every corpus ID is project-slug qualified (`<slug>:<key>`, `<slug>:DEC:<key>`, `<slug>:DOC:<kind>`,
+  `<slug>:<key>#note:<n>`, `<slug>:<key>#step:<phase>:<step_ord>:<seq>`) and mapped back from Qdrant hits via
+  `HitResolver` so colliding keys across projects stay distinct.
 
 **Queries.** `crates/htui-bench/queries/ana37-r2.json`, frozen with its sha256 in `ana37-r2.json.sha256`
 before any backend ran (commit `e533bb66`). 72 queries: 24 reworded duplicates of an open item (class `a`), 20
@@ -24,6 +34,10 @@ correct target (`d`). ANA-37's original 72 were lost with the sandbox's `/tmp`; 
 same classes and counts. The query texts ANA-37 quotes in full are kept verbatim; a01, a04 and a20, quoted
 truncated, were completed and carry `"completed": true`. `run` and `validate` refuse a file whose bytes do not
 match the sidecar.
+
+Workspace query sets set `"kind": "workspace"` (allowing flexible per-class counts with gap-free `01..=count` IDs and
+slug-qualified targets). `crates/htui-bench/queries/workspace-fixture.json` (and `.sha256`) is the frozen
+cross-project fixture verified against the seeded two-project `platform` fixture (`alpha`, `beta`, `@platform`).
 
 **Backends.**
 
@@ -73,6 +87,11 @@ cargo run -p htui-bench --release -- run --out target/bench/run2
 
 # run-to-run differences: per-class recall@5 deltas and the queries whose top 10 changed
 cargo run -p htui-bench -- compare target/bench/run1 target/bench/run2
+
+# workspace corpus from Postgres (M2)
+export HTUI_BENCH_SOURCE_DATABASE_URL=postgres://...    # read-only source; optional if same as HTUI_BENCH_DATABASE_URL
+cargo run -p htui-bench -- validate --workspace platform --queries path/to/workspace-queries.json
+cargo run -p htui-bench --release -- run --workspace platform --queries path/to/workspace-queries.json --out target/bench/ws-run1
 ```
 
 `run` writes `results.json` and `report.md` to `--out` and refuses an existing `results.json` unless

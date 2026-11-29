@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use clap::Parser as _;
-use htui_bench::run::{self, RunConfig};
-use htui_bench::{Backend, corpus, queries, report};
+use htui_bench::run::{self, CorpusSource, RunConfig};
+use htui_bench::{Backend, corpus, queries, report, workspace_corpus};
 use htui_core::qdrant::QdrantUrl;
 use htui_store::qdrant_settings::QdrantSettings;
 
@@ -36,6 +36,12 @@ struct SetArgs {
     /// The repository (default: this workspace).
     #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))]
     repo: PathBuf,
+    /// Build a multi-project workspace corpus from Postgres (slug or UUID) instead of git.
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Source Postgres DSN for --workspace (defaults to HTUI_BENCH_DATABASE_URL / HTUI_TEST_DATABASE_URL).
+    #[arg(long, env = "HTUI_BENCH_SOURCE_DATABASE_URL", hide_env_values = true)]
+    source_database_url: Option<String>,
     /// The frozen query file; its sidecar is `<file>.sha256`.
     #[arg(long, default_value = htui_bench::queries::DEFAULT_FILE)]
     queries: PathBuf,
@@ -101,11 +107,25 @@ fn resolve(
         .with_context(|| format!("no {what}: pass the flag, or set {primary} or {fallback}"))
 }
 
+/// Resolves the read-only source DSN for `--workspace`: explicit flag / `HTUI_BENCH_SOURCE_DATABASE_URL`,
+/// then `HTUI_BENCH_DATABASE_URL`, then `HTUI_TEST_DATABASE_URL`.
+fn resolve_source_dsn(
+    flag: Option<String>,
+    database_url: Option<String>,
+) -> anyhow::Result<String> {
+    pick(flag, database_url)
+        .or_else(|| pick(std::env::var("HTUI_BENCH_DATABASE_URL").ok(), std::env::var("HTUI_TEST_DATABASE_URL").ok()))
+        .context(
+            "no source Postgres DSN: pass --source-database-url, or set HTUI_BENCH_SOURCE_DATABASE_URL, \
+             HTUI_BENCH_DATABASE_URL, or HTUI_TEST_DATABASE_URL",
+        )
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Run(args) => run(args).await,
-        Command::Validate(args) => validate(&args),
+        Command::Validate(args) => validate(&args).await,
         Command::Freeze(args) => freeze(&args),
         Command::Compare(args) => compare(&args),
     }
@@ -135,12 +155,33 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         "HTUI_TEST_DATABASE_URL",
         "Postgres DSN",
     )?;
-    let collection = args
-        .collection
-        .unwrap_or_else(|| run::collection_name(&args.set.corpus_ref));
+    let (source, default_collection) = match args.set.workspace {
+        Some(ws) => {
+            let source_database_url =
+                resolve_source_dsn(args.set.source_database_url, Some(database_url.clone()))?;
+            let coll = run::collection_name(&format!("ws_{ws}"));
+            (
+                CorpusSource::Workspace {
+                    source_database_url,
+                    workspace: ws,
+                },
+                coll,
+            )
+        }
+        None => {
+            let coll = run::collection_name(&args.set.corpus_ref);
+            (
+                CorpusSource::Git {
+                    repo: args.set.repo,
+                    corpus_ref: args.set.corpus_ref,
+                },
+                coll,
+            )
+        }
+    };
+    let collection = args.collection.unwrap_or(default_collection);
     let config = RunConfig {
-        repo: args.set.repo,
-        corpus_ref: args.set.corpus_ref,
+        source,
         queries: args.set.queries,
         out: args.out,
         qdrant: QdrantSettings::new(url, api_key),
@@ -187,12 +228,30 @@ fn error_note(summary: &report::Summary) -> Option<String> {
     ))
 }
 
-fn validate(args: &SetArgs) -> anyhow::Result<()> {
+async fn validate(args: &SetArgs) -> anyhow::Result<()> {
     let frozen = queries::load_frozen(&args.queries)?;
-    let corpus = corpus::build(&args.repo, &args.corpus_ref)?;
-    if let Some(warning) = run::ref_warning(&args.repo, &frozen.set.corpus_ref, &args.corpus_ref) {
-        eprintln!("htui-bench: {warning}");
-    }
+    let corpus = match &args.workspace {
+        Some(ws) => {
+            let dsn = resolve_source_dsn(args.source_database_url.clone(), None)?;
+            let corpus = workspace_corpus::load_from_pg(&dsn, ws).await?;
+            if frozen.set.corpus_ref != corpus.corpus_ref {
+                eprintln!(
+                    "htui-bench: warning: the query set was written against {}, the corpus is {}",
+                    frozen.set.corpus_ref, corpus.corpus_ref
+                );
+            }
+            corpus
+        }
+        None => {
+            let corpus = corpus::build(&args.repo, &args.corpus_ref)?;
+            if let Some(warning) =
+                run::ref_warning(&args.repo, &frozen.set.corpus_ref, &args.corpus_ref)
+            {
+                eprintln!("htui-bench: {warning}");
+            }
+            corpus
+        }
+    };
     let ids = corpus.ids();
     let unknown = queries::validate(&frozen.set.queries, &ids);
     if !unknown.is_empty() {
@@ -202,14 +261,14 @@ fn validate(args: &SetArgs) -> anyhow::Result<()> {
         bail!(
             "{} unknown target(s) against {}",
             unknown.len(),
-            args.corpus_ref
+            corpus.corpus_ref
         );
     }
     println!(
         "{} queries (sha256 {}) valid against {} ({} documents)",
         frozen.set.queries.len(),
         frozen.sha256,
-        args.corpus_ref,
+        corpus.corpus_ref,
         ids.len()
     );
     Ok(())
@@ -413,5 +472,46 @@ mod tests {
         );
         assert_eq!(pick(None, Some(String::new())), None);
         assert_eq!(pick(None, None), None);
+    }
+
+    #[test]
+    fn workspace_and_source_database_url_flags_parse() {
+        let cli = parse(&[
+            "validate",
+            "--workspace",
+            "platform",
+            "--source-database-url",
+            "postgres://ro@localhost:5432/htui",
+            "--queries",
+            "crates/htui-bench/queries/workspace-fixture.json",
+        ])
+        .expect("validate with workspace");
+        let Command::Validate(args) = cli.command else {
+            panic!("not validate");
+        };
+        assert_eq!(args.workspace.as_deref(), Some("platform"));
+        assert_eq!(
+            args.source_database_url.as_deref(),
+            Some("postgres://ro@localhost:5432/htui")
+        );
+
+        let cli = parse(&[
+            "run",
+            "--out",
+            "target/bench/ws",
+            "--workspace",
+            "platform",
+            "--source-database-url",
+            "postgres://ro@localhost:5432/htui",
+        ])
+        .expect("run with workspace");
+        let Command::Run(args) = cli.command else {
+            panic!("not run");
+        };
+        assert_eq!(args.set.workspace.as_deref(), Some("platform"));
+        assert_eq!(
+            args.set.source_database_url.as_deref(),
+            Some("postgres://ro@localhost:5432/htui")
+        );
     }
 }
