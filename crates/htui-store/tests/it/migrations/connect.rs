@@ -27,8 +27,8 @@ async fn connect_reports_pending_on_a_bare_database() {
 
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(65),
-        "sixty-five embedded migrations, none applied (through MOD-136 M4's 0065_coordinator_relays.sql)"
+        MigrationState::Pending(66),
+        "sixty-six embedded migrations, none applied (through MOD-47 M1's 0066_server_enrolment.sql)"
     );
 
     db.drop_db().await;
@@ -119,8 +119,8 @@ async fn a_headless_connect_never_migrates() {
     };
     assert_eq!(
         db.migrations_at_connect,
-        MigrationState::Pending(65),
-        "sixty-five embedded migrations, through MOD-136 M4's 0065_coordinator_relays.sql"
+        MigrationState::Pending(66),
+        "sixty-six embedded migrations, through MOD-47 M1's 0066_server_enrolment.sql"
     );
 
     let refused = PgStore::connect_headless(&db.url, &db.identity, HEADLESS_WAIT, PoolSize::TUI)
@@ -128,8 +128,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("a pending schema is refused");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(65),
-        "every one of the sixty-five, through MOD-136 M4's 0065_coordinator_relays.sql, is pending"
+        HeadlessError::MigrationsPending(66),
+        "every one of the sixty-six, through MOD-47 M1's 0066_server_enrolment.sql, is pending"
     );
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
@@ -151,8 +151,8 @@ async fn a_headless_connect_never_migrates() {
         .expect_err("no migrations table is every migration pending");
     assert_eq!(
         refused,
-        HeadlessError::MigrationsPending(65),
-        "every one of the sixty-five, through MOD-136 M4's 0065_coordinator_relays.sql, is pending"
+        HeadlessError::MigrationsPending(66),
+        "every one of the sixty-six, through MOD-47 M1's 0066_server_enrolment.sql, is pending"
     );
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NULL")
         .fetch_one(&db.pool)
@@ -303,8 +303,8 @@ async fn applying_migrations_raises_the_target_and_never_lowers_it() {
 
     assert_eq!(
         common::count(&db.pool, "_sqlx_migrations").await,
-        65,
-        "the later applies migrate nothing: the sixty-five embedded migrations (through MOD-136 M4's 0065_coordinator_relays.sql) are applied once"
+        66,
+        "the later applies migrate nothing: the sixty-six embedded migrations (through MOD-47 M1's 0066_server_enrolment.sql) are applied once"
     );
 
     db.drop_db().await;

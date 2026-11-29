@@ -15,6 +15,7 @@ mod pg_components;
 mod pg_conformance;
 mod pg_criteria;
 mod pg_drafts;
+mod pg_server;
 mod prompt_template_cas;
 mod qdrant_live;
 mod qdrant_url_pg;
