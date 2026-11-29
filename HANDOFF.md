@@ -648,8 +648,14 @@ items it follows are done.
   (`e533bb66`; the ANA-37 originals were lost), statistics, report; `htui-store` gains
   `QdrantStore::search_arms` (dense-only, sparse-only; the hybrid request unchanged, unit-pinned). Owed on the
   host: `qdrant_live`, the bench's live wiring test and the two reference runs
-  (`docs/benchmarks/mod-162-m1-2026-11-11.md`; the sandbox Qdrant times out). M2 (workspace corpus from
-  Postgres) and M3 (agent trial; MOD-112's read tools are done) open: PRD
+  (`docs/benchmarks/mod-162-m1-2026-11-11.md`; the sandbox Qdrant times out).
+  **Phase 2 landed (`da0fe811c`, 2026-11-29):** M2 workspace corpus from Postgres (`workspace_corpus.rs`,
+  `--workspace` / `--source-database-url`) using production `vector_sync` builders across scope rows (`@<slug>`),
+  items/docs, requirements, latest owner docs, indexable notes and item-run transcripts (`expected_transcript_keys`),
+  slug-qualified `CorpusId`s disambiguated by `HitResolver`, `QuerySetKind::Workspace` with frozen
+  `queries/workspace-fixture.json` (`168efede`, validated against `seed_workspace_fixture`, Postgres `:5440`, and
+  Qdrant `:6336`). Owed on the host: the full gate, and the real multi-project host run once ≥2 projects hold
+  content; M3 (agent trial; MOD-112's read tools are done) stays open: PRD
   `.claude/prds/mod-162-retrieval-benchmark.prd.md`.
 - [ ] **MOD-113 - Prompt library: templates and skills** (from the 2026-10-15 requirements review).
   `R-PRM-4`, `R-SKL-1`, `R-SKL-2`, `R-SKL-4`, `R-TUI-1`, `R-TUI-7`. (1) A **template library**
