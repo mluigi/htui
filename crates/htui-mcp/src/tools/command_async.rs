@@ -777,6 +777,7 @@ mod tests {
             commands: LiveCommands::default(),
             shell: None,
             env: htui_orch::secrets::StepEnv::default(),
+            observer: None,
         }
     }
 

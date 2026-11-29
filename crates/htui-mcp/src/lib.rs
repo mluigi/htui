@@ -23,7 +23,7 @@ pub mod search;
 mod tools;
 
 pub use channel::{Address, Refusal, RelayError, Token, relay};
-pub use host::{McpClient, McpHost};
+pub use host::{CallObserver, McpClient, McpHost, ToolCallEvent};
 
 /// The server name the agent sees: tools read `mcp__htui__<tool>`. Defined in `htui-core`
 /// (MOD-127 M2 D2) so the toolbox's name rule can refuse it without a dependency cycle.

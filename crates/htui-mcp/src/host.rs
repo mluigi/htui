@@ -74,6 +74,27 @@ impl<H: htui_core::store::WorkerHost> Drop for Inner<H> {
     }
 }
 
+/// Summary of one `tools/call` handled by [`McpHost`] (MOD-162 M3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallEvent {
+    /// The tool name passed to `tools/call`.
+    pub tool: String,
+    /// Elapsed wall-clock time for handling the call, in milliseconds.
+    pub duration_ms: u64,
+    /// Whether the call ended with an error or refusal.
+    pub is_error: bool,
+    /// Whether the host refused the call before tool dispatch (for example, unadvertised tool).
+    pub refused: bool,
+    /// Byte length of the returned text payload (`0` when refused).
+    pub response_bytes: usize,
+}
+
+/// Host-side observer notified once per `tools/call` (MOD-162 M3).
+pub trait CallObserver: Send + Sync {
+    /// Called after a `tools/call` resolves, errors, or is refused.
+    fn on_call(&self, event: &ToolCallEvent);
+}
+
 /// What the `with_*` builders set.
 struct Config {
     /// D12: `None` leaves `search_concepts` unadvertised; MOD-160 D5: so does a search whose
@@ -83,6 +104,8 @@ struct Config {
     starter: Option<Arc<dyn RunStarter>>,
     /// MOD-136 M4 S5: `None` leaves `coordinator_relay` unadvertised.
     relayer: Option<Arc<dyn TurnRelayer>>,
+    /// MOD-162 M3: optional host-side observer notified once per `tools/call`.
+    observer: Option<Arc<dyn CallObserver>>,
     /// The absolute binary the agent starts as `<binary> mcp`.
     binary: PathBuf,
     /// Every text a tool persists or returns is scrubbed first (I-5).
@@ -131,6 +154,8 @@ pub(crate) struct Session<S> {
     /// MOD-117 D8: the run step's env (its components' vars and passwords), set on a shell-less
     /// command's child; empty for chats.
     pub(crate) env: StepEnv,
+    /// MOD-162 M3: optional host-side call observer copied from [`Config`].
+    pub(crate) observer: Option<Arc<dyn CallObserver>>,
 }
 
 impl<S> Session<S> {
@@ -174,10 +199,14 @@ impl<H: htui_core::store::WorkerHost> Handler for Served<H> {
         let session = Arc::clone(&self.session);
         let host = self.host.clone();
         Box::pin(async move {
+            let started = std::time::Instant::now();
             if session.has_ended() {
-                return Ok(session_ended());
+                let result = session_ended();
+                notify_observer(&session, &name, started, true, false, result.text.len());
+                return Ok(result);
             }
             if !session.advertised().any(|def| def.name == name) {
+                notify_observer(&session, &name, started, true, true, 0);
                 return Err(CallRefused(format!("unknown tool: {name}")));
             }
             let ctx = Ctx {
@@ -189,19 +218,62 @@ impl<H: htui_core::store::WorkerHost> Handler for Served<H> {
             // itself: `Enqueued` cancels its row, and `run_shell`'s `GroupGuard` kills the child.
             tokio::select! {
                 biased;
-                () = session.cancel.cancelled() => Ok(session_ended()),
-                result = tools::dispatch(&name, ctx, arguments) => Ok(match result {
-                    Ok(value) => CallResult {
-                        text: value.to_string(),
-                        is_error: false,
-                    },
-                    Err(ToolError(reason)) => CallResult {
-                        text: reason,
-                        is_error: true,
-                    },
-                }),
+                () = session.cancel.cancelled() => {
+                    let result = session_ended();
+                    notify_observer(
+                        &session,
+                        &name,
+                        started,
+                        true,
+                        false,
+                        result.text.len(),
+                    );
+                    Ok(result)
+                }
+                result = tools::dispatch(&name, ctx, arguments) => {
+                    let call_result = match result {
+                        Ok(value) => CallResult {
+                            text: value.to_string(),
+                            is_error: false,
+                        },
+                        Err(ToolError(reason)) => CallResult {
+                            text: reason,
+                            is_error: true,
+                        },
+                    };
+                    notify_observer(
+                        &session,
+                        &name,
+                        started,
+                        call_result.is_error,
+                        false,
+                        call_result.text.len(),
+                    );
+                    Ok(call_result)
+                }
             }
         })
+    }
+}
+
+/// Emits a [`ToolCallEvent`] to `session.observer` if attached.
+fn notify_observer<S>(
+    session: &Session<S>,
+    tool: &str,
+    started: std::time::Instant,
+    is_error: bool,
+    refused: bool,
+    response_bytes: usize,
+) {
+    if let Some(observer) = &session.observer {
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        observer.on_call(&ToolCallEvent {
+            tool: tool.to_owned(),
+            duration_ms,
+            is_error,
+            refused,
+            response_bytes,
+        });
     }
 }
 
@@ -269,6 +341,7 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
                     search: None,
                     starter: None,
                     relayer: None,
+                    observer: None,
                     binary,
                     scrubber: Arc::new(MinimalScrubber::new([])),
                     clock: Arc::new(SystemClock),
@@ -297,6 +370,13 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
     #[must_use]
     pub fn with_relayer(self, relayer: Arc<dyn TurnRelayer>) -> Self {
         lock(&self.inner.config).relayer = Some(relayer);
+        self
+    }
+
+    /// MOD-162 M3: attaches a host-side observer notified once per `tools/call`.
+    #[must_use]
+    pub fn with_observer(self, observer: Arc<dyn CallObserver>) -> Self {
+        lock(&self.inner.config).observer = Some(observer);
         self
     }
 
@@ -382,6 +462,7 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
             let search = config.search.clone().filter(|search| search.offered());
             let starter = config.starter.clone();
             let relayer = config.relayer.clone();
+            let observer = config.observer.clone();
             let session = Session {
                 scope,
                 store,
@@ -401,6 +482,7 @@ impl<H: htui_core::store::WorkerHost> McpHost<H> {
                 commands: LiveCommands::default(),
                 shell,
                 env,
+                observer,
             };
             (config.binary.clone(), Arc::new(session))
         };
@@ -1168,5 +1250,74 @@ pub(crate) mod tests {
             Err(ToolHostError::Offline)
         );
         assert_eq!(host.address(), None, "no listener for nothing");
+    }
+
+    #[tokio::test]
+    async fn call_observer_records_success_error_and_unadvertised_refusal() {
+        use std::sync::Arc;
+
+        use super::{CallObserver, StdMutex, ToolCallEvent, lock};
+
+        #[derive(Default)]
+        struct RecordingObserver {
+            events: StdMutex<Vec<ToolCallEvent>>,
+        }
+
+        impl CallObserver for RecordingObserver {
+            fn on_call(&self, event: &ToolCallEvent) {
+                lock(&self.events).push(event.clone());
+            }
+        }
+
+        let observer = Arc::new(RecordingObserver::default());
+        let host = McpHost::new(Backend::memory(MemStore::demo()))
+            .expect("a host")
+            .with_observer(Arc::clone(&observer) as Arc<dyn CallObserver>);
+        let lease = host.open(scope(Transport::Acp)).expect("a lease");
+        let mut client = host
+            .client(&lease.spec.env[ENV_TOKEN])
+            .expect("a live session");
+        client.initialize().await.expect("initialize");
+
+        // 1. Successful call (`item_query`).
+        let ok = client
+            .call("item_query", serde_json::json!({}))
+            .await
+            .expect("item_query");
+        assert!(!ok.is_error, "{ok:?}");
+
+        // 2. Erroring call (`item_read` with invalid arguments).
+        let err = client
+            .call("item_read", serde_json::json!({}))
+            .await
+            .expect("item_read");
+        assert!(err.is_error, "{err:?}");
+
+        // 3. Unadvertised tool (`search_concepts` when `with_search` is not set).
+        let refused = client
+            .request(
+                "tools/call",
+                serde_json::json!({"name": "search_concepts", "arguments": {"query": "test"}}),
+            )
+            .await
+            .expect("rpc answer");
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+
+        let events = lock(&observer.events).clone();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert_eq!(events[0].tool, "item_query");
+        assert!(!events[0].is_error);
+        assert!(!events[0].refused);
+        assert!(events[0].response_bytes > 0);
+
+        assert_eq!(events[1].tool, "item_read");
+        assert!(events[1].is_error);
+        assert!(!events[1].refused);
+        assert!(events[1].response_bytes > 0);
+
+        assert_eq!(events[2].tool, "search_concepts");
+        assert!(events[2].is_error);
+        assert!(events[2].refused);
+        assert_eq!(events[2].response_bytes, 0);
     }
 }
