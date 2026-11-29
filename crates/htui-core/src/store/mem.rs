@@ -236,6 +236,8 @@ mod hierarchy;
 mod index_activity;
 mod items;
 mod landing;
+#[path = "mem/server.rs"]
+mod mem_server;
 mod memory;
 mod memory_neighbours;
 mod reach;
@@ -633,6 +635,11 @@ struct State {
     /// own switch with `part: None`. Goes with its project, its entry and its part
     /// (`ON DELETE CASCADE`).
     bundle_switches: BTreeMap<(ProjectId, String, Option<String>), bool>,
+    /// MOD-47 M1: single-use `enrolment_token` rows, keyed by id, paired with raw `token_hash`.
+    enrolment_tokens:
+        BTreeMap<crate::model::EnrolmentTokenId, (String, crate::model::EnrolmentTokenRecord)>,
+    /// MOD-47 M1: `worker_credential` rows keyed by id (`key_hash`, `box_id`, `target_id`, timestamps).
+    worker_credentials: BTreeMap<crate::model::WorkerCredentialId, mem_server::StoredCredential>,
 }
 
 /// One `activity_event` row: the event the panel reads, and the user it belongs to (plan D5:

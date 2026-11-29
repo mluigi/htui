@@ -155,4 +155,8 @@ id_newtype!(
     /// `citation_proposal.id` (MOD-136 M2 S2): one proposal a coordinator's turn made about a
     /// suspect citation of an item below it.
     CitationProposalId,
+    /// `enrolment_token.id` (MOD-47 M1): one single-use box-enrolment token.
+    EnrolmentTokenId,
+    /// `worker_credential.id` (MOD-47 M1): one revocable box-scoped worker bearer credential.
+    WorkerCredentialId,
 );

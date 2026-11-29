@@ -156,6 +156,8 @@ impl MemStore {
             bundle_entries: BTreeMap::new(),
             bundle_parts: BTreeMap::new(),
             bundle_switches: BTreeMap::new(),
+            enrolment_tokens: BTreeMap::new(),
+            worker_credentials: BTreeMap::new(),
         };
         let store = Self {
             state: Arc::new(RwLock::new(state)),

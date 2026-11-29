@@ -121,6 +121,7 @@ pub mod requirement;
 pub mod requirement_draft;
 pub mod run;
 pub mod scope;
+pub mod server;
 pub mod skill;
 pub mod skill_glob;
 pub mod skill_import;
@@ -204,11 +205,11 @@ pub use hierarchy::{
 };
 pub use ids::{
     AgentId, ArtifactLinkId, BatchId, BoxId, CitationProposalId, CommandId, CommandRunId,
-    ComponentId, ComponentKindId, DocumentId, DraftId, EdgeId, EnvPresetId, ItemId, ItemKindId,
-    McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId, PhaseId, ProjectId,
-    PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId, RunCommandId,
-    RunId, RunPlanId, SkillBindingId, SkillId, StatusRequestId, StepGraphId, StepId, TargetId,
-    UserId, WorkspaceId,
+    ComponentId, ComponentKindId, DocumentId, DraftId, EdgeId, EnrolmentTokenId, EnvPresetId,
+    ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId, PhaseId,
+    ProjectId, PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId,
+    RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId, StatusRequestId, StepGraphId, StepId,
+    TargetId, UserId, WorkerCredentialId, WorkspaceId,
 };
 pub use indexer::{
     IndexChanges, IndexCursor, IndexedCollection, IndexerLease, LeaseTake, LeaseTurn,
@@ -324,6 +325,12 @@ pub use run::{
     latest_graph_runs_too_many, latest_live_graph_run, prompt_summary, sort_snapshot_edges,
 };
 pub use scope::{PromptScope, Scope};
+pub use server::{
+    AuthenticatedWorker, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenRecord,
+    NewEnrolmentToken, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN, enrolment_hostname_empty,
+    enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
+    enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex, negotiate_protocol,
+};
 pub use skill::{
     Activation, Attachment, Binding, BindingChange, BindingKey, BindingKind, BindingLevel,
     BindingRef, BoundSkill, ChoiceReason, MostSpecific, NewSkill, NewSkillVersion, ResolveScope,
@@ -891,6 +898,8 @@ mod tests {
         check_id(MemoryEntryId::from_uuid(u), u);
         check_id(RunPlanId::from_uuid(u), u);
         check_id(StatusRequestId::from_uuid(u), u);
+        check_id(EnrolmentTokenId::from_uuid(u), u);
+        check_id(WorkerCredentialId::from_uuid(u), u);
     }
 
     #[test]
