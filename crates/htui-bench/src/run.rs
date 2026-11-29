@@ -858,6 +858,7 @@ mod tests {
     fn fixture_set() -> QuerySet {
         QuerySet {
             set: "tiny".into(),
+            kind: crate::queries::QuerySetKind::Ana37,
             corpus_ref: "fixture".into(),
             queries: vec![
                 query(

@@ -33,13 +33,34 @@ pub struct Query {
     pub completed: bool,
 }
 
+/// Shape rules for a [`QuerySet`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuerySetKind {
+    /// M1's fixed 24/20/16/12 ANA-37 set with bare corpus IDs.
+    #[default]
+    Ana37,
+    /// M2's workspace-scale set with flexible per-class counts and slug-qualified IDs.
+    Workspace,
+}
+
+impl QuerySetKind {
+    /// Whether this is [`Self::Ana37`] (for `skip_serializing_if`).
+    pub const fn is_ana37(&self) -> bool {
+        matches!(self, Self::Ana37)
+    }
+}
+
 /// The file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySet {
     /// `ana37-r2`.
     pub set: String,
-    /// The corpus commit the targets name documents of.
+    /// `ana37` (default, omitted in JSON) or `workspace`.
+    #[serde(default, skip_serializing_if = "QuerySetKind::is_ana37")]
+    pub kind: QuerySetKind,
+    /// The corpus commit (or `workspace:<slug>`) the targets name documents of.
     pub corpus_ref: String,
     /// The queries, in file order.
     pub queries: Vec<Query>,
@@ -126,15 +147,20 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<QuerySet> {
     serde_json::from_slice(bytes).context("the query file is not a query set")
 }
 
-/// Every problem in one error, one per line: counts per class 24/20/16/12; ids unique and of the
-/// form `<class letter><two digits>`, numbered 01..=count; non-empty text; class `a` exactly one
-/// target with neither a `DEC:` nor an `R-` prefix (an open item); `b` and `c` at least one
-/// target; `d` none; `completed` only on class a/b; no text or target containing the forbidden
-/// literal (case-insensitive; spelled in code as two concatenated halves).
+/// Every problem in one error, one per line: for `ana37`, counts per class 24/20/16/12 and bare
+/// open-item targets on class `a`; for `workspace`, at least one query, gap-free 01..=count ids
+/// per class present, and open-item targets (bare or slug-qualified) on class `a`. Both check
+/// non-empty text, `b`/`c` targets, empty `d` targets, `completed` only on a/b, and the
+/// forbidden literal.
 pub fn check_shape(set: &QuerySet) -> anyhow::Result<()> {
     let mut problems = Vec::new();
+    let mut class_counts = [0_usize; 4];
 
-    for class in QueryClass::ALL {
+    if set.kind == QuerySetKind::Workspace && set.queries.is_empty() {
+        problems.push("workspace query set has no queries".to_owned());
+    }
+
+    for (idx, class) in QueryClass::ALL.into_iter().enumerate() {
         let ids: BTreeSet<&str> = set
             .queries
             .iter()
@@ -142,13 +168,20 @@ pub fn check_shape(set: &QuerySet) -> anyhow::Result<()> {
             .map(|q| q.id.as_str())
             .collect();
         let count = set.queries.iter().filter(|q| q.class == class).count();
-        let expected = class.expected_count();
-        if count != expected {
-            problems.push(format!(
-                "class {}: {count} queries, expected {expected}",
-                class.letter()
-            ));
-        }
+        class_counts[idx] = count;
+        let expected = match set.kind {
+            QuerySetKind::Ana37 => {
+                let expected = class.expected_count();
+                if count != expected {
+                    problems.push(format!(
+                        "class {}: {count} queries, expected {expected}",
+                        class.letter()
+                    ));
+                }
+                expected
+            }
+            QuerySetKind::Workspace => count,
+        };
         let missing: Vec<String> = (1..=expected)
             .map(|n| format!("{}{n:02}", class.letter()))
             .filter(|id| !ids.contains(id.as_str()))
@@ -168,14 +201,23 @@ pub fn check_shape(set: &QuerySet) -> anyhow::Result<()> {
         if !seen.insert(id) {
             problems.push(format!("{id}: duplicate id"));
         }
-        if let Some(problem) = id_problem(query) {
+        let expected = match set.kind {
+            QuerySetKind::Ana37 => query.class.expected_count(),
+            QuerySetKind::Workspace => match query.class {
+                QueryClass::A => class_counts[0],
+                QueryClass::B => class_counts[1],
+                QueryClass::C => class_counts[2],
+                QueryClass::D => class_counts[3],
+            },
+        };
+        if let Some(problem) = id_problem(query, expected) {
             problems.push(format!("{id}: id {problem}"));
         }
         if query.text.trim().is_empty() {
             problems.push(format!("{id}: empty text"));
         }
         problems.extend(
-            target_problems(query)
+            target_problems(query, set.kind)
                 .into_iter()
                 .map(|p| format!("{id}: {p}")),
         );
@@ -212,7 +254,7 @@ pub fn check_shape(set: &QuerySet) -> anyhow::Result<()> {
 }
 
 /// Why `query.id` is not `<its class letter><two digits>` numbered from 01, if it is not.
-fn id_problem(query: &Query) -> Option<String> {
+fn id_problem(query: &Query, count: usize) -> Option<String> {
     let letter = query.class.letter();
     let Some(digits) = query.id.strip_prefix(letter) else {
         return Some(format!("does not start with its class letter {letter:?}"));
@@ -221,7 +263,6 @@ fn id_problem(query: &Query) -> Option<String> {
         return Some(format!("is not {letter:?} and two digits"));
     }
     let number: usize = digits.parse().ok()?;
-    let count = query.class.expected_count();
     if number == 0 || number > count {
         return Some(format!("is outside {letter}01..={letter}{count:02}"));
     }
@@ -229,7 +270,7 @@ fn id_problem(query: &Query) -> Option<String> {
 }
 
 /// The class rules on `query.targets`.
-fn target_problems(query: &Query) -> Vec<String> {
+fn target_problems(query: &Query, kind: QuerySetKind) -> Vec<String> {
     let targets = &query.targets;
     match query.class {
         QueryClass::A => {
@@ -241,7 +282,13 @@ fn target_problems(query: &Query) -> Vec<String> {
                 ));
             }
             for target in targets {
-                if target.is_decision() || target.as_str().starts_with("R-") {
+                let bad = match kind {
+                    QuerySetKind::Ana37 => {
+                        target.is_decision() || target.as_str().starts_with("R-")
+                    }
+                    QuerySetKind::Workspace => !target.is_open_item_target(),
+                };
+                if bad {
                     problems.push(format!(
                         "class a target {target} is not an open item (no `DEC:` or `R-` prefix)"
                     ));
@@ -418,6 +465,7 @@ mod tests {
         }
         QuerySet {
             set: "ana37-r2".to_owned(),
+            kind: QuerySetKind::Ana37,
             corpus_ref: "d15e9fea".to_owned(),
             queries,
         }
@@ -813,5 +861,69 @@ mod tests {
         assert!(err.contains("class d: 11 queries, expected 12"), "{err}");
 
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn workspace_query_set_allows_flexible_counts_and_rejects_gaps_or_non_open_items() {
+        let ws = QuerySet {
+            set: "ws-test".to_owned(),
+            kind: QuerySetKind::Workspace,
+            corpus_ref: "workspace:platform".to_owned(),
+            queries: vec![
+                q("a01", QueryClass::A, &["alpha:MOD-1"]),
+                q(
+                    "b01",
+                    QueryClass::B,
+                    &["beta:R-STO-1", "alpha:MOD-1#note:1"],
+                ),
+                q("c01", QueryClass::C, &["@platform:DOC:goals"]),
+                q("d01", QueryClass::D, &[]),
+            ],
+        };
+        check_shape(&ws).expect("valid flexible workspace shape");
+
+        let mut gapped = ws.clone();
+        gapped.queries[0].id = "a02".to_owned();
+        let err = shape_error(&gapped);
+        assert!(err.contains("a01"), "{err}");
+
+        for bad_target in [
+            "alpha:DEC:MOD-2",
+            "alpha:MOD-1#note:1",
+            "alpha:MOD-1#step:plan:1:0",
+            "alpha:DOC:architecture",
+            "beta:R-STO-1",
+            "@platform:W-1",
+        ] {
+            let mut bad = ws.clone();
+            bad.queries[0].targets = vec![CorpusId::new(bad_target)];
+            let err = shape_error(&bad);
+            assert!(err.contains("a01"), "{bad_target}: {err}");
+        }
+
+        let empty = QuerySet {
+            queries: Vec::new(),
+            ..ws
+        };
+        let err = shape_error(&empty);
+        assert!(err.contains("no queries"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn workspace_fixture_matches_its_sidecar_and_validates_against_seeded_corpus() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/queries/workspace-fixture.json"
+        ));
+        let frozen = load_frozen(path).expect("loads frozen workspace fixture");
+        assert_eq!(frozen.set.kind, QuerySetKind::Workspace);
+        assert_eq!(frozen.set.corpus_ref, "workspace:platform");
+
+        let (store, workspace) = crate::workspace_corpus::seed_workspace_fixture().await;
+        let corpus = crate::workspace_corpus::build_from_store(&store, &workspace)
+            .await
+            .expect("builds seeded workspace corpus");
+        let unknown = validate(&frozen.set.queries, &corpus.ids());
+        assert!(unknown.is_empty(), "unknown targets: {unknown:?}");
     }
 }

@@ -1,0 +1,132 @@
+{
+  "set": "workspace-fixture",
+  "kind": "workspace",
+  "corpus_ref": "workspace:platform",
+  "queries": [
+    {
+      "id": "a01",
+      "class": "a",
+      "text": "drop orphaned vector collections when a project leaves",
+      "targets": [
+        "alpha:MOD-1"
+      ]
+    },
+    {
+      "id": "a02",
+      "class": "a",
+      "text": "slow down worker polling backoff under high CPU load",
+      "targets": [
+        "beta:MOD-1"
+      ]
+    },
+    {
+      "id": "a03",
+      "class": "a",
+      "text": "preserve active lease timestamps when supervisor restarts",
+      "targets": [
+        "beta:MOD-2"
+      ]
+    },
+    {
+      "id": "a04",
+      "class": "a",
+      "text": "synchronize joint milestones across member repositories",
+      "targets": [
+        "@platform:WS-1"
+      ]
+    },
+    {
+      "id": "b01",
+      "class": "b",
+      "text": "which requirement guards orphan deletion with an active indexer lease",
+      "targets": [
+        "alpha:R-STO-1"
+      ]
+    },
+    {
+      "id": "b02",
+      "class": "b",
+      "text": "where is dispatch priority persisted across scheduler restarts",
+      "targets": [
+        "beta:R-STO-1"
+      ]
+    },
+    {
+      "id": "b03",
+      "class": "b",
+      "text": "why did we switch benchmark Qdrant storage onto tmpfs",
+      "targets": [
+        "alpha:DEC:MOD-2"
+      ]
+    },
+    {
+      "id": "b04",
+      "class": "b",
+      "text": "how does alpha combine dense embeddings with BM25",
+      "targets": [
+        "alpha:DOC:architecture"
+      ]
+    },
+    {
+      "id": "b05",
+      "class": "b",
+      "text": "what did the note say about waiting for lease renewal",
+      "targets": [
+        "alpha:MOD-1#note:1"
+      ]
+    },
+    {
+      "id": "b06",
+      "class": "b",
+      "text": "what did the plan transcript say about dropping orphaned collections",
+      "targets": [
+        "alpha:MOD-1#step:plan:1:5",
+        "alpha:MOD-1#step:plan:1:2"
+      ]
+    },
+    {
+      "id": "c01",
+      "class": "c",
+      "text": "alpha:R-STO-1",
+      "targets": [
+        "alpha:R-STO-1"
+      ]
+    },
+    {
+      "id": "c02",
+      "class": "c",
+      "text": "beta:MOD-1",
+      "targets": [
+        "beta:MOD-1"
+      ]
+    },
+    {
+      "id": "c03",
+      "class": "c",
+      "text": "@platform:DOC:goals",
+      "targets": [
+        "@platform:DOC:goals"
+      ]
+    },
+    {
+      "id": "c04",
+      "class": "c",
+      "text": "delete_collection latency",
+      "targets": [
+        "alpha:MOD-1#note:2"
+      ]
+    },
+    {
+      "id": "d01",
+      "class": "d",
+      "text": "configure SAML single sign-on with Okta",
+      "targets": []
+    },
+    {
+      "id": "d02",
+      "class": "d",
+      "text": "export billing invoices to QuickBooks CSV",
+      "targets": []
+    }
+  ]
+}
