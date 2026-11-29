@@ -291,6 +291,7 @@ items it follows are done.
   `docs/decisions/mod/mod-41.md`, `docs/decisions/mod/mod-42.md`); the worker reaches the store only
   through `WorkerStore`/`WorkerHost`/`RelayStore`, which a control-plane client would implement, and
   MOD-42's `step_permission`/`run_command` rows are the payload the server relays.
+  **Phase 1 landed (346f7d85d/2026-11-29):** M1 (`ServerStore`, `0066_server_enrolment.sql`, `htui-server` HTTP/TLS core & worker key store, `htui server` & `htui worker enroll` CLIs, `docs/htui-server.md`) landed across `adc447c78`–`346f7d85d` (`.claude/prds/mod-47-htui-server.prd.md`, `.claude/plans/mod-47-m1-server-enrolment-auth.plan.md`); M2–M4 remain open.
 - [ ] **MOD-48 - Config manager and secret distribution (phase 2)** (from ANA-16, §6.2, §8 item 9).
   `R-ID-3`, `R-AGT-9`, `R-AGT-10`, `R-SEC-1`, `R-SEC-2`. `GetManifest`/`WatchManifest` over agent
   registry, box profiles, settings, images, target build and digest; full resync on a stale cursor;
