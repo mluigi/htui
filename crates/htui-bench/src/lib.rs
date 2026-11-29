@@ -12,5 +12,6 @@ pub mod queries; // T5
 pub mod report; // T6
 pub mod run; // T6
 pub mod types; // T2: shared vocabulary
+pub mod workspace_corpus; // M2: workspace corpus from Postgres
 
 pub use types::{Backend, CorpusDoc, CorpusId, DocKind, LVariant, QueryClass, Ranked};
