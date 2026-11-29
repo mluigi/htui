@@ -11,6 +11,7 @@ pub mod pg_fts; // T4: L-*
 pub mod queries; // T5
 pub mod report; // T6
 pub mod run; // T6
+pub mod trial; // M3: agent A/B trial at workspace scale
 pub mod types; // T2: shared vocabulary
 pub mod workspace_corpus; // M2: workspace corpus from Postgres
 

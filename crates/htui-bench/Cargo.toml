@@ -10,10 +10,14 @@ publish.workspace      = true
 
 [dependencies]
 # Rows the point builders take (`Item`, `Requirement`, `Document`) and `QdrantUrl`.
-htui-core     = { workspace = true }
+htui-core     = { workspace = true, features = ["demo"] }
 # The production search, point builders and embedder (MOD-162 P1, P3). `local-embed`: `RtenEmbedder`
 # and `model::ensure_model_noting`, as the `htui` binary loads them.
 htui-store    = { workspace = true, features = ["local-embed"] }
+# Real MCP host, tool scope, and session specs for the M3 agent trial.
+htui-mcp      = { workspace = true }
+htui-orch     = { workspace = true }
+htui-agent    = { workspace = true }
 # A raw client for what `QdrantStore` does not expose: the server version and deleting a collection
 # another embedder made (blueprint F8). Already in the graph through htui-store.
 qdrant-client = { workspace = true }
@@ -28,6 +32,7 @@ serde_json    = { workspace = true }
 sha2          = { workspace = true }
 uuid          = { workspace = true }
 chrono        = { workspace = true }
+tempfile      = "3"
 
 [dev-dependencies]
 # `HashEmbedder` (behind `test-support`) for the runner's live wiring test; no model download.

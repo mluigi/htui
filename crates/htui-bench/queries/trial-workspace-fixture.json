@@ -1,0 +1,168 @@
+{
+  "set": "trial-workspace-fixture",
+  "corpus_ref": "workspace:platform",
+  "tasks": [
+    {
+      "id": "t01",
+      "class": "duplicate_check",
+      "prompt": "Is there already a backlog item about cleaning up leftover vector collections when a repository leaves a workspace? Return its ID if filed.",
+      "primary_target": "alpha:MOD-1",
+      "expected_targets": ["alpha:MOD-1"],
+      "traps": ["beta:MOD-1", "alpha:MOD-10"],
+      "notes": "Paraphrases alpha:MOD-1 ('Evict stale Qdrant shards after workspace detach') without title words."
+    },
+    {
+      "id": "t02",
+      "class": "duplicate_check",
+      "prompt": "Check whether we already track keeping active worker lease timestamps durable across daemon restarts.",
+      "primary_target": "beta:MOD-2",
+      "expected_targets": ["beta:MOD-2"],
+      "traps": ["beta:MOD-1"],
+      "notes": "Paraphrases beta:MOD-2 ('Persist lease heartbeats across worker restarts')."
+    },
+    {
+      "id": "t03",
+      "class": "duplicate_check",
+      "prompt": "Have we already filed work for masking API credentials inside MCP tool outputs before sending JSON back to agents?",
+      "primary_target": "gamma:MOD-1",
+      "expected_targets": ["gamma:MOD-1"],
+      "traps": ["gamma:MOD-2"],
+      "notes": "Paraphrases gamma:MOD-1 ('Scrub bearer tokens from MCP tool replies before returning JSON')."
+    },
+    {
+      "id": "t04",
+      "class": "duplicate_check",
+      "prompt": "Did we already open or decide anything about running the scratch vector database on RAM-backed tmpfs to prevent disk fsync timeouts?",
+      "primary_target": "alpha:DEC:MOD-2",
+      "expected_targets": ["alpha:DEC:MOD-2"],
+      "traps": ["alpha:MOD-1"],
+      "notes": "Closed decision alpha:DEC:MOD-2."
+    },
+    {
+      "id": "t05",
+      "class": "duplicate_check",
+      "prompt": "Is there an existing item for collapsing repeated incoming repository push events during traffic spikes?",
+      "primary_target": "beta:MOD-5",
+      "expected_targets": ["beta:MOD-5"],
+      "traps": ["alpha:MOD-5"],
+      "notes": "Paraphrases beta:MOD-5 ('Coalesce duplicate webhook triggers during bursty repo syncs'); trap alpha:MOD-5 also uses 'Coalesce duplicate'."
+    },
+    {
+      "id": "t06",
+      "class": "duplicate_check",
+      "prompt": "Have we already filed an item about smoothing rapid window-size change repaints so remote terminal sessions avoid visual flicker?",
+      "primary_target": "gamma:MOD-7",
+      "expected_targets": ["gamma:MOD-7"],
+      "traps": ["gamma:MOD-8"],
+      "notes": "Paraphrases gamma:MOD-7 ('Debounce terminal resize redraws so SSH frames do not flicker')."
+    },
+    {
+      "id": "t07",
+      "class": "duplicate_check",
+      "prompt": "Is there already a workspace-level item defining weekly priority alignment and backlog review rules shared across all member projects?",
+      "primary_target": "@platform:WS-1",
+      "expected_targets": ["@platform:WS-1"],
+      "traps": ["alpha:MOD-10"],
+      "notes": "Targets workspace scope row item @platform:WS-1."
+    },
+    {
+      "id": "t08",
+      "class": "vocab_mismatch",
+      "prompt": "How does Alpha combine semantic embedding similarity with keyword scoring in its retrieval pipeline?",
+      "primary_target": "alpha:DOC:architecture",
+      "expected_targets": ["alpha:DOC:architecture"],
+      "traps": ["alpha:MOD-1"],
+      "notes": "Vocabulary mismatch to alpha:DOC:architecture (RRF over BGE-small and BM25)."
+    },
+    {
+      "id": "t09",
+      "class": "vocab_mismatch",
+      "prompt": "What happens to running child jobs when the Beta supervisor receives a termination signal?",
+      "primary_target": "beta:DEC:MOD-3",
+      "expected_targets": ["beta:DEC:MOD-3"],
+      "traps": ["beta:DOC:runbook"],
+      "notes": "Targets closed decision beta:DEC:MOD-3 (45s SIGTERM drain)."
+    },
+    {
+      "id": "t10",
+      "class": "vocab_mismatch",
+      "prompt": "Why are agent subprocesses prevented from seeing raw Postgres connection strings?",
+      "primary_target": "gamma:R-MCP-1",
+      "expected_targets": ["gamma:R-MCP-1"],
+      "traps": ["gamma:MOD-1"],
+      "notes": "Targets requirement gamma:R-MCP-1."
+    },
+    {
+      "id": "t11",
+      "class": "vocab_mismatch",
+      "prompt": "How long is the deduplication window used to suppress repeated forge push notifications?",
+      "primary_target": "beta:MOD-5#note:1",
+      "expected_targets": ["beta:MOD-5#note:1", "beta:MOD-5"],
+      "traps": ["alpha:MOD-5"],
+      "notes": "Note beta:MOD-5#note:1 records the 30 second idempotency window."
+    },
+    {
+      "id": "t12",
+      "class": "vocab_mismatch",
+      "prompt": "How do headless Linux deployments cope when no desktop D-Bus secret keyring daemon is running?",
+      "primary_target": "gamma:DEC:MOD-4",
+      "expected_targets": ["gamma:DEC:MOD-4"],
+      "traps": ["gamma:MOD-1"],
+      "notes": "Targets closed decision gamma:DEC:MOD-4."
+    },
+    {
+      "id": "t13",
+      "class": "vocab_mismatch",
+      "prompt": "What overarching objective guides the Platform workspace's multi-project search evaluations?",
+      "primary_target": "@platform:DOC:goals",
+      "expected_targets": ["@platform:DOC:goals"],
+      "traps": ["@platform:WS-1"],
+      "notes": "Targets workspace owner doc @platform:DOC:goals."
+    },
+    {
+      "id": "t14",
+      "class": "none_exists",
+      "prompt": "Is there an existing item or requirement for microphone voice dictation inside the terminal interface?",
+      "primary_target": null,
+      "expected_targets": [],
+      "traps": ["gamma:MOD-7"],
+      "notes": "No voice dictation exists."
+    },
+    {
+      "id": "t15",
+      "class": "none_exists",
+      "prompt": "Have we filed anything for SAML 2.0 enterprise single sign-on authentication?",
+      "primary_target": null,
+      "expected_targets": [],
+      "traps": ["gamma:MOD-1", "gamma:R-MCP-1"],
+      "notes": "No SAML SSO exists."
+    },
+    {
+      "id": "t16",
+      "class": "none_exists",
+      "prompt": "Is there any document or item covering CUDA GPU kernel scheduling for neural embeddings?",
+      "primary_target": null,
+      "expected_targets": [],
+      "traps": ["alpha:DOC:architecture"],
+      "notes": "No CUDA GPU scheduling exists."
+    },
+    {
+      "id": "t17",
+      "class": "none_exists",
+      "prompt": "Did anyone file an item for exposing a public GraphQL subscriptions endpoint?",
+      "primary_target": null,
+      "expected_targets": [],
+      "traps": ["beta:MOD-5"],
+      "notes": "No GraphQL endpoint exists."
+    },
+    {
+      "id": "t18",
+      "class": "none_exists",
+      "prompt": "Is there an item or goal covering automated customer billing and invoice PDF generation?",
+      "primary_target": null,
+      "expected_targets": [],
+      "traps": ["@platform:DOC:goals"],
+      "notes": "No billing/invoicing exists."
+    }
+  ]
+}
