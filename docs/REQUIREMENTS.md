@@ -114,6 +114,10 @@ by MOD-135 — R-TUI-9 replaced by ANA-34's final text (close-out ends an item o
 confirms; auto mode never closes; `done` needs landed work; integration is not close-out) and
 R-ENT-15 amended in place (the close-out checklist lists suspect citations; re-confirming one is a
 person's act).
+amended 2026-11-29 by maintainer decision on MOD-47 PRD (D2, D2.4, `.claude/prds/mod-47-htui-server.prd.md`) —
+R-ID-2, R-STO-1, R-STO-5, R-ORCH-12, R-NF-2, and R-USR-3 amended in place for the optional self-hosted
+`htui server` control plane and enrolled workers (box-scoped revocable keys, server-owned schema pin with
+`N-1` protocol, server-side worker authorisation).
 **Governed by:** `.claude/rules/workflow-docs.md`
 
 This file is the product requirements for `htui`. It sits above every `ANA-N` analysis and every
@@ -142,11 +146,14 @@ conflict. Their verdicts survive only where restated here.
   Amended by maintainer decision, 2026-10-15.
 - **R-ID-2 (must).** `htui` ships no code editor of its own. It is a local-first, developer-guided
   harness. A headless `htui worker` process per box, started by the user and talking only to that
-  user's Postgres, is part of `htui`; it is not a hosted service (R-ORCH-12). It hosts the user's own
+  user's Postgres (or to a self-hosted `htui server` control plane run by the user for their own
+  enrolled boxes, holding no durable state of its own per R-ID-3), is part of `htui`; neither is a
+  cloud-hosted service (R-ORCH-12). It hosts the user's own
   `$EDITOR` and opens it on a file an agent touched, at the line (from a tool call, an edit proposal,
   a diff or an artifact). Multiplexer-like terminal panes, a web front end and code viewing are
   allowed and designed for, but are later tier (R-LATER-9, R-LATER-8, R-LATER-1). Amended by
-  maintainer decision on MOD-41, 2026-09-29, and on the requirements review, 2026-10-15.
+  maintainer decision on MOD-41, 2026-09-29, on the requirements review, 2026-10-15, and on MOD-47,
+  2026-11-29.
 - **R-ID-3 (must).** Postgres is the single source of truth.
   Everything `htui` knows lives there: items, documents, runs, transcripts, skills, templates, box
   profiles, agent registry, key bindings, settings. Not stores, and holding no domain data of their
@@ -192,7 +199,9 @@ conflict. Their verdicts survive only where restated here.
   Items, notes, revisions, runs and documents carry `created_by`. No login, roles or permissions in
   version one.
 - **R-USR-3 (later).** Team use: several users on shared projects, per-user Postgres credentials,
-  visibility of who runs what, roles. Version one must not block this.
+  visibility of who runs what, roles. Version one must not block this. TUIs keep per-user Postgres
+  credentials, while worker authorisation and future worker-side roles are enforced in `htui server`
+  rather than per-worker Postgres roles. Amended by maintainer decision on MOD-47, 2026-11-29.
 - **R-BOX-1 (must).** First launch on a machine registers it as a `box` under the current user:
   hostname, OS family and version, architecture, CPU, RAM, GPU presence and vendor.
 - **R-BOX-2 (must).** The box probe records installed toolchains and tools with versions:
@@ -399,12 +408,15 @@ conflict. Their verdicts survive only where restated here.
   and held only in memory. For development and CI, the DSN may also come from an environment variable,
   which `htui` removes from every agent subprocess environment (R-SEC-2). Never in `argv` or a plaintext
   file. The same exception, and the development and CI environment variable, apply to the Qdrant API
-  key (R-STO-8). The Qdrant URL is not a secret: it is one setting in Postgres for the whole database,
+  key (R-STO-8). An enrolled worker connecting through `htui server` (R-ORCH-12, R-ORCH-15) holds no
+  Postgres DSN; instead it holds a revocable, box-scoped worker key minted at enrolment, which may
+  live in the OS keyring, a systemd credential, stdin, or a `0600` local file bound to that box.
+  The Qdrant URL is not a secret: it is one setting in Postgres for the whole database,
   carries no credentials, and may be overridden per process by a development or CI environment variable.
   Amended by maintainer decision on MOD-41, 2026-09-29, on MOD-45, 2026-10-01 (a TUI session's stdin),
   and on the requirements review, 2026-10-15 (environment variable; key bindings moved to Postgres), on
-  ANA-37, 2026-10-19 (Qdrant API key and URL), and on 2026-10-20 (one Qdrant, one key, a database-wide
-  URL).
+  ANA-37, 2026-10-19 (Qdrant API key and URL), on 2026-10-20 (one Qdrant, one key, a database-wide
+  URL), and on MOD-47, 2026-11-29 (box-scoped worker key).
 - **R-STO-2 (must).** TLS to Postgres is supported and optional.
 - **R-STO-3 (must).** Each box keeps a read-only cache of the projects and workspaces it has opened,
   workspace-owned rows included (R-ENT-16), under the user's config directory, refreshed on every
@@ -416,11 +428,12 @@ conflict. Their verdicts survive only where restated here.
   creation, no runs.
 - **R-STO-5 (must).** Schema migrations are versioned, forward-only in version one, applied by
   `htui` on connect after confirmation. A headless process (one with no one to confirm, such as a
-  worker) never migrates: when the schema is behind or ahead of the one it was built for, it refuses
+  worker or `htui server`) never migrates: when the schema is behind or ahead of the one it was built for, it refuses
   to start and reports why; an explicit, non-interactive `htui migrate` verb applies them from a
-  shell. The per-box SQLite schemas for the read-only cache (R-STO-3)
+  shell. For enrolled workers, `htui server` owns the Postgres schema check while workers speak a
+  versioned control-plane protocol accepting `N-1`. The per-box SQLite schemas for the read-only cache (R-STO-3)
   are versioned and forward-only, but answer a version mismatch by rebuilding. Amended 2026-10-15
-  (`htui migrate`).
+  (`htui migrate`) and 2026-11-29 (MOD-47, `htui server` schema pin and `N-1` protocol).
 - **R-STO-6 (must).** With a warm cache, the first interactive frame appears in under one second on
   the reference workstation; connecting to Postgres and refreshing the cache may finish later in the
   background and never block input. ANA-32 measures it. Amended 2026-10-15 (was: under one second
@@ -576,8 +589,9 @@ conflict. Their verdicts survive only where restated here.
   and, per repo, the integration mode, target and outcome (merge commit, pushed commit or pull request
   reference). Amended 2026-11-14 by MOD-133 (ANA-34 §10.9).
 - **R-ORCH-12 (must).** Remote dispatch: queue an item from one box to run on another. Requires a
-  headless `htui` worker per box polling Postgres (R-ID-2). Promoted from later by maintainer
-  decision on MOD-41, 2026-09-29; delivered by MOD-41 (worker, done) and MOD-43 (targeting, open).
+  headless `htui` worker per box polling Postgres or connected to a self-hosted `htui server` control
+  plane (R-ID-2, R-ORCH-15). Promoted from later by maintainer decision on MOD-41, 2026-09-29;
+  delivered by MOD-41 (worker, done), MOD-43 (targeting, done), and MOD-47 (`htui server`, in progress).
 - **R-ORCH-13 (later).** Scheduling: run the queue inside a time window on a chosen box.
 - **R-ORCH-14 (must).** Coordinators: one per project and one per workspace, above item runs. A
   coordinator only manages: it follows what happens below it, talks with its children and its
@@ -938,12 +952,14 @@ and R-LATER-7 were promoted to must on 2026-10-15 and keep their IDs.
   their daemons may outlive a session; `htui` never installs one as a system service unasked).
   `dockerd` and `sshd` are opt-in per execution target (R-ORCH-15): only a docker or ssh target needs
   them, gated by the box probe's `docker` tag and a successful target probe; a project that never adds
-  such a target needs neither. An error-reporting endpoint the user configures in Settings stays
+  such a target needs neither. A self-hosted `htui server` control plane (R-ID-2, R-ORCH-12) is
+  likewise optional and needed only when running `enrolled` execution targets; setups without enrolled
+  workers need no server. An error-reporting endpoint the user configures in Settings stays
   optional: it is off unless set, receives only scrubbed events (R-ID-7, MOD-99), and fails open with
   nothing else affected. Amended by maintainer decision, 2026-10-14, 2026-10-15 (context tools; Qdrant
   to ANA-37), on ANA-37, 2026-10-19 (one shared Qdrant per workspace, required, failing open), on
-  2026-10-20 (one Qdrant for the whole database), and on 2026-11-14 (ANA-42, §8 Q4: `dockerd` and `sshd`
-  opt-in per target).
+  2026-10-20 (one Qdrant for the whole database), on 2026-11-14 (ANA-42, §8 Q4: `dockerd` and `sshd`
+  opt-in per target), and on 2026-11-29 (MOD-47, optional `htui server`).
 - **R-NF-3 (must).** All long operations (probe, cache refresh, sessions) run off the UI thread;
   the TUI never blocks on network or subprocess I/O, and reflects a key press on screen within a
   bound set by ANA-32's measurement (order of 50 ms) under load. Amended 2026-10-15.
