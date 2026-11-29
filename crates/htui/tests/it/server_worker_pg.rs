@@ -245,8 +245,8 @@ async fn enrolled_worker_operates_without_pg_dsn_receives_hint_wakes_and_stops_o
         .expect("box exists in PG");
     assert!(pg_box.last_seen_at >= before_box.last_seen_at);
 
-    // Wait briefly for initial `Heard::Listening` wake so the subsequent NOTIFY wake proves trigger propagation.
-    let _ = tokio::time::timeout(Duration::from_millis(500), remote.wake_notify().notified()).await;
+    // Drain any initial `Heard::Listening` wake if `LISTEN` completed after connect.
+    let _ = tokio::time::timeout(Duration::from_millis(100), remote.wake_notify().notified()).await;
     assert_eq!(sessions.connected_count(), 1);
 
     let (run_id, step_id) = prepare_run_and_step(&control_pg, enrolled.box_id).await;

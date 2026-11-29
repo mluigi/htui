@@ -610,7 +610,7 @@ impl RemoteClientInner {
                 None
             }
             ServerFrame::Push(ServerPush::Wake { kind: _ }) => {
-                self.wake_notify.notify_waiters();
+                self.wake_notify.notify_one();
                 None
             }
             ServerFrame::Push(ServerPush::Revoked { reason }) => Some(reason),
@@ -683,7 +683,7 @@ async fn run_supervisor(
                 let inner_drain = inner.clone();
                 tokio::spawn(async move {
                     let _ = inner_drain.drain_buffered_events().await;
-                    inner_drain.wake_notify.notify_waiters();
+                    inner_drain.wake_notify.notify_one();
                 });
 
                 let outcome = drive_connection(&inner, ws, rx).await;
