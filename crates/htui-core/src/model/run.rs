@@ -658,7 +658,7 @@ pub enum CoordinatorStart {
 /// holds it (`run.lease_expires_at` = the store's clock + `ttl`). The host refreshes it each
 /// heartbeat; a host that dies leaves it to expire, and the next start or the box's sweep reaps the
 /// turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnLease {
     /// `run.lease_owner`: one id per hosting process.
     pub owner: Uuid,
@@ -734,7 +734,7 @@ pub const RELAYED_TURNS_MAX: u8 = 20;
 
 /// A turn a workspace coordinator relayed to a project's coordinator (MOD-136 M4 S2): ids, status and
 /// the capped failure sentence only, never a proposal's text (S7).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayedTurn {
     /// The relayed turn's run.
     pub run: RunId,
@@ -756,7 +756,7 @@ pub struct RelayedTurn {
 
 /// One coordinator conversation of a workspace: its owner, how many turns it has had and its newest
 /// (MOD-136 M4 S9).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoordinatorGroup {
     /// Whose coordinator this is.
     pub owner: CoordinatorOwner,
@@ -2434,7 +2434,7 @@ pub fn latest_graph_runs_too_many() -> String {
 /// [`Integration`] records (`WorkerStore::integrations`, `repo_id` order).
 ///
 /// [`WorkerStore::latest_graph_runs`]: crate::store::WorkerStore::latest_graph_runs
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LatestGraphRun {
     /// The item asked about.
     pub item: ItemId,

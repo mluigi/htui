@@ -245,6 +245,7 @@ mod relay;
 mod requirements;
 mod runs;
 mod targets;
+mod worker_host;
 mod write_store;
 
 #[derive(Debug, Clone)]

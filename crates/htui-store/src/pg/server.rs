@@ -8,9 +8,10 @@ use std::str::FromStr as _;
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId,
-    EnrolmentTokenRecord, NewEnrolmentToken, OsFamily, TargetId, UserId, WorkerCredentialId,
-    box_target_names, enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
-    enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex, validate_enrol_request,
+    EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily, TargetId, UserId,
+    WorkerCredentialId, box_target_names, enrolment_token_consumed, enrolment_token_expired,
+    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
+    validate_enrol_request,
 };
 use htui_core::store::{Result, ServerStore, StoreError};
 use sqlx::{Connection as _, Row as _};
@@ -398,6 +399,20 @@ impl ServerStore for PgStore {
         .await
         .map_err(map_sqlx)?;
         Ok(updated.rows_affected())
+    }
+
+    async fn is_credential_active(&self, id: WorkerCredentialId) -> Result<bool> {
+        let active: Option<bool> =
+            sqlx::query_scalar("SELECT revoked_at IS NULL FROM worker_credential WHERE id = $1")
+                .bind(id.as_uuid())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+        Ok(active.unwrap_or(false))
+    }
+
+    async fn touch_enrolled_box(&self, box_id: BoxId, role: &Executor) -> Result<bool> {
+        Self::touch_box(self, box_id, role).await
     }
 }
 

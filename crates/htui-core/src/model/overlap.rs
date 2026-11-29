@@ -54,7 +54,7 @@ impl RunScope {
 }
 
 /// Rules L, I, P in §4.7's order (`:1063-1066`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OverlapRule {
     /// Rule L: either run is `local` in the repo. Unconditional.
     Local,
@@ -128,7 +128,7 @@ pub fn scope_of(snapshot: &Value, repo_scope: &[RepoId]) -> RunScope {
 /// one verdict that writes, and its `Vec` payload is why the type is no longer `Copy`. MOD-125
 /// adds `WorkspaceStopped`, which writes nothing.
 #[must_use = "a refused claim must be acted on; only `MissingTags` wrote anything"]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Claim {
     /// The run is now `running` on the box.
     Admitted,

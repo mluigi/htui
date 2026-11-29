@@ -5,8 +5,8 @@ use serde_json::json;
 
 use crate::model::{
     AuthenticatedWorker, BoxId, BoxKind, BoxRow, EnrolWorkerRequest, EnrolledWorker,
-    EnrolmentTokenId, EnrolmentTokenRecord, NewEnrolmentToken, OsFamily, Target, TargetId,
-    TargetKind, WorkerCredentialId, box_target_names, enrolment_token_consumed,
+    EnrolmentTokenId, EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily, Target,
+    TargetId, TargetKind, WorkerCredentialId, box_target_names, enrolment_token_consumed,
     enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
     is_sha256_hex, validate_enrol_request,
 };
@@ -74,6 +74,19 @@ impl ServerStore for MemStore {
     async fn revoke_box_credentials(&self, box_id: BoxId) -> Result<u64> {
         let now = self.now();
         Ok(self.write(|state| state.revoke_box_credentials(box_id, now)))
+    }
+
+    async fn is_credential_active(&self, id: WorkerCredentialId) -> Result<bool> {
+        Ok(self.read(|state| {
+            state
+                .worker_credentials
+                .get(&id)
+                .is_some_and(|cred| cred.revoked_at.is_none())
+        }))
+    }
+
+    async fn touch_enrolled_box(&self, box_id: BoxId, role: &Executor) -> Result<bool> {
+        Ok(Self::touch_box(self, box_id, role))
     }
 }
 

@@ -329,6 +329,12 @@ impl Serialize for Executor {
     }
 }
 
+impl<'de> Deserialize<'de> for Executor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        executor_lenient(deserializer)
+    }
+}
+
 /// `BoxSettings.executor`'s decoder: whatever the value, an [`Executor`] (plan D9), so the field
 /// can never fail the struct's decode and drop `max_concurrent_items` with it.
 fn executor_lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Executor, D::Error> {

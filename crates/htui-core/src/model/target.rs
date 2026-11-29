@@ -204,7 +204,7 @@ pub fn resolve_target(levels: &TargetLevels) -> ResolvedTarget {
 
 /// The rows `target_binding` reads (MOD-130 M2, P4): the target, the box its `box_id` names, and
 /// the machine that box runs on (its parent for a container, else the bound row itself).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TargetBinding {
     /// The `target` row.
     pub target: Target,

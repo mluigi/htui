@@ -344,8 +344,7 @@ async fn an_entry_whose_project_is_gone_is_not_admitted() {
         .await
         .expect("the batch opens");
     let status = || async {
-        store
-            .item(ids::HTUI_ANA_2)
+        WorkerHost::item(&store, ids::HTUI_ANA_2)
             .await
             .expect("the read answers")
             .expect("the fixture item")
@@ -418,8 +417,7 @@ async fn an_entry_queued_after_an_empty_read_keeps_the_batch_open() {
 
     admit(&ctx, ids::BOX, &json!({})).await;
     assert_ne!(
-        store
-            .item(ids::HTUI_ANA_2)
+        WorkerHost::item(&store, ids::HTUI_ANA_2)
             .await
             .expect("the read answers")
             .expect("the fixture item")

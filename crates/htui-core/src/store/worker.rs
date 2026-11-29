@@ -63,8 +63,8 @@ use crate::model::link::{
 use crate::model::{
     AgentBox, AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill,
     BoxId, BoxInfo, BoxProfile, BoxRow, CancelRequest, Claim, CommandLog, CommandRun, CommandRunId,
-    CommandRunStatus, Document, DocumentHead, DocumentId, FollowUpSettle, GateOutcome, Item,
-    ItemCitation, ItemId, ItemKind, ItemSummary, LatestGraphRun, MemoryEntry, MemoryEntryId,
+    CommandRunStatus, Document, DocumentHead, DocumentId, Executor, FollowUpSettle, GateOutcome,
+    Item, ItemCitation, ItemId, ItemKind, ItemSummary, LatestGraphRun, MemoryEntry, MemoryEntryId,
     MemoryRevalidation, MemoryState, MemoryUpdate, NewCommandRun, NewDocument, NewNote, NewRun,
     NewRunMemory, NewRunPlan, NewRunStep, Note, OpenPermission, PendingStop, PermissionChoice,
     PermissionId, PermissionStatus, PhaseAgent, PhaseId, PlanAdmission, Project, ProjectId,
@@ -1120,6 +1120,15 @@ pub trait WorkerHost: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Value>>> + Send;
 }
 
+/// Box liveness heartbeat for headless workers (MOD-47 M2).
+pub trait BoxHeartbeat: Send + Sync {
+    /// The `box.id` this worker process beats for.
+    fn box_id(&self) -> BoxId;
+
+    /// Stamps `box.last_seen_at` (and `box.executor_seen_at` when `executor == role`).
+    fn touch_box(&self, role: &Executor) -> impl Future<Output = Result<bool>> + Send;
+}
+
 impl RecorderStore for MemStore {
     async fn append_events(&self, fence: StepFence, events: &[SessionEvent]) -> Result<usize> {
         WriteStore::append_events(self, fence, events).await
@@ -1893,6 +1902,194 @@ mod tests {
         is_recorder::<MemStore>();
         is_relay::<MemStore>();
         is_worker::<MemStore>();
+        assert_host::<MemStore>();
+    }
+
+    fn assert_host<H: WorkerHost + BoxHeartbeat>() {}
+
+    fn assert_serde<T: serde::Serialize + serde::de::DeserializeOwned>() {}
+
+    #[test]
+    fn worker_and_host_dtos_derive_serde() {
+        use crate::model::link::{
+            DocumentLink, ItemLink, LinkGraph, ProposeDocumentLink, ProposeLink,
+            WithdrawDocumentLink, WithdrawLink,
+        };
+        use crate::model::relay::RelayView;
+        use crate::model::{
+            AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft,
+            CitationProposal, CloseOutFollowUps, CloseOutWritten, Command, Component, Draft,
+            Executor, NewCitationProposal, NewComponent, NewDraft, NewMemoryPin,
+            NewRequirementDraft, NewStatusRequest, ProjectUse, StatusRequest,
+            StoredRequirementDraft, Target, WaitingDraft, WaitingStatusRequest,
+            WorkspaceComponents,
+        };
+
+        assert_serde::<StepFence>();
+        assert_serde::<ParkOutcome>();
+        let fence = StepFence::Lease(Uuid::nil());
+        let fence_json = serde_json::to_string(&fence).expect("serialize fence");
+        assert_eq!(
+            serde_json::from_str::<StepFence>(&fence_json).expect("deserialize fence"),
+            fence
+        );
+        let park = ParkOutcome::Parked;
+        let park_json = serde_json::to_string(&park).expect("serialize park");
+        assert_eq!(
+            serde_json::from_str::<ParkOutcome>(&park_json).expect("deserialize park"),
+            park
+        );
+
+        assert_serde::<Executor>();
+        for exec in [
+            Executor::Tui,
+            Executor::Worker,
+            Executor::Other("custom".to_owned()),
+        ] {
+            let json = serde_json::to_string(&exec).expect("serialize executor");
+            assert_eq!(
+                serde_json::from_str::<Executor>(&json).expect("deserialize executor"),
+                exec
+            );
+        }
+        assert_serde::<BoxInfo>();
+        assert_serde::<BoxProfile>();
+        assert_serde::<BoxRow>();
+        assert_serde::<AgentBox>();
+        assert_serde::<AgentSummary>();
+        assert_serde::<WorkspaceSummary>();
+        assert_serde::<WorkspaceStop>();
+        assert_serde::<WorkspaceBoxPath>();
+        assert_serde::<RepoBoxPath>();
+        assert_serde::<ResolvedGraph>();
+        assert_serde::<PhaseAgent>();
+        assert_serde::<PromptTemplate>();
+        assert_serde::<ResolveScope>();
+        assert_serde::<BoundSkill>();
+        assert_serde::<BoundMcp>();
+        assert_serde::<BoundCommand>();
+        assert_serde::<BoundEnvPreset>();
+        assert_serde::<QueueEntry>();
+        assert_serde::<QueueBatch>();
+        assert_serde::<ItemFilter>();
+        assert_serde::<ItemSummary>();
+        assert_serde::<Item>();
+        assert_serde::<DocumentHead>();
+        assert_serde::<Document>();
+        assert_serde::<NewDocument>();
+        assert_serde::<RunSummary>();
+        assert_serde::<LatestGraphRun>();
+        assert_serde::<SessionEvent>();
+        assert_serde::<UpstreamEntry>();
+        assert_serde::<PromptScope>();
+        assert_serde::<Project>();
+        assert_serde::<Run>();
+        assert_serde::<NewRun>();
+        assert_serde::<RunStep>();
+        assert_serde::<NewRunStep>();
+        assert_serde::<RunStepTree>();
+        assert_serde::<RunStepCommit>();
+        assert_serde::<ResolvedInput>();
+        assert_serde::<Note>();
+        assert_serde::<NewNote>();
+        assert_serde::<MemoryState>();
+        assert_serde::<MemoryEntry>();
+        assert_serde::<NewMemoryPin>();
+        // `NewRunMemory` and `MemoryRevalidation` hold `MemorySubject`/`MemoryBody`/`SuspectNote`
+        // which intentionally have no serde (checked on the way in); `htui-server::rpc::types`
+        // transports wire equivalents and re-validates on decode.
+        assert_serde::<RunMemoryWrite>();
+        assert_serde::<SuspectReason>();
+        assert_serde::<MemoryUpdate>();
+        assert_serde::<RunPlan>();
+        assert_serde::<NewRunPlan>();
+        assert_serde::<PlanAdmission>();
+        assert_serde::<RequirementRevision>();
+        assert_serde::<LinkGraph>();
+        assert_serde::<ProposeLink>();
+        assert_serde::<WithdrawLink>();
+        assert_serde::<ItemLink>();
+        assert_serde::<ProposeDocumentLink>();
+        assert_serde::<WithdrawDocumentLink>();
+        assert_serde::<DocumentLink>();
+        assert_serde::<ItemCitation>();
+        assert_serde::<RequirementFilter>();
+        assert_serde::<Requirement>();
+        assert_serde::<CoverageRow>();
+        assert_serde::<OwnerDocument>();
+        assert_serde::<RequirementArea>();
+        assert_serde::<CloseOutChecklist>();
+        assert_serde::<CloseOutAccept>();
+        assert_serde::<CloseOutFollowUps>();
+        assert_serde::<CloseOutWritten>();
+        assert_serde::<Repo>();
+        assert_serde::<ItemKind>();
+        assert_serde::<StepGraphPhase>();
+        assert_serde::<CommandRun>();
+        assert_serde::<NewCommandRun>();
+        assert_serde::<CommandRunStatus>();
+        assert_serde::<CommandLog>();
+        assert_serde::<StoredCommandLog>();
+        assert_serde::<RelayView>();
+        assert_serde::<OpenPermission>();
+        assert_serde::<StepPermission>();
+        assert_serde::<PermissionChoice>();
+        assert_serde::<PermissionStatus>();
+        assert_serde::<QueuedFollowUp>();
+        assert_serde::<FollowUpSettle>();
+        assert_serde::<SettleOutcome>();
+        assert_serde::<CancelRequest>();
+        assert_serde::<RunCommand>();
+        assert_serde::<RunCommandStatus>();
+        assert_serde::<PendingStop>();
+        assert_serde::<Claim>();
+        assert_serde::<Target>();
+        assert_serde::<TargetBinding>();
+        assert_serde::<CoordinatorRunSpec>();
+        assert_serde::<TurnLease>();
+        assert_serde::<TurnStart>();
+        assert_serde::<ChecklistDue>();
+        assert_serde::<CoordinatorTurn>();
+        assert_serde::<RelayedTurn>();
+        assert_serde::<CoordinatorGroup>();
+        assert_serde::<StepOpening>();
+        assert_serde::<StepOutcome>();
+        assert_serde::<GateOutcome>();
+        assert_serde::<Integration>();
+        assert_serde::<LandOutcome>();
+        assert_serde::<NewRunCollect>();
+        assert_serde::<RunCollect>();
+        assert_serde::<CollectConsent>();
+        assert_serde::<RequestCollect>();
+        assert_serde::<CollectSettle>();
+        assert_serde::<NewCommand>();
+        assert_serde::<Command>();
+        assert_serde::<NewEnvPreset>();
+        assert_serde::<EnvPreset>();
+        assert_serde::<NewMcpServer>();
+        assert_serde::<McpServer>();
+        assert_serde::<NewSkill>();
+        assert_serde::<Skill>();
+        assert_serde::<SkillVersion>();
+        assert_serde::<ReadReach>();
+        assert_serde::<WorkspaceComponents>();
+        assert_serde::<NewComponent>();
+        assert_serde::<Component>();
+        assert_serde::<ProjectUse>();
+        assert_serde::<NewDraft>();
+        assert_serde::<Draft>();
+        assert_serde::<WaitingDraft>();
+        assert_serde::<AcceptDraft>();
+        assert_serde::<AcceptedDraft>();
+        assert_serde::<NewCitationProposal>();
+        assert_serde::<CitationProposal>();
+        assert_serde::<NewRequirementDraft>();
+        assert_serde::<StoredRequirementDraft>();
+        assert_serde::<AcceptRequirementDraft>();
+        assert_serde::<AcceptedRequirementDraft>();
+        assert_serde::<NewStatusRequest>();
+        assert_serde::<StatusRequest>();
+        assert_serde::<WaitingStatusRequest>();
     }
 
     /// A generic worker-store future, as the supervisor will spawn one (plan P-4).

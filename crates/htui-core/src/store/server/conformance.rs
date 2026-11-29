@@ -6,9 +6,10 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 
 use crate::model::{
-    BoxId, EnrolWorkerRequest, EnrolmentTokenId, NewEnrolmentToken, OsFamily, TargetKind, UserId,
-    WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty, enrolment_token_consumed,
-    enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
+    BoxId, EnrolWorkerRequest, EnrolmentTokenId, Executor, NewEnrolmentToken, OsFamily, TargetKind,
+    UserId, WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty,
+    enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
+    enrolment_token_revoked, invalid_sha256_hash,
 };
 use crate::store::{ServerStore, StoreError, WriteStore};
 
@@ -27,6 +28,7 @@ pub const SERVER_CASES: &[&str] = &[
     "authenticate_active_updates_last_used_and_last_seen",
     "authenticate_rejects_unknown_and_malformed_hash",
     "revoke_credential_and_revoke_box_credentials_block_auth",
+    "is_credential_active_and_touch_enrolled_box",
 ];
 
 /// Runs a single named [`ServerStore`] conformance case.
@@ -69,6 +71,9 @@ where
         }
         "revoke_credential_and_revoke_box_credentials_block_auth" => {
             revoke_credential_and_revoke_box_credentials_block_auth(store).await;
+        }
+        "is_credential_active_and_touch_enrolled_box" => {
+            is_credential_active_and_touch_enrolled_box(store).await;
         }
         other => panic!("unknown server case `{other}`; SERVER_CASES and run_server_case disagree"),
     }
@@ -648,5 +653,62 @@ async fn revoke_credential_and_revoke_box_credentials_block_auth<S: ServerStore 
         store.authenticate_worker(&kh2).await.expect("auth 2"),
         None,
         "box-revoked credential must stop authenticating immediately"
+    );
+}
+
+async fn is_credential_active_and_touch_enrolled_box<S: ServerStore + WriteStore>(store: &S) {
+    let actor = actor_of(store).await;
+    let th = hex_digest(0xe1);
+    let kh = hex_digest(0xe2);
+    store
+        .create_enrolment_token(NewEnrolmentToken {
+            id: EnrolmentTokenId::new(),
+            token_hash: th.clone(),
+            label: "active-touch".to_owned(),
+            expires_at: Utc::now() + Duration::hours(1),
+            created_by: actor,
+        })
+        .await
+        .expect("create token");
+    let w = store
+        .redeem_enrolment_token(enrol_req(th, kh, "active-box"))
+        .await
+        .expect("redeem");
+
+    assert!(
+        store
+            .is_credential_active(w.credential_id)
+            .await
+            .expect("active check")
+    );
+    assert!(
+        !store
+            .is_credential_active(WorkerCredentialId::new())
+            .await
+            .expect("unknown cred inactive")
+    );
+    assert!(
+        store
+            .touch_enrolled_box(w.box_id, &Executor::Worker)
+            .await
+            .expect("touch enrolled box")
+    );
+    assert!(
+        !store
+            .touch_enrolled_box(BoxId::new(), &Executor::Worker)
+            .await
+            .expect("touch unknown box false")
+    );
+    assert!(
+        store
+            .revoke_worker_credential(w.credential_id)
+            .await
+            .expect("revoke cred")
+    );
+    assert!(
+        !store
+            .is_credential_active(w.credential_id)
+            .await
+            .expect("revoked cred inactive")
     );
 }

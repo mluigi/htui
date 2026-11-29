@@ -449,7 +449,7 @@ pub struct RequirementStamp {
 }
 
 /// A pin a writer asks for (MOD-166 D2): the store stamps the box.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMemoryPin {
     /// The repo the commit and paths are in.
     pub repo_id: RepoId,
@@ -526,7 +526,7 @@ pub struct MemoryPatch {
 }
 
 /// Result of an amend or a retire (plan D6): the edit landed, or someone else committed first.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MemoryUpdate {
     /// The compare-and-set matched; this is the new head.
     Updated(MemoryEntry),
@@ -692,7 +692,7 @@ pub enum MemoryRevalidation {
 
 /// Result of [`WriteStore::write_run_memory`](crate::store::WriteStore::write_run_memory)
 /// (MOD-164 D4).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[expect(
     clippy::large_enum_variant,
     reason = "one is built per capture write and matched straight away; boxing the pair would buy \

@@ -35,7 +35,7 @@ pub struct WorkspaceStop {
 /// One stop this process applies (MOD-125 M2 D1): a `running` run it leases whose workspace has a
 /// `workspace_stop` row, with that row's mode. Read by the command poll
 /// ([`WriteStore::pending_stops`](crate::store::WriteStore::pending_stops)); never stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingStop {
     /// `run.id`.
     pub run: RunId,

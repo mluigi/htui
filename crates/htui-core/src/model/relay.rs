@@ -135,7 +135,7 @@ pub struct OpenPermission {
 }
 
 /// What an applied answer chose (`WriteStore::apply_permission`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionChoice {
     /// The option id the answer named.
     pub option_id: String,
@@ -189,7 +189,7 @@ pub const NOT_OFFERED: &str = "that option was not offered by this permission re
 
 /// `WriteStore::request_cancel`'s outcome: the partial unique index admits one pending cancel per
 /// run (D1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CancelRequest {
     /// A new row.
     Inserted(RunCommandId),
@@ -347,7 +347,7 @@ pub enum FollowUpRefusal {
 
 /// The step's pending follow-up, as the executor reads it (`next_follow_up`, D4). `Debug` prints
 /// the id and the text's length only.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedFollowUp {
     /// `run_command.id`.
     pub id: RunCommandId,
@@ -365,7 +365,7 @@ impl core::fmt::Debug for QueuedFollowUp {
 }
 
 /// What `settle_follow_up` moves a pending row to (D4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FollowUpSettle {
     /// Taken for the next turn: `applied`, `resolution` NULL.
     Applied,
@@ -374,7 +374,7 @@ pub enum FollowUpSettle {
 }
 
 /// `settle_follow_up`'s outcome (D4, B-19).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SettleOutcome {
     /// This call moved it; `text` is now NULL.
     Settled,

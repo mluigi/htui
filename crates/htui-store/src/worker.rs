@@ -50,6 +50,7 @@ use uuid::Uuid;
 use crate::backend::Backend;
 use crate::pg::PgStore;
 use crate::writer::Writer;
+use htui_core::model::Executor;
 
 impl htui_core::store::RecorderStore for PgStore {
     async fn append_events(&self, fence: StepFence, events: &[SessionEvent]) -> Result<usize> {
@@ -1823,6 +1824,16 @@ impl htui_core::store::WorkerHost for PgStore {
     }
     async fn project_settings(&self, project: ProjectId) -> Result<Option<Value>> {
         PgStore::project_settings(self, project).await
+    }
+}
+
+impl htui_core::store::BoxHeartbeat for PgStore {
+    fn box_id(&self) -> BoxId {
+        self.this_box()
+    }
+
+    async fn touch_box(&self, role: &Executor) -> Result<bool> {
+        PgStore::touch_box(self, self.this_box(), role).await
     }
 }
 

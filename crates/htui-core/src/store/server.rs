@@ -8,7 +8,7 @@ use std::future::Future;
 
 use crate::model::{
     AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId,
-    EnrolmentTokenRecord, NewEnrolmentToken, WorkerCredentialId,
+    EnrolmentTokenRecord, Executor, NewEnrolmentToken, WorkerCredentialId,
 };
 use crate::store::error::Result;
 
@@ -104,4 +104,25 @@ pub trait ServerStore: Send + Sync {
     ///
     /// Whatever the backend reports.
     fn revoke_box_credentials(&self, box_id: BoxId) -> impl Future<Output = Result<u64>> + Send;
+
+    /// Returns `true` if `id` exists and has not been revoked (`revoked_at IS NULL`).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn is_credential_active(
+        &self,
+        id: WorkerCredentialId,
+    ) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Stamps `box.last_seen_at` (and `box.executor_seen_at` when `executor == role`) for `box_id`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn touch_enrolled_box(
+        &self,
+        box_id: BoxId,
+        role: &Executor,
+    ) -> impl Future<Output = Result<bool>> + Send;
 }

@@ -2,10 +2,12 @@
 //! shutdown.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use htui_core::model::Executor;
 use htui_store::PgStore;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -51,10 +53,25 @@ impl WorkerConfig {
 /// beat still in flight at shutdown is aborted.
 pub async fn run(
     host: PgStore,
-    mut runtime: RunRuntime<PgStore, Unaddressed>,
+    runtime: RunRuntime<PgStore, Unaddressed>,
     config: WorkerConfig,
     shutdown: impl Future<Output = ()>,
 ) {
+    run_with(host, runtime, config, None, shutdown).await;
+}
+
+/// Generic headless worker loop over any [`WorkerHost`](htui_core::store::WorkerHost) +
+/// [`BoxHeartbeat`](htui_core::store::BoxHeartbeat), waking immediately when `wake` is notified
+/// (MOD-47 M2).
+pub async fn run_with<H>(
+    host: H,
+    mut runtime: RunRuntime<H, Unaddressed>,
+    config: WorkerConfig,
+    wake: Option<Arc<Notify>>,
+    shutdown: impl Future<Output = ()>,
+) where
+    H: htui_core::store::WorkerHost + htui_core::store::BoxHeartbeat,
+{
     let mut poll = tokio::time::interval(config.poll);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut beat = tokio::time::interval(config.box_beat);
@@ -67,6 +84,10 @@ pub async fn run(
         tokio::select! {
             biased;
             () = &mut shutdown => break,
+            () = wait_wake(wake.as_deref()) => {
+                runtime.sweep_with(&host, &Unaddressed);
+                runtime.poll_commands_with(&host, &Unaddressed, LiveChats::default());
+            }
             _ = poll.tick() => runtime.sweep_with(&host, &Unaddressed),
             // MOD-42 plan D13: the worker has no chat, so no live chat refuses a cancel.
             _ = commands.tick() => {
@@ -84,6 +105,13 @@ pub async fn run(
     runtime.shutdown(config.grace).await;
 }
 
+async fn wait_wake(wake: Option<&Notify>) {
+    match wake {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The box heartbeat in flight, to its end: pending when there is none. A beat that panicked or
 /// was aborted ends it all the same (as `htui`'s store loop).
 async fn in_flight(beat: &mut Option<JoinHandle<()>>) {
@@ -97,11 +125,60 @@ async fn in_flight(beat: &mut Option<JoinHandle<()>>) {
 /// `executor_seen_at` when the box's executor is `worker` (MOD-43 M3 P3), the stamp the Runs pane
 /// reads to tell a queued run's live worker from a missing one. A failure is logged and nothing
 /// else: the next sweep meets the same outage and the loop carries on.
-async fn beat_once(pg: PgStore) {
-    let id = pg.this_box();
-    match pg.touch_box(id, &Executor::Worker).await {
+async fn beat_once<H: htui_core::store::BoxHeartbeat>(host: H) {
+    let id = host.box_id();
+    match host.touch_box(&Executor::Worker).await {
         Ok(true) => {}
         Ok(false) => tracing::warn!(box_id = %id, "the box heartbeat found no box row to touch"),
         Err(err) => tracing::warn!(box_id = %id, %err, "the box heartbeat failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use htui_core::fixtures::ids;
+    use htui_core::store::{BoxHeartbeat as _, MemStore};
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn run_with_beats_and_wakes_over_mem_store() {
+        let store = MemStore::demo();
+        assert_eq!(store.box_id(), ids::BOX);
+        store.set_box_setting(ids::BOX, "executor", json!("worker"));
+        let runtime = RunRuntime::<MemStore, Unaddressed>::production().without_claim_scan();
+        let wake = Arc::new(Notify::new());
+        let shutdown = Arc::new(Notify::new());
+        let config = WorkerConfig {
+            poll: Duration::from_secs(3600),
+            box_beat: Duration::from_secs(3600),
+            grace: Duration::from_millis(50),
+        };
+        let task_store = store.clone();
+        let task_wake = wake.clone();
+        let task_shutdown = shutdown.clone();
+        let handle = tokio::spawn(async move {
+            run_with(
+                task_store,
+                runtime,
+                config,
+                Some(task_wake),
+                task_shutdown.notified(),
+            )
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        shutdown.notify_one();
+        handle.await.expect("worker loop finishes cleanly");
+
+        let info = htui_core::store::WorkerHost::box_info(&store)
+            .await
+            .expect("box_info")
+            .expect("demo box");
+        assert_eq!(info.box_id, ids::BOX);
     }
 }

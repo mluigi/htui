@@ -54,6 +54,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -2081,7 +2082,7 @@ impl<T> CasOutcome<T> {
 /// [`StoreError::Fenced`](crate::store::StoreError::Fenced) and writes nothing.
 ///
 /// No `Default`: every caller says which one it means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StepFence {
     /// The walk's own lease: the `owner` it passed to `claim_run`, `take_lease` or `adopt_runs`
     /// (the engine's `parts.owner`). Writes only while `run.lease_owner = owner`.
@@ -2103,7 +2104,7 @@ impl StepFence {
 }
 
 /// What [`WriteStore::park_step`] found (MOD-37 R-5). A refusal writes nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParkOutcome {
     /// The step and its run are `awaiting_approval` (MOD-144: the item is not written).
     Parked,

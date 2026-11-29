@@ -111,7 +111,7 @@ pub use traits::{
     workspace_graph_is_held, workspace_graph_is_held_by_graph, workspace_has_live_run,
     workspace_has_stopped_run, workspace_prefix_taken,
 };
-pub use worker::{RecorderStore, RelayStore, WorkerHost, WorkerStore};
+pub use worker::{BoxHeartbeat, RecorderStore, RelayStore, WorkerHost, WorkerStore};
 pub use worker_log::WorkerLogStore;
 
 /// Derives the 16-hex-char server identifier for a Postgres database from its
