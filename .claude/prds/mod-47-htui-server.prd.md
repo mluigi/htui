@@ -121,7 +121,7 @@ credentials**.
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Server core, enrolment & box-scoped auth | Operators can run `htui server`, mint/revoke single-use tokens, enrol boxes without sharing a Postgres DSN, verify box-scoped auth over TLS, and revoke worker credentials | complete | `.claude/plans/mod-47-m1-server-enrolment-auth.plan.md` |
-| 2 | Versioned WebSocket protocol & worker client | Enrolled workers connect outbound over WebSocket (`N-1` capable), claim runs for their `box_id`, stream events/leases/permissions, and self-fence on expired disconnects | pending | — |
+| 2 | Versioned WebSocket protocol & worker client | Enrolled workers connect outbound over WebSocket (`N-1` capable), claim runs for their `box_id`, stream events/leases/permissions, and self-fence on expired disconnects | complete | `.claude/plans/mod-47-m2-ws-protocol-remote-worker.plan.md` |
 | 3 | `enrolled` target runnable in engine & TUI | Items targeting an `enrolled` box can be queued, picked, monitored, and completed from the TUI | pending | — |
 | 4 | Optional TUI live-relay subscription | Configured TUIs optionally receive live sub-flush deltas from `htui server`, failing open to Postgres `NOTIFY` | pending | — |
 
