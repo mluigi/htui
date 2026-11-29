@@ -194,12 +194,21 @@ pub struct TrialSummary {
 ///
 /// # Errors
 ///
-/// Fails if an override references an unknown `task_id` or `run_index >= results.meta.runs_per_arm`.
+/// Fails if an override has an empty `reason`, duplicates `(task_id, arm, run_index)`, references
+/// an unknown `task_id`, has `run_index >= results.meta.runs_per_arm`, or matches no record.
 pub fn regrade(results: &mut TrialResults, overrides: &[GradeOverride]) -> anyhow::Result<()> {
     let tasks_by_id: HashMap<&str, &TrialTask> =
         results.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut ov_map: HashMap<(&str, TrialArm, usize), &GradeOverride> = HashMap::new();
     for ov in overrides {
+        if ov.reason.trim().is_empty() {
+            anyhow::bail!(
+                "override for ({}, {}, {}) has an empty reason",
+                ov.task_id,
+                ov.arm.as_str(),
+                ov.run_index
+            );
+        }
         if !tasks_by_id.contains_key(ov.task_id.as_str()) {
             anyhow::bail!("override names unknown task_id {:?}", ov.task_id);
         }
@@ -210,9 +219,20 @@ pub fn regrade(results: &mut TrialResults, overrides: &[GradeOverride]) -> anyho
                 results.meta.runs_per_arm
             );
         }
-        ov_map.insert((ov.task_id.as_str(), ov.arm, ov.run_index), ov);
+        if ov_map
+            .insert((ov.task_id.as_str(), ov.arm, ov.run_index), ov)
+            .is_some()
+        {
+            anyhow::bail!(
+                "duplicate override for ({}, {}, {})",
+                ov.task_id,
+                ov.arm.as_str(),
+                ov.run_index
+            );
+        }
     }
 
+    let mut matched = 0_usize;
     for rec in &mut results.records {
         let Some(task) = tasks_by_id.get(rec.task_id.as_str()) else {
             anyhow::bail!("record names unknown task_id {:?}", rec.task_id);
@@ -220,12 +240,15 @@ pub fn regrade(results: &mut TrialResults, overrides: &[GradeOverride]) -> anyho
         let ov = ov_map
             .get(&(rec.task_id.as_str(), rec.arm, rec.run_index))
             .copied();
+        if ov.is_some() {
+            matched += 1;
+        }
         let (parsed, grade) = if rec.error.is_some() {
             let mut g = TaskGrade {
                 lenient: false,
                 strict: false,
                 trap_hit: false,
-                parse_error: Some("task execution failed".to_owned()),
+                parse_error: None,
                 overridden: None,
             };
             if let Some(ov) = ov {
@@ -234,8 +257,23 @@ pub fn regrade(results: &mut TrialResults, overrides: &[GradeOverride]) -> anyho
                 g.overridden = Some(ov.reason.clone());
             }
             (None, g)
+        } else if !rec.raw_output.trim().is_empty() {
+            grade_task(task, &rec.raw_output, ov)
         } else if let Some(ans) = &rec.parsed_answer {
-            let mut g = score_answer(task, ans);
+            let mut g = if !ans.confidence.is_finite() || !(0.0..=1.0).contains(&ans.confidence) {
+                TaskGrade {
+                    lenient: false,
+                    strict: false,
+                    trap_hit: false,
+                    parse_error: Some(format!(
+                        "confidence {} must be finite and within 0.0..=1.0",
+                        ans.confidence
+                    )),
+                    overridden: None,
+                }
+            } else {
+                score_answer(task, ans)
+            };
             if let Some(ov) = ov {
                 g.lenient = ov.lenient;
                 g.strict = ov.strict;
@@ -247,6 +285,12 @@ pub fn regrade(results: &mut TrialResults, overrides: &[GradeOverride]) -> anyho
         };
         rec.parsed_answer = parsed;
         rec.grade = grade;
+    }
+    if matched != ov_map.len() {
+        anyhow::bail!(
+            "{} override(s) did not match any record in trial_results",
+            ov_map.len() - matched
+        );
     }
     Ok(())
 }
@@ -508,6 +552,22 @@ pub fn render_markdown(results: &TrialResults, summary: &TrialSummary) -> String
     );
     let _ = writeln!(
         out,
+        "- **Arm A strict / run**: min {}, mean {:.2}, max {}, stddev {:.2}",
+        summary.arm_a.strict_per_run.min,
+        summary.arm_a.strict_per_run.mean,
+        summary.arm_a.strict_per_run.max,
+        summary.arm_a.strict_per_run.stddev
+    );
+    let _ = writeln!(
+        out,
+        "- **Arm B strict / run**: min {}, mean {:.2}, max {}, stddev {:.2}",
+        summary.arm_b.strict_per_run.min,
+        summary.arm_b.strict_per_run.mean,
+        summary.arm_b.strict_per_run.max,
+        summary.arm_b.strict_per_run.stddev
+    );
+    let _ = writeln!(
+        out,
         "- **McNemar (lenient)**: A-only={}, B-only={}, exact two-sided p={:.4}",
         summary.mcnemar_lenient.only_a,
         summary.mcnemar_lenient.only_b,
@@ -533,6 +593,11 @@ pub fn render_markdown(results: &TrialResults, summary: &TrialSummary) -> String
         out,
         "| Mean calls / task | {:.2} | {:.2} |",
         summary.arm_a.mean_calls_per_task, summary.arm_b.mean_calls_per_task
+    );
+    let _ = writeln!(
+        out,
+        "| Total response bytes | {} | {} |",
+        summary.arm_a.total_response_bytes, summary.arm_b.total_response_bytes
     );
     let _ = writeln!(
         out,

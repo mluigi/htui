@@ -375,4 +375,33 @@ mod tests {
         let frozen = read_verified(Path::new(DEFAULT_TRIAL_FILE)).expect("default trial task file");
         assert_eq!(frozen.set.tasks.len(), 18);
     }
+
+    #[test]
+    fn validate_shape_rejects_forbidden_literal() {
+        let mut bad = sample_set();
+        bad.tasks[0].prompt = format!("check {} agent", FORBIDDEN_LITERAL);
+        let err = validate_shape(&bad).expect_err("forbidden literal rejected");
+        assert!(err.to_string().contains("forbidden"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn check_targets_reports_unknown_primary_expected_and_trap() {
+        let (store, ws) = crate::trial::fixture::seed_trial_fixture().await;
+        let corpus = crate::workspace_corpus::build_from_store(&store, &ws)
+            .await
+            .expect("corpus");
+        let mut set = sample_set();
+        set.tasks[0].primary_target = Some(CorpusId::new("alpha:MOD-9999"));
+        set.tasks[0].expected_targets = vec![
+            CorpusId::new("alpha:MOD-9999"),
+            CorpusId::new("beta:MOD-8888"),
+        ];
+        set.tasks[1].traps = vec![CorpusId::new("gamma:MOD-7777")];
+
+        let err = check_targets(&corpus, &set).expect_err("unknown targets rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("alpha:MOD-9999"), "{msg}");
+        assert!(msg.contains("beta:MOD-8888"), "{msg}");
+        assert!(msg.contains("gamma:MOD-7777"), "{msg}");
+    }
 }

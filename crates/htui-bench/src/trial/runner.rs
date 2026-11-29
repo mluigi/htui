@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::corpus::Corpus;
 use crate::run::doc_counts;
-use crate::trial::grader::{TrialArm, grade_task};
+use crate::trial::grader::{TaskGrade, TrialArm, grade_task};
 use crate::trial::report::{
     TRIAL_RESULTS_SCHEMA, TaskRunRecord, ToolCallSummary, TrialMeta, TrialResults,
 };
@@ -135,12 +135,12 @@ pub trait TrialAgent: Send + Sync {
 /// External CLI agent backend for [`CliAgent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentBackend {
-    /// `claude -p <prompt> --output-format text --mcp-config <file> --strict-mcp-config`.
+    /// `claude -p --tools= --mcp-config=<file> --strict-mcp-config --permission-mode bypassPermissions -- <prompt>`.
     Claude {
         /// Optional `--model` override.
         model: Option<String>,
     },
-    /// `agy --dangerously-skip-permissions --output-format text -p <prompt>` (with `HTUI_TRIAL_MCP_CONFIG` in env).
+    /// Reserved variant; `agy` CLI does not support per-session `--mcp-config` isolation and fails fast.
     Agy {
         /// Optional `--model` override.
         model: Option<String>,
@@ -152,18 +152,18 @@ pub enum AgentBackend {
     },
 }
 
-/// [`TrialAgent`] that invokes an external CLI subprocess with an isolated per-task MCP config file.
+/// [`TrialAgent`] that invokes an external CLI subprocess with an isolated per-task MCP config file
+/// and an empty temporary working directory.
 #[derive(Debug, Clone)]
 pub struct CliAgent {
     backend: AgentBackend,
-    work_dir: PathBuf,
 }
 
 impl CliAgent {
-    /// Creates a [`CliAgent`] running in `work_dir`.
+    /// Creates a [`CliAgent`] that runs each task inside a fresh empty temporary working directory.
     #[must_use]
-    pub fn new(backend: AgentBackend, work_dir: PathBuf) -> Self {
-        Self { backend, work_dir }
+    pub fn new(backend: AgentBackend) -> Self {
+        Self { backend }
     }
 }
 
@@ -174,7 +174,7 @@ impl TrialAgent for CliAgent {
             AgentBackend::Claude { model: None } => "claude".to_owned(),
             AgentBackend::Agy { model: Some(m) } => format!("agy:{m}"),
             AgentBackend::Agy { model: None } => "agy".to_owned(),
-            AgentBackend::Custom { command } => format!("custom:{command}"),
+            AgentBackend::Custom { .. } => "custom".to_owned(),
         }
     }
 
@@ -183,24 +183,41 @@ impl TrialAgent for CliAgent {
         req: AgentRequest,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<AgentOutcome>> + Send + '_>> {
         Box::pin(async move {
-            let temp_dir = tempfile::tempdir().context("creating temp dir for MCP config")?;
-            let config_path = temp_dir.path().join("mcp-config.json");
-            let mcp_json = json!({
-                "mcpServers": {
-                    req.mcp.name.clone(): {
-                        "command": req.mcp.command.clone(),
-                        "args": req.mcp.args.clone(),
-                        "env": req.mcp.env.clone(),
-                    }
-                }
-            });
-            write_private_file(
-                &config_path,
-                serde_json::to_string_pretty(&mcp_json)?.as_bytes(),
-            )?;
-            let prompt_path = temp_dir.path().join("prompt.txt");
-            write_private_file(&prompt_path, req.prompt.as_bytes())?;
+            if matches!(self.backend, AgentBackend::Agy { .. }) {
+                anyhow::bail!(
+                    "agy CLI does not support per-session --mcp-config isolation; use --agent claude or --agent custom"
+                );
+            }
+            let prompt_clone = req.prompt.clone();
+            let mcp_clone = req.mcp.clone();
+            let (temp_dir, config_path, prompt_path, work_dir) =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let temp_dir =
+                        tempfile::tempdir().context("creating temp dir for MCP config")?;
+                    let work_dir = temp_dir.path().join("work");
+                    std::fs::create_dir(&work_dir).context("creating isolated work dir")?;
+                    let config_path = temp_dir.path().join("mcp-config.json");
+                    let mcp_json = json!({
+                        "mcpServers": {
+                            mcp_clone.name.clone(): {
+                                "command": mcp_clone.command.clone(),
+                                "args": mcp_clone.args.clone(),
+                                "env": mcp_clone.env.clone(),
+                            }
+                        }
+                    });
+                    write_private_file(
+                        &config_path,
+                        serde_json::to_string_pretty(&mcp_json)?.as_bytes(),
+                    )?;
+                    let prompt_path = temp_dir.path().join("prompt.txt");
+                    write_private_file(&prompt_path, prompt_clone.as_bytes())?;
+                    Ok((temp_dir, config_path, prompt_path, work_dir))
+                })
+                .await
+                .context("joining temp dir task")??;
 
+            let is_custom = matches!(self.backend, AgentBackend::Custom { .. });
             let mut cmd = match &self.backend {
                 AgentBackend::Claude { model } => {
                     let mut c = tokio::process::Command::new("claude");
@@ -210,33 +227,24 @@ impl TrialAgent for CliAgent {
                         .map(|t| format!("mcp__{}__{t}", req.mcp.name))
                         .collect();
                     c.arg("-p")
-                        .arg(&req.prompt)
                         .arg("--output-format")
                         .arg("text")
-                        .arg("--mcp-config")
-                        .arg(&config_path)
+                        .arg("--tools=")
+                        .arg("--disable-slash-commands")
+                        .arg(format!("--mcp-config={}", config_path.display()))
                         .arg("--strict-mcp-config")
                         .arg("--permission-mode")
                         .arg("bypassPermissions");
                     if !allowed.is_empty() {
-                        c.arg("--allowedTools").arg(allowed.join(","));
+                        c.arg(format!("--allowedTools={}", allowed.join(",")));
                     }
                     if let Some(m) = model {
                         c.arg("--model").arg(m);
                     }
+                    c.arg("--").arg(&req.prompt);
                     c
                 }
-                AgentBackend::Agy { model } => {
-                    let mut c = tokio::process::Command::new("agy");
-                    c.arg("--dangerously-skip-permissions")
-                        .arg("--output-format")
-                        .arg("text");
-                    if let Some(m) = model {
-                        c.arg("--model").arg(m);
-                    }
-                    c.arg("-p").arg(&req.prompt);
-                    c
-                }
+                AgentBackend::Agy { .. } => unreachable!("checked above"),
                 AgentBackend::Custom { command } => {
                     let mut c = tokio::process::Command::new("sh");
                     c.arg("-c").arg(command);
@@ -244,7 +252,7 @@ impl TrialAgent for CliAgent {
                 }
             };
 
-            cmd.current_dir(&self.work_dir)
+            cmd.current_dir(&work_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -261,8 +269,12 @@ impl TrialAgent for CliAgent {
                         .collect::<Vec<_>>()
                         .join(","),
                 );
-            for (k, v) in &req.mcp.env {
-                cmd.env(k, v);
+            // Keep HTUI_MCP_TOKEN out of Claude's own environment; Claude's MCP relay child gets
+            // it from mcp-config.json, whereas Custom scripts may inspect env directly.
+            if is_custom {
+                for (k, v) in &req.mcp.env {
+                    cmd.env(k, v);
+                }
             }
 
             let started = Instant::now();
@@ -279,6 +291,7 @@ impl TrialAgent for CliAgent {
                         req.timeout.as_secs()
                     )
                 })??;
+            drop(temp_dir);
             let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -381,8 +394,16 @@ impl<H: WorkerHost> TrialAgent for StubAgent<H> {
             match req.arm {
                 TrialArm::ArmA => {
                     anyhow::ensure!(
-                        !advertised.iter().any(|t| t == "search_concepts"),
-                        "Arm A must not advertise search_concepts"
+                        advertised
+                            == [
+                                "box_profile",
+                                "item_query",
+                                "item_read",
+                                "document_read",
+                                "requirement_query",
+                                "requirement_read",
+                            ],
+                        "unexpected Arm A advertised tools: {advertised:?}"
                     );
                     let page = client.call("item_query", json!({ "limit": 50 })).await?;
                     anyhow::ensure!(!page.is_error, "item_query error: {}", page.text);
@@ -397,13 +418,23 @@ impl<H: WorkerHost> TrialAgent for StubAgent<H> {
                             .next()
                             .unwrap_or(primary.as_str());
                         let key_part = key_part.replace(":DEC:", ":");
-                        let _ = client.call("item_read", json!({ "key": key_part })).await?;
+                        let read_res = client.call("item_read", json!({ "key": key_part })).await?;
+                        anyhow::ensure!(!read_res.is_error, "item_read error: {}", read_res.text);
                     }
                 }
                 TrialArm::ArmB => {
                     anyhow::ensure!(
-                        advertised.iter().any(|t| t == "search_concepts"),
-                        "Arm B must advertise search_concepts"
+                        advertised
+                            == [
+                                "box_profile",
+                                "search_concepts",
+                                "item_query",
+                                "item_read",
+                                "document_read",
+                                "requirement_query",
+                                "requirement_read",
+                            ],
+                        "unexpected Arm B advertised tools: {advertised:?}"
                     );
                     let res = client
                         .call(
@@ -568,7 +599,6 @@ pub async fn run_trial<H: WorkerHost, A: TrialAgent>(
                     Err(err) => {
                         let wall_ms =
                             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let (_, grade) = grade_task(task, "", None);
                         TaskRunRecord {
                             arm,
                             run_index,
@@ -576,7 +606,13 @@ pub async fn run_trial<H: WorkerHost, A: TrialAgent>(
                             class: task.class,
                             raw_output: String::new(),
                             parsed_answer: None,
-                            grade,
+                            grade: TaskGrade {
+                                lenient: false,
+                                strict: false,
+                                trap_hit: false,
+                                parse_error: None,
+                                overridden: None,
+                            },
                             calls,
                             wall_ms,
                             error: Some(format!("{err:#}")),
@@ -589,7 +625,7 @@ pub async fn run_trial<H: WorkerHost, A: TrialAgent>(
     }
 
     let finished_at = Utc::now();
-    let (htui_commit, htui_dirty) = git_head_status();
+    let (htui_commit, htui_dirty) = git_head_status().await;
     Ok(TrialResults {
         schema: TRIAL_RESULTS_SCHEMA,
         meta: TrialMeta {
@@ -633,21 +669,34 @@ fn read_only_scope(user: UserId, workspace_id: WorkspaceId, project_id: ProjectI
     }
 }
 
-fn git_head_status() -> (String, Option<bool>) {
-    let commit = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map_or_else(|| "unknown".to_owned(), |s| s.trim().to_owned());
-    let dirty = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| !o.stdout.is_empty());
-    (commit, dirty)
+async fn git_head_status() -> (String, Option<bool>) {
+    tokio::task::spawn_blocking(|| {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rev = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let Some(commit) = rev else {
+            return ("unknown".to_owned(), None);
+        };
+        let dirty = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_root)
+            .args(["status", "--porcelain"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| !o.stdout.is_empty());
+        (commit, dirty)
+    })
+    .await
+    .unwrap_or_else(|_| ("unknown".to_owned(), None))
 }
 
 #[cfg(test)]
@@ -739,10 +788,18 @@ mod tests {
         assert_eq!(summary.arm_a.overall.n, 36);
         assert_eq!(summary.arm_b.overall.n, 36);
         assert_eq!(summary.arm_b.overall.strict, 36);
-        // Host-counted calls prove Arm A used item_query/item_read and Arm B used search_concepts.
-        assert!(summary.arm_a.calls_by_tool.contains_key("item_query"));
+        // Host-counted calls match exact expected counts per tool.
+        assert_eq!(summary.arm_a.total_calls, 56);
+        assert_eq!(summary.arm_a.calls_by_tool.get("item_query"), Some(&36));
+        assert_eq!(summary.arm_a.calls_by_tool.get("item_read"), Some(&20));
         assert!(!summary.arm_a.calls_by_tool.contains_key("search_concepts"));
-        assert!(summary.arm_b.calls_by_tool.contains_key("search_concepts"));
+        assert_eq!(summary.arm_b.total_calls, 36);
+        assert_eq!(
+            summary.arm_b.calls_by_tool.get("search_concepts"),
+            Some(&36)
+        );
+        assert_eq!(summary.arm_a.error_calls, 0);
+        assert_eq!(summary.arm_b.error_calls, 0);
 
         let dir = tempfile::tempdir().expect("tempdir");
         regrade(
@@ -768,6 +825,7 @@ mod tests {
         use htui_store::embed::{DENSE_DIM, HashEmbedder};
         use htui_store::qdrant_settings::QdrantSettings;
 
+        let _qdrant_turn = htui_store::testkit::qdrant_turn().await;
         let qdrant = std::env::var("HTUI_TEST_QDRANT_URL")
             .ok()
             .filter(|v| !v.trim().is_empty());
@@ -872,6 +930,29 @@ mod tests {
         )
         .await;
 
+        // Also assert real Qdrant search_concepts returns at least one hit for seeded text.
+        let hit_check = if res.is_ok() {
+            let scope = read_only_scope(
+                db.store.this_user(),
+                ws.workspace_id,
+                ws.projects[0].project_id,
+            );
+            let lease = host_b.open(scope).expect("open lease");
+            let mut client = host_b.client(&lease.spec.env[ENV_TOKEN]).expect("client");
+            client.initialize().await.expect("init");
+            let reply = client
+                .call(
+                    "search_concepts",
+                    json!({ "query": "Qdrant shards workspace detach", "limit": 5 }),
+                )
+                .await
+                .expect("search_concepts");
+            let _ = acc_b.take_summary();
+            Some(reply)
+        } else {
+            None
+        };
+
         let _ = cleanup_client.delete_collection(collection.as_str()).await;
 
         let res = res.expect("live run_trial succeeds");
@@ -879,5 +960,137 @@ mod tests {
         let summary = summarize(&res);
         assert_eq!(summary.arm_b.calls_by_tool.get("search_concepts"), Some(&3));
         assert_eq!(summary.arm_b.error_calls, 0);
+
+        let reply = hit_check.expect("hit check ran");
+        assert!(!reply.is_error, "{reply:?}");
+        let parsed: Value = serde_json::from_str(&reply.text).expect("search JSON");
+        let hits = parsed["hits"].as_array().expect("hits array");
+        assert!(!hits.is_empty(), "expected Qdrant hits, got {parsed}");
+    }
+
+    #[tokio::test]
+    async fn cli_agent_custom_executes_in_isolated_dir_and_enforces_timeout() {
+        let (store, ws) = seed_trial_fixture().await;
+        let host = McpHost::new(Backend::memory(store)).expect("host");
+        let lease = host
+            .open(read_only_scope(
+                ids::USER,
+                ws.workspace_id,
+                ws.projects[0].project_id,
+            ))
+            .expect("lease");
+
+        // 1. Custom backend reads HTUI_TRIAL_MCP_CONFIG, sees empty isolated work dir, returns JSON.
+        let agent = CliAgent::new(AgentBackend::Custom {
+            command: r#"test -f "$HTUI_TRIAL_MCP_CONFIG" && test -f "$HTUI_TRIAL_PROMPT_FILE" && test -z "$(ls -A .)" && printf '{"found_ids":["alpha:MOD-1"],"confidence":0.9,"reasoning":"ok"}'"#.to_owned(),
+        });
+        assert_eq!(agent.label(), "custom");
+        let req = AgentRequest {
+            prompt: "find alpha:MOD-1".to_owned(),
+            mcp: lease.spec.clone(),
+            advertised_tools: lease.tools.clone(),
+            arm: TrialArm::ArmA,
+            task_id: "t01".to_owned(),
+            timeout: Duration::from_secs(10),
+        };
+        let out = agent.run_task(req).await.expect("custom runs");
+        assert!(out.raw_output.contains("alpha:MOD-1"), "{out:?}");
+
+        // 2. Timeout enforcement.
+        let sleeper = CliAgent::new(AgentBackend::Custom {
+            command: "sleep 5".to_owned(),
+        });
+        let err = sleeper
+            .run_task(AgentRequest {
+                prompt: "slow".to_owned(),
+                mcp: lease.spec.clone(),
+                advertised_tools: lease.tools.clone(),
+                arm: TrialArm::ArmA,
+                task_id: "t01".to_owned(),
+                timeout: Duration::from_millis(50),
+            })
+            .await
+            .expect_err("must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        // 3. Agy backend fails fast with explicit unsupported message.
+        let agy = CliAgent::new(AgentBackend::Agy { model: None });
+        let err = agy
+            .run_task(AgentRequest {
+                prompt: "x".to_owned(),
+                mcp: lease.spec.clone(),
+                advertised_tools: lease.tools.clone(),
+                arm: TrialArm::ArmA,
+                task_id: "t01".to_owned(),
+                timeout: Duration::from_secs(5),
+            })
+            .await
+            .expect_err("agy unsupported");
+        assert!(err.to_string().contains("does not support"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn run_trial_records_exec_error_without_double_counting_parse_error() {
+        struct FailingAgent;
+        impl TrialAgent for FailingAgent {
+            fn label(&self) -> String {
+                "failing".to_owned()
+            }
+            fn run_task(
+                &self,
+                _req: AgentRequest,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<AgentOutcome>> + Send + '_>>
+            {
+                Box::pin(async { anyhow::bail!("agent crashed") })
+            }
+        }
+
+        let (store, ws) = seed_trial_fixture().await;
+        let corpus = build_from_store(&store, &ws).await.expect("corpus");
+        let mut frozen = read_verified(std::path::Path::new(DEFAULT_TRIAL_FILE)).expect("tasks");
+        frozen.set.tasks.truncate(1);
+
+        let acc_a = Arc::new(CallAccumulator::new());
+        let host_a = Arc::new(
+            McpHost::new(Backend::memory(store.clone()))
+                .expect("host_a")
+                .with_observer(Arc::clone(&acc_a) as Arc<dyn CallObserver>),
+        );
+        let acc_b = Arc::new(CallAccumulator::new());
+        let host_b = Arc::new(
+            McpHost::new(Backend::memory(store))
+                .expect("host_b")
+                .with_observer(Arc::clone(&acc_b) as Arc<dyn CallObserver>),
+        );
+        let config = TrialRunConfig {
+            workspace_label: "fixture:platform".to_owned(),
+            runs_per_arm: 1,
+            timeout: Duration::from_secs(5),
+            user: ids::USER,
+            workspace_id: ws.workspace_id,
+            anchor_project_id: ws.projects[0].project_id,
+            workspace_slug: ws.slug.clone(),
+        };
+        let res = run_trial(
+            &config,
+            ArmHost {
+                host: &host_a,
+                observer: &acc_a,
+            },
+            ArmHost {
+                host: &host_b,
+                observer: &acc_b,
+            },
+            &frozen,
+            &corpus,
+            &FailingAgent,
+        )
+        .await
+        .expect("run_trial completes with recorded errors");
+        let summary = summarize(&res);
+        assert_eq!(summary.arm_a.overall.exec_errors, 1);
+        assert_eq!(summary.arm_a.overall.parse_errors, 0);
+        assert_eq!(summary.arm_b.overall.exec_errors, 1);
+        assert_eq!(summary.arm_b.overall.parse_errors, 0);
     }
 }

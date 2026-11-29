@@ -151,7 +151,13 @@ isolated per-task `htui-mcp` sessions:
 - **Task sets & >1-read fixture**: `crates/htui-bench/queries/trial-workspace-fixture.json` (18 tasks:
   7 duplicate-check, 6 vocabulary-mismatch, 5 none-exists, hash-frozen with `.sha256`) runs against
   `seed_trial_fixture()` (3 member projects `alpha`, `beta`, `gamma` + `@platform`, 136 items —
-  exceeding `ITEM_QUERY_LIMIT_MAX = 50` and `READ_BUDGET = 48 KiB`).
+  exceeding a single `item_query` page of `ITEM_QUERY_LIMIT_MAX = 50` and requiring > `READ_BUDGET = 48 KiB`
+  across item-by-item `item_read` JSON responses).
+- **Agent isolation**: `--agent claude` disables built-in tools (`--tools=`, `--strict-mcp-config`,
+  `--disable-slash-commands`) and runs inside an empty temporary directory so it answers strictly
+  from the `htui` MCP tools. `--agent custom --agent-cmd ...` runs a wrapper receiving
+  `HTUI_TRIAL_MCP_CONFIG` / `HTUI_TRIAL_PROMPT_FILE`. (`--agent agy` is rejected because `agy` CLI
+  lacks per-session `--mcp-config` isolation.)
 - **Grading & host-counted calls**: agents return `{"found_ids": [...], "confidence": 0.0..1.0,
   "reasoning": "..."}` (raw JSON or fenced block). `McpHost::with_observer` counts every `tools/call`
   on the host side. Results are graded deterministically (lenient, strict, trap hits) across `--runs`

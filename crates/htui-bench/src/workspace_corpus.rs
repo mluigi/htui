@@ -484,7 +484,8 @@ fn select_workspace<'a>(
     bail!("unknown workspace {selector:?}; available workspaces: {available}")
 }
 
-fn redact_connect_error(message: &str, dsn: &str) -> anyhow::Error {
+/// Formats a Postgres connection failure while redacting any DSN, username, or password.
+pub fn redact_connect_error(message: &str, dsn: &str) -> anyhow::Error {
     let lower = message.to_ascii_lowercase();
     if lower.contains("configuration")
         || lower.contains("invalid url")

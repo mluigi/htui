@@ -100,7 +100,8 @@ pub struct TaskGrade {
     pub overridden: Option<String>,
 }
 
-/// Extracts and validates an [`AgentAnswer`] from raw agent text or a fenced JSON code block.
+/// Extracts and validates an [`AgentAnswer`] from raw agent text, a fenced JSON code block, or
+/// a trailing JSON object following prose.
 ///
 /// # Errors
 ///
@@ -111,16 +112,16 @@ pub fn parse_agent_answer(raw: &str) -> Result<AgentAnswer, String> {
     if trimmed.is_empty() {
         return Err("agent output is empty".to_owned());
     }
-    let parsed = match serde_json::from_str::<AgentAnswer>(trimmed) {
-        Ok(answer) => answer,
-        Err(direct_err) => {
-            if let Some(block) = extract_last_fenced_block(trimmed) {
-                serde_json::from_str::<AgentAnswer>(block)
-                    .map_err(|err| format!("invalid JSON inside fenced block: {err}"))?
-            } else {
-                return Err(format!("could not parse AgentAnswer JSON: {direct_err}"));
-            }
-        }
+    let parsed = if let Ok(answer) = serde_json::from_str::<AgentAnswer>(trimmed) {
+        answer
+    } else if let Some(answer) = parse_fenced_blocks(trimmed) {
+        answer
+    } else if let Some(answer) = parse_trailing_json_object(trimmed) {
+        answer
+    } else {
+        let err =
+            serde_json::from_str::<AgentAnswer>(trimmed).expect_err("direct parse already failed");
+        return Err(format!("could not parse AgentAnswer JSON: {err}"));
     };
     if !parsed.confidence.is_finite() || !(0.0..=1.0).contains(&parsed.confidence) {
         return Err(format!(
@@ -131,8 +132,9 @@ pub fn parse_agent_answer(raw: &str) -> Result<AgentAnswer, String> {
     Ok(parsed)
 }
 
-fn extract_last_fenced_block(text: &str) -> Option<&str> {
-    let mut best: Option<&str> = None;
+fn parse_fenced_blocks(text: &str) -> Option<AgentAnswer> {
+    let mut json_tagged = Vec::new();
+    let mut plain = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find("```") {
         let after_ticks = &rest[open + 3..];
@@ -144,12 +146,32 @@ fn extract_last_fenced_block(text: &str) -> Option<&str> {
         let Some(close) = body_start.find("```") else {
             break;
         };
-        if header.is_empty() || header.eq_ignore_ascii_case("json") {
-            best = Some(body_start[..close].trim());
+        let block = body_start[..close].trim();
+        if header.eq_ignore_ascii_case("json") {
+            json_tagged.push(block);
+        } else if header.is_empty() {
+            plain.push(block);
         }
         rest = &body_start[close + 3..];
     }
-    best
+    for candidate in json_tagged.into_iter().rev().chain(plain.into_iter().rev()) {
+        if let Ok(answer) = serde_json::from_str::<AgentAnswer>(candidate) {
+            return Some(answer);
+        }
+    }
+    None
+}
+
+fn parse_trailing_json_object(text: &str) -> Option<AgentAnswer> {
+    let end = text.rfind('}')?;
+    let slice = &text[..=end];
+    for (idx, ch) in slice.rmatch_indices('{') {
+        if let Ok(answer) = serde_json::from_str::<AgentAnswer>(&slice[idx..]) {
+            return Some(answer);
+        }
+        let _ = ch;
+    }
+    None
 }
 
 /// Reads and validates a `grades-override.json` file.
@@ -309,6 +331,22 @@ mod tests {
         assert_eq!(
             parse_agent_answer(fenced).expect("fenced").found_ids.len(),
             0
+        );
+
+        let trailing = "I checked alpha:MOD-1.\n\n{\"found_ids\": [\"alpha:MOD-1\"], \"confidence\": 0.85, \"reasoning\": \"matched\"}";
+        assert_eq!(
+            parse_agent_answer(trailing)
+                .expect("trailing json")
+                .found_ids,
+            vec!["alpha:MOD-1"]
+        );
+
+        let json_then_plain_fence = "```json\n{\"found_ids\": [\"beta:MOD-2\"], \"confidence\": 0.9, \"reasoning\": \"ok\"}\n```\n\nNotes:\n```\nplain text\n```";
+        assert_eq!(
+            parse_agent_answer(json_then_plain_fence)
+                .expect("json fence wins over later plain non-json fence")
+                .found_ids,
+            vec!["beta:MOD-2"]
         );
 
         assert!(parse_agent_answer("   ").is_err());

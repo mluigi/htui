@@ -1,13 +1,13 @@
-//! Multi-project workspace fixture (`platform` with 135+ items across `alpha`, `beta`,
-//! `gamma`, and `@platform`) designed so the backlog does not fit one `item_query` page or one
-//! `READ_BUDGET`.
+//! Multi-project workspace fixture (`platform` with 136 items across `alpha`, `beta`, `gamma`,
+//! and `@platform`) designed so the backlog exceeds a single `item_query` page
+//! (`ITEM_QUERY_LIMIT_MAX = 50`) and serialized item reads across all items exceed `READ_BUDGET`
+//! (`48 KiB`).
 
 use std::collections::HashMap;
 
-use chrono::Utc;
 use htui_core::fixtures::{DemoData, demo_data, ids};
 use htui_core::model::{
-    DocumentId, Item, ItemKind, ItemKindId, NewDocument, NewItem, NewItemKind, NewNote,
+    DocumentId, Item, ItemId, ItemKind, ItemKindId, NewDocument, NewItem, NewItemKind, NewNote,
     NewOwnerDocument, NewProject, NewRequirement, NewRequirementArea, NewWorkspace, NoteId,
     Priority, ProjectId, ProjectRef, RequirementAreaId, RequirementId, Resolution, UserId,
     WorkspaceId, WorkspaceProject, WorkspaceSummary,
@@ -88,7 +88,7 @@ async fn mint_item<S: WriteStore>(
 ) -> Item {
     store
         .mint_item(NewItem {
-            id: ItemIdSeed::next(),
+            id: ItemId::new(),
             project_id,
             kind_id,
             title: title.to_owned(),
@@ -103,14 +103,6 @@ async fn mint_item<S: WriteStore>(
         })
         .await
         .expect("mint item")
-}
-
-struct ItemIdSeed;
-
-impl ItemIdSeed {
-    fn next() -> htui_core::model::ItemId {
-        htui_core::model::ItemId::new()
-    }
 }
 
 /// Seeds the 3-project 136-item trial fixture into any [`WriteStore`] (`MemStore` or `PgStore`).
@@ -212,7 +204,7 @@ pub(crate) async fn seed_trial_into<S: WriteStore>(
             body.to_owned()
         } else {
             format!(
-                "{body} Partition {idx:02} verifies checksums, page alignment, and catalog pruning."
+                "{body} Partition {idx:02} verifies checksums, page alignment, snapshot manifests, and catalog pruning across multi-tenant shards."
             )
         };
         alpha_items.push(
@@ -284,7 +276,9 @@ pub(crate) async fn seed_trial_into<S: WriteStore>(
         let full_body = if matches!(idx, 1 | 2 | 3 | 5) {
             body.to_owned()
         } else {
-            format!("{body} Slot {idx:02} enforces fair scheduling across tenant worker queues.")
+            format!(
+                "{body} Slot {idx:02} enforces fair scheduling, heartbeat expiry checks, and retry backoff budgets across tenant worker queues."
+            )
         };
         beta_items.push(
             mint_item(
@@ -359,7 +353,7 @@ pub(crate) async fn seed_trial_into<S: WriteStore>(
             body.to_owned()
         } else {
             format!(
-                "{body} Surface {idx:02} keeps terminal rendering responsive over slow SSH links."
+                "{body} Surface {idx:02} keeps terminal rendering, keymap dispatch, and status notifications responsive over slow SSH links."
             )
         };
         gamma_items.push(
@@ -564,18 +558,12 @@ pub(crate) async fn seed_trial_into<S: WriteStore>(
     }
 }
 
-/// Ensures `Utc::now()` stays callable in future fixture extensions without unused-import churn.
-#[allow(dead_code)]
-fn _now() -> chrono::DateTime<Utc> {
-    Utc::now()
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use htui_core::model::{ReachProject, ReadReach};
-    use htui_core::reads::{ITEM_QUERY_LIMIT_MAX, ItemQuery, item_query};
+    use htui_core::reads::{ITEM_QUERY_LIMIT_MAX, ItemQuery, READ_BUDGET, item_query, item_read};
     use htui_core::store::ReadStore as _;
 
     use super::*;
@@ -632,6 +620,19 @@ mod tests {
         assert!(
             page.next_cursor.is_some(),
             "fixture must require multiple item_query pages"
+        );
+
+        // Full item-by-item `item_read` JSON across the 136 seeded items exceeds READ_BUDGET (48 KiB).
+        let mut total_read_bytes = 0_usize;
+        for item in &corpus.items {
+            let detail = item_read(&store, &reach, item.id, None)
+                .await
+                .expect("item_read");
+            total_read_bytes += serde_json::to_vec(&detail).expect("json").len();
+        }
+        assert!(
+            total_read_bytes > READ_BUDGET,
+            "total item_read bytes {total_read_bytes} should exceed READ_BUDGET ({READ_BUDGET})"
         );
 
         let frozen = read_verified(Path::new(DEFAULT_TRIAL_FILE)).expect("frozen fixture tasks");

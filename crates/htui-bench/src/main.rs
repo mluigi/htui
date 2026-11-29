@@ -507,9 +507,26 @@ async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
             results_path.display()
         );
     }
+    if args.runs == 0 {
+        bail!("--runs must be >= 1");
+    }
     if !args.set.fixture && args.set.workspace.is_none() {
         bail!("pass either --fixture or --workspace <SLUG>");
     }
+    if matches!(args.agent, TrialAgentKind::Agy) {
+        bail!(
+            "agy CLI does not support per-session --mcp-config isolation; use --agent claude or --agent custom"
+        );
+    }
+    if matches!(args.agent, TrialAgentKind::Custom) && args.agent_cmd.is_none() {
+        bail!("--agent-cmd is required when --agent custom");
+    }
+    if let Some(coll) = &args.collection
+        && !coll.starts_with("htui_bench")
+    {
+        bail!("--collection {coll:?} must start with \"htui_bench\"");
+    }
+
     let frozen = trial_tasks::read_verified(&args.set.tasks)?;
     let qdrant_url = resolve(
         args.qdrant_url,
@@ -522,34 +539,20 @@ async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
     let api_key = std::env::var("HTUI_BENCH_QDRANT_API_KEY").ok();
     let qdrant_settings = QdrantSettings::new(url, api_key);
     let self_bin = std::env::current_exe().context("resolving htui-bench binary path")?;
-    let work_dir = std::env::current_dir().context("resolving current working directory")?;
+    let agent_opts = TrialAgentOpts {
+        kind: args.agent,
+        cmd: args.agent_cmd,
+        model: args.model,
+        self_bin: &self_bin,
+        qdrant: &qdrant_settings,
+    };
 
     let results = if args.set.fixture {
         let (store, ws) = seed_trial_fixture().await;
         let corpus = workspace_corpus::build_from_store(&store, &ws).await?;
-        trial_tasks::check_targets(&corpus, &frozen.set)?;
         let collection = args
             .collection
             .unwrap_or_else(|| run::collection_name("trial_fixture_platform"));
-        let embedder = run::load_embedder().await?;
-        let qdrant_store =
-            index_trial_collection(&qdrant_settings, &collection, embedder, &corpus).await?;
-
-        let acc_a = Arc::new(CallAccumulator::new());
-        let host_a = Arc::new(
-            McpHost::new(htui_store::Backend::memory(store.clone()))
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_binary(self_bin.clone())
-                .with_observer(Arc::clone(&acc_a) as Arc<dyn CallObserver>),
-        );
-        let acc_b = Arc::new(CallAccumulator::new());
-        let host_b = Arc::new(
-            McpHost::new(htui_store::Backend::memory(store))
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_binary(self_bin)
-                .with_search(Arc::new(BenchConceptSearch::new(qdrant_store)))
-                .with_observer(Arc::clone(&acc_b) as Arc<dyn CallObserver>),
-        );
         let config = TrialRunConfig {
             workspace_label: format!("fixture:{}", ws.slug),
             runs_per_arm: args.runs,
@@ -559,22 +562,13 @@ async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
             anchor_project_id: ws.projects[0].project_id,
             workspace_slug: ws.slug,
         };
-        dispatch_trial_agent(
-            args.agent,
-            args.agent_cmd,
-            args.model,
-            work_dir,
+        run_trial_for_backend(
+            htui_store::Backend::memory(store),
+            &collection,
             &config,
-            ArmHost {
-                host: &host_a,
-                observer: &acc_a,
-            },
-            ArmHost {
-                host: &host_b,
-                observer: &acc_b,
-            },
             &frozen,
             &corpus,
+            &agent_opts,
         )
         .await?
     } else {
@@ -586,7 +580,7 @@ async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
         let dsn = resolve_source_dsn(args.set.source_database_url, None)?;
         let pg = PgStore::connect_read_only(&dsn, None, Duration::from_secs(10))
             .await
-            .map_err(|_| anyhow::anyhow!("connecting read-only to source Postgres failed"))?;
+            .map_err(|err| workspace_corpus::redact_connect_error(&err.to_string(), &dsn))?;
         let workspaces = pg.workspaces().await.context("listing workspaces")?;
         let ws = workspaces
             .into_iter()
@@ -598,29 +592,9 @@ async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
             .map(|p| p.project_id)
             .with_context(|| format!("workspace {} has no member projects", ws.slug))?;
         let corpus = workspace_corpus::build_from_store(&pg, &ws).await?;
-        trial_tasks::check_targets(&corpus, &frozen.set)?;
         let collection = args
             .collection
             .unwrap_or_else(|| run::collection_name(&format!("trial_ws_{}", ws.slug)));
-        let embedder = run::load_embedder().await?;
-        let qdrant_store =
-            index_trial_collection(&qdrant_settings, &collection, embedder, &corpus).await?;
-
-        let acc_a = Arc::new(CallAccumulator::new());
-        let host_a = Arc::new(
-            McpHost::new(pg.clone())
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_binary(self_bin.clone())
-                .with_observer(Arc::clone(&acc_a) as Arc<dyn CallObserver>),
-        );
-        let acc_b = Arc::new(CallAccumulator::new());
-        let host_b = Arc::new(
-            McpHost::new(pg)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .with_binary(self_bin)
-                .with_search(Arc::new(BenchConceptSearch::new(qdrant_store)))
-                .with_observer(Arc::clone(&acc_b) as Arc<dyn CallObserver>),
-        );
         let config = TrialRunConfig {
             workspace_label: format!("workspace:{}", ws.slug),
             runs_per_arm: args.runs,
@@ -630,24 +604,7 @@ async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
             anchor_project_id,
             workspace_slug: ws.slug,
         };
-        dispatch_trial_agent(
-            args.agent,
-            args.agent_cmd,
-            args.model,
-            work_dir,
-            &config,
-            ArmHost {
-                host: &host_a,
-                observer: &acc_a,
-            },
-            ArmHost {
-                host: &host_b,
-                observer: &acc_b,
-            },
-            &frozen,
-            &corpus,
-        )
-        .await?
+        run_trial_for_backend(pg, &collection, &config, &frozen, &corpus, &agent_opts).await?
     };
 
     write_trial(&results, &args.out)?;
@@ -665,38 +622,71 @@ async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_trial_agent<H: htui_core::store::WorkerHost>(
-    agent_kind: TrialAgentKind,
-    agent_cmd: Option<String>,
+struct TrialAgentOpts<'a> {
+    kind: TrialAgentKind,
+    cmd: Option<String>,
     model: Option<String>,
-    work_dir: PathBuf,
+    self_bin: &'a std::path::Path,
+    qdrant: &'a QdrantSettings,
+}
+
+async fn run_trial_for_backend<H: htui_core::store::WorkerHost>(
+    worker_host: H,
+    collection: &str,
     config: &TrialRunConfig,
-    arm_a: ArmHost<'_, H>,
-    arm_b: ArmHost<'_, H>,
     frozen: &trial_tasks::FrozenTrialTasks,
     corpus: &corpus::Corpus,
+    opts: &TrialAgentOpts<'_>,
 ) -> anyhow::Result<TrialResults> {
-    match agent_kind {
+    trial_tasks::check_targets(corpus, &frozen.set)?;
+    let embedder = run::load_embedder().await?;
+    let qdrant_store = index_trial_collection(opts.qdrant, collection, embedder, corpus).await?;
+
+    let acc_a = Arc::new(CallAccumulator::new());
+    let host_a = Arc::new(
+        McpHost::new(worker_host.clone())
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_binary(opts.self_bin.to_path_buf())
+            .with_observer(Arc::clone(&acc_a) as Arc<dyn CallObserver>),
+    );
+    let acc_b = Arc::new(CallAccumulator::new());
+    let host_b = Arc::new(
+        McpHost::new(worker_host)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .with_binary(opts.self_bin.to_path_buf())
+            .with_search(Arc::new(BenchConceptSearch::new(qdrant_store)))
+            .with_observer(Arc::clone(&acc_b) as Arc<dyn CallObserver>),
+    );
+    let arm_a = ArmHost {
+        host: &host_a,
+        observer: &acc_a,
+    };
+    let arm_b = ArmHost {
+        host: &host_b,
+        observer: &acc_b,
+    };
+    match opts.kind {
         TrialAgentKind::Stub => {
-            let agent = StubAgent::new(
-                Arc::clone(arm_a.host),
-                Arc::clone(arm_b.host),
-                &frozen.set.tasks,
-            );
+            let agent = StubAgent::new(Arc::clone(&host_a), Arc::clone(&host_b), &frozen.set.tasks);
             run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
         }
         TrialAgentKind::Claude => {
-            let agent = CliAgent::new(AgentBackend::Claude { model }, work_dir);
+            let agent = CliAgent::new(AgentBackend::Claude {
+                model: opts.model.clone(),
+            });
             run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
         }
         TrialAgentKind::Agy => {
-            let agent = CliAgent::new(AgentBackend::Agy { model }, work_dir);
-            run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
+            bail!(
+                "agy CLI does not support per-session --mcp-config isolation; use --agent claude or --agent custom"
+            )
         }
         TrialAgentKind::Custom => {
-            let command = agent_cmd.context("--agent-cmd is required when --agent custom")?;
-            let agent = CliAgent::new(AgentBackend::Custom { command }, work_dir);
+            let command = opts
+                .cmd
+                .clone()
+                .context("--agent-cmd is required when --agent custom")?;
+            let agent = CliAgent::new(AgentBackend::Custom { command });
             run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
         }
     }

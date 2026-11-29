@@ -252,3 +252,134 @@ pub async fn index_trial_collection<E: DenseEmbedder>(
     }
     Ok(Arc::new(store))
 }
+
+#[cfg(test)]
+mod tests {
+    use htui_core::model::{
+        DocumentId, EventKind, EventRole, ItemId, MemoryEntryId, MemoryKind, MemoryScope,
+        MemorySource, NoteId, ProjectId, RequirementId, RequirementState, Resolution, RunId,
+        StepId,
+    };
+    use htui_store::embed::{DENSE_DIM, HashEmbedder};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn index_trial_collection_refuses_non_bench_prefix() {
+        let settings = QdrantSettings::new(
+            htui_core::qdrant::QdrantUrl::parse("http://127.0.0.1:1").expect("url"),
+            None,
+        );
+        let corpus = Corpus {
+            corpus_ref: "test".to_owned(),
+            commit: None,
+            projects: Vec::new(),
+            docs: Vec::new(),
+            items: Vec::new(),
+            documents: Vec::new(),
+            requirements: Vec::new(),
+            owner_documents: Vec::new(),
+            notes: Vec::new(),
+            transcripts: Vec::new(),
+            resolver: crate::types::HitResolver::default(),
+        };
+        let err = index_trial_collection(
+            &settings,
+            "htui_concepts_v2",
+            HashEmbedder::new(DENSE_DIM),
+            &corpus,
+        )
+        .await
+        .expect_err("must refuse non-htui_bench collection");
+        assert!(err.to_string().contains("htui_bench"), "{err}");
+    }
+
+    #[test]
+    fn concept_hit_maps_all_valid_point_types_and_rejects_mismatches() {
+        let project_id = ProjectId::new();
+        let make_hit = |point_type, owner, about| Hit {
+            point_type,
+            owner,
+            project_id,
+            key: "MOD-1".to_owned(),
+            document: None,
+            resolution: Some(Resolution::Rejected),
+            state: Some(RequirementState::Active),
+            score: 0.75,
+            snippet: "snippet".to_owned(),
+            about,
+        };
+
+        let item =
+            concept_hit(make_hit(PointType::Item, Owner::Item(ItemId::new()), None)).expect("item");
+        assert_eq!(item.point_type, ConceptType::Item);
+        assert_eq!(item.owner_kind, OwnerKind::Item);
+        assert_eq!(item.resolution.as_deref(), Some("rejected"));
+
+        let doc = concept_hit(make_hit(
+            PointType::Document,
+            Owner::Document(DocumentId::new()),
+            None,
+        ))
+        .expect("owner doc");
+        assert_eq!(doc.point_type, ConceptType::Document);
+        assert_eq!(doc.owner_kind, OwnerKind::Project);
+
+        let req = concept_hit(make_hit(
+            PointType::Requirement,
+            Owner::Requirement(RequirementId::new()),
+            None,
+        ))
+        .expect("req");
+        assert_eq!(req.point_type, ConceptType::Requirement);
+        assert_eq!(req.owner_kind, OwnerKind::Requirement);
+
+        let note = concept_hit(make_hit(
+            PointType::Note,
+            Owner::Note(NoteId::new()),
+            Some(HitAbout::Note {
+                item: ItemId::new(),
+                by_step: Some(StepId::new()),
+            }),
+        ))
+        .expect("note");
+        assert_eq!(note.point_type, ConceptType::Note);
+        assert_eq!(note.owner_kind, OwnerKind::Item);
+
+        let tx = concept_hit(make_hit(
+            PointType::Transcript,
+            Owner::Step(StepId::new()),
+            Some(HitAbout::Transcript {
+                item: ItemId::new(),
+                run: RunId::new(),
+                step: StepId::new(),
+                phase: "plan".to_owned(),
+                seq: 2,
+                kind: EventKind::AssistantText,
+                role: EventRole::Agent,
+            }),
+        ))
+        .expect("transcript");
+        assert_eq!(tx.point_type, ConceptType::Transcript);
+        assert_eq!(tx.owner_kind, OwnerKind::Item);
+
+        let mem = concept_hit(make_hit(
+            PointType::Memory,
+            Owner::Memory(MemoryEntryId::new()),
+            Some(HitAbout::Memory {
+                kind: MemoryKind::Gotcha,
+                scope: MemoryScope::Project,
+                source: MemorySource::Run,
+                trust: "model-written".to_owned(),
+                subject: "subj".to_owned(),
+                body: "body".to_owned(),
+            }),
+        ))
+        .expect("memory");
+        assert_eq!(mem.point_type, ConceptType::Memory);
+        assert_eq!(mem.owner_kind, OwnerKind::Project);
+
+        // Mismatched owner/about returns None.
+        assert!(concept_hit(make_hit(PointType::Note, Owner::Item(ItemId::new()), None)).is_none());
+    }
+}
