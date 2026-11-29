@@ -379,6 +379,9 @@ pub fn doc_counts(corpus: &Corpus) -> BTreeMap<String, usize> {
             DocKind::OpenItem => "open_item",
             DocKind::Requirement => "requirement",
             DocKind::Decision => "decision",
+            DocKind::OwnerDocument => "owner_document",
+            DocKind::Note => "note",
+            DocKind::Transcript => "transcript",
         };
         *counts.entry(kind.to_owned()).or_default() += 1;
     }
@@ -394,8 +397,19 @@ fn note(line: &str) {
 fn note_corpus(corpus: &Corpus) {
     let counts = doc_counts(corpus);
     let count = |kind: &str| counts.get(kind).copied().unwrap_or_default();
+    let mut extra = String::new();
+    for (key, label) in [
+        ("owner_document", "owner docs"),
+        ("note", "notes"),
+        ("transcript", "transcripts"),
+    ] {
+        let n = count(key);
+        if n > 0 {
+            extra.push_str(&format!(", {n} {label}"));
+        }
+    }
     note(&format!(
-        "corpus {} ({}): {} open items, {} requirements, {} decisions, {} documents",
+        "corpus {} ({}): {} open items, {} requirements, {} decisions{extra}, {} documents",
         corpus.corpus_ref,
         corpus.commit.as_deref().unwrap_or("work tree"),
         count("open_item"),
@@ -671,11 +685,11 @@ async fn measure<E: DenseEmbedder>(
     })
 }
 
-/// The bench's search: the one synthetic project, no filters.
+/// The bench's search: the corpus's projects, no filters.
 fn search_query(corpus: &Corpus, text: &str, limit: u64) -> SearchQuery {
     SearchQuery {
         text: text.to_owned(),
-        projects: vec![corpus.project],
+        projects: corpus.projects.clone(),
         types: vec![],
         statuses: vec![],
         resolutions: vec![],

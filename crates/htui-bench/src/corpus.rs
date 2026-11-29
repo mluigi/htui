@@ -9,15 +9,19 @@ use std::process::Command;
 use anyhow::{Context as _, bail};
 use chrono::{DateTime, Utc};
 use htui_core::model::{
-    Document, DocumentId, Item, ItemId, ItemKindId, Priority, ProjectId, Requirement,
-    RequirementAreaId, RequirementId, RequirementState, Resolution, Status, UserId,
+    Document, DocumentId, Item, ItemId, ItemKindId, Note, OwnerDocument, Priority, Project,
+    ProjectId, Requirement, RequirementAreaId, RequirementId, RequirementState, Resolution,
+    SessionEvent, Status, StepTranscript, UserId,
 };
 use htui_store::vector::{ConceptPoint, PointType};
-use htui_store::vector_sync::{document_points, item_point, requirement_point};
+use htui_store::vector_sync::{
+    document_points, item_point, note_points, owner_document_points, requirement_point,
+    transcript_points,
+};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::types::{CorpusDoc, CorpusId, DECISION_PREFIX, DocKind};
+use crate::types::{CorpusDoc, CorpusId, DECISION_PREFIX, DocKind, HitResolver};
 
 /// ANA-37's corpus commit.
 pub const DEFAULT_PIN: &str = "d15e9fea";
@@ -83,20 +87,28 @@ pub struct DecisionHeader {
 /// The corpus: documents for L, G and the query targets; rows for H and the point builders.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Corpus {
-    /// As requested: a rev, or [`WORKTREE`].
+    /// As requested: a rev, a work tree, or `workspace:<slug>`.
     pub corpus_ref: String,
-    /// Resolved commit; `None` for the work tree.
+    /// Resolved commit; `None` for the work tree or a workspace corpus.
     pub commit: Option<String>,
-    /// The one synthetic project (`bench_uuid("project")`).
-    pub project: ProjectId,
-    /// Open items in file order, then requirements in file order, then decisions in path order.
+    /// Projects searched by Qdrant (`scope_row` first when a workspace corpus).
+    pub projects: Vec<ProjectId>,
+    /// Open items in order, then requirements, decisions, owner docs, notes, transcripts.
     pub docs: Vec<CorpusDoc>,
     /// Open items, then decision items, in `docs` order.
     pub items: Vec<Item>,
     /// In `docs` order.
     pub requirements: Vec<Requirement>,
-    /// One `summary` per decision item, in the same order.
+    /// One `summary` per decision item (M1), or latest item documents (M2).
     pub documents: Vec<Document>,
+    /// Latest owner documents per `(project, kind)` with their owner project row (M2).
+    pub owner_documents: Vec<(Project, OwnerDocument)>,
+    /// Indexable notes with their owning item's key and project ID (M2).
+    pub notes: Vec<(String, ProjectId, Note)>,
+    /// Indexable transcript events with their owning item's key and step metadata (M2).
+    pub transcripts: Vec<(String, StepTranscript, SessionEvent)>,
+    /// Row-ID to [`CorpusId`] mapping for multi-project corpora (empty for M1 git corpora).
+    pub resolver: HitResolver,
 }
 
 /// Points by type.
@@ -106,8 +118,14 @@ pub struct PointCounts {
     pub item: usize,
     /// Requirement points.
     pub requirement: usize,
-    /// Document (section) points.
+    /// Document (section) points, including owner documents.
     pub document: usize,
+    /// Note (section) points (M2).
+    #[serde(default)]
+    pub note: usize,
+    /// Transcript event (section) points (M2).
+    #[serde(default)]
+    pub transcript: usize,
 }
 
 impl Corpus {
@@ -121,9 +139,10 @@ impl Corpus {
         self.docs.iter().find(|doc| &doc.id == id)
     }
 
-    /// `item_point` for every item, `document_points(item, doc)` for every summary,
-    /// `requirement_point` for every requirement, in that order; `htui_store::vector_sync`
-    /// unchanged (P3).
+    /// `item_point` for every item, `document_points(item, doc)` for every item document,
+    /// `owner_document_points(owner, doc)` for every owner document, `requirement_point` for every
+    /// requirement, `note_points` for every note, and `transcript_points` for every transcript
+    /// event; `htui_store::vector_sync` unchanged (P3 / D2).
     pub fn points(&self) -> Vec<ConceptPoint> {
         let items: HashMap<ItemId, &Item> = self.items.iter().map(|item| (item.id, item)).collect();
         let mut points: Vec<ConceptPoint> = self.items.iter().map(item_point).collect();
@@ -132,7 +151,16 @@ impl Corpus {
                 points.extend(document_points(item, document));
             }
         }
+        for (owner, doc) in &self.owner_documents {
+            points.extend(owner_document_points(owner, doc));
+        }
         points.extend(self.requirements.iter().map(requirement_point));
+        for (key, project, note) in &self.notes {
+            points.extend(note_points(key, *project, note));
+        }
+        for (key, step, event) in &self.transcripts {
+            points.extend(transcript_points(key, step, event));
+        }
         points
     }
 
@@ -144,8 +172,10 @@ impl Corpus {
                 PointType::Item => counts.item += 1,
                 PointType::Requirement => counts.requirement += 1,
                 PointType::Document => counts.document += 1,
-                // The bench corpus builds item, document and requirement points only.
-                PointType::Note | PointType::Transcript | PointType::Memory => {}
+                PointType::Note => counts.note += 1,
+                PointType::Transcript => counts.transcript += 1,
+                // Memory measurements belong to MOD-169.
+                PointType::Memory => {}
             }
         }
         counts
@@ -411,11 +441,15 @@ pub fn build_from_sources(corpus_ref: &str, sources: Sources) -> anyhow::Result<
     Ok(Corpus {
         corpus_ref: corpus_ref.to_owned(),
         commit: sources.commit,
-        project: rows.project,
+        projects: vec![rows.project],
         docs,
         items,
         requirements,
         documents,
+        owner_documents: Vec::new(),
+        notes: Vec::new(),
+        transcripts: Vec::new(),
+        resolver: HitResolver::default(),
     })
 }
 
@@ -1014,7 +1048,10 @@ not a continuation
 
         assert_eq!(corpus.corpus_ref, "abc123");
         assert_eq!(corpus.commit.as_deref(), Some("abc123"));
-        assert_eq!(corpus.project, ProjectId::from_uuid(bench_uuid("project")));
+        assert_eq!(
+            corpus.projects,
+            vec![ProjectId::from_uuid(bench_uuid("project"))]
+        );
 
         let ids: Vec<&str> = corpus.docs.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(
@@ -1061,7 +1098,7 @@ not a continuation
             if item.resolution.is_none() {
                 assert_eq!(doc.text, item_point(&corpus.items[i]).text);
             }
-            assert_eq!(item.project_id, corpus.project);
+            assert_eq!(item.project_id, corpus.projects[0]);
             assert_eq!(item.priority, 0);
             assert_eq!(item.version, 1);
             assert_eq!(item.created_at, bench_time());
@@ -1496,5 +1533,102 @@ not a continuation
         let points = corpus.points();
         let unique: BTreeSet<Uuid> = points.iter().map(|p| p.id()).collect();
         assert_eq!(unique.len(), points.len());
+    }
+
+    #[test]
+    fn point_counts_deserialises_m1_json_without_note_or_transcript() {
+        let json = r#"{"item": 10, "requirement": 5, "document": 20}"#;
+        let counts: PointCounts = serde_json::from_str(json).expect("deserialises M1 PointCounts");
+        assert_eq!(counts.item, 10);
+        assert_eq!(counts.requirement, 5);
+        assert_eq!(counts.document, 20);
+        assert_eq!(counts.note, 0);
+        assert_eq!(counts.transcript, 0);
+    }
+
+    #[test]
+    fn corpus_points_emits_owner_documents_notes_and_transcripts() {
+        use htui_core::model::{EventKind, EventRole, NoteId, RunId, StepId, TranscriptKey};
+
+        let mut corpus = build_from_sources("fixture", fixture_sources()).expect("builds");
+        let project = corpus.projects[0];
+        let user = UserId::from_uuid(bench_uuid("user"));
+        let owner = Project {
+            id: project,
+            slug: "alpha".to_owned(),
+            name: "Alpha".to_owned(),
+            description: String::new(),
+            project_type: "software".to_owned(),
+            owner_workspace_id: None,
+            secret_provider: None,
+            secret_scope: None,
+            settings: serde_json::json!({}),
+            target_id: None,
+            created_by: user,
+            created_at: bench_time(),
+            updated_at: bench_time(),
+        };
+        corpus.owner_documents.push((
+            owner,
+            OwnerDocument {
+                id: DocumentId::new(),
+                project_id: project,
+                kind: "architecture".to_owned(),
+                version: 1,
+                title: "Architecture".to_owned(),
+                body: "Split the store cleanly.".to_owned(),
+                produced_by_step_id: None,
+                created_by: user,
+                created_at: bench_time(),
+            },
+        ));
+        let item_id = corpus.items[0].id;
+        let item_key = corpus.items[0].key.clone();
+        corpus.notes.push((
+            item_key.clone(),
+            project,
+            Note {
+                id: NoteId::new(),
+                item_id,
+                body: "Remember the tmpfs mount.".to_owned(),
+                created_by: user,
+                box_id: None,
+                via_step_id: None,
+                created_at: bench_time(),
+            },
+        ));
+        let step_id = StepId::new();
+        let step = StepTranscript {
+            project_id: project,
+            item_id,
+            run_id: RunId::new(),
+            step_id,
+            phase: "plan".to_owned(),
+            head: 0,
+            events: vec![TranscriptKey {
+                seq: 0,
+                turn: 0,
+                kind: EventKind::AssistantText,
+            }],
+        };
+        let event = SessionEvent {
+            run_step_id: step_id,
+            seq: 0,
+            turn: 0,
+            kind: EventKind::AssistantText,
+            role: EventRole::Agent,
+            tool_call_id: None,
+            payload: serde_json::json!({ "text": "Measured Qdrant latency on tmpfs." }),
+            raw: None,
+            at: bench_time(),
+        };
+        corpus.transcripts.push((item_key, step, event));
+
+        let counts = corpus.point_counts();
+        assert_eq!(counts.item, 5);
+        assert_eq!(counts.requirement, 2);
+        assert!(counts.document >= 4);
+        assert_eq!(counts.note, 1);
+        assert_eq!(counts.transcript, 1);
     }
 }

@@ -1,10 +1,10 @@
 //! The benchmark's shared vocabulary (MOD-162 T2): corpus IDs, documents, ranked rows, backends,
 //! query classes, and the conversion of production search hits into ranked lists.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use htui_core::model::Item;
-use htui_store::vector::Hit;
+use htui_core::model::{DocumentId, Item, ItemId, NoteId, Requirement, RequirementId, StepId};
+use htui_store::vector::{Hit, HitAbout, Owner};
 
 /// Depth of every ranked list recorded per query and backend (MRR@10, recall@5, report ranks).
 pub const RANK_DEPTH: usize = 10;
@@ -34,14 +34,54 @@ impl CorpusId {
         Self(format!("{DECISION_PREFIX}{key}"))
     }
 
+    /// `<slug>:<key>`: a project-qualified ID in a workspace corpus.
+    pub fn qualified(slug: &str, key: &str) -> Self {
+        Self(format!("{slug}:{key}"))
+    }
+
+    /// `<slug>:DEC:<key>`: a project-qualified decision ID in a workspace corpus.
+    pub fn qualified_decision(slug: &str, key: &str) -> Self {
+        Self(format!("{slug}:{DECISION_PREFIX}{key}"))
+    }
+
+    /// `<slug>:DOC:<kind>`: an owner document's ID in a workspace corpus.
+    pub fn owner_document(slug: &str, kind: &str) -> Self {
+        Self(format!("{slug}:DOC:{kind}"))
+    }
+
+    /// `<slug>:<item_key>#note:<ord>`: an item note's ID in a workspace corpus.
+    pub fn note(slug: &str, item_key: &str, ord: usize) -> Self {
+        Self(format!("{slug}:{item_key}#note:{ord}"))
+    }
+
+    /// `<slug>:<item_key>#step:<phase>:<step_ord>:<seq>`: a transcript event's ID in a
+    /// workspace corpus.
+    pub fn transcript(slug: &str, item_key: &str, phase: &str, step_ord: usize, seq: i32) -> Self {
+        Self(format!("{slug}:{item_key}#step:{phase}:{step_ord}:{seq}"))
+    }
+
     /// The ID as written.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Whether this is a decision's ID (`DEC:` prefix).
+    /// Whether this is a decision's ID (`DEC:` prefix, bare or project-qualified).
     pub fn is_decision(&self) -> bool {
-        self.0.starts_with(DECISION_PREFIX)
+        self.0.starts_with(DECISION_PREFIX) || self.0.contains(":DEC:")
+    }
+
+    /// Whether this ID names an open item (not a decision, requirement, owner document, note, or
+    /// transcript). Accepts both bare (`MOD-99`) and project-qualified (`alpha:MOD-99`) keys.
+    pub fn is_open_item_target(&self) -> bool {
+        if self.is_decision()
+            || self.0.contains("#note:")
+            || self.0.contains("#step:")
+            || self.0.contains(":DOC:")
+        {
+            return false;
+        }
+        let key = self.0.split_once(':').map_or(self.0.as_str(), |(_, k)| k);
+        !key.starts_with("R-") && !key.starts_with("W-")
     }
 
     /// P3: `DEC:<key>` when `hit.resolution.is_some()`, else `hit.key`.
@@ -73,12 +113,18 @@ impl std::fmt::Display for CorpusId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocKind {
-    /// An open item of `HANDOFF.md`.
+    /// An open item of `HANDOFF.md` or Postgres.
     OpenItem,
-    /// A requirement bullet of `docs/REQUIREMENTS.md`.
+    /// A requirement bullet of `docs/REQUIREMENTS.md` or Postgres.
     Requirement,
-    /// A decision file under `docs/decisions/`.
+    /// A decision file under `docs/decisions/` or a closed item in Postgres.
     Decision,
+    /// A project or workspace owner document (`item_id IS NULL`).
+    OwnerDocument,
+    /// An indexable item note.
+    Note,
+    /// An indexable item-run transcript event.
+    Transcript,
 }
 
 /// One corpus document: what L and G search, what queries target.
@@ -330,19 +376,91 @@ impl std::str::FromStr for QueryClass {
     }
 }
 
-/// Hits to a ranked list of at most `depth` rows, IDs by [`CorpusId::of_hit`], score as f64.
+/// Maps production Qdrant/store row IDs back to benchmark [`CorpusId`]s in multi-project corpora.
+/// When empty (M1 single-project git corpora), falls back to bare keys via [`CorpusId::of_hit`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HitResolver {
+    /// Item rows (used for both item points and item-document points).
+    pub items: HashMap<ItemId, CorpusId>,
+    /// Requirement rows.
+    pub requirements: HashMap<RequirementId, CorpusId>,
+    /// Owner document rows.
+    pub owner_documents: HashMap<DocumentId, CorpusId>,
+    /// Item note rows.
+    pub notes: HashMap<NoteId, CorpusId>,
+    /// Transcript events keyed by `(step_id, seq)`.
+    pub transcripts: HashMap<(StepId, i32), CorpusId>,
+}
+
+impl HitResolver {
+    /// Whether the resolver holds no mappings (the M1 single-project fallback).
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+            && self.requirements.is_empty()
+            && self.owner_documents.is_empty()
+            && self.notes.is_empty()
+            && self.transcripts.is_empty()
+    }
+
+    /// Resolves a production [`Hit`] to its benchmark [`CorpusId`], falling back to
+    /// [`CorpusId::of_hit`] when the hit's row is not registered.
+    pub fn resolve(&self, hit: &Hit) -> CorpusId {
+        let mapped = match hit.owner {
+            Owner::Item(id) => self.items.get(&id),
+            Owner::Requirement(id) => self.requirements.get(&id),
+            Owner::Document(id) => self.owner_documents.get(&id),
+            Owner::Note(id) => self.notes.get(&id),
+            Owner::Step(step) => match &hit.about {
+                Some(HitAbout::Transcript { seq, .. }) => self.transcripts.get(&(step, *seq)),
+                _ => None,
+            },
+            Owner::Memory(_) => None,
+        };
+        mapped.cloned().unwrap_or_else(|| CorpusId::of_hit(hit))
+    }
+
+    /// Resolves an [`Item`] to its benchmark [`CorpusId`], falling back to [`CorpusId::of_item`].
+    pub fn item_id(&self, item: &Item) -> CorpusId {
+        self.items
+            .get(&item.id)
+            .cloned()
+            .unwrap_or_else(|| CorpusId::of_item(item))
+    }
+
+    /// Resolves a [`Requirement`] to its benchmark [`CorpusId`], falling back to its bare key.
+    pub fn requirement_id(&self, requirement: &Requirement) -> CorpusId {
+        self.requirements
+            .get(&requirement.id)
+            .cloned()
+            .unwrap_or_else(|| CorpusId::new(requirement.key.as_str()))
+    }
+}
+
+/// Hits to a ranked list of at most `depth` rows, IDs resolved through `resolver`, score as f64.
 /// `collapse`: one row per corpus ID, first occurrence wins (S, S10, S-dense, S-sparse);
 /// otherwise one row per point, duplicates kept (S-points, ANA-37 §11).
-pub fn ranked_from_hits(hits: &[Hit], collapse: bool, depth: usize) -> Vec<Ranked> {
+pub fn ranked_from_hits_with(
+    hits: &[Hit],
+    resolver: &HitResolver,
+    collapse: bool,
+    depth: usize,
+) -> Vec<Ranked> {
     let mut seen = HashSet::new();
     hits.iter()
         .map(|hit| Ranked {
-            id: CorpusId::of_hit(hit),
+            id: resolver.resolve(hit),
             score: f64::from(hit.score),
         })
         .filter(|row| !collapse || seen.insert(row.id.clone()))
         .take(depth)
         .collect()
+}
+
+/// Hits to a ranked list of at most `depth` rows, IDs by [`CorpusId::of_hit`], score as f64.
+/// `collapse`: one row per corpus ID, first occurrence wins (S, S10, S-dense, S-sparse);
+/// otherwise one row per point, duplicates kept (S-points, ANA-37 §11).
+pub fn ranked_from_hits(hits: &[Hit], collapse: bool, depth: usize) -> Vec<Ranked> {
+    ranked_from_hits_with(hits, &HitResolver::default(), collapse, depth)
 }
 
 #[cfg(test)]
@@ -620,5 +738,154 @@ mod tests {
         }
         assert!(QueryClass::from_str("A").is_err());
         assert!(QueryClass::from_str("e").is_err());
+    }
+
+    #[test]
+    fn workspace_corpus_ids_and_open_item_checks() {
+        let q_item = CorpusId::qualified("alpha", "MOD-1");
+        assert_eq!(q_item.as_str(), "alpha:MOD-1");
+        assert!(!q_item.is_decision());
+        assert!(q_item.is_open_item_target());
+
+        let q_dec = CorpusId::qualified_decision("alpha", "MOD-2");
+        assert_eq!(q_dec.as_str(), "alpha:DEC:MOD-2");
+        assert!(q_dec.is_decision());
+        assert!(!q_dec.is_open_item_target());
+
+        let owner_doc = CorpusId::owner_document("@platform", "architecture");
+        assert_eq!(owner_doc.as_str(), "@platform:DOC:architecture");
+        assert!(!owner_doc.is_decision());
+        assert!(!owner_doc.is_open_item_target());
+
+        let note = CorpusId::note("beta", "MOD-1", 2);
+        assert_eq!(note.as_str(), "beta:MOD-1#note:2");
+        assert!(!note.is_open_item_target());
+
+        let tx = CorpusId::transcript("alpha", "MOD-1", "plan", 1, 5);
+        assert_eq!(tx.as_str(), "alpha:MOD-1#step:plan:1:5");
+        assert!(!tx.is_open_item_target());
+
+        assert!(CorpusId::new("MOD-99").is_open_item_target());
+        assert!(CorpusId::qualified("@platform", "WS-1").is_open_item_target());
+        assert!(!CorpusId::decision("ANA-4").is_open_item_target());
+        assert!(!CorpusId::new("R-STO-8").is_open_item_target());
+        assert!(!CorpusId::qualified("alpha", "R-STO-1").is_open_item_target());
+        assert!(!CorpusId::qualified("alpha", "W-2").is_open_item_target());
+    }
+
+    #[test]
+    fn hit_resolver_disambiguates_all_point_types_across_projects() {
+        use htui_core::model::{EventKind, EventRole, NoteId, RunId};
+
+        let mut resolver = HitResolver::default();
+        assert!(resolver.is_empty());
+
+        let item_a = ItemId::new();
+        let item_b = ItemId::new();
+        let req_a = RequirementId::new();
+        let doc_ws = DocumentId::new();
+        let note_b = NoteId::new();
+        let step_a = StepId::new();
+
+        resolver
+            .items
+            .insert(item_a, CorpusId::qualified("alpha", "MOD-1"));
+        resolver
+            .items
+            .insert(item_b, CorpusId::qualified("beta", "MOD-1"));
+        resolver
+            .requirements
+            .insert(req_a, CorpusId::qualified("alpha", "R-STO-1"));
+        resolver
+            .owner_documents
+            .insert(doc_ws, CorpusId::owner_document("@platform", "goals"));
+        resolver
+            .notes
+            .insert(note_b, CorpusId::note("beta", "MOD-1", 1));
+        resolver.transcripts.insert(
+            (step_a, 3),
+            CorpusId::transcript("alpha", "MOD-1", "plan", 1, 3),
+        );
+        assert!(!resolver.is_empty());
+
+        let mut hit_a = hit("MOD-1", None, 0.9);
+        hit_a.owner = Owner::Item(item_a);
+        let mut hit_b = hit("MOD-1", None, 0.8);
+        hit_b.owner = Owner::Item(item_b);
+        let mut hit_req = requirement_hit("R-STO-1", 0.7);
+        hit_req.owner = Owner::Requirement(req_a);
+        let hit_owner = Hit {
+            point_type: PointType::Document,
+            owner: Owner::Document(doc_ws),
+            project_id: ProjectId::default(),
+            key: "@platform".to_owned(),
+            document: Some((doc_ws, "goals".to_owned())),
+            resolution: None,
+            state: None,
+            score: 0.6,
+            snippet: String::new(),
+            about: None,
+        };
+        let hit_note = Hit {
+            point_type: PointType::Note,
+            owner: Owner::Note(note_b),
+            project_id: ProjectId::default(),
+            key: "MOD-1".to_owned(),
+            document: None,
+            resolution: None,
+            state: None,
+            score: 0.5,
+            snippet: String::new(),
+            about: Some(HitAbout::Note {
+                item: item_b,
+                by_step: None,
+            }),
+        };
+        let hit_tx = Hit {
+            point_type: PointType::Transcript,
+            owner: Owner::Step(step_a),
+            project_id: ProjectId::default(),
+            key: "MOD-1".to_owned(),
+            document: None,
+            resolution: None,
+            state: None,
+            score: 0.4,
+            snippet: String::new(),
+            about: Some(HitAbout::Transcript {
+                item: item_a,
+                run: RunId::new(),
+                step: step_a,
+                phase: "plan".to_owned(),
+                seq: 3,
+                kind: EventKind::AssistantText,
+                role: EventRole::Agent,
+            }),
+        };
+
+        let ranked = ranked_from_hits_with(
+            &[hit_a, hit_b, hit_req, hit_owner, hit_note, hit_tx],
+            &resolver,
+            true,
+            10,
+        );
+        assert_eq!(
+            ids(&ranked),
+            [
+                "alpha:MOD-1",
+                "beta:MOD-1",
+                "alpha:R-STO-1",
+                "@platform:DOC:goals",
+                "beta:MOD-1#note:1",
+                "alpha:MOD-1#step:plan:1:3",
+            ]
+        );
+
+        // Colliding keys across projects are not collapsed by `ranked_from_hits_with`.
+        let mut item_row_a = item("MOD-1", None);
+        item_row_a.id = item_a;
+        let mut item_row_b = item("MOD-1", None);
+        item_row_b.id = item_b;
+        assert_eq!(resolver.item_id(&item_row_a).as_str(), "alpha:MOD-1");
+        assert_eq!(resolver.item_id(&item_row_b).as_str(), "beta:MOD-1");
     }
 }

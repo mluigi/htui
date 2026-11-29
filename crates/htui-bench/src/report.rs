@@ -1234,6 +1234,7 @@ mod tests {
                 item: 4,
                 requirement: 1,
                 document: 5,
+                ..PointCounts::default()
             },
             query_set: "fixture".into(),
             query_file: "queries/fixture.json".into(),

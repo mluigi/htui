@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use htui_core::model::{Item, Requirement};
 
-use crate::types::{CorpusDoc, CorpusId, Ranked};
+use crate::types::{CorpusDoc, CorpusId, HitResolver, Ranked};
 
 /// Postgres' `english.stop` (snowball, 127 words), verbatim, so G drops what L drops.
 pub const STOPWORDS: &[&str] = &[
@@ -250,14 +250,15 @@ impl GrepIndex {
     }
 }
 
-/// H (P4): htui's no-Qdrant filter, mirrored. needle = `query.to_lowercase()` (not trimmed: the
-/// production filter passes the text as typed). Items whose `key` or `title` lowercased contains
-/// it, ordered by (`key_prefix` bytes, `key_number`); then requirements whose `key` or `body`
-/// does, ordered by (`area_code` bytes, `number`). Item IDs by `CorpusId::of_item`. Score 1.0.
-/// First `limit`.
-pub fn htui_filter(
+/// H (P4): htui's no-Qdrant filter, mirrored, resolving IDs through `resolver`.
+/// needle = `query.to_lowercase()` (not trimmed: the production filter passes the text as typed).
+/// Items whose `key` or `title` lowercased contains it, ordered by (`key_prefix` bytes,
+/// `key_number`); then requirements whose `key` or `body` does, ordered by (`area_code` bytes,
+/// `number`). Score 1.0. First `limit`.
+pub fn htui_filter_with(
     items: &[Item],
     requirements: &[Requirement],
+    resolver: &HitResolver,
     query: &str,
     limit: usize,
 ) -> Vec<Ranked> {
@@ -280,15 +281,25 @@ pub fn htui_filter(
 
     found_items
         .into_iter()
-        .map(CorpusId::of_item)
+        .map(|item| resolver.item_id(item))
         .chain(
             found_requirements
                 .into_iter()
-                .map(|requirement| CorpusId::new(requirement.key.as_str())),
+                .map(|requirement| resolver.requirement_id(requirement)),
         )
         .take(limit)
         .map(|id| Ranked { id, score: 1.0 })
         .collect()
+}
+
+/// H (P4): htui's no-Qdrant filter, mirrored, with bare M1 corpus IDs.
+pub fn htui_filter(
+    items: &[Item],
+    requirements: &[Requirement],
+    query: &str,
+    limit: usize,
+) -> Vec<Ranked> {
+    htui_filter_with(items, requirements, &HitResolver::default(), query, limit)
 }
 
 /// `ORDER BY <text> COLLATE "C", <number>`: byte order on the text, then the number.
@@ -568,5 +579,37 @@ mod tests {
         );
         // Not trimmed: a trailing space is part of the needle.
         assert!(htui_filter(&items, &requirements, "alpha ", 10).is_empty());
+    }
+
+    #[test]
+    fn h_with_resolver_disambiguates_colliding_keys_across_projects() {
+        let mut a = item("MOD-1", "Shared widget", "", None);
+        a.id = ItemId::new();
+        let mut b = item("MOD-1", "Shared widget", "", None);
+        b.id = ItemId::new();
+        let mut req_a = requirement("STO", 1, "Shared widget requirement");
+        req_a.id = RequirementId::new();
+        let mut req_b = requirement("STO", 1, "Shared widget requirement");
+        req_b.id = RequirementId::new();
+
+        let mut resolver = HitResolver::default();
+        resolver
+            .items
+            .insert(a.id, CorpusId::qualified("alpha", "MOD-1"));
+        resolver
+            .items
+            .insert(b.id, CorpusId::qualified("beta", "MOD-1"));
+        resolver
+            .requirements
+            .insert(req_a.id, CorpusId::qualified("alpha", "R-STO-1"));
+        resolver
+            .requirements
+            .insert(req_b.id, CorpusId::qualified("beta", "R-STO-1"));
+
+        let ranked = htui_filter_with(&[a, b], &[req_a, req_b], &resolver, "shared widget", 10);
+        assert_eq!(
+            ids(&ranked),
+            vec!["alpha:MOD-1", "beta:MOD-1", "alpha:R-STO-1", "beta:R-STO-1"]
+        );
     }
 }
