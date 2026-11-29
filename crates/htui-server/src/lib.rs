@@ -24,5 +24,7 @@ pub use protocol::{
     EnrollRequest, EnrollResponse, ErrorBody, HealthResponse, PROTOCOL_VERSION_HEADER,
     WhoamiResponse,
 };
-pub use tls::{TlsError, TlsMode, load_tls_acceptor, validate_bind, validate_server_url};
-pub use tokio_rustls::TlsAcceptor;
+pub use tls::{
+    TlsAcceptor, TlsError, TlsMode, load_tls_acceptor, prepare_tls, validate_bind,
+    validate_server_url,
+};

@@ -196,7 +196,7 @@ async fn enrolment_over_real_https_with_ephemeral_cert() {
     let cert_path = dir.path().join("cert.pem");
     let key_path = dir.path().join("key.pem");
 
-    let ca_out = Command::new("openssl")
+    let ca_out = match Command::new("openssl")
         .args([
             "req",
             "-x509",
@@ -216,13 +216,17 @@ async fn enrolment_over_real_https_with_ephemeral_cert() {
             "-addext",
             "keyUsage=critical,keyCertSign,cRLSign",
         ])
-        .output();
-    let Ok(ca_out) = ca_out else {
-        return;
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("failed to run openssl req (CA): {err}"),
     };
-    if !ca_out.status.success() {
-        return;
-    }
+    assert!(
+        ca_out.status.success(),
+        "openssl CA generation failed: {}",
+        String::from_utf8_lossy(&ca_out.stderr)
+    );
 
     let csr_out = Command::new("openssl")
         .args([
@@ -238,13 +242,13 @@ async fn enrolment_over_real_https_with_ephemeral_cert() {
             "-subj",
             "/CN=localhost",
         ])
-        .output();
-    let Ok(csr_out) = csr_out else {
-        return;
-    };
-    if !csr_out.status.success() {
-        return;
-    }
+        .output()
+        .expect("run openssl req (CSR)");
+    assert!(
+        csr_out.status.success(),
+        "openssl CSR generation failed: {}",
+        String::from_utf8_lossy(&csr_out.stderr)
+    );
 
     std::fs::write(
         &ext_path,
@@ -273,13 +277,13 @@ async fn enrolment_over_real_https_with_ephemeral_cert() {
             "-extfile",
             ext_path.to_str().unwrap(),
         ])
-        .output();
-    let Ok(sign_out) = sign_out else {
-        return;
-    };
-    if !sign_out.status.success() {
-        return;
-    }
+        .output()
+        .expect("run openssl x509");
+    assert!(
+        sign_out.status.success(),
+        "openssl cert signing failed: {}",
+        String::from_utf8_lossy(&sign_out.stderr)
+    );
 
     let mode = TlsMode::Direct {
         cert_path: cert_path.clone(),
@@ -324,4 +328,46 @@ async fn enrolment_over_real_https_with_ephemeral_cert() {
 
     shutdown.cancel();
     task.await.expect("TLS server shuts down");
+}
+
+#[tokio::test]
+async fn enrol_client_refuses_http_redirects_instead_of_forwarding_tokens() {
+    use axum::Router;
+    use axum::http::{HeaderValue, StatusCode, header::LOCATION};
+    use axum::response::IntoResponse as _;
+    use axum::routing::post;
+
+    let app = Router::new().route(
+        "/v1/enroll",
+        post(|| async {
+            let mut resp = StatusCode::TEMPORARY_REDIRECT.into_response();
+            resp.headers_mut().insert(
+                LOCATION,
+                HeaderValue::from_static("http://10.0.0.50:7433/v1/enroll"),
+            );
+            resp
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(serve(listener, None, app, shutdown.clone()));
+
+    let client = EnrolClient::new(
+        Url::parse(&format!("http://127.0.0.1:{}", addr.port())).unwrap(),
+        None,
+    )
+    .expect("client");
+    let err = client
+        .enroll(&enroll_req("htui_et_secret_token".to_owned(), "r-box"))
+        .await
+        .expect_err("redirect must not be followed");
+    assert!(
+        matches!(err, ClientError::Http { status: 307, .. }),
+        "{err:?}"
+    );
+
+    shutdown.cancel();
+    task.await.expect("shutdown").expect("serve ok");
 }

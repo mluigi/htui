@@ -14,6 +14,9 @@ use crate::protocol::{
 };
 use crate::tls::{TlsError, install_crypto_provider, validate_server_url};
 
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_ERROR_PREVIEW_CHARS: usize = 512;
+
 /// Errors returned by [`EnrolClient`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
@@ -65,7 +68,8 @@ impl EnrolClient {
         install_crypto_provider();
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30));
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(ca_path) = ca_cert {
             let pem = std::fs::read(ca_path).map_err(|err| ClientError::CaCert {
                 path: ca_path.display().to_string(),
@@ -125,7 +129,7 @@ impl EnrolClient {
             .body(body)
             .send()
             .await
-            .map_err(|err| ClientError::Transport(err.to_string()))?;
+            .map_err(|err| ClientError::Transport(format_reqwest_err(&err)))?;
         decode_json(resp).await
     }
 
@@ -145,7 +149,7 @@ impl EnrolClient {
             .header(PROTOCOL_VERSION_HEADER, ver_val)
             .send()
             .await
-            .map_err(|err| ClientError::Transport(err.to_string()))?;
+            .map_err(|err| ClientError::Transport(format_reqwest_err(&err)))?;
         decode_json(resp).await
     }
 
@@ -162,17 +166,33 @@ impl EnrolClient {
 }
 
 async fn decode_json<T: serde::de::DeserializeOwned>(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
 ) -> Result<T, ClientError> {
     let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| ClientError::Transport(err.to_string()))?;
-    if !status.is_success() {
-        return Err(parse_error_body(status, &bytes));
+    if let Some(len) = resp.content_length()
+        && usize::try_from(len).is_ok_and(|n| n > MAX_RESPONSE_BYTES)
+    {
+        return Err(ClientError::Decode(format!(
+            "server response exceeds {MAX_RESPONSE_BYTES} byte limit"
+        )));
     }
-    serde_json::from_slice(&bytes).map_err(|err| ClientError::Decode(err.to_string()))
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| ClientError::Transport(format_reqwest_err(&err)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(ClientError::Decode(format!(
+                "server response exceeds {MAX_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        return Err(parse_error_body(status, &buf));
+    }
+    serde_json::from_slice(&buf).map_err(|err| ClientError::Decode(err.to_string()))
 }
 
 fn parse_error_body(status: StatusCode, bytes: &[u8]) -> ClientError {
@@ -183,10 +203,12 @@ fn parse_error_body(status: StatusCode, bytes: &[u8]) -> ClientError {
             message: body.error,
         };
     }
+    let raw = String::from_utf8_lossy(bytes);
+    let message: String = raw.chars().take(MAX_ERROR_PREVIEW_CHARS).collect();
     ClientError::Http {
         status: status.as_u16(),
         code: status.canonical_reason().unwrap_or("http_error").to_owned(),
-        message: String::from_utf8_lossy(bytes).into_owned(),
+        message,
     }
 }
 

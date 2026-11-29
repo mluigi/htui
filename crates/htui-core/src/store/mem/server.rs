@@ -6,9 +6,9 @@ use serde_json::json;
 use crate::model::{
     AuthenticatedWorker, BoxId, BoxKind, BoxRow, EnrolWorkerRequest, EnrolledWorker,
     EnrolmentTokenId, EnrolmentTokenRecord, NewEnrolmentToken, OsFamily, Target, TargetId,
-    TargetKind, WorkerCredentialId, box_target_names, enrolment_hostname_empty,
-    enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
-    enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
+    TargetKind, WorkerCredentialId, box_target_names, enrolment_token_consumed,
+    enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
+    is_sha256_hex, validate_enrol_request,
 };
 use crate::store::error::{Result, StoreError};
 use crate::store::traits::references_no_row;
@@ -148,20 +148,8 @@ impl State {
         req: EnrolWorkerRequest,
         now: DateTime<Utc>,
     ) -> Result<EnrolledWorker> {
-        if !is_sha256_hex(&req.token_hash) || !is_sha256_hex(&req.worker_key_hash) {
-            return Err(StoreError::Constraint(invalid_sha256_hash().to_owned()));
-        }
-        if let Some(fp) = req.machine_fingerprint.as_deref()
-            && !is_sha256_hex(fp)
-        {
-            return Err(StoreError::Constraint(invalid_sha256_hash().to_owned()));
-        }
-        let hostname = req.hostname.trim();
-        if hostname.is_empty() || req.hostname.contains('\0') {
-            return Err(StoreError::Constraint(
-                enrolment_hostname_empty().to_owned(),
-            ));
-        }
+        let hostname =
+            validate_enrol_request(&req).map_err(|msg| StoreError::Constraint(msg.to_owned()))?;
 
         let Some(token_id) = self
             .enrolment_tokens
@@ -201,7 +189,7 @@ impl State {
         let box_row = BoxRow {
             id: box_id,
             user_id,
-            hostname: hostname.to_owned(),
+            hostname: hostname.clone(),
             os_family: Some(req.os_family),
             os_version: req.os_version,
             arch: req.arch,
@@ -228,7 +216,7 @@ impl State {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(hostname);
+            .unwrap_or(&hostname);
         let [plain, suffixed] = box_target_names(base, box_id);
         let target_name = if self.target_name_held(&plain, None) {
             suffixed
@@ -271,19 +259,17 @@ impl State {
         self.boxes.insert(box_id, box_row);
         self.targets.insert(target_id, target);
         self.worker_credentials.insert(credential_id, cred);
-        let (_, token) = self
-            .enrolment_tokens
-            .get_mut(&token_id)
-            .expect("enrolment token verified above");
-        token.consumed_at = Some(now);
-        token.consumed_by_box_id = Some(box_id);
+        if let Some((_, token)) = self.enrolment_tokens.get_mut(&token_id) {
+            token.consumed_at = Some(now);
+            token.consumed_by_box_id = Some(box_id);
+        }
 
         Ok(EnrolledWorker {
             box_id,
             target_id,
             target_name,
             credential_id,
-            hostname: hostname.to_owned(),
+            hostname,
             os_family: req.os_family,
             htui_version: req.htui_version,
             enrolled_at: now,
@@ -297,19 +283,19 @@ impl State {
         worker_key_hash: &str,
         now: DateTime<Utc>,
     ) -> Option<AuthenticatedWorker> {
-        let cred_id = self.worker_credentials.iter().find_map(|(id, c)| {
-            (c.key_hash == worker_key_hash && c.revoked_at.is_none()).then_some(*id)
-        })?;
-        let cred = self
-            .worker_credentials
-            .get_mut(&cred_id)
-            .expect("cred id verified");
-        cred.last_used_at = Some(now);
-        let box_id = cred.box_id;
+        let mut matched: Option<(WorkerCredentialId, BoxId)> = None;
+        for (&id, cred) in &mut self.worker_credentials {
+            if cred.key_hash == worker_key_hash && cred.revoked_at.is_none() {
+                cred.last_used_at = Some(now);
+                matched = Some((id, cred.box_id));
+                break;
+            }
+        }
+        let (credential_id, box_id) = matched?;
         let bx = self.boxes.get_mut(&box_id)?;
         bx.last_seen_at = now;
         Some(AuthenticatedWorker {
-            credential_id: cred_id,
+            credential_id,
             box_id,
             user_id: bx.user_id,
             hostname: bx.hostname.clone(),

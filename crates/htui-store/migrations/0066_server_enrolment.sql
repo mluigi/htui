@@ -15,7 +15,7 @@ CREATE TABLE enrolment_token (
     consumed_at        TIMESTAMPTZ,
     consumed_by_box_id UUID CONSTRAINT fk_enrolment_consumed_box REFERENCES box(id) ON DELETE RESTRICT,
     revoked_at         TIMESTAMPTZ,
-    created_by         UUID NOT NULL CONSTRAINT fk_enrolment_created_by REFERENCES app_user(id),
+    created_by         UUID NOT NULL CONSTRAINT fk_enrolment_created_by REFERENCES app_user(id) ON DELETE RESTRICT,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT chk_enrolment_consumed_pair CHECK ((consumed_at IS NULL) = (consumed_by_box_id IS NULL)),
     CONSTRAINT chk_enrolment_not_both CHECK (NOT (consumed_at IS NOT NULL AND revoked_at IS NOT NULL))

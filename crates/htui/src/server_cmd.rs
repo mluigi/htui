@@ -19,14 +19,14 @@ use htui_core::model::{
 use htui_core::store::{ServerStore, StoreError};
 use htui_server::{
     EnrolClient, EnrollRequest, EnrolledBoxConfig, ServerState, TlsAcceptor, TlsMode,
-    WorkerKeyStore, generate_enrolment_token, load_tls_acceptor, router, serve, sha256_hex,
-    validate_bind, validate_server_url,
+    WorkerKeyStore, generate_enrolment_token, prepare_tls, router, serve, sha256_hex,
+    validate_server_url,
 };
 use htui_store::connect;
 use htui_store::identity;
 use htui_store::pg::{CONNECT_TIMEOUT, PgStore, PoolSize};
 use htui_store::secret::{self, DsnSources};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -40,6 +40,9 @@ use crate::concepts;
 
 /// Enrolled box metadata filename stored inside the box's htui config root by default.
 pub const ENROLLED_CONFIG_FILE: &str = "enrolled.toml";
+
+/// Maximum allowed enrolment token lifetime in minutes (1 year).
+pub const MAX_TOKEN_TTL_MINUTES: i64 = 525_600;
 
 /// How `htui server` or `htui worker enroll` exits on error: mapped to process exit code in `main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,15 +95,17 @@ pub async fn run(args: ServerArgs, log: Option<&Path>) -> Result<(), ServerExit>
 
 /// Dispatches `htui worker enroll ...`.
 ///
+/// Resolves URL, CA certificate, and config destination *before* reading stdin or hitting the
+/// server, and reads stdin on a dedicated OS thread so no Tokio thread blocks.
+///
 /// # Errors
 ///
 /// [`ServerExit::Refused`] (code 2) or [`ServerExit::Failed`] (code 1).
 pub async fn run_worker_enroll(args: EnrollArgs, log: Option<&Path>) -> Result<(), ServerExit> {
     init_stderr_tracing(log)?;
-    let stdin = std::io::stdin();
-    let terminal = std::io::IsTerminal::is_terminal(&stdin);
-    let mut lock = stdin.lock();
-    let result = enroll_worker_with_reader(&args, &mut lock, terminal, None, |key| {
+    let (client, config_path) = resolve_enroll_setup(&args, None)?;
+    let token = read_enrolment_token_apart(args.token_stdin).await?;
+    let result = enroll_worker_with_token(&args, token, client, config_path, |key| {
         WorkerKeyStore::save_keyring(key)
     })
     .await?;
@@ -157,27 +162,27 @@ pub async fn connect_headless_with_dsn(
     Ok(pg)
 }
 
-/// Binds `addr` according to `tls_mode` without opening Postgres first when policy refuses.
+/// Validates `addr` + `tls_mode` once and returns an [`Option<TlsAcceptor>`] ready for [`bind_listener`].
 ///
 /// # Errors
 ///
-/// [`ServerExit::Refused`] if bind policy or TLS PEM loading fails; [`ServerExit::Failed`] if
-/// TCP socket binding fails.
-pub async fn bind_listener(
+/// [`ServerExit::Refused`] if bind policy or TLS PEM loading fails.
+pub fn prepare_server_tls(
     addr: SocketAddr,
     tls_mode: &TlsMode,
+) -> Result<Option<TlsAcceptor>, ServerExit> {
+    prepare_tls(addr, tls_mode).map_err(|err| ServerExit::Refused(err.to_string()))
+}
+
+/// Binds a TCP listener at `addr` paired with a preloaded TLS acceptor.
+///
+/// # Errors
+///
+/// [`ServerExit::Failed`] if TCP socket binding fails.
+pub async fn bind_listener(
+    addr: SocketAddr,
+    tls: Option<TlsAcceptor>,
 ) -> Result<(TcpListener, Option<TlsAcceptor>), ServerExit> {
-    validate_bind(addr, tls_mode).map_err(|err| ServerExit::Refused(err.to_string()))?;
-    let tls = match tls_mode {
-        TlsMode::Direct {
-            cert_path,
-            key_path,
-        } => Some(
-            load_tls_acceptor(cert_path, key_path)
-                .map_err(|err| ServerExit::Refused(err.to_string()))?,
-        ),
-        TlsMode::LoopbackPlain | TlsMode::BehindProxy => None,
-    };
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| ServerExit::Failed(format!("failed to bind {addr}: {err}")))?;
@@ -185,14 +190,14 @@ pub async fn bind_listener(
 }
 
 async fn run_server(args: ServerRunArgs, log: Option<&Path>) -> Result<(), ServerExit> {
-    // Validate TLS & bind policy before installing tracing or touching Postgres so an unsafe
-    // non-loopback plaintext bind fails fast with exit 2.
+    // Validate TLS & bind policy and load PEM files once before installing tracing or touching
+    // Postgres, so an unsafe non-loopback plaintext bind or bad cert fails fast with exit 2.
     let tls_mode = resolve_tls_mode(
         args.tls_cert.as_ref(),
         args.tls_key.as_ref(),
         args.behind_tls_proxy,
     )?;
-    validate_bind(args.bind, &tls_mode).map_err(|err| ServerExit::Refused(err.to_string()))?;
+    let tls_acceptor = prepare_server_tls(args.bind, &tls_mode)?;
 
     init_stderr_tracing(log)?;
 
@@ -226,7 +231,7 @@ async fn run_server(args: ServerRunArgs, log: Option<&Path>) -> Result<(), Serve
     };
     drop(dsn);
 
-    let (listener, tls) = bind_listener(args.bind, &tls_mode).await?;
+    let (listener, tls) = bind_listener(args.bind, tls_acceptor).await?;
     let bound_addr = listener
         .local_addr()
         .map_err(|err| ServerExit::Failed(format!("failed to read bound address: {err}")))?;
@@ -246,13 +251,21 @@ async fn run_server(args: ServerRunArgs, log: Option<&Path>) -> Result<(), Serve
     Ok(())
 }
 
-/// Output produced by [`create_token_with_store`]; includes raw token returned once to operator.
+fn serialize_zeroizing<S: Serializer>(
+    val: &Zeroizing<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(val.as_str())
+}
+
+/// Output produced by [`create_token_with_store`]; holds raw token inside [`Zeroizing`].
 #[derive(Clone, Serialize)]
 pub struct TokenCreateOutput {
     /// Minted token UUID.
     pub id: EnrolmentTokenId,
-    /// Single-use raw bearer enrolment token (`htui_et_...`), printed once and never stored raw.
-    pub token: String,
+    /// Single-use raw bearer enrolment token (`htui_et_...`), printed once and zeroized on drop.
+    #[serde(serialize_with = "serialize_zeroizing")]
+    pub token: Zeroizing<String>,
     /// Operator-provided label.
     pub label: String,
     /// RFC3339 expiration timestamp.
@@ -300,12 +313,35 @@ pub struct EnrollOutput {
     pub config_path: PathBuf,
 }
 
+/// Validates `--ttl-minutes` and returns a safe expiration timestamp.
+///
+/// # Errors
+///
+/// [`ServerExit::Refused`] if `ttl_minutes` is `< 1`, exceeds [`MAX_TOKEN_TTL_MINUTES`], or overflows.
+pub fn compute_token_expiry(ttl_minutes: i64) -> Result<chrono::DateTime<Utc>, ServerExit> {
+    if !(1..=MAX_TOKEN_TTL_MINUTES).contains(&ttl_minutes) {
+        return Err(ServerExit::Refused(format!(
+            "--ttl-minutes must be between 1 and {MAX_TOKEN_TTL_MINUTES}"
+        )));
+    }
+    let delta = Duration::try_minutes(ttl_minutes).ok_or_else(|| {
+        ServerExit::Refused(format!(
+            "--ttl-minutes {ttl_minutes} exceeds supported range"
+        ))
+    })?;
+    Utc::now().checked_add_signed(delta).ok_or_else(|| {
+        ServerExit::Refused(format!(
+            "--ttl-minutes {ttl_minutes} overflows timestamp range"
+        ))
+    })
+}
+
 /// Mints a single-use enrolment token in `store` and returns its one-time raw string + metadata.
 ///
 /// # Errors
 ///
-/// [`ServerExit::Refused`] if `ttl_minutes < 1` or store constraints fail; [`ServerExit::Failed`]
-/// on store backend errors.
+/// [`ServerExit::Refused`] if `ttl_minutes` is invalid or store constraints fail;
+/// [`ServerExit::Failed`] on store backend errors.
 pub async fn create_token_with_store<S>(
     store: &S,
     label: String,
@@ -315,15 +351,10 @@ pub async fn create_token_with_store<S>(
 where
     S: ServerStore + ?Sized,
 {
-    if ttl_minutes < 1 {
-        return Err(ServerExit::Refused(
-            "--ttl-minutes must be at least 1".to_owned(),
-        ));
-    }
+    let expires_at = compute_token_expiry(ttl_minutes)?;
     let raw = generate_enrolment_token()
         .map_err(|err| ServerExit::Failed(format!("failed to generate enrolment token: {err}")))?;
     let token_hash = sha256_hex(&raw);
-    let expires_at = Utc::now() + Duration::minutes(ttl_minutes);
     let id = EnrolmentTokenId::new();
     let rec = store
         .create_enrolment_token(NewEnrolmentToken {
@@ -337,7 +368,7 @@ where
         .map_err(map_store_err)?;
     Ok(TokenCreateOutput {
         id: rec.id,
-        token: raw.as_str().to_owned(),
+        token: raw,
         label: rec.label,
         expires_at: rec.expires_at,
     })
@@ -357,6 +388,13 @@ where
     store.list_enrolment_tokens().await.map_err(map_store_err)
 }
 
+/// Parses an [`EnrolmentTokenId`] from CLI text without touching Postgres.
+fn parse_token_id(raw_token_id: &str) -> Result<EnrolmentTokenId, ServerExit> {
+    let uuid = uuid::Uuid::parse_str(raw_token_id.trim())
+        .map_err(|err| ServerExit::Refused(format!("invalid token id `{raw_token_id}`: {err}")))?;
+    Ok(EnrolmentTokenId::from_uuid(uuid))
+}
+
 /// Revokes an unconsumed enrolment token by string UUID via `store`.
 ///
 /// # Errors
@@ -369,9 +407,7 @@ pub async fn revoke_token_with_store<S>(
 where
     S: ServerStore + ?Sized,
 {
-    let uuid = uuid::Uuid::parse_str(raw_token_id.trim())
-        .map_err(|err| ServerExit::Refused(format!("invalid token id `{raw_token_id}`: {err}")))?;
-    let id = EnrolmentTokenId::from_uuid(uuid);
+    let id = parse_token_id(raw_token_id)?;
     let changed = store
         .revoke_enrolment_token(id)
         .await
@@ -398,6 +434,11 @@ where
     store.list_enrolled_workers().await.map_err(map_store_err)
 }
 
+fn parse_worker_or_box_uuid(raw_id: &str) -> Result<uuid::Uuid, ServerExit> {
+    uuid::Uuid::parse_str(raw_id.trim())
+        .map_err(|err| ServerExit::Refused(format!("invalid worker/box id `{raw_id}`: {err}")))
+}
+
 /// Revokes a worker credential (`worker_credential.id`) or all active credentials of a box (`box.id`).
 ///
 /// # Errors
@@ -410,8 +451,7 @@ pub async fn revoke_worker_with_store<S>(
 where
     S: ServerStore + ?Sized,
 {
-    let uuid = uuid::Uuid::parse_str(raw_id.trim())
-        .map_err(|err| ServerExit::Refused(format!("invalid worker/box id `{raw_id}`: {err}")))?;
+    let uuid = parse_worker_or_box_uuid(raw_id)?;
     let cred_id = WorkerCredentialId::from_uuid(uuid);
     match store.revoke_worker_credential(cred_id).await {
         Ok(true) => Ok(RevokeWorkerOutput {
@@ -443,10 +483,40 @@ where
     }
 }
 
-/// Runs `htui worker enroll` against explicit stdin reader, config override, and keyring saver.
+/// Validates URL, builds `EnrolClient` (loading any `--ca-cert`), and resolves `config_path` before
+/// touching stdin or redeeming a single-use enrolment token on the server.
+fn resolve_enroll_setup(
+    args: &EnrollArgs,
+    default_config_root: Option<&Path>,
+) -> Result<(EnrolClient, PathBuf), ServerExit> {
+    let url = Url::parse(args.server.trim())
+        .map_err(|err| ServerExit::Refused(format!("invalid --server URL: {err}")))?;
+    validate_server_url(&url).map_err(|err| ServerExit::Refused(err.to_string()))?;
+
+    let config_path = match args.config_path.clone() {
+        Some(path) => path,
+        None => match default_config_root {
+            Some(root) => root.join(ENROLLED_CONFIG_FILE),
+            None => identity::config_root()
+                .map_err(|err| ServerExit::Refused(err.to_string()))?
+                .join(ENROLLED_CONFIG_FILE),
+        },
+    };
+
+    let client = EnrolClient::new(url, args.ca_cert.as_deref()).map_err(|err| match err {
+        htui_server::ClientError::Tls(_) | htui_server::ClientError::CaCert { .. } => {
+            ServerExit::Refused(err.to_string())
+        }
+        other => ServerExit::Failed(other.to_string()),
+    })?;
+
+    Ok((client, config_path))
+}
+
+/// Runs `htui worker enroll` against explicit `BufRead`, config override, and keyring saver.
 ///
-/// Kept separate from `run_worker_enroll` so tests can exercise full enrolment without mutating
-/// process stdin or the user's real config directory / OS keyring.
+/// Kept synchronous-reader friendly for unit/integration tests without mutating process stdin or
+/// the user's real config directory / OS keyring.
 ///
 /// # Errors
 ///
@@ -463,11 +533,21 @@ where
     R: BufRead,
     F: FnOnce(&str) -> Result<(), htui_server::KeyStoreError>,
 {
-    let url = Url::parse(args.server.trim())
-        .map_err(|err| ServerExit::Refused(format!("invalid --server URL: {err}")))?;
-    validate_server_url(&url).map_err(|err| ServerExit::Refused(err.to_string()))?;
+    let (client, config_path) = resolve_enroll_setup(args, default_config_root)?;
+    let token = read_enrolment_token_line(token_reader, prompt_on_tty && !args.token_stdin)?;
+    enroll_worker_with_token(args, token, client, config_path, save_keyring).await
+}
 
-    let token = read_enrolment_token_line(token_reader, prompt_on_tty)?;
+async fn enroll_worker_with_token<F>(
+    args: &EnrollArgs,
+    token: Zeroizing<String>,
+    client: EnrolClient,
+    config_path: PathBuf,
+    save_keyring: F,
+) -> Result<EnrollOutput, ServerExit>
+where
+    F: FnOnce(&str) -> Result<(), htui_server::KeyStoreError>,
+{
     let fingerprint = identity::machine_fingerprint().await.map(|fp| fp.as_hex());
 
     let req = EnrollRequest {
@@ -487,13 +567,6 @@ where
         machine_fingerprint: fingerprint,
     };
 
-    let client = EnrolClient::new(url, args.ca_cert.as_deref()).map_err(|err| match err {
-        htui_server::ClientError::Tls(_) | htui_server::ClientError::CaCert { .. } => {
-            ServerExit::Refused(err.to_string())
-        }
-        other => ServerExit::Failed(other.to_string()),
-    })?;
-
     let resp = client.enroll(&req).await.map_err(|err| match err {
         htui_server::ClientError::Http {
             status: 400..=499, ..
@@ -508,16 +581,6 @@ where
     } else {
         save_keyring(&resp.worker_key).map_err(|err| ServerExit::Refused(err.to_string()))?;
         "keyring"
-    };
-
-    let config_path = match args.config_path.clone() {
-        Some(path) => path,
-        None => match default_config_root {
-            Some(root) => root.join(ENROLLED_CONFIG_FILE),
-            None => identity::config_root()
-                .map_err(|err| ServerExit::Refused(err.to_string()))?
-                .join(ENROLLED_CONFIG_FILE),
-        },
     };
 
     let cfg = EnrolledBoxConfig {
@@ -540,6 +603,16 @@ where
 }
 
 async fn run_token_command(action: TokenAction) -> Result<(), ServerExit> {
+    // Validate CLI inputs before reading DSN or connecting to Postgres (M5).
+    match &action {
+        TokenAction::Create(a) => {
+            let _ = compute_token_expiry(a.ttl_minutes)?;
+        }
+        TokenAction::List(_) => {}
+        TokenAction::Revoke(a) => {
+            let _ = parse_token_id(&a.token_id)?;
+        }
+    }
     let dsn_stdin = match &action {
         TokenAction::Create(a) => a.dsn_stdin,
         TokenAction::List(a) => a.dsn_stdin,
@@ -574,6 +647,9 @@ async fn run_token_command(action: TokenAction) -> Result<(), ServerExit> {
 }
 
 async fn run_worker_mgmt_command(action: ServerWorkerAction) -> Result<(), ServerExit> {
+    if let ServerWorkerAction::Revoke(a) = &action {
+        let _ = parse_worker_or_box_uuid(&a.id)?;
+    }
     let dsn_stdin = match &action {
         ServerWorkerAction::List(a) => a.dsn_stdin,
         ServerWorkerAction::Revoke(a) => a.dsn_stdin,
@@ -607,12 +683,35 @@ async fn connect_management_pg(dsn_stdin: bool) -> Result<PgStore, ServerExit> {
     Ok(pg)
 }
 
+async fn read_enrolment_token_apart(
+    token_stdin_flag: bool,
+) -> Result<Zeroizing<String>, ServerExit> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("htui-enroll-token".to_owned())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let terminal = std::io::IsTerminal::is_terminal(&stdin);
+            let mut lock = stdin.lock();
+            let res = read_enrolment_token_line(&mut lock, terminal && !token_stdin_flag);
+            drop(answer.send(res));
+        })
+        .map_err(|err| {
+            ServerExit::Refused(format!("the enrolment token could not be read: {err}"))
+        })?;
+    answered.await.unwrap_or_else(|_| {
+        Err(ServerExit::Refused(
+            "the enrolment token could not be read: its reader stopped".to_owned(),
+        ))
+    })
+}
+
 fn read_enrolment_token_line<R: BufRead>(
     reader: &mut R,
     prompt_on_tty: bool,
 ) -> Result<Zeroizing<String>, ServerExit> {
     if prompt_on_tty {
-        eprintln!("paste the enrolment token and press Enter:");
+        eprintln!("paste the enrolment token and press Enter (it will be visible):");
     }
     let mut line = Zeroizing::new(String::new());
     reader
@@ -690,12 +789,17 @@ fn print_json<T: Serialize + ?Sized>(value: &T) -> Result<(), ServerExit> {
 
 fn print_token_created(out: &TokenCreateOutput, json: bool) -> Result<(), ServerExit> {
     if json {
-        return print_json(out);
+        let encoded =
+            Zeroizing::new(serde_json::to_string_pretty(out).map_err(|err| {
+                ServerExit::Failed(format!("failed to format JSON output: {err}"))
+            })?);
+        println!("{}", *encoded);
+        return Ok(());
     }
     println!(
         "id: {}\ntoken: {}\nlabel: {}\nexpires_at: {}",
         out.id,
-        out.token,
+        *out.token,
         out.label,
         out.expires_at.to_rfc3339()
     );
@@ -713,12 +817,13 @@ fn print_tokens(
         println!("no enrolment tokens");
         return Ok(());
     }
+    let now = Utc::now();
     for row in rows {
         let state = if row.consumed_at.is_some() {
             "consumed"
         } else if row.revoked_at.is_some() {
             "revoked"
-        } else if row.expires_at <= Utc::now() {
+        } else if row.expires_at <= now {
             "expired"
         } else {
             "active"
@@ -888,8 +993,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compute_token_expiry_refuses_zero_negative_and_overflow_values() {
+        assert_eq!(compute_token_expiry(0).unwrap_err().code(), 2);
+        assert_eq!(compute_token_expiry(-5).unwrap_err().code(), 2);
+        assert_eq!(compute_token_expiry(i64::MAX).unwrap_err().code(), 2);
+        assert_eq!(
+            compute_token_expiry(MAX_TOKEN_TTL_MINUTES + 1)
+                .unwrap_err()
+                .code(),
+            2
+        );
+        assert!(compute_token_expiry(MAX_TOKEN_TTL_MINUTES).is_ok());
+    }
+
     #[tokio::test]
-    async fn enroll_refuses_empty_stdin_token_and_non_loopback_http() {
+    async fn enroll_refuses_empty_stdin_non_loopback_http_and_bad_ca_before_http() {
         let bad_url_args = EnrollArgs {
             server: "http://worker-ctl.example.com".to_owned(),
             token_stdin: true,
@@ -905,13 +1024,31 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), 2);
 
+        let missing_ca_args = EnrollArgs {
+            server: "http://127.0.0.1:7433".to_owned(),
+            token_stdin: true,
+            target_name: None,
+            key_file: None,
+            ca_cert: Some(PathBuf::from("/nonexistent/ca.pem")),
+            config_path: Some(PathBuf::from("enrolled.toml")),
+            json: false,
+        };
+        let mut reader2 = Cursor::new(b"   \n".as_slice());
+        // Missing --ca-cert must fail during pre-flight before empty stdin or HTTP is touched.
+        let err =
+            enroll_worker_with_reader(&missing_ca_args, &mut reader2, false, None, |_| Ok(()))
+                .await
+                .unwrap_err();
+        assert_eq!(err.code(), 2);
+        assert!(err.to_string().contains("CA certificate"), "{err}");
+
         let ok_url_args = EnrollArgs {
             server: "http://127.0.0.1:7433".to_owned(),
             token_stdin: true,
             target_name: None,
             key_file: None,
             ca_cert: None,
-            config_path: None,
+            config_path: Some(PathBuf::from("enrolled.toml")),
             json: false,
         };
         let mut empty = Cursor::new(b"   \n".as_slice());
@@ -919,6 +1056,49 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), 2);
+    }
+
+    #[tokio::test]
+    async fn worker_enroll_refuses_parent_worker_flags() {
+        let args = crate::cli::Args {
+            command: Some(crate::cli::Command::Worker(crate::cli::WorkerArgs {
+                action: Some(crate::cli::WorkerAction::Enroll(EnrollArgs {
+                    server: "http://127.0.0.1:7433".to_owned(),
+                    token_stdin: true,
+                    target_name: None,
+                    key_file: None,
+                    ca_cert: None,
+                    config_path: Some(PathBuf::from("enrolled.toml")),
+                    json: false,
+                })),
+                pool_size: 8,
+                dsn_stdin: true,
+                qdrant_key_stdin: false,
+            })),
+            demo: false,
+            log: None,
+            set_dsn: false,
+            clear_dsn: false,
+            set_qdrant_url: None,
+            clear_qdrant_url: false,
+            set_qdrant_key: false,
+            clear_qdrant_key: false,
+            dsn_stdin: false,
+            keys: None,
+            default_keys: false,
+            print_keys: false,
+            offline: false,
+            index_items: false,
+            search_items: None,
+            project: None,
+            decisions: false,
+            limit: None,
+            json: false,
+            cwd: None,
+        };
+        let err = crate::run(args).await.unwrap_err();
+        let exit = err.downcast_ref::<ServerExit>().expect("ServerExit");
+        assert_eq!(exit.code(), 2);
     }
 
     #[tokio::test]
@@ -930,6 +1110,7 @@ mod tests {
         let created = create_token_with_store(&store, "test".to_owned(), 15, actor)
             .await
             .expect("create token");
+        assert!(format!("{created:?}").contains("[REDACTED]"));
         let enrolled = store
             .redeem_enrolment_token(EnrolWorkerRequest {
                 token_hash: sha256_hex(&created.token),

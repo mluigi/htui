@@ -143,6 +143,12 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
     }
     if let Some(cli::Command::Worker(worker)) = args.command.clone() {
         if let Some(cli::WorkerAction::Enroll(enroll)) = worker.action {
+            if worker.pool_size != 4 || worker.dsn_stdin || worker.qdrant_key_stdin {
+                return Err(anyhow::Error::from(server_cmd::ServerExit::Refused(
+                    "--pool-size, --dsn-stdin, and --qdrant-key-stdin apply to `htui worker`, not `htui worker enroll`"
+                        .to_owned(),
+                )));
+            }
             return server_cmd::run_worker_enroll(enroll, args.log.as_deref())
                 .await
                 .map_err(anyhow::Error::from);

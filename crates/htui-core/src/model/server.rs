@@ -187,6 +187,45 @@ pub fn enrolment_hostname_empty() -> &'static str {
     "enrolling worker hostname must not be empty"
 }
 
+/// Refusal message when an enrolment text field contains an embedded NUL byte.
+#[must_use]
+pub fn enrolment_field_nul() -> &'static str {
+    "enrolment request text fields must not contain NUL bytes"
+}
+
+/// Validates an [`EnrolWorkerRequest`] before hitting Postgres, returning the trimmed hostname.
+///
+/// # Errors
+///
+/// Returns a static refusal message when hashes are malformed, `hostname` is blank, or any text
+/// field contains a NUL byte (`\0`).
+pub fn validate_enrol_request(req: &EnrolWorkerRequest) -> Result<String, &'static str> {
+    if !is_sha256_hex(&req.token_hash) || !is_sha256_hex(&req.worker_key_hash) {
+        return Err(invalid_sha256_hash());
+    }
+    if let Some(fp) = req.machine_fingerprint.as_deref()
+        && !is_sha256_hex(fp)
+    {
+        return Err(invalid_sha256_hash());
+    }
+    let hostname = req.hostname.trim();
+    if hostname.is_empty() || req.hostname.contains('\0') {
+        return Err(enrolment_hostname_empty());
+    }
+    let other_fields = [
+        Some(req.os_version.as_str()),
+        Some(req.arch.as_str()),
+        Some(req.cpu.as_str()),
+        Some(req.htui_version.as_str()),
+        req.gpu_vendor.as_deref(),
+        req.target_name.as_deref(),
+    ];
+    if other_fields.into_iter().flatten().any(|s| s.contains('\0')) {
+        return Err(enrolment_field_nul());
+    }
+    Ok(hostname.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

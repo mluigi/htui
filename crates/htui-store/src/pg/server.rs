@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use htui_core::model::{
     AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId,
     EnrolmentTokenRecord, NewEnrolmentToken, OsFamily, TargetId, UserId, WorkerCredentialId,
-    box_target_names, enrolment_hostname_empty, enrolment_token_consumed, enrolment_token_expired,
-    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
+    box_target_names, enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
+    enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex, validate_enrol_request,
 };
 use htui_core::store::{Result, ServerStore, StoreError};
 use sqlx::{Connection as _, Row as _};
@@ -96,20 +96,8 @@ impl ServerStore for PgStore {
     }
 
     async fn redeem_enrolment_token(&self, req: EnrolWorkerRequest) -> Result<EnrolledWorker> {
-        if !is_sha256_hex(&req.token_hash) || !is_sha256_hex(&req.worker_key_hash) {
-            return Err(StoreError::Constraint(invalid_sha256_hash().to_owned()));
-        }
-        if let Some(fp) = req.machine_fingerprint.as_deref()
-            && !is_sha256_hex(fp)
-        {
-            return Err(StoreError::Constraint(invalid_sha256_hash().to_owned()));
-        }
-        let hostname = req.hostname.trim().to_owned();
-        if hostname.is_empty() || req.hostname.contains('\0') {
-            return Err(StoreError::Constraint(
-                enrolment_hostname_empty().to_owned(),
-            ));
-        }
+        let hostname =
+            validate_enrol_request(&req).map_err(|msg| StoreError::Constraint(msg.to_owned()))?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let token = sqlx::query(

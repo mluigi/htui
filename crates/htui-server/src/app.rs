@@ -4,6 +4,7 @@ use core::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
@@ -12,16 +13,22 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use htui_core::model::{
-    EnrolWorkerRequest, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN, enrolment_token_consumed,
-    enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, negotiate_protocol,
+    EnrolWorkerRequest, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN, enrolment_field_nul,
+    enrolment_hostname_empty, enrolment_token_consumed, enrolment_token_expired,
+    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, negotiate_protocol,
 };
 use htui_core::store::{ServerStore, StoreError};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower::Service as _;
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DRAIN_GRACE: Duration = Duration::from_secs(10);
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 
 use crate::crypto::{generate_worker_key, sha256_hex};
 use crate::protocol::{
@@ -90,21 +97,40 @@ pub async fn serve(
     };
 
     let builder = Arc::new(auto::Builder::new(TokioExecutor::new()));
+    let mut conns: JoinSet<()> = JoinSet::new();
     loop {
+        while conns.try_join_next().is_some() {}
         let accepted = tokio::select! {
             () = shutdown.cancelled() => break,
             res = listener.accept() => res,
         };
-        let (tcp, peer) = accepted?;
+        let (tcp, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(%err, "TLS accept error; retrying after brief backoff");
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(ACCEPT_ERR_BACKOFF) => continue,
+                }
+            }
+        };
         let acceptor = acceptor.clone();
         let router = router.clone();
         let builder = builder.clone();
         let conn_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(tcp).await {
-                Ok(s) => s,
-                Err(err) => {
+        conns.spawn(async move {
+            let accept_res = tokio::select! {
+                () = conn_shutdown.cancelled() => return,
+                res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)) => res,
+            };
+            let tls_stream = match accept_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
                     tracing::debug!(%peer, "TLS handshake failed: {err}");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(%peer, "TLS handshake timed out");
                     return;
                 }
             };
@@ -137,6 +163,17 @@ pub async fn serve(
                 }
             }
         });
+    }
+
+    let drain = tokio::time::timeout(DRAIN_GRACE, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    if drain.is_err() {
+        tracing::warn!(
+            "timed out waiting for HTTPS connections to drain; aborting remaining tasks"
+        );
+        conns.abort_all();
     }
     Ok(())
 }
@@ -183,10 +220,11 @@ where
     let worker_key = match generate_worker_key() {
         Ok(k) => k,
         Err(err) => {
+            tracing::error!(%err, "failed to generate worker key");
             return err_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "crypto_error",
-                err.to_string(),
+                "internal server error",
             );
         }
     };
@@ -221,11 +259,14 @@ where
         )
             .into_response(),
         Err(StoreError::Constraint(msg)) => map_enroll_constraint(&msg),
-        Err(err) => err_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            err.to_string(),
-        ),
+        Err(err) => {
+            tracing::error!(%err, "store error during /v1/enroll");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "internal server error",
+            )
+        }
     }
 }
 
@@ -267,13 +308,21 @@ where
             "worker credential is invalid or revoked",
         ),
         Err(StoreError::Constraint(msg)) => {
-            err_response(StatusCode::BAD_REQUEST, "bad_request", msg)
+            if msg == invalid_sha256_hash() {
+                err_response(StatusCode::BAD_REQUEST, "bad_request", msg)
+            } else {
+                tracing::warn!(%msg, "unexpected constraint error in /v1/whoami");
+                err_response(StatusCode::BAD_REQUEST, "bad_request", "invalid request")
+            }
         }
-        Err(err) => err_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            err.to_string(),
-        ),
+        Err(err) => {
+            tracing::error!(%err, "store error during /v1/whoami");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "internal server error",
+            )
+        }
     }
 }
 
@@ -300,7 +349,18 @@ fn map_enroll_constraint(msg: &str) -> Response {
     if msg == enrolment_token_consumed() {
         return err_response(StatusCode::CONFLICT, "token_consumed", msg);
     }
-    err_response(StatusCode::BAD_REQUEST, "bad_request", msg)
+    if msg == enrolment_hostname_empty()
+        || msg == enrolment_field_nul()
+        || msg == invalid_sha256_hash()
+    {
+        return err_response(StatusCode::BAD_REQUEST, "bad_request", msg);
+    }
+    tracing::warn!(%msg, "unmapped store constraint during /v1/enroll");
+    err_response(
+        StatusCode::BAD_REQUEST,
+        "bad_request",
+        "enrolment request rejected",
+    )
 }
 
 fn err_response(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {

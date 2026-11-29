@@ -43,7 +43,8 @@ impl EnrolledBoxConfig {
         toml::from_str(&raw).map_err(|err| KeyStoreError::Config(err.to_string()))
     }
 
-    /// Writes this config atomically to `path` (non-secret metadata only).
+    /// Writes this config atomically to `path` via a random temp file in the parent directory
+    /// (non-secret metadata only).
     ///
     /// # Errors
     ///
@@ -51,16 +52,12 @@ impl EnrolledBoxConfig {
     pub fn save(&self, path: &Path) -> Result<(), KeyStoreError> {
         let encoded =
             toml::to_string_pretty(self).map_err(|err| KeyStoreError::Config(err.to_string()))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| KeyStoreError::Io {
-                path: parent.display().to_string(),
-                why: err.to_string(),
-            })?;
-        }
-        std::fs::write(path, encoded).map_err(|err| KeyStoreError::Io {
-            path: path.display().to_string(),
+        let parent = resolve_parent_dir(path);
+        std::fs::create_dir_all(parent).map_err(|err| KeyStoreError::Io {
+            path: parent.display().to_string(),
             why: err.to_string(),
-        })
+        })?;
+        atomic_write_new(path, parent, "enrolled.toml", encoded.as_bytes(), false)
     }
 }
 
@@ -138,44 +135,43 @@ impl WorkerKeyStore {
         if trimmed.is_empty() {
             return Err(KeyStoreError::Empty("key file"));
         }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = resolve_parent_dir(path);
         std::fs::create_dir_all(parent).map_err(|err| KeyStoreError::Io {
             path: parent.display().to_string(),
             why: err.to_string(),
         })?;
-        let tmp = parent.join(format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("worker-key"),
-            std::process::id()
-        ));
-        write_0600_file(&tmp, trimmed)?;
-        std::fs::rename(&tmp, path).map_err(|err| {
-            let _ = std::fs::remove_file(&tmp);
-            KeyStoreError::Io {
-                path: path.display().to_string(),
-                why: err.to_string(),
-            }
-        })
+        let base = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("worker-key");
+        atomic_write_new(path, parent, base, trimmed.as_bytes(), true)
     }
 
-    /// Reads a worker key from `path`, refusing group/world-readable permissions on Unix.
+    /// Reads a worker key from `path`, checking metadata on the opened file descriptor before
+    /// reading to avoid symlink/TOCTOU races and refusing group/world-readable modes on Unix.
     ///
     /// # Errors
     ///
     /// [`KeyStoreError::UnsafePermissions`], [`KeyStoreError::Io`], or [`KeyStoreError::Empty`].
     pub fn load_key_file(path: &Path) -> Result<Zeroizing<String>, KeyStoreError> {
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path).map_err(|err| KeyStoreError::Io {
+            path: path.display().to_string(),
+            why: err.to_string(),
+        })?;
+        let meta = file.metadata().map_err(|err| KeyStoreError::Io {
+            path: path.display().to_string(),
+            why: err.to_string(),
+        })?;
+        if !meta.is_file() {
+            return Err(KeyStoreError::Io {
+                path: path.display().to_string(),
+                why: "key path is not a regular file".to_owned(),
+            });
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let meta = std::fs::metadata(path).map_err(|err| KeyStoreError::Io {
-                path: path.display().to_string(),
-                why: err.to_string(),
-            })?;
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 return Err(KeyStoreError::UnsafePermissions {
@@ -184,13 +180,12 @@ impl WorkerKeyStore {
                 });
             }
         }
-        let raw =
-            Zeroizing::new(
-                std::fs::read_to_string(path).map_err(|err| KeyStoreError::Io {
-                    path: path.display().to_string(),
-                    why: err.to_string(),
-                })?,
-            );
+        let mut raw = Zeroizing::new(String::new());
+        file.read_to_string(&mut raw)
+            .map_err(|err| KeyStoreError::Io {
+                path: path.display().to_string(),
+                why: err.to_string(),
+            })?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(KeyStoreError::Empty("key file"));
@@ -270,60 +265,124 @@ impl WorkerKeyStore {
         };
 
         #[cfg(target_os = "linux")]
-        if let Some(dir) = source.credentials_dir {
-            let path = dir.join(WORKER_CREDENTIAL_NAME);
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let text = Zeroizing::new(text);
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        return Ok(Zeroizing::new(trimmed.to_owned()));
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(KeyStoreError::Io {
-                        path: path.display().to_string(),
-                        why: err.to_string(),
-                    });
-                }
-            }
+        if let Some(dir) = source.credentials_dir
+            && let Some(key) = Self::load_credentials_dir(dir)?
+        {
+            return Ok(key);
         }
 
         Err(KeyStoreError::NotFound {
             keyring: keyring_status,
         })
     }
+
+    /// Reads the worker key from `$CREDENTIALS_DIRECTORY/htui-worker-key` on Linux if present and non-empty.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Io`] on I/O errors other than `NotFound`.
+    #[cfg(target_os = "linux")]
+    pub fn load_credentials_dir(dir: &Path) -> Result<Option<Zeroizing<String>>, KeyStoreError> {
+        let path = dir.join(WORKER_CREDENTIAL_NAME);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let text = Zeroizing::new(text);
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(Zeroizing::new(trimmed.to_owned())))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(KeyStoreError::Io {
+                path: path.display().to_string(),
+                why: err.to_string(),
+            }),
+        }
+    }
 }
 
-fn write_0600_file(path: &Path, content: &str) -> Result<(), KeyStoreError> {
+fn resolve_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn atomic_write_new(
+    dest: &Path,
+    parent: &Path,
+    label: &str,
+    content: &[u8],
+    secret_0600: bool,
+) -> Result<(), KeyStoreError> {
     use std::io::Write as _;
+
+    let mut rand_bytes = [0_u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|err| KeyStoreError::Io {
+        path: dest.display().to_string(),
+        why: err.to_string(),
+    })?;
+    let tmp = parent.join(format!(
+        ".{label}.tmp.{}.{}",
+        std::process::id(),
+        hex::encode(rand_bytes)
+    ));
+
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    if secret_0600 {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path).map_err(|err| KeyStoreError::Io {
-        path: path.display().to_string(),
+
+    let mut file = opts.open(&tmp).map_err(|err| KeyStoreError::Io {
+        path: tmp.display().to_string(),
         why: err.to_string(),
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
-            KeyStoreError::Io {
-                path: path.display().to_string(),
-                why: err.to_string(),
-            }
-        })?;
-    }
-    file.write_all(format!("{content}\n").as_bytes())
-        .map_err(|err| KeyStoreError::Io {
-            path: path.display().to_string(),
+
+    let write_res: Result<(), KeyStoreError> = (|| {
+        #[cfg(unix)]
+        if secret_0600 {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| KeyStoreError::Io {
+                    path: tmp.display().to_string(),
+                    why: err.to_string(),
+                })?;
+        }
+        file.write_all(content).map_err(|err| KeyStoreError::Io {
+            path: tmp.display().to_string(),
             why: err.to_string(),
-        })
+        })?;
+        if secret_0600 {
+            file.write_all(b"\n").map_err(|err| KeyStoreError::Io {
+                path: tmp.display().to_string(),
+                why: err.to_string(),
+            })?;
+        }
+        file.sync_all().map_err(|err| KeyStoreError::Io {
+            path: tmp.display().to_string(),
+            why: err.to_string(),
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+
+    std::fs::rename(&tmp, dest).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        KeyStoreError::Io {
+            path: dest.display().to_string(),
+            why: err.to_string(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -365,6 +424,28 @@ mod tests {
         assert_eq!(&*from_stdin, "htui_wk_from_stdin");
 
         let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                WorkerKeyStore::load_credentials_dir(dir.path()).expect("missing cred is None"),
+                None
+            );
+            std::fs::write(dir.path().join(WORKER_CREDENTIAL_NAME), "  htui_wk_cred \n")
+                .expect("write cred");
+            assert_eq!(
+                WorkerKeyStore::load_credentials_dir(dir.path())
+                    .expect("load cred")
+                    .as_deref()
+                    .map(String::as_str),
+                Some("htui_wk_cred")
+            );
+        }
+
+        assert_eq!(
+            resolve_parent_dir(Path::new("enrolled.toml")),
+            Path::new(".")
+        );
+
         let cfg = EnrolledBoxConfig {
             server_url: "https://server.example:7433".to_owned(),
             box_id: BoxId::new(),

@@ -7,7 +7,7 @@ use std::sync::{Arc, Once};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio_rustls::TlsAcceptor;
+pub use tokio_rustls::TlsAcceptor;
 use url::Url;
 
 /// How `htui server` secures its HTTP/WebSocket listener.
@@ -53,28 +53,35 @@ pub fn install_crypto_provider() {
     });
 }
 
+/// Validates that `addr` is permitted under `mode` and, for `Direct`, loads the [`TlsAcceptor`]
+/// once so callers can reuse it without re-reading PEM files from disk.
+///
+/// # Errors
+///
+/// [`TlsError::PlaintextNonLoopbackBind`] or [`TlsError::InvalidPem`].
+pub fn prepare_tls(addr: SocketAddr, mode: &TlsMode) -> Result<Option<TlsAcceptor>, TlsError> {
+    match mode {
+        TlsMode::LoopbackPlain => {
+            if !addr.ip().is_loopback() {
+                return Err(TlsError::PlaintextNonLoopbackBind(addr));
+            }
+            Ok(None)
+        }
+        TlsMode::BehindProxy => Ok(None),
+        TlsMode::Direct {
+            cert_path,
+            key_path,
+        } => Ok(Some(load_tls_acceptor(cert_path, key_path)?)),
+    }
+}
+
 /// Validates that `addr` is permitted under `mode` and, for `Direct`, that TLS files load cleanly.
 ///
 /// # Errors
 ///
 /// [`TlsError::PlaintextNonLoopbackBind`] or [`TlsError::InvalidPem`].
 pub fn validate_bind(addr: SocketAddr, mode: &TlsMode) -> Result<(), TlsError> {
-    match mode {
-        TlsMode::LoopbackPlain => {
-            if !addr.ip().is_loopback() {
-                return Err(TlsError::PlaintextNonLoopbackBind(addr));
-            }
-            Ok(())
-        }
-        TlsMode::BehindProxy => Ok(()),
-        TlsMode::Direct {
-            cert_path,
-            key_path,
-        } => {
-            let _ = load_tls_acceptor(cert_path, key_path)?;
-            Ok(())
-        }
-    }
+    prepare_tls(addr, mode).map(|_| ())
 }
 
 /// Loads a [`TlsAcceptor`] from PEM certificate chain and private key files.
@@ -105,7 +112,8 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Validates that a worker's target server URL uses `https://`, or `http://` on loopback only.
+/// Validates that a worker's target server URL uses `https://`, or `http://` on loopback only,
+/// and never embeds username/password credentials.
 ///
 /// # Errors
 ///
@@ -114,6 +122,11 @@ pub fn validate_server_url(url: &Url) -> Result<(), TlsError> {
     let Some(host) = url.host_str() else {
         return Err(TlsError::InvalidServerUrl(url.as_str().to_owned()));
     };
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(TlsError::InvalidServerUrl(
+            "server URL must not contain embedded credentials".to_owned(),
+        ));
+    }
     match url.scheme() {
         "https" => Ok(()),
         "http" => {
@@ -171,5 +184,15 @@ mod tests {
         let err = validate_server_url(&Url::parse("http://10.0.0.5:7433").unwrap())
             .expect_err("remote http refused");
         assert!(matches!(err, TlsError::PlaintextRemoteUrl(_)));
+
+        for with_creds in [
+            "https://user:pass@htui.example.com:7433",
+            "https://token@htui.example.com:7433",
+            "http://user@127.0.0.1:7433",
+        ] {
+            let err = validate_server_url(&Url::parse(with_creds).unwrap())
+                .expect_err("embedded credentials refused");
+            assert!(matches!(err, TlsError::InvalidServerUrl(_)));
+        }
     }
 }

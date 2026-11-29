@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::model::{
     BoxId, EnrolWorkerRequest, EnrolmentTokenId, NewEnrolmentToken, OsFamily, TargetKind, UserId,
-    WorkerCredentialId, enrolment_hostname_empty, enrolment_token_consumed,
+    WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty, enrolment_token_consumed,
     enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
 };
 use crate::store::{ServerStore, StoreError, WriteStore};
@@ -470,6 +470,17 @@ async fn redeem_rejects_malformed_hashes_and_blank_hostname<S: ServerStore + Wri
     assert_eq!(
         err_host,
         StoreError::Constraint(enrolment_hostname_empty().to_owned())
+    );
+
+    let mut nul_req = enrol_req(hex_digest(0xa5), hex_digest(0xa6), "ok-host");
+    nul_req.target_name = Some("bad\0target".to_owned());
+    let err_nul = store
+        .redeem_enrolment_token(nul_req)
+        .await
+        .expect_err("NUL byte in target_name must be rejected");
+    assert_eq!(
+        err_nul,
+        StoreError::Constraint(enrolment_field_nul().to_owned())
     );
 }
 

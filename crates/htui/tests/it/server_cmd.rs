@@ -4,8 +4,8 @@ use std::io::Cursor;
 
 use htui::cli::{EnrollArgs, ServerAction, ServerArgs, ServerRunArgs};
 use htui::server_cmd::{
-    self, ServerExit, bind_listener, connect_headless_with_dsn, create_token_with_store,
-    enroll_worker_with_reader, list_tokens_with_store, list_workers_with_store,
+    self, ServerExit, connect_headless_with_dsn, create_token_with_store,
+    enroll_worker_with_reader, list_tokens_with_store, list_workers_with_store, prepare_server_tls,
     revoke_worker_with_store,
 };
 use htui_server::{
@@ -52,7 +52,7 @@ async fn pending_schema_is_refused_with_exit_2() {
 async fn non_loopback_plaintext_bind_is_refused_with_exit_2_before_db_connect() {
     let public_bind = "0.0.0.0:7433".parse().unwrap();
 
-    let Err(err) = bind_listener(public_bind, &TlsMode::LoopbackPlain).await else {
+    let Err(err) = prepare_server_tls(public_bind, &TlsMode::LoopbackPlain) else {
         panic!("must refuse plaintext non-loopback bind");
     };
     assert!(matches!(err, ServerExit::Refused(_)), "{err:?}");
@@ -128,7 +128,7 @@ async fn token_create_live_loopback_enroll_whoami_and_revoke_lifecycle() {
         config_path: Some(config_path.clone()),
         json: false,
     };
-    let mut token_stdin = Cursor::new(format!("{}\n", created.token).into_bytes());
+    let mut token_stdin = Cursor::new(format!("{}\n", *created.token).into_bytes());
     let enrolled = enroll_worker_with_reader(
         &enroll_args,
         &mut token_stdin,
