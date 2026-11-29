@@ -273,6 +273,11 @@ async fn handle_ws_session<S>(
     loop {
         while workers.try_join_next().is_some() {}
         tokio::select! {
+            () = state.shutdown.cancelled() => {
+                let _ = sink.send(Message::Close(None)).await;
+                let _ = sink.close().await;
+                break;
+            }
             maybe_msg = stream.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {

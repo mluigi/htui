@@ -1,0 +1,952 @@
+//! Worker-side WebSocket RPC client, TLS connector, reconnect loop, and in-memory event
+//! buffer (MOD-47 M2, PRD D3).
+
+use core::fmt;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::Duration;
+
+use futures_util::{SinkExt as _, StreamExt as _};
+use http::Request;
+use htui_core::model::{
+    BoxId, SessionEvent, StepId, UserId, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN,
+    WorkerCredentialId,
+};
+use htui_core::store::{StepFence, StoreError};
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject as _;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::rpc::WorkerRpc;
+use crate::tls::{TlsError, install_crypto_provider, validate_server_url};
+use crate::ws_protocol::{
+    ClientFrame, HelloPayload, PROTOCOL_MAX_HEADER, PROTOCOL_MIN_HEADER, RpcResult, ServerFrame,
+    ServerPush, WORKER_WS_PATH, WS_CLOSE_REVOKED,
+};
+
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_RECONNECT_BASE: Duration = Duration::from_millis(250);
+const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_BUFFERED_EVENTS: usize = 8_192;
+const DEFAULT_MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
+const OUTBOUND_QUEUE_CAP: usize = 256;
+
+/// Configuration for [`crate::RemoteWorkerStore::connect`].
+#[derive(Clone)]
+pub struct RemoteWorkerConfig {
+    /// Control-plane base URL (`https://...` or loopback `http://...`).
+    pub server_url: Url,
+    /// Raw worker bearer secret (`htui_wk_...`). Redacted in `Debug`.
+    pub worker_key: Zeroizing<String>,
+    /// Optional custom CA PEM certificate file for self-signed/private CAs.
+    pub ca_cert: Option<PathBuf>,
+    /// Minimum worker protocol version supported by this client.
+    pub protocol_min: u16,
+    /// Maximum worker protocol version supported by this client.
+    pub protocol_max: u16,
+    /// Timeout waiting for an RPC response or initial `Hello`.
+    pub request_timeout: Duration,
+    /// Initial delay before reconnecting after an unexpected disconnect.
+    pub reconnect_base: Duration,
+    /// Maximum exponential backoff between reconnect attempts.
+    pub reconnect_max: Duration,
+    /// Maximum `SessionEvent` count buffered in memory while disconnected (`8_192` default).
+    pub max_buffered_events: usize,
+    /// Maximum serialized byte size buffered in memory while disconnected (`16 MiB` default).
+    pub max_buffered_bytes: usize,
+}
+
+impl RemoteWorkerConfig {
+    /// Creates a [`RemoteWorkerConfig`] with production defaults for protocol versions,
+    /// timeouts, reconnect backoff, and in-memory buffer caps.
+    #[must_use]
+    pub fn new(server_url: Url, worker_key: Zeroizing<String>) -> Self {
+        Self {
+            server_url,
+            worker_key,
+            ca_cert: None,
+            protocol_min: WORKER_PROTOCOL_MIN,
+            protocol_max: WORKER_PROTOCOL_MAX,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            reconnect_base: DEFAULT_RECONNECT_BASE,
+            reconnect_max: DEFAULT_RECONNECT_MAX,
+            max_buffered_events: DEFAULT_MAX_BUFFERED_EVENTS,
+            max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES,
+        }
+    }
+}
+
+impl fmt::Debug for RemoteWorkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteWorkerConfig")
+            .field("server_url", &self.server_url.as_str())
+            .field("worker_key", &"[REDACTED]")
+            .field("ca_cert", &self.ca_cert)
+            .field("protocol_min", &self.protocol_min)
+            .field("protocol_max", &self.protocol_max)
+            .field("request_timeout", &self.request_timeout)
+            .field("reconnect_base", &self.reconnect_base)
+            .field("reconnect_max", &self.reconnect_max)
+            .field("max_buffered_events", &self.max_buffered_events)
+            .field("max_buffered_bytes", &self.max_buffered_bytes)
+            .finish()
+    }
+}
+
+/// Failure during initial worker WebSocket connection or TLS/auth handshake.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteConnectError {
+    /// TLS configuration or handshake failed.
+    #[error("TLS error: {0}")]
+    Tls(String),
+    /// Custom CA PEM certificate loading failed.
+    #[error("CA certificate error: {0}")]
+    CaCert(String),
+    /// Server rejected worker credential (`401 Unauthorized` or closed `4401`).
+    #[error("worker credential rejected by control plane: {0}")]
+    Unauthorized(String),
+    /// Protocol negotiation failed (`426 Upgrade Required` or version range mismatch).
+    #[error("protocol version mismatch: {0}")]
+    ProtocolMismatch(String),
+    /// Invalid URL, socket connection failure, or unexpected handshake close.
+    #[error("transport error: {0}")]
+    Transport(String),
+}
+
+impl From<TlsError> for RemoteConnectError {
+    fn from(err: TlsError) -> Self {
+        match err {
+            TlsError::InvalidPem(_, _) => Self::Tls(err.to_string()),
+            other => Self::Transport(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BufferedBatch {
+    fence: StepFence,
+    events: Vec<SessionEvent>,
+    byte_len: usize,
+}
+
+#[derive(Debug)]
+struct EventBuffer {
+    batches: VecDeque<BufferedBatch>,
+    total_events: usize,
+    total_bytes: usize,
+    max_events: usize,
+    max_bytes: usize,
+    fenced_steps: HashSet<StepId>,
+}
+
+impl EventBuffer {
+    fn new(max_events: usize, max_bytes: usize) -> Self {
+        Self {
+            batches: VecDeque::new(),
+            total_events: 0,
+            total_bytes: 0,
+            max_events,
+            max_bytes,
+            fenced_steps: HashSet::new(),
+        }
+    }
+
+    fn first_fenced_step(&self, events: &[SessionEvent]) -> Option<StepId> {
+        events
+            .iter()
+            .map(|e| e.run_step_id)
+            .find(|step| self.fenced_steps.contains(step))
+    }
+
+    fn mark_fenced_and_drop_step(&mut self, step: StepId) {
+        self.fenced_steps.insert(step);
+        let mut retained = VecDeque::with_capacity(self.batches.len());
+        let mut events_count = 0_usize;
+        let mut bytes_count = 0_usize;
+        for batch in self.batches.drain(..) {
+            if batch.events.iter().any(|e| e.run_step_id == step) {
+                continue;
+            }
+            events_count += batch.events.len();
+            bytes_count += batch.byte_len;
+            retained.push_back(batch);
+        }
+        self.batches = retained;
+        self.total_events = events_count;
+        self.total_bytes = bytes_count;
+    }
+
+    fn push(&mut self, fence: StepFence, events: Vec<SessionEvent>) -> Result<(), StoreError> {
+        let byte_len = serde_json::to_vec(&events)
+            .map(|v| v.len())
+            .map_err(|err| StoreError::Backend(format!("serialize event batch: {err}")))?;
+        let add_events = events.len();
+        if self.total_events.saturating_add(add_events) > self.max_events
+            || self.total_bytes.saturating_add(byte_len) > self.max_bytes
+        {
+            return Err(StoreError::Unreachable(
+                "in-memory event buffer full while disconnected".to_owned(),
+            ));
+        }
+        self.total_events += add_events;
+        self.total_bytes += byte_len;
+        self.batches.push_back(BufferedBatch {
+            fence,
+            events,
+            byte_len,
+        });
+        Ok(())
+    }
+
+    fn pop_front(&mut self) -> Option<BufferedBatch> {
+        let front = self.batches.pop_front()?;
+        self.total_events = self.total_events.saturating_sub(front.events.len());
+        self.total_bytes = self.total_bytes.saturating_sub(front.byte_len);
+        Some(front)
+    }
+
+    fn push_front_unchecked(&mut self, batch: BufferedBatch) {
+        self.total_events += batch.events.len();
+        self.total_bytes += batch.byte_len;
+        self.batches.push_front(batch);
+    }
+
+    fn clear_all(&mut self) {
+        self.batches.clear();
+        self.total_events = 0;
+        self.total_bytes = 0;
+    }
+}
+
+/// Shared inner state backing [`crate::RemoteWorkerStore`].
+pub(crate) struct RemoteClientInner {
+    hello: HelloPayload,
+    ws_uri: String,
+    connector: Connector,
+    config: RemoteWorkerConfig,
+    connected: AtomicBool,
+    buffered_events: AtomicUsize,
+    next_id: AtomicU64,
+    revoked_token: CancellationToken,
+    shutdown_token: CancellationToken,
+    wake_notify: Arc<Notify>,
+    outbound_tx: RwLock<Option<mpsc::Sender<ClientFrame>>>,
+    pending: StdMutex<HashMap<u64, oneshot::Sender<Result<Value, StoreError>>>>,
+    buffer: AsyncMutex<EventBuffer>,
+    supervisor: StdMutex<Option<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for RemoteClientInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteClientInner")
+            .field("box_id", &self.hello.box_id)
+            .field("server_id", &self.hello.server_id)
+            .field("protocol_version", &self.hello.protocol_version)
+            .field("connected", &self.connected.load(Ordering::Relaxed))
+            .field(
+                "buffered_events",
+                &self.buffered_events.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteClientInner {
+    pub(crate) async fn connect(
+        config: RemoteWorkerConfig,
+    ) -> Result<Arc<Self>, RemoteConnectError> {
+        validate_server_url(&config.server_url)?;
+        if config.protocol_min > config.protocol_max {
+            return Err(RemoteConnectError::ProtocolMismatch(format!(
+                "invalid protocol range {}..={}",
+                config.protocol_min, config.protocol_max
+            )));
+        }
+        let ws_uri = build_ws_uri(&config.server_url)?;
+        let connector = build_tls_connector(config.ca_cert.as_deref())?;
+        let (ws_stream, hello) = establish_connection(&ws_uri, &config, connector.clone()).await?;
+
+        let (outbound_tx, outbound_rx) = mpsc::channel::<ClientFrame>(OUTBOUND_QUEUE_CAP);
+        let buffer = EventBuffer::new(config.max_buffered_events, config.max_buffered_bytes);
+        let inner = Arc::new(Self {
+            hello,
+            ws_uri,
+            connector,
+            config,
+            connected: AtomicBool::new(true),
+            buffered_events: AtomicUsize::new(0),
+            next_id: AtomicU64::new(1),
+            revoked_token: CancellationToken::new(),
+            shutdown_token: CancellationToken::new(),
+            wake_notify: Arc::new(Notify::new()),
+            outbound_tx: RwLock::new(Some(outbound_tx)),
+            pending: StdMutex::new(HashMap::new()),
+            buffer: AsyncMutex::new(buffer),
+            supervisor: StdMutex::new(None),
+        });
+
+        let handle = tokio::spawn(run_supervisor(inner.clone(), ws_stream, outbound_rx));
+        *inner
+            .supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        Ok(inner)
+    }
+
+    pub(crate) fn box_id(&self) -> BoxId {
+        self.hello.box_id
+    }
+
+    pub(crate) fn user_id(&self) -> UserId {
+        self.hello.user_id
+    }
+
+    pub(crate) fn credential_id(&self) -> WorkerCredentialId {
+        self.hello.credential_id
+    }
+
+    pub(crate) fn protocol_version(&self) -> u16 {
+        self.hello.protocol_version
+    }
+
+    pub(crate) fn server_id(&self) -> &str {
+        &self.hello.server_id
+    }
+
+    pub(crate) fn wake_notify(&self) -> Arc<Notify> {
+        self.wake_notify.clone()
+    }
+
+    pub(crate) fn revoked_token(&self) -> CancellationToken {
+        self.revoked_token.clone()
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn buffered_event_count(&self) -> usize {
+        self.buffered_events.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn close(&self) {
+        self.shutdown_token.cancel();
+        self.connected.store(false, Ordering::Release);
+        *self
+            .outbound_tx
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.fail_pending("remote worker store closed");
+        if let Some(handle) = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    fn fail_pending(&self, reason: &str) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(StoreError::Unreachable(reason.to_owned())));
+        }
+    }
+
+    async fn raw_rpc(&self, op: WorkerRpc) -> Result<Value, StoreError> {
+        if self.revoked_token.is_cancelled() {
+            return Err(StoreError::Unreachable(
+                "worker credential was revoked".to_owned(),
+            ));
+        }
+        if self.shutdown_token.is_cancelled() {
+            return Err(StoreError::Unreachable(
+                "remote worker store closed".to_owned(),
+            ));
+        }
+        let sender = self
+            .outbound_tx
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| StoreError::Unreachable("websocket disconnected".to_owned()))?;
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, tx);
+
+        if sender
+            .send(ClientFrame::Request {
+                id,
+                op: Box::new(op),
+            })
+            .await
+            .is_err()
+        {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+            return Err(StoreError::Unreachable("websocket disconnected".to_owned()));
+        }
+
+        match tokio::time::timeout(self.config.request_timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(StoreError::Unreachable("websocket disconnected".to_owned())),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+                Err(StoreError::Unreachable(format!(
+                    "worker RPC {id} timed out after {:?}",
+                    self.config.request_timeout
+                )))
+            }
+        }
+    }
+
+    pub(crate) async fn call<T: DeserializeOwned>(&self, op: WorkerRpc) -> Result<T, StoreError> {
+        let val = self.raw_rpc(op).await?;
+        serde_json::from_value(val)
+            .map_err(|err| StoreError::Backend(format!("rpc decode failed: {err}")))
+    }
+
+    pub(crate) async fn call_unit(&self, op: WorkerRpc) -> Result<(), StoreError> {
+        let _: Value = self.raw_rpc(op).await?;
+        Ok(())
+    }
+
+    /// Drains any buffered event batches FIFO before issuing `finish_step` / `set_step_usage` or
+    /// subsequent event appends.
+    pub(crate) async fn drain_buffered_events(&self) -> Result<(), StoreError> {
+        let mut buf = self.buffer.lock().await;
+        while let Some(batch) = buf.pop_front() {
+            if let Some(step) = buf.first_fenced_step(&batch.events) {
+                self.buffered_events
+                    .store(buf.total_events, Ordering::Release);
+                tracing::debug!(%step, "dropping buffered events for fenced step");
+                continue;
+            }
+            if !self.is_connected() {
+                buf.push_front_unchecked(batch);
+                self.buffered_events
+                    .store(buf.total_events, Ordering::Release);
+                return Err(StoreError::Unreachable("websocket disconnected".to_owned()));
+            }
+            match self
+                .raw_rpc(WorkerRpc::AppendEvents {
+                    fence: batch.fence,
+                    events: batch.events.clone(),
+                })
+                .await
+            {
+                Ok(_) => {
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                }
+                Err(StoreError::Fenced { step }) => {
+                    buf.mark_fenced_and_drop_step(step);
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                }
+                Err(err @ StoreError::Unreachable(_)) => {
+                    buf.push_front_unchecked(batch);
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                    return Err(err);
+                }
+                Err(other) => {
+                    buf.push_front_unchecked(batch);
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                    return Err(other);
+                }
+            }
+        }
+        self.buffered_events
+            .store(buf.total_events, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) async fn append_events_buffered(
+        &self,
+        fence: StepFence,
+        events: Vec<SessionEvent>,
+    ) -> Result<usize, StoreError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        if self.revoked_token.is_cancelled() {
+            return Err(StoreError::Unreachable(
+                "worker credential was revoked".to_owned(),
+            ));
+        }
+
+        let mut buf = self.buffer.lock().await;
+        if let Some(step) = buf.first_fenced_step(&events) {
+            return Err(StoreError::Fenced { step });
+        }
+
+        if self.is_connected() {
+            // Drain earlier buffered batches FIFO first so `seq` order stays intact.
+            while let Some(batch) = buf.pop_front() {
+                if let Some(step) = buf.first_fenced_step(&batch.events) {
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                    tracing::debug!(%step, "discarding buffered batch for already-fenced step");
+                    continue;
+                }
+                match self
+                    .raw_rpc(WorkerRpc::AppendEvents {
+                        fence: batch.fence,
+                        events: batch.events.clone(),
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        self.buffered_events
+                            .store(buf.total_events, Ordering::Release);
+                    }
+                    Err(StoreError::Fenced { step }) => {
+                        buf.mark_fenced_and_drop_step(step);
+                        self.buffered_events
+                            .store(buf.total_events, Ordering::Release);
+                        if events.iter().any(|e| e.run_step_id == step) {
+                            return Err(StoreError::Fenced { step });
+                        }
+                    }
+                    Err(StoreError::Unreachable(_)) => {
+                        buf.push_front_unchecked(batch);
+                        let count = events.len();
+                        buf.push(fence, events)?;
+                        self.buffered_events
+                            .store(buf.total_events, Ordering::Release);
+                        return Ok(count);
+                    }
+                    Err(other) => {
+                        buf.push_front_unchecked(batch);
+                        self.buffered_events
+                            .store(buf.total_events, Ordering::Release);
+                        return Err(other);
+                    }
+                }
+            }
+
+            let count = events.len();
+            match self
+                .raw_rpc(WorkerRpc::AppendEvents {
+                    fence,
+                    events: events.clone(),
+                })
+                .await
+            {
+                Ok(val) => {
+                    return serde_json::from_value(val).map_err(|err| {
+                        StoreError::Backend(format!("rpc decode append_events: {err}"))
+                    });
+                }
+                Err(StoreError::Fenced { step }) => {
+                    buf.mark_fenced_and_drop_step(step);
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                    return Err(StoreError::Fenced { step });
+                }
+                Err(StoreError::Unreachable(_)) => {
+                    buf.push(fence, events)?;
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                    return Ok(count);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        let count = events.len();
+        buf.push(fence, events)?;
+        self.buffered_events
+            .store(buf.total_events, Ordering::Release);
+        Ok(count)
+    }
+
+    async fn handle_server_frame(&self, frame: ServerFrame) -> Option<String> {
+        match frame {
+            ServerFrame::Hello(_) | ServerFrame::Pong { .. } => None,
+            ServerFrame::Response { id, result } => {
+                let decoded = match result {
+                    RpcResult::Ok(val) => Ok(val),
+                    RpcResult::Err(wire) => Err(wire.into_store_error()),
+                };
+                if let Some(tx) = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id)
+                {
+                    let _ = tx.send(decoded);
+                }
+                None
+            }
+            ServerFrame::Push(ServerPush::Wake { kind: _ }) => {
+                self.wake_notify.notify_waiters();
+                None
+            }
+            ServerFrame::Push(ServerPush::Revoked { reason }) => Some(reason),
+        }
+    }
+
+    async fn mark_revoked(&self, reason: &str) {
+        tracing::warn!(box_id = %self.hello.box_id, %reason, "worker credential revoked; stopping reconnects");
+        self.connected.store(false, Ordering::Release);
+        *self
+            .outbound_tx
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.revoked_token.cancel();
+        self.fail_pending("worker credential was revoked");
+        let mut buf = self.buffer.lock().await;
+        buf.clear_all();
+        self.buffered_events.store(0, Ordering::Release);
+    }
+}
+
+type WsConn = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn run_supervisor(
+    inner: Arc<RemoteClientInner>,
+    initial_ws: WsConn,
+    initial_rx: mpsc::Receiver<ClientFrame>,
+) {
+    let mut current = Some((initial_ws, initial_rx));
+    let mut backoff = inner.config.reconnect_base.max(Duration::from_millis(10));
+
+    loop {
+        if let Some((ws, rx)) = current.take() {
+            let outcome = drive_connection(&inner, ws, rx).await;
+            inner.connected.store(false, Ordering::Release);
+            *inner
+                .outbound_tx
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            inner.fail_pending("websocket connection closed");
+            match outcome {
+                DriveExit::Shutdown => return,
+                DriveExit::Revoked(reason) => {
+                    inner.mark_revoked(&reason).await;
+                    return;
+                }
+                DriveExit::Disconnected => {
+                    backoff = inner.config.reconnect_base.max(Duration::from_millis(10));
+                }
+            }
+        }
+
+        tokio::select! {
+            () = inner.shutdown_token.cancelled() => return,
+            () = inner.revoked_token.cancelled() => return,
+            () = tokio::time::sleep(backoff) => {}
+        }
+
+        match establish_connection(&inner.ws_uri, &inner.config, inner.connector.clone()).await {
+            Ok((ws, _hello)) => {
+                let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE_CAP);
+                *inner
+                    .outbound_tx
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+                inner.connected.store(true, Ordering::Release);
+
+                // Drain buffered events FIFO right after reconnect while driving the connection
+                // concurrently so RPC responses return, then notify runtime waiters.
+                let inner_drain = inner.clone();
+                tokio::spawn(async move {
+                    let _ = inner_drain.drain_buffered_events().await;
+                    inner_drain.wake_notify.notify_waiters();
+                });
+
+                let outcome = drive_connection(&inner, ws, rx).await;
+                inner.connected.store(false, Ordering::Release);
+                *inner
+                    .outbound_tx
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                inner.fail_pending("websocket connection closed");
+                match outcome {
+                    DriveExit::Shutdown => return,
+                    DriveExit::Revoked(reason) => {
+                        inner.mark_revoked(&reason).await;
+                        return;
+                    }
+                    DriveExit::Disconnected => {
+                        backoff = inner.config.reconnect_base.max(Duration::from_millis(10));
+                    }
+                }
+            }
+            Err(RemoteConnectError::Unauthorized(reason)) => {
+                inner.mark_revoked(&reason).await;
+                return;
+            }
+            Err(err) => {
+                tracing::debug!(%err, ?backoff, "worker WS reconnect attempt failed");
+                backoff = backoff.saturating_mul(2).min(inner.config.reconnect_max);
+            }
+        }
+    }
+}
+
+enum DriveExit {
+    Disconnected,
+    Revoked(String),
+    Shutdown,
+}
+
+async fn drive_connection(
+    inner: &RemoteClientInner,
+    ws: WsConn,
+    mut outbound_rx: mpsc::Receiver<ClientFrame>,
+) -> DriveExit {
+    let (mut sink, mut stream) = ws.split();
+    loop {
+        tokio::select! {
+            () = inner.shutdown_token.cancelled() => {
+                let _ = sink.send(Message::Close(None)).await;
+                return DriveExit::Shutdown;
+            }
+            () = inner.revoked_token.cancelled() => {
+                return DriveExit::Revoked("revoked".to_owned());
+            }
+            maybe_out = outbound_rx.recv() => {
+                let Some(frame) = maybe_out else {
+                    return DriveExit::Disconnected;
+                };
+                match serde_json::to_string(&frame) {
+                    Ok(txt) => {
+                        if sink.send(Message::Text(txt.into())).await.is_err() {
+                            return DriveExit::Disconnected;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(%err, "failed to serialize WS client frame");
+                    }
+                }
+            }
+            maybe_in = stream.next() => {
+                match maybe_in {
+                    Some(Ok(Message::Text(txt))) => {
+                        match serde_json::from_str::<ServerFrame>(txt.as_str()) {
+                            Ok(frame) => {
+                                if let Some(reason) = inner.handle_server_frame(frame).await {
+                                    return DriveExit::Revoked(reason);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(%err, "ignoring malformed server WS frame");
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if sink.send(Message::Pong(p)).await.is_err() {
+                            return DriveExit::Disconnected;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(Some(cf)))) if u16::from(cf.code) == WS_CLOSE_REVOKED => {
+                        return DriveExit::Revoked(cf.reason.to_string());
+                    }
+                    Some(Ok(Message::Close(_))) | None => return DriveExit::Disconnected,
+                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Err(err)) => {
+                        tracing::debug!(%err, "WS stream error");
+                        return DriveExit::Disconnected;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn establish_connection(
+    ws_uri: &str,
+    config: &RemoteWorkerConfig,
+    connector: Connector,
+) -> Result<(WsConn, HelloPayload), RemoteConnectError> {
+    let mut req: Request<()> = ws_uri
+        .into_client_request()
+        .map_err(|err| RemoteConnectError::Transport(err.to_string()))?;
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {}", config.worker_key.as_str())
+            .parse()
+            .map_err(|err| RemoteConnectError::Transport(format!("auth header: {err}")))?,
+    );
+    req.headers_mut().insert(
+        PROTOCOL_MIN_HEADER,
+        config
+            .protocol_min
+            .to_string()
+            .parse()
+            .map_err(|err| RemoteConnectError::Transport(format!("min header: {err}")))?,
+    );
+    req.headers_mut().insert(
+        PROTOCOL_MAX_HEADER,
+        config
+            .protocol_max
+            .to_string()
+            .parse()
+            .map_err(|err| RemoteConnectError::Transport(format!("max header: {err}")))?,
+    );
+
+    let connect_fut = connect_async_tls_with_config(req, None, false, Some(connector));
+    let (mut ws, _) = tokio::time::timeout(config.request_timeout, connect_fut)
+        .await
+        .map_err(|_| RemoteConnectError::Transport("WebSocket connect timed out".to_owned()))?
+        .map_err(map_ws_connect_err)?;
+
+    let hello_fut = async {
+        while let Some(msg) = ws.next().await {
+            match msg {
+                Ok(Message::Text(txt)) => {
+                    let frame: ServerFrame = serde_json::from_str(txt.as_str()).map_err(|err| {
+                        RemoteConnectError::Transport(format!("malformed Hello frame: {err}"))
+                    })?;
+                    match frame {
+                        ServerFrame::Hello(hello) => return Ok(hello),
+                        other => {
+                            return Err(RemoteConnectError::Transport(format!(
+                                "expected Hello frame first, received {other:?}"
+                            )));
+                        }
+                    }
+                }
+                Ok(Message::Ping(p)) => {
+                    ws.send(Message::Pong(p))
+                        .await
+                        .map_err(|err| RemoteConnectError::Transport(err.to_string()))?;
+                }
+                Ok(Message::Close(cf)) => {
+                    if let Some(frame) = cf
+                        && u16::from(frame.code) == WS_CLOSE_REVOKED
+                    {
+                        return Err(RemoteConnectError::Unauthorized(frame.reason.to_string()));
+                    }
+                    return Err(RemoteConnectError::Transport(
+                        "server closed before Hello".to_owned(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => return Err(RemoteConnectError::Transport(err.to_string())),
+            }
+        }
+        Err(RemoteConnectError::Transport(
+            "server closed before sending Hello".to_owned(),
+        ))
+    };
+
+    let hello = tokio::time::timeout(config.request_timeout, hello_fut)
+        .await
+        .map_err(|_| RemoteConnectError::Transport("timed out waiting for Hello".to_owned()))??;
+    if hello.protocol_version < config.protocol_min || hello.protocol_version > config.protocol_max
+    {
+        return Err(RemoteConnectError::ProtocolMismatch(format!(
+            "server chose protocol {}, expected {}..={}",
+            hello.protocol_version, config.protocol_min, config.protocol_max
+        )));
+    }
+    Ok((ws, hello))
+}
+
+fn map_ws_connect_err(err: tokio_tungstenite::tungstenite::Error) -> RemoteConnectError {
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            let status = resp.status();
+            let msg = resp
+                .body()
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| status.to_string());
+            match status.as_u16() {
+                401 | 403 => RemoteConnectError::Unauthorized(msg),
+                426 => RemoteConnectError::ProtocolMismatch(msg),
+                _ => RemoteConnectError::Transport(format!("HTTP {}: {msg}", status.as_u16())),
+            }
+        }
+        tokio_tungstenite::tungstenite::Error::Tls(tls) => RemoteConnectError::Tls(tls.to_string()),
+        other => RemoteConnectError::Transport(other.to_string()),
+    }
+}
+
+fn build_ws_uri(server_url: &Url) -> Result<String, RemoteConnectError> {
+    let mut url = server_url.clone();
+    let ws_scheme = match url.scheme() {
+        "http" => "ws",
+        "https" => "wss",
+        other => {
+            return Err(RemoteConnectError::Transport(format!(
+                "unsupported server scheme `{other}`"
+            )));
+        }
+    };
+    url.set_scheme(ws_scheme)
+        .map_err(|()| RemoteConnectError::Transport("failed to set WebSocket scheme".to_owned()))?;
+    url.set_path(WORKER_WS_PATH);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.into())
+}
+
+fn build_tls_connector(ca_cert: Option<&Path>) -> Result<Connector, RemoteConnectError> {
+    install_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if let Some(path) = ca_cert {
+        let iter = CertificateDer::pem_file_iter(path)
+            .map_err(|err| RemoteConnectError::CaCert(format!("{}: {err}", path.display())))?;
+        let mut added = 0_usize;
+        for item in iter {
+            let der = item
+                .map_err(|err| RemoteConnectError::CaCert(format!("{}: {err}", path.display())))?;
+            roots
+                .add(der)
+                .map_err(|err| RemoteConnectError::CaCert(format!("{}: {err}", path.display())))?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(RemoteConnectError::CaCert(format!(
+                "{}: no PEM certificates found",
+                path.display()
+            )));
+        }
+    }
+    let mut cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Connector::Rustls(Arc::new(cfg)))
+}

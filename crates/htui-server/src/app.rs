@@ -54,6 +54,8 @@ pub struct ServerState<S> {
     pub sessions: SessionRegistry,
     /// How often open WebSocket sessions re-check credential revocation.
     pub revocation_check_interval: Duration,
+    /// Cancellation token signalling open WebSocket sessions to close on server shutdown.
+    pub shutdown: CancellationToken,
 }
 
 impl<S> fmt::Debug for ServerState<S> {
@@ -63,6 +65,7 @@ impl<S> fmt::Debug for ServerState<S> {
             .field("protocol_max", &self.protocol_max)
             .field("sessions", &self.sessions)
             .field("revocation_check_interval", &self.revocation_check_interval)
+            .field("shutdown_cancelled", &self.shutdown.is_cancelled())
             .finish_non_exhaustive()
     }
 }
@@ -76,7 +79,15 @@ impl<S> ServerState<S> {
             protocol_max: WORKER_PROTOCOL_MAX,
             sessions: SessionRegistry::new(),
             revocation_check_interval: DEFAULT_REVOCATION_CHECK_INTERVAL,
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    /// Binds the server shutdown token so active WebSocket sessions close cleanly on shutdown.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     /// Overrides the periodic credential revocation check interval for active WebSocket sessions.
