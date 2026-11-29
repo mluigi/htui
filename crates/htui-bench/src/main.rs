@@ -20,7 +20,7 @@ struct Cli {
 enum Command {
     /// Index the corpus, run every backend over the frozen set, write results.json and report.md.
     Run(RunArgs),
-    /// Check the frozen set's hash, shape and targets against the corpus (no network).
+    /// Check the frozen set's hash, shape and targets against the corpus (network only for --workspace).
     Validate(SetArgs),
     /// Write the query file's sha256 sidecar.
     Freeze(FreezeArgs),
@@ -512,6 +512,23 @@ mod tests {
         assert_eq!(
             args.set.source_database_url.as_deref(),
             Some("postgres://ro@localhost:5432/htui")
+        );
+    }
+
+    #[test]
+    fn resolve_source_dsn_prefers_explicit_flag_then_fallback() {
+        assert_eq!(
+            resolve_source_dsn(
+                Some("postgres://explicit".into()),
+                Some("postgres://fallback".into())
+            )
+            .expect("explicit"),
+            "postgres://explicit"
+        );
+        assert_eq!(
+            resolve_source_dsn(Some("   ".into()), Some("postgres://fallback".into()))
+                .expect("blank explicit falls back"),
+            "postgres://fallback"
         );
     }
 }

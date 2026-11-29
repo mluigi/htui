@@ -148,9 +148,10 @@ pub struct RunMeta {
     pub finished_at: DateTime<Utc>,
     /// The corpus as requested.
     pub corpus_ref: String,
-    /// The resolved commit; `None` for the work tree.
+    /// The resolved commit; `None` for the work tree or a workspace corpus.
     pub corpus_commit: Option<String>,
-    /// Documents by kind: `open_item`, `requirement`, `decision`, `total`.
+    /// Documents by kind: `open_item`, `requirement`, `decision`, `total`, plus non-zero
+    /// workspace kinds (`owner_document`, `note`, `transcript`).
     pub docs: BTreeMap<String, usize>,
     /// Points by type.
     pub points: PointCounts,
@@ -448,6 +449,8 @@ fn note(line: &str) {
 }
 
 fn note_corpus(corpus: &Corpus) {
+    use std::fmt::Write as _;
+
     let counts = doc_counts(corpus);
     let count = |kind: &str| counts.get(kind).copied().unwrap_or_default();
     let mut extra = String::new();
@@ -458,13 +461,19 @@ fn note_corpus(corpus: &Corpus) {
     ] {
         let n = count(key);
         if n > 0 {
-            extra.push_str(&format!(", {n} {label}"));
+            let _ = write!(extra, ", {n} {label}");
         }
     }
+    let rev = corpus.commit.as_deref().unwrap_or_else(|| {
+        if corpus.corpus_ref.starts_with("workspace:") {
+            "Postgres"
+        } else {
+            "work tree"
+        }
+    });
     note(&format!(
-        "corpus {} ({}): {} open items, {} requirements, {} decisions{extra}, {} documents",
+        "corpus {} ({rev}): {} open items, {} requirements, {} decisions{extra}, {} documents",
         corpus.corpus_ref,
-        corpus.commit.as_deref().unwrap_or("work tree"),
         count("open_item"),
         count("requirement"),
         count("decision"),
@@ -1078,14 +1087,27 @@ mod tests {
         assert_eq!(parse_loadavg("0.5 x 1"), None);
     }
 
-    #[test]
-    fn doc_counts_count_each_kind_and_the_total() {
+    #[tokio::test]
+    async fn doc_counts_count_each_kind_and_the_total() {
         let corpus = build_from_sources("fixture", fixture_sources()).expect("builds");
         let counts = doc_counts(&corpus);
         assert_eq!(counts.get("open_item"), Some(&3));
         assert_eq!(counts.get("requirement"), Some(&2));
         assert_eq!(counts.get("decision"), Some(&1));
+        assert_eq!(counts.get("owner_document"), None);
+        assert_eq!(counts.get("note"), None);
+        assert_eq!(counts.get("transcript"), None);
         assert_eq!(counts.get("total"), Some(&6));
+
+        let (store, ws) = workspace_corpus::seed_workspace_fixture().await;
+        let ws_corpus = workspace_corpus::build_from_store(&store, &ws)
+            .await
+            .expect("builds workspace");
+        let ws_counts = doc_counts(&ws_corpus);
+        assert!(ws_counts.get("owner_document").copied().unwrap_or(0) >= 2);
+        assert_eq!(ws_counts.get("note"), Some(&2));
+        assert_eq!(ws_counts.get("transcript"), Some(&4));
+        assert_eq!(ws_counts.get("total"), Some(&ws_corpus.docs.len()));
     }
 
     #[test]
@@ -1189,6 +1211,71 @@ mod tests {
         crate::report::write(&results, &out).expect("report written");
         assert!(out.join("results.json").is_file());
         assert!(out.join("report.md").is_file());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[tokio::test]
+    async fn live_qdrant_run_with_wires_workspace_corpus() {
+        use htui_store::embed::{DENSE_DIM, HashEmbedder};
+
+        let qdrant = live_env("HTUI_TEST_QDRANT_URL");
+        let database = live_env("HTUI_TEST_DATABASE_URL");
+        let (Some(qdrant), Some(database)) = (qdrant, database) else {
+            return;
+        };
+        let name = format!("htui_bench_ws_{}", uuid::Uuid::now_v7().simple());
+        let out = std::env::temp_dir().join(&name);
+        let config = RunConfig {
+            qdrant: QdrantSettings::new(QdrantUrl::parse(&qdrant).expect("a valid URL"), None),
+            database_url: database.clone(),
+            collection: name.clone(),
+            schema: name.clone(),
+            out: out.clone(),
+            ..config(&database)
+        };
+        let (store, ws) = workspace_corpus::seed_workspace_fixture().await;
+        let corpus = workspace_corpus::build_from_store(&store, &ws)
+            .await
+            .expect("builds seeded workspace corpus");
+        let frozen = queries::load_frozen(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/queries/workspace-fixture.json"
+        )))
+        .expect("loads workspace fixture");
+
+        let results = run_with(
+            &config,
+            &corpus,
+            &frozen.set,
+            &frozen.sha256,
+            HashEmbedder::new(DENSE_DIM),
+        )
+        .await;
+
+        let raw = Qdrant::from_url(&qdrant)
+            .skip_compatibility_check()
+            .build()
+            .expect("client");
+        let _ = raw.delete_collection(name.as_str()).await;
+
+        let results = results.expect("workspace run completes");
+        assert_eq!(results.queries.len(), frozen.set.queries.len());
+        assert_eq!(results.meta.points.note, 2);
+        assert_eq!(results.meta.points.transcript, 4);
+        let sparse_c01 = results
+            .runs
+            .iter()
+            .find(|r| r.query == "c01" && r.backend == Backend::SSparse)
+            .expect("S-sparse on c01");
+        assert!(sparse_c01.error.is_none(), "{sparse_c01:?}");
+        assert!(
+            sparse_c01
+                .ranked
+                .iter()
+                .any(|row| row.id.as_str() == "alpha:R-STO-1"),
+            "HitResolver must preserve project-qualified IDs from Qdrant hits: {:?}",
+            sparse_c01.ranked
+        );
         let _ = std::fs::remove_dir_all(&out);
     }
 }

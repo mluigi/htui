@@ -185,25 +185,24 @@ async fn collect_items_and_docs<S: ReadStore>(
             .await
             .with_context(|| format!("reading documents for {}", item.key))?;
 
-        let (id, kind, text) = if item.resolution.is_some() {
-            let mut parts = vec![item_point(&item).text];
-            for doc in &item_docs {
-                parts.push(
-                    format!("{} ({})\n\n{}", doc.title, doc.kind, doc.body)
-                        .trim_end()
-                        .to_owned(),
-                );
-            }
+        let mut parts = vec![item_point(&item).text];
+        for doc in &item_docs {
+            parts.push(
+                format!("{} ({})\n\n{}", doc.title, doc.kind, doc.body)
+                    .trim_end()
+                    .to_owned(),
+            );
+        }
+        let text = parts.join("\n\n");
+        let (id, kind) = if item.resolution.is_some() {
             (
                 CorpusId::qualified_decision(&project.slug, &item.key),
                 DocKind::Decision,
-                parts.join("\n\n"),
             )
         } else {
             (
                 CorpusId::qualified(&project.slug, &item.key),
                 DocKind::OpenItem,
-                item_point(&item).text,
             )
         };
 
@@ -351,8 +350,7 @@ async fn collect_transcripts<S: IndexChangesStore>(
         .await
         .with_context(|| format!("listing transcripts for project {slug}"))?;
 
-    let mut step_ordinals: HashMap<ItemId, usize> = HashMap::new();
-    let mut step_meta: HashMap<StepId, (StepTranscript, String, usize)> = HashMap::new();
+    let mut step_order: Vec<(StepTranscript, String)> = Vec::new();
     let mut wanted: Vec<(StepId, i32)> = Vec::new();
 
     for step in steps {
@@ -363,29 +361,48 @@ async fn collect_transcripts<S: IndexChangesStore>(
         if keys.is_empty() {
             continue;
         }
-        let step_ord = step_ordinals.entry(step.item_id).or_insert(0);
-        *step_ord += 1;
-        let ord = *step_ord;
         for key in &keys {
             wanted.push((step.step_id, key.seq));
         }
-        step_meta.insert(step.step_id, (step, item_key, ord));
+        step_order.push((step, item_key));
     }
 
+    let mut events_by_step: HashMap<StepId, Vec<SessionEvent>> = HashMap::new();
     for batch in wanted.chunks(INDEX_EVENT_BATCH) {
         let events = store
             .index_events(batch)
             .await
             .with_context(|| format!("reading transcript events for project {slug}"))?;
         for event in events {
-            let Some((step, item_key, step_ord)) = step_meta.get(&event.run_step_id) else {
-                continue;
-            };
-            let points = transcript_points(item_key, step, &event);
-            if points.is_empty() {
-                continue;
+            events_by_step
+                .entry(event.run_step_id)
+                .or_default()
+                .push(event);
+        }
+    }
+
+    let mut step_ordinals: HashMap<ItemId, usize> = HashMap::new();
+    for (step, item_key) in step_order {
+        let Some(mut step_events) = events_by_step.remove(&step.step_id) else {
+            continue;
+        };
+        step_events.sort_by_key(|e| e.seq);
+        let mut emitted = Vec::new();
+        for event in step_events {
+            let points = transcript_points(&item_key, &step, &event);
+            if !points.is_empty() {
+                emitted.push((event, points));
             }
-            let id = CorpusId::transcript(slug, item_key, &step.phase, *step_ord, event.seq);
+        }
+        if emitted.is_empty() {
+            continue;
+        }
+        let step_ord = step_ordinals.entry(step.item_id).or_insert(0);
+        *step_ord += 1;
+        let ord = *step_ord;
+
+        for (event, points) in emitted {
+            let id = CorpusId::transcript(slug, &item_key, &step.phase, ord, event.seq);
             let text = points
                 .iter()
                 .map(|p| p.text.as_str())
@@ -400,10 +417,7 @@ async fn collect_transcripts<S: IndexChangesStore>(
                 key: item_key.clone(),
                 title: String::new(),
                 text,
-                source: format!(
-                    "{slug}:{item_key}#step:{}:{step_ord}:{}",
-                    step.phase, event.seq
-                ),
+                source: format!("{slug}:{item_key}#step:{}:{ord}:{}", step.phase, event.seq),
             });
             transcripts.push((item_key.clone(), step.clone(), event));
         }
@@ -471,21 +485,84 @@ fn select_workspace<'a>(
 }
 
 fn redact_connect_error(message: &str, dsn: &str) -> anyhow::Error {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("configuration")
+        || lower.contains("invalid url")
+        || lower.contains("relative url")
+        || lower.contains("not a valid postgres")
+    {
+        return anyhow::anyhow!(
+            "connecting to source Postgres failed: the URL is not a valid Postgres connection string"
+        );
+    }
     let mut shown = message.to_owned();
     if !dsn.is_empty() {
         shown = shown.replace(dsn, "<redacted>");
     }
-    if let Some(password) = password_of(dsn) {
-        shown = shown.replace(password, "<redacted>");
+    for secret in dsn_secrets(dsn) {
+        if !secret.is_empty() {
+            shown = shown.replace(&secret, "<redacted>");
+        }
     }
     anyhow::anyhow!("connecting to source Postgres failed: {shown}")
 }
 
-fn password_of(url: &str) -> Option<&str> {
-    let rest = url.split_once("://")?.1;
-    let userinfo = rest.split_once('@')?.0;
-    let password = userinfo.split_once(':')?.1;
-    (!password.is_empty()).then_some(password)
+/// Extracts userinfo passwords (including `@` in usernames via `rsplit_once('@')`) and
+/// `?password=...` query values, both raw and percent-decoded, so error messages never echo them.
+fn dsn_secrets(url: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let Some((_, rest)) = url.split_once("://") else {
+        return secrets;
+    };
+    let (authority_and_path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let authority = authority_and_path
+        .split(['/', '#'])
+        .next()
+        .unwrap_or_default();
+    if let Some((userinfo, _host)) = authority.rsplit_once('@')
+        && let Some((_, password)) = userinfo.split_once(':')
+        && !password.is_empty()
+    {
+        secrets.push(password.to_owned());
+        if let Some(decoded) = percent_decode(password)
+            && decoded != password
+        {
+            secrets.push(decoded);
+        }
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("password")
+            && !v.is_empty()
+        {
+            secrets.push(v.to_owned());
+            if let Some(decoded) = percent_decode(v)
+                && decoded != v
+            {
+                secrets.push(decoded);
+            }
+        }
+    }
+    secrets
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -1070,14 +1147,285 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn connect_error_redacts_dsn_and_password() {
-        let dsn = "postgres://bench:s3cret-pw@db.example:5432/htui";
-        let err = redact_connect_error(&format!("dial {dsn} failed: password s3cret-pw"), dsn);
-        let msg = format!("{err:#}");
-        assert!(!msg.contains("s3cret-pw"), "{msg}");
-        assert!(!msg.contains(dsn), "{msg}");
-        assert!(msg.contains("<redacted>"), "{msg}");
+    #[tokio::test]
+    async fn connect_error_redacts_dsn_and_password() {
+        let dsn = "postgres://user@tenant:s3cret%21pw@127.0.0.1:1/htui?password=q_s3cret";
+        let err = load_from_pg(dsn, "platform")
+            .await
+            .expect_err("nothing listens on port 1");
+        let shown = format!("{err:#} {err:?}");
+        assert!(!shown.contains("s3cret%21pw"), "{shown}");
+        assert!(!shown.contains("s3cret!pw"), "{shown}");
+        assert!(!shown.contains("q_s3cret"), "{shown}");
+        assert!(!shown.contains(dsn), "{shown}");
+
+        let err = load_from_pg("not a url :// s3cret-pw", "platform")
+            .await
+            .expect_err("malformed DSN");
+        let shown = format!("{err:#} {err:?}");
+        assert!(!shown.contains("s3cret-pw"), "{shown}");
+
+        let synthetic = redact_connect_error(
+            "dial postgres://user@tenant:s3cret%21pw@db.example/htui?password=q_s3cret failed: s3cret!pw",
+            dsn,
+        );
+        let shown = format!("{synthetic:#}");
+        assert!(!shown.contains("s3cret!pw"), "{shown}");
+        assert!(!shown.contains("s3cret%21pw"), "{shown}");
+        assert!(!shown.contains("q_s3cret"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn collect_items_and_transcripts_keep_parity_and_gap_free_step_ordinals() {
+        use htui_core::fixtures::{DemoData, demo_data, ids};
+        use htui_core::model::{
+            EventRole, GraphSnapshot, Isolation, NewDocument, NewItem, NewProject, NewRun,
+            NewRunStep, NewWorkspace, ProjectRef, RunId, RunMode, RuntimeChanges, SnapshotGraph,
+            SnapshotSettings, StepRole, WorkspaceProject,
+        };
+        use htui_core::store::{MemStore, StepFence, WriteStore};
+
+        let base = demo_data();
+        let store = MemStore::from_demo(DemoData {
+            users: base.users,
+            boxes: base.boxes,
+            this_box: base.this_box,
+            agents: base.agents,
+            workspaces: Vec::new(),
+            workspace_projects: Vec::new(),
+            projects: Vec::new(),
+            kinds: Vec::new(),
+            graphs: Vec::new(),
+            phases: Vec::new(),
+            edges: Vec::new(),
+            templates: Vec::new(),
+            personas: Vec::new(),
+            skills: Vec::new(),
+            skill_versions: Vec::new(),
+            skill_bindings: Vec::new(),
+            box_tools: Vec::new(),
+            item_key_counter: HashMap::new(),
+            items: Vec::new(),
+            revisions: Vec::new(),
+            links: Vec::new(),
+            notes: Vec::new(),
+            documents: Vec::new(),
+            runs: Vec::new(),
+            steps: Vec::new(),
+            events: Vec::new(),
+            requirement_specs: Vec::new(),
+            requirement_areas: Vec::new(),
+            requirement_key_counter: HashMap::new(),
+            requirement_child_counter: HashMap::new(),
+            requirements: Vec::new(),
+            requirement_revisions: Vec::new(),
+            item_requirements: Vec::new(),
+        });
+
+        let at = chrono::DateTime::from_timestamp(1_760_000_000, 0).expect("in range");
+        let ws_id = WorkspaceId::new();
+        store
+            .create_workspace(NewWorkspace {
+                id: ws_id,
+                slug: "ws".to_owned(),
+                name: "WS".to_owned(),
+                description: String::new(),
+                created_by: ids::USER,
+            })
+            .await
+            .expect("ws");
+        let proj = store
+            .create_project(NewProject {
+                id: ProjectId::new(),
+                slug: "p".to_owned(),
+                name: "P".to_owned(),
+                description: String::new(),
+                created_by: ids::USER,
+            })
+            .await
+            .expect("proj");
+        store
+            .upsert_workspace_project(&WorkspaceProject {
+                workspace_id: ws_id,
+                project_id: proj.id,
+                position: 0,
+            })
+            .await
+            .expect("link");
+        let kinds = store.item_kinds(proj.id).await.expect("kinds");
+        let open = store
+            .mint_item(NewItem {
+                id: ItemId::new(),
+                project_id: proj.id,
+                kind_id: kinds[0].id,
+                title: "Open item with PRD".to_owned(),
+                body: "Body text".to_owned(),
+                required_tags: Vec::new(),
+                touched_paths: Vec::new(),
+                priority: 0,
+                step_graph_id: None,
+                target_id: None,
+                created_by: ids::USER,
+                box_id: Some(ids::BOX),
+            })
+            .await
+            .expect("item");
+        store
+            .write_document(NewDocument {
+                id: htui_core::model::DocumentId::new(),
+                item_id: open.id,
+                kind: "prd".to_owned(),
+                title: "Attached PRD".to_owned(),
+                body: "Unique lexical phrase from open item document.".to_owned(),
+                produced_by_step_id: None,
+                created_by: ids::USER,
+                created_at: at,
+            })
+            .await
+            .expect("doc");
+
+        let graph = store.step_graphs(proj.id).await.expect("graphs")[0].clone();
+        let run_id = RunId::new();
+        store
+            .create_run(NewRun {
+                id: run_id,
+                project_id: proj.id,
+                item_id: open.id,
+                mode: RunMode::Manual,
+                target_box_id: ids::BOX,
+                executing_box_id: None,
+                started_by: ids::USER,
+                graph_snapshot: GraphSnapshot {
+                    v: GraphSnapshot::V,
+                    graph: SnapshotGraph {
+                        id: graph.id,
+                        name: graph.name,
+                        is_override: false,
+                        scope: None,
+                        revision: None,
+                    },
+                    topology: "sha256:t".to_owned(),
+                    mode: RunMode::Manual,
+                    phases: Vec::new(),
+                    settings: SnapshotSettings {
+                        default_isolation: Isolation::Worktree,
+                        per_token_cap_run: None,
+                        per_token_cap_batch: None,
+                        max_fan_out: 4,
+                        max_agents_per_run: 6,
+                        max_parallel_sessions: SnapshotSettings::DEFAULT_MAX_PARALLEL_SESSIONS,
+                        max_plan_revisions: SnapshotSettings::DEFAULT_MAX_PLAN_REVISIONS,
+                        max_child_runs: SnapshotSettings::DEFAULT_MAX_CHILD_RUNS,
+                        runtime_changes: RuntimeChanges::Ask,
+                    },
+                    scope: None,
+                    personas: Vec::new(),
+                    memory: None,
+                    capture: None,
+                    source: None,
+                    edges: Vec::new(),
+                    integrate: BTreeMap::new(),
+                    toolbox: None,
+                },
+                repo_scope: Vec::new(),
+                queued_at: at,
+                batch_id: None,
+                workspace_id: Some(ws_id),
+                target: None,
+                parent_run_id: None,
+                parent_step_id: None,
+            })
+            .await
+            .expect("run");
+
+        // Step 1 (smaller StepId) has only a blank event -> unindexed, must not leave a step_ord gap.
+        let step1 = StepId::from_uuid(Uuid::from_u128(1));
+        let step2 = StepId::from_uuid(Uuid::from_u128(2));
+        for (pos, sid) in [(0, step1), (1, step2)] {
+            store
+                .create_step(NewRunStep {
+                    id: sid,
+                    run_id,
+                    position: pos,
+                    attempt: 1,
+                    fanout_index: 0,
+                    phase_name: "plan".to_owned(),
+                    agent_id: None,
+                    model: None,
+                    role: StepRole::Step,
+                    parent_step_id: None,
+                    node_key: None,
+                })
+                .await
+                .expect("step");
+        }
+        store
+            .append_events(
+                StepFence::Unleased,
+                &[
+                    SessionEvent {
+                        run_step_id: step1,
+                        seq: 0,
+                        turn: 0,
+                        kind: EventKind::AssistantText,
+                        role: EventRole::Agent,
+                        tool_call_id: None,
+                        payload: serde_json::json!({ "text": "   \n\t " }),
+                        raw: None,
+                        at,
+                    },
+                    SessionEvent {
+                        run_step_id: step2,
+                        seq: 0,
+                        turn: 0,
+                        kind: EventKind::AssistantText,
+                        role: EventRole::Agent,
+                        tool_call_id: None,
+                        payload: serde_json::json!({ "text": "Step two real transcript." }),
+                        raw: None,
+                        at,
+                    },
+                ],
+            )
+            .await
+            .expect("events");
+
+        let ws = WorkspaceSummary {
+            workspace_id: ws_id,
+            slug: "ws".to_owned(),
+            name: "WS".to_owned(),
+            projects: vec![ProjectRef {
+                project_id: proj.id,
+                slug: proj.slug,
+                name: proj.name,
+                position: 0,
+            }],
+        };
+        let corpus = build_from_store(&store, &ws).await.expect("builds");
+
+        let open_doc = corpus
+            .doc(&CorpusId::qualified("p", &open.key))
+            .expect("open item doc");
+        assert!(
+            open_doc
+                .text
+                .contains("Unique lexical phrase from open item document."),
+            "{}",
+            open_doc.text
+        );
+
+        let expected_tx = CorpusId::transcript("p", &open.key, "plan", 1, 0);
+        assert!(
+            corpus.ids().contains(&expected_tx),
+            "step 2 should be numbered #step:plan:1:0 when step 1 emitted 0 indexable events: {:?}",
+            corpus.ids()
+        );
+        assert!(
+            !corpus
+                .ids()
+                .contains(&CorpusId::transcript("p", &open.key, "plan", 2, 0))
+        );
     }
 
     #[test]

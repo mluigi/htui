@@ -282,16 +282,19 @@ fn target_problems(query: &Query, kind: QuerySetKind) -> Vec<String> {
                 ));
             }
             for target in targets {
-                let bad = match kind {
+                match kind {
                     QuerySetKind::Ana37 => {
-                        target.is_decision() || target.as_str().starts_with("R-")
+                        if target.is_decision() || target.as_str().starts_with("R-") {
+                            problems.push(format!(
+                                "class a target {target} is not an open item (no `DEC:` or `R-` prefix)"
+                            ));
+                        }
                     }
-                    QuerySetKind::Workspace => !target.is_open_item_target(),
-                };
-                if bad {
-                    problems.push(format!(
-                        "class a target {target} is not an open item (no `DEC:` or `R-` prefix)"
-                    ));
+                    QuerySetKind::Workspace => {
+                        if !target.is_open_item_target() {
+                            problems.push(format!("class a target {target} is not an open item"));
+                        }
+                    }
                 }
             }
             problems

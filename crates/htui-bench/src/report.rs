@@ -577,16 +577,18 @@ pub fn render_markdown(results: &Results, summary: &Summary) -> String {
             format!("{a:.2} {b:.2} {c:.2}")
         })
     };
+    let corpus_commit = meta.corpus_commit.clone().unwrap_or_else(|| {
+        if meta.corpus_ref.starts_with("workspace:") {
+            "— (Postgres)".to_owned()
+        } else {
+            "work tree".to_owned()
+        }
+    });
     let rows: Vec<(&str, String)> = vec![
         ("started_at", meta.started_at.to_rfc3339()),
         ("finished_at", meta.finished_at.to_rfc3339()),
         ("corpus_ref", meta.corpus_ref.clone()),
-        (
-            "corpus_commit",
-            meta.corpus_commit
-                .clone()
-                .unwrap_or_else(|| "work tree".into()),
-        ),
+        ("corpus_commit", corpus_commit),
         ("docs", docs.join(", ")),
         ("points", points_summary),
         ("points/s (index)", points_per_s),
@@ -852,14 +854,18 @@ pub fn render_markdown(results: &Results, summary: &Summary) -> String {
     }
 
     md.push_str("\n## Threats to validity\n\n");
-    md.push_str(THREATS);
-    let _ = writeln!(
-        md,
-        "- This corpus chunks to {} document points ({points_total} points in all) at {} against \
-         ANA-37's {ANA37_DOCUMENT_POINTS} (blueprint F3).",
-        meta.points.document,
-        cell_text(&meta.corpus_ref)
-    );
+    if meta.corpus_ref.starts_with("workspace:") {
+        md.push_str(WORKSPACE_THREATS);
+    } else {
+        md.push_str(THREATS);
+        let _ = writeln!(
+            md,
+            "- This corpus chunks to {} document points ({points_total} points in all) at {} against \
+             ANA-37's {ANA37_DOCUMENT_POINTS} (blueprint F3).",
+            meta.points.document,
+            cell_text(&meta.corpus_ref)
+        );
+    }
     md
 }
 
@@ -870,6 +876,13 @@ const THREATS: &str = "\
 table here shows.
 - Hybrid (RRF) ties reorder between runs; compare two runs before reading a one-query difference.
 - The corpus is the markdown at a pinned commit, not htui's Postgres rows.
+";
+
+/// Threats for a Postgres workspace run (M2).
+const WORKSPACE_THREATS: &str = "\
+- The query author may know the targets when writing workspace queries (ANA-37 §5.9).
+- Hybrid (RRF) ties reorder between runs; compare two runs before reading a one-query difference.
+- The corpus is built from Postgres rows of one workspace at a point in time.
 ";
 
 /// ANA-37's document points (blueprint F3).
