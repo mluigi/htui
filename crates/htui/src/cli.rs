@@ -284,6 +284,37 @@ pub struct WorkerArgs {
     /// instead of the keyring or the credential `htui-qdrant-key`.
     #[arg(long)]
     pub qdrant_key_stdin: bool,
+    /// Connect to `htui server` via WebSocket RPC instead of Postgres (MOD-47 M2).
+    #[arg(long, conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    pub enrolled: bool,
+    /// Override `server_url` from `enrolled.toml` when running as an enrolled worker.
+    #[arg(long, value_name = "URL", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    pub server: Option<String>,
+    /// Read the worker bearer key (`htui_wk_...`) from a `0600` file instead of the OS keyring.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin", "key_stdin"])]
+    pub key_file: Option<PathBuf>,
+    /// Read the worker bearer key (`htui_wk_...`) from one line of stdin.
+    #[arg(long, conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin", "key_file"])]
+    pub key_stdin: bool,
+    /// Custom CA PEM file for `https://`/`wss://` control-plane certificate validation.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    pub ca_cert: Option<PathBuf>,
+    /// Override `enrolled.toml` path (defaults to `<config_root>/enrolled.toml`).
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    pub config_path: Option<PathBuf>,
+}
+
+impl WorkerArgs {
+    /// Whether this invocation should connect to `htui server` instead of opening Postgres.
+    #[must_use]
+    pub fn is_enrolled_mode(&self) -> bool {
+        self.enrolled
+            || self.server.is_some()
+            || self.key_file.is_some()
+            || self.key_stdin
+            || self.ca_cert.is_some()
+            || self.config_path.is_some()
+    }
 }
 
 /// `htui worker`'s subcommands.
@@ -601,6 +632,12 @@ mod tests {
                 pool_size: 6,
                 dsn_stdin: true,
                 qdrant_key_stdin: true,
+                enrolled: false,
+                server: None,
+                key_file: None,
+                key_stdin: false,
+                ca_cert: None,
+                config_path: None,
             }))
         );
         let args = Args::try_parse_from(["htui", "worker", "--qdrant-key-stdin"]).expect("parse");
@@ -611,6 +648,12 @@ mod tests {
                 pool_size: 4,
                 dsn_stdin: false,
                 qdrant_key_stdin: true,
+                enrolled: false,
+                server: None,
+                key_file: None,
+                key_stdin: false,
+                ca_cert: None,
+                config_path: None,
             }))
         );
         let args = Args::try_parse_from(["htui", "worker"]).expect("parse");
@@ -621,11 +664,56 @@ mod tests {
                 pool_size: 4,
                 dsn_stdin: false,
                 qdrant_key_stdin: false,
+                enrolled: false,
+                server: None,
+                key_file: None,
+                key_stdin: false,
+                ca_cert: None,
+                config_path: None,
             }))
         );
         assert!(
             Args::try_parse_from(["htui", "--qdrant-key-stdin"]).is_err(),
             "a worker flag, not the TUI's"
+        );
+
+        let enrolled = Args::try_parse_from([
+            "htui",
+            "worker",
+            "--enrolled",
+            "--server",
+            "https://ctl.example.test:7433",
+            "--key-file",
+            "/etc/htui/worker.key",
+            "--ca-cert",
+            "/etc/htui/ca.pem",
+            "--config-path",
+            "/etc/htui/enrolled.toml",
+        ])
+        .expect("parse enrolled worker flags");
+        assert_eq!(
+            enrolled.command,
+            Some(Command::Worker(WorkerArgs {
+                action: None,
+                pool_size: 4,
+                dsn_stdin: false,
+                qdrant_key_stdin: false,
+                enrolled: true,
+                server: Some("https://ctl.example.test:7433".to_owned()),
+                key_file: Some("/etc/htui/worker.key".into()),
+                key_stdin: false,
+                ca_cert: Some("/etc/htui/ca.pem".into()),
+                config_path: Some("/etc/htui/enrolled.toml".into()),
+            }))
+        );
+        assert!(
+            Args::try_parse_from(["htui", "worker", "--enrolled", "--dsn-stdin"]).is_err(),
+            "--enrolled and --dsn-stdin must conflict"
+        );
+        assert!(
+            Args::try_parse_from(["htui", "worker", "--key-file", "worker.key", "--key-stdin"])
+                .is_err(),
+            "--key-file and --key-stdin must conflict"
         );
     }
 
@@ -1447,6 +1535,12 @@ mod tests {
                 pool_size: 4,
                 dsn_stdin: false,
                 qdrant_key_stdin: false,
+                enrolled: false,
+                server: None,
+                key_file: None,
+                key_stdin: false,
+                ca_cert: None,
+                config_path: None,
             }))
         );
         assert!(

@@ -18,9 +18,9 @@ use htui_core::model::{
 };
 use htui_core::store::{ServerStore, StoreError};
 use htui_server::{
-    EnrolClient, EnrollRequest, EnrolledBoxConfig, ServerState, TlsAcceptor, TlsMode,
-    WorkerKeyStore, generate_enrolment_token, prepare_tls, router, serve, sha256_hex,
-    validate_server_url,
+    EnrolClient, EnrollRequest, EnrolledBoxConfig, ServerState, SessionRegistry, TlsAcceptor,
+    TlsMode, WakeKind, WorkerKeyStore, generate_enrolment_token, prepare_tls, router, serve,
+    sha256_hex, validate_server_url,
 };
 use htui_store::connect;
 use htui_store::identity;
@@ -243,12 +243,59 @@ async fn run_server(args: ServerRunArgs, log: Option<&Path>) -> Result<(), Serve
         "htui server ready"
     );
 
-    serve(listener, tls, router(ServerState::new(pg)), token)
+    let state = ServerState::new(pg.clone()).with_shutdown(token.clone());
+    let (hint_listener, hint_forwarder) =
+        spawn_hint_bridge(pg, state.sessions.clone(), token.clone());
+
+    let serve_res = serve(listener, tls, router(state), token.clone())
         .await
-        .map_err(|err| ServerExit::Failed(format!("htui server listener error: {err}")))?;
+        .map_err(|err| ServerExit::Failed(format!("htui server listener error: {err}")));
+    token.cancel();
+    let _ = tokio::join!(hint_listener, hint_forwarder);
+    serve_res?;
 
     tracing::info!("htui server stopped");
     Ok(())
+}
+
+/// Bridges Postgres `LISTEN htui_hint` wake notifications onto connected WebSocket worker
+/// sessions (MOD-47 M2).
+///
+/// Broadcasts [`WakeKind::Hint`] on [`htui_store::hints::Heard::Listening`] (so connected workers
+/// catch up after any missed window) and on each [`htui_store::hints::Heard::Hint`], exiting cleanly
+/// once `shutdown` cancels.
+pub fn spawn_hint_bridge(
+    pg: PgStore,
+    sessions: SessionRegistry,
+    shutdown: CancellationToken,
+) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let listen_shutdown = shutdown.clone();
+    let listener = tokio::spawn(async move {
+        tokio::select! {
+            () = listen_shutdown.cancelled() => {}
+            () = htui_store::hints::listen(pg, tx, htui_store::hints::HINT_PROBE) => {}
+        }
+    });
+    let forwarder = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                msg = rx.recv() => match msg {
+                    Some(
+                        htui_store::hints::Heard::Listening | htui_store::hints::Heard::Hint(_),
+                    ) => {
+                        let _ = sessions.broadcast_wake(WakeKind::Hint);
+                    }
+                    Some(htui_store::hints::Heard::Lost(why)) => {
+                        tracing::debug!(%why, "htui server hint listener lost connection");
+                    }
+                    None => break,
+                }
+            }
+        }
+    });
+    (listener, forwarder)
 }
 
 fn serialize_zeroizing<S: Serializer>(
@@ -1074,6 +1121,12 @@ mod tests {
                 pool_size: 8,
                 dsn_stdin: true,
                 qdrant_key_stdin: false,
+                enrolled: false,
+                server: None,
+                key_file: None,
+                key_stdin: false,
+                ca_cert: None,
+                config_path: None,
             })),
             demo: false,
             log: None,
@@ -1097,6 +1150,52 @@ mod tests {
             cwd: None,
         };
         let err = crate::run(args).await.unwrap_err();
+        let exit = err.downcast_ref::<ServerExit>().expect("ServerExit");
+        assert_eq!(exit.code(), 2);
+
+        let enrolled_args = crate::cli::Args {
+            command: Some(crate::cli::Command::Worker(crate::cli::WorkerArgs {
+                action: Some(crate::cli::WorkerAction::Enroll(EnrollArgs {
+                    server: "http://127.0.0.1:7433".to_owned(),
+                    token_stdin: true,
+                    target_name: None,
+                    key_file: None,
+                    ca_cert: None,
+                    config_path: Some(PathBuf::from("enrolled.toml")),
+                    json: false,
+                })),
+                pool_size: 4,
+                dsn_stdin: false,
+                qdrant_key_stdin: false,
+                enrolled: true,
+                server: None,
+                key_file: None,
+                key_stdin: false,
+                ca_cert: None,
+                config_path: None,
+            })),
+            demo: false,
+            log: None,
+            set_dsn: false,
+            clear_dsn: false,
+            set_qdrant_url: None,
+            clear_qdrant_url: false,
+            set_qdrant_key: false,
+            clear_qdrant_key: false,
+            dsn_stdin: false,
+            keys: None,
+            default_keys: false,
+            print_keys: false,
+            offline: false,
+            index_items: false,
+            search_items: None,
+            project: None,
+            decisions: false,
+            limit: None,
+            json: false,
+            cwd: None,
+        };
+        let err = crate::run(enrolled_args).await.unwrap_err();
         let exit = err.downcast_ref::<ServerExit>().expect("ServerExit");
         assert_eq!(exit.code(), 2);
     }

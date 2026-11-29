@@ -142,10 +142,14 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
             .map_err(anyhow::Error::from);
     }
     if let Some(cli::Command::Worker(worker)) = args.command.clone() {
+        let enrolled_mode = worker.is_enrolled_mode();
         if let Some(cli::WorkerAction::Enroll(enroll)) = worker.action {
-            if worker.pool_size != 4 || worker.dsn_stdin || worker.qdrant_key_stdin {
+            if worker.pool_size != 4 || worker.dsn_stdin || worker.qdrant_key_stdin || enrolled_mode
+            {
                 return Err(anyhow::Error::from(server_cmd::ServerExit::Refused(
-                    "--pool-size, --dsn-stdin, and --qdrant-key-stdin apply to `htui worker`, not `htui worker enroll`"
+                    "--pool-size, --dsn-stdin, --qdrant-key-stdin, and enrolled-worker flags \
+                     (--enrolled, --server, --key-file, --key-stdin, --ca-cert, --config-path) \
+                     apply to `htui worker`, not `htui worker enroll`"
                         .to_owned(),
                 )));
             }

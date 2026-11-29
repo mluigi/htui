@@ -4,8 +4,8 @@
 Postgres directly (for example workers behind NAT or outside a trusted LAN). Postgres remains the
 single source of truth (`R-ID-3`); the server process stores no local database state.
 
-This document covers Milestone 1 (server core, single-use enrolment, and revocable box-scoped
-credentials).
+This document covers Milestones 1 and 2 (server core, single-use enrolment, revocable box-scoped
+credentials, and the versioned WebSocket worker protocol).
 
 ## Running `htui server`
 
@@ -94,19 +94,56 @@ Revoke by either `worker_credential.id` or `box.id` (revoking all active credent
 htui server worker revoke <CREDENTIAL_OR_BOX_ID>
 ```
 
-Revoked worker bearer keys immediately fail server authentication (`HTTP 401 Unauthorized`).
+Revoked worker bearer keys immediately fail server authentication (`HTTP 401 Unauthorized`) and
+terminate any active WebSocket session with close code `4401`.
+
+## Running an enrolled worker (`--enrolled`)
+
+Enrolled workers connect to `htui server` over WebSocket (`/v1/ws` using `wss://`, or `ws://` on
+loopback only) and carry zero Postgres credentials:
+
+```bash
+htui worker --enrolled --key-file /var/lib/htui/worker.key
+```
+
+Available flags (all mutually exclusive with `--dsn-stdin` and `--qdrant-key-stdin`):
+
+- `--enrolled`: enable control-plane WebSocket RPC mode using `enrolled.toml` and `WorkerKeyStore`.
+- `--server <URL>`: override `server_url` stored in `enrolled.toml`.
+- `--key-file <PATH>`: read the revocable bearer key from a `0600` file instead of the OS keyring.
+- `--key-stdin`: read the worker bearer key from one line of stdin instead of `--key-file`/keyring.
+- `--ca-cert <PATH>`: custom CA PEM file for `https://`/`wss://` control-plane validation.
+- `--config-path <PATH>`: override the location of `enrolled.toml` (defaults to `<config_root>/enrolled.toml`).
+
+### Protocol negotiation, disconnect behavior, and revocation
+
+- **Version negotiation (`N-1`):** Clients send `x-htui-protocol-min` and `x-htui-protocol-max` on
+  `/v1/ws`; the server negotiates the highest overlapping version (or responds `426 Upgrade Required`).
+- **Wake fan-out:** `htui server` listens on Postgres `LISTEN htui_hint` and broadcasts wake frames
+  to connected workers so newly queued runs, commands, and permission answers dispatch immediately.
+- **Disconnect buffering & lease self-fencing (`D3`):** While temporarily disconnected,
+  `RemoteWorkerStore` buffers `SessionEvent` batches in bounded memory only (no on-disk spool, capped
+  at 8,192 events / 16 MiB) and drains them FIFO idempotently on reconnect before step completion.
+  `refresh_lease` is never buffered and returns `StoreError::Unreachable` while offline so the worker
+  self-fences before lease expiration.
+- **Active revocation:** On credential revocation (`htui server worker revoke ...`), `htui server`
+  pushes `ServerPush::Revoked` and closes the WebSocket with code `4401`; the worker stops
+  reconnecting, drops any unacknowledged buffered events, and exits with code `1`.
 
 ## Exit codes
 
 - `0`: clean shutdown (`SIGINT`/`SIGTERM`) or management command succeeded.
-- `1`: runtime failure after startup (listener error or unexpected store failure).
+- `1`: runtime failure after startup (listener error, unexpected store failure, or revoked worker
+  credential).
 - `2`: operator/configuration refusal (invalid flags or URLs, plaintext non-loopback bind,
-  pending/unknown schema, empty token, invalid/unknown ID). Never reported to Sentry.
+  pending/unknown schema, empty token, missing worker key, rejected handshake, invalid/unknown ID).
+  Never reported to Sentry.
 
 ## Milestones
 
-- **M1 (current):** `htui server` HTTP/TLS core, health check (`/healthz`), single-use enrolment
-  (`/v1/enroll`), bearer verification (`/v1/whoami`), CLI management verbs, key storage.
-- **M2–M4 (follow-on):** Worker WebSocket dispatch/ingest protocol (`BoxExecutor` / `WorkerHost`
-  relay), `TargetKind::Enrolled` orchestration routing, and optional fail-open TUI live-relay
-  WebSocket.
+- **M1–M2 (current):** `htui server` HTTP/TLS core, health check (`/healthz`), single-use enrolment
+  (`/v1/enroll`), bearer verification (`/v1/whoami`), CLI management verbs, key storage, versioned
+  WebSocket worker RPC protocol (`/v1/ws` + `N-1` negotiation), `RemoteWorkerStore` + disconnect
+  buffering/self-fencing, active-session revocation, `htui_hint` wake bridge, and `--enrolled` mode.
+- **M3–M4 (follow-on):** `TargetKind::Enrolled` orchestration routing, and optional fail-open TUI
+  live-relay WebSocket.

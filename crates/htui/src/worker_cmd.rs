@@ -88,6 +88,10 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
         WorkerExit::Refused(format!("the signal handlers could not be installed: {err}"))
     })?;
     let mut shutdown = std::pin::pin!(shutdown);
+    if args.is_enrolled_mode() {
+        drop(ship);
+        return serve_enrolled(args, shutdown).await;
+    }
     // Before any setting is read (PRD D7): the pool is the flag's, clamped.
     let pool = PoolSize::clamped(args.pool_size);
     let (dsn, key_line) = tokio::select! {
@@ -176,14 +180,151 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
     Ok(())
 }
 
+/// Runs `htui worker` in enrolled WebSocket RPC mode (`MOD-47 M2`) with zero database DSN.
+async fn serve_enrolled(
+    args: WorkerArgs,
+    mut shutdown: std::pin::Pin<&mut impl Future<Output = ()>>,
+) -> Result<(), WorkerExit> {
+    let root = identity::config_root().map_err(|err| WorkerExit::Refused(err.to_string()))?;
+    let config_path = args
+        .config_path
+        .clone()
+        .unwrap_or_else(|| root.join(crate::server_cmd::ENROLLED_CONFIG_FILE));
+    let server_url = resolve_enrolled_server_url(args.server.as_deref(), &config_path)?;
+    let worker_key = tokio::select! {
+        biased;
+        () = &mut shutdown => return stopped_before_ready(),
+        key = read_worker_key_apart(args.key_file.clone(), args.key_stdin) => key?,
+    };
+
+    let mut cfg = htui_server::RemoteWorkerConfig::new(server_url, worker_key);
+    cfg.ca_cert = args.ca_cert.clone();
+    let remote = tokio::select! {
+        biased;
+        () = &mut shutdown => return stopped_before_ready(),
+        res = htui_server::RemoteWorkerStore::connect(cfg) => {
+            res.map_err(|err| WorkerExit::Refused(err.to_string()))?
+        }
+    };
+
+    let tools = htui_mcp::McpHost::new(remote.clone())
+        .map_err(|err| WorkerExit::Refused(format!("htui's MCP tools cannot be hosted: {err}")))?;
+    let tools = match crate::mcp_search::production() {
+        Some(search) => tools.with_search(search),
+        None => tools,
+    };
+    let late = Arc::new(htui_orch::tools::LateStarter::default());
+    let tools = tools.with_starter(late.clone());
+    let relay = Arc::new(htui_orch::tools::LateRelayer::default());
+    let tools = tools.with_relayer(relay.clone());
+
+    let runtime = with_secrets_and_components(
+        RunRuntime::<htui_server::RemoteWorkerStore, Unaddressed>::production()
+            .with_role(Role::Worker)
+            .with_tool_host(Arc::new(tools))
+            .with_coordinator_root(root),
+        &Arc::new(crate::secrets::KeyringInfisical::new()),
+    );
+    late.bind(runtime.run_starter(remote.clone()));
+    relay.bind(runtime.turn_relayer(remote.clone()));
+
+    let revoked = remote.revoked_token();
+    let revoked_check = revoked.clone();
+    let stop_signal = async move {
+        tokio::select! {
+            () = shutdown => {}
+            () = revoked_check.cancelled() => {}
+        }
+    };
+    tracing::info!(
+        box_id = %remote.box_id(),
+        server_id = %remote.server_id(),
+        protocol_version = remote.protocol_version(),
+        "htui worker ready (enrolled remote mode)"
+    );
+    htui_worker::worker::run_with(
+        remote.clone(),
+        runtime,
+        WorkerConfig::PRODUCTION,
+        Some(remote.wake_notify()),
+        stop_signal,
+    )
+    .await;
+    remote.close();
+    if revoked.is_cancelled() {
+        return Err(WorkerExit::Failed(
+            "worker credential was revoked by the control plane".to_owned(),
+        ));
+    }
+    tracing::info!("htui worker stopped");
+    Ok(())
+}
+
+fn resolve_enrolled_server_url(
+    server_override: Option<&str>,
+    config_path: &Path,
+) -> Result<url::Url, WorkerExit> {
+    let raw = match server_override {
+        Some(raw) => raw.trim().to_owned(),
+        None => {
+            htui_server::EnrolledBoxConfig::load(config_path)
+                .map_err(|err| WorkerExit::Refused(err.to_string()))?
+                .server_url
+        }
+    };
+    let url = url::Url::parse(raw.trim())
+        .map_err(|err| WorkerExit::Refused(format!("invalid control-plane URL: {err}")))?;
+    htui_server::validate_server_url(&url).map_err(|err| WorkerExit::Refused(err.to_string()))?;
+    Ok(url)
+}
+
+async fn read_worker_key_apart(
+    key_file: Option<PathBuf>,
+    key_stdin: bool,
+) -> Result<Zeroizing<String>, WorkerExit> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("htui-worker-key".to_owned())
+        .spawn(move || {
+            let credentials = credentials_dir();
+            let res = if key_stdin {
+                let stdin = std::io::stdin();
+                let terminal = std::io::IsTerminal::is_terminal(&stdin);
+                if terminal {
+                    eprintln!("paste the worker bearer key and press Enter (it will be visible):");
+                }
+                let mut lock = stdin.lock();
+                htui_server::WorkerKeyStore::resolve(htui_server::WorkerKeySource {
+                    key_file: key_file.as_deref(),
+                    credentials_dir: credentials.as_deref(),
+                    stdin: Some(&mut lock),
+                })
+            } else {
+                htui_server::WorkerKeyStore::resolve(htui_server::WorkerKeySource {
+                    key_file: key_file.as_deref(),
+                    credentials_dir: credentials.as_deref(),
+                    stdin: None,
+                })
+            }
+            .map_err(|err| WorkerExit::Refused(err.to_string()));
+            drop(answer.send(res));
+        })
+        .map_err(|err| WorkerExit::Refused(format!("the worker key could not be read: {err}")))?;
+    answered.await.unwrap_or_else(|_| {
+        Err(WorkerExit::Refused(
+            "the worker key could not be read: its reader stopped".to_owned(),
+        ))
+    })
+}
+
 /// `runtime` resolving provider projects through `source` (MOD-10 D15: this process's one secret
 /// source; the worker hosts no chats) and bringing a run's components up on this box through a
 /// component host over the same source (MOD-117 M3 D10), so a run's passwords and its secrets
 /// share one login.
-fn with_secrets_and_components(
-    runtime: RunRuntime<PgStore, Unaddressed>,
+fn with_secrets_and_components<H: htui_core::store::WorkerHost>(
+    runtime: RunRuntime<H, Unaddressed>,
     source: &Arc<crate::secrets::KeyringInfisical>,
-) -> RunRuntime<PgStore, Unaddressed> {
+) -> RunRuntime<H, Unaddressed> {
     let host = ComponentHost::production(Some(
         Arc::clone(source) as Arc<dyn htui_core::secret::SecretSource>
     ));

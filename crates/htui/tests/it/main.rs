@@ -61,6 +61,7 @@ mod reveal;
 mod runs_pg;
 mod secrets_settings;
 mod server_cmd;
+mod server_worker_pg;
 mod settings;
 mod settings_documents;
 mod settings_memory;
