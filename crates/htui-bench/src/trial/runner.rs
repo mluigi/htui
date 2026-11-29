@@ -505,11 +505,11 @@ impl<H: WorkerHost> std::fmt::Debug for ArmHost<'_, H> {
     }
 }
 
-/// Executes `runs_per_arm` runs across both Arm A and Arm B with isolated per-task [`ToolLease`]s.
+/// Executes `runs_per_arm` runs across both Arm A and Arm B with isolated per-task [`htui_orch::tools::ToolLease`]s.
 ///
 /// # Errors
 ///
-/// Fails if `runs_per_arm == 0` or opening a [`ToolLease`] from `McpHost` fails.
+/// Fails if `runs_per_arm == 0` or opening a [`htui_orch::tools::ToolLease`] from `McpHost` fails.
 pub async fn run_trial<H: WorkerHost, A: TrialAgent>(
     config: &TrialRunConfig,
     arm_a: ArmHost<'_, H>,
