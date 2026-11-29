@@ -9,7 +9,10 @@ pub mod client;
 pub mod crypto;
 pub mod key_store;
 pub mod protocol;
+pub mod rpc;
 pub mod tls;
+pub mod ws_protocol;
+pub mod ws_server;
 
 pub use app::{ServerState, router, serve};
 pub use client::{ClientError, EnrolClient};
@@ -24,7 +27,13 @@ pub use protocol::{
     EnrollRequest, EnrollResponse, ErrorBody, HealthResponse, PROTOCOL_VERSION_HEADER,
     WhoamiResponse,
 };
+pub use rpc::{WireMemoryRevalidation, WireNewRunMemory, WorkerRpc, dispatch_rpc};
 pub use tls::{
     TlsAcceptor, TlsError, TlsMode, load_tls_acceptor, prepare_tls, validate_bind,
     validate_server_url,
 };
+pub use ws_protocol::{
+    ClientFrame, HelloPayload, PROTOCOL_MAX_HEADER, PROTOCOL_MIN_HEADER, RpcResult, ServerFrame,
+    ServerPush, WORKER_WS_PATH, WS_CLOSE_REVOKED, WakeKind, WireStoreError, negotiate_ws_headers,
+};
+pub use ws_server::SessionRegistry;

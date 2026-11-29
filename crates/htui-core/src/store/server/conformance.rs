@@ -6,8 +6,8 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 
 use crate::model::{
-    BoxId, EnrolWorkerRequest, EnrolmentTokenId, Executor, NewEnrolmentToken, OsFamily, TargetKind,
-    UserId, WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty,
+    BoxId, EnrolWorkerRequest, EnrolmentTokenId, Executor, NewEnrolmentToken, OsFamily, StepId,
+    TargetKind, UserId, WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty,
     enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
     enrolment_token_revoked, invalid_sha256_hash,
 };
@@ -710,5 +710,12 @@ async fn is_credential_active_and_touch_enrolled_box<S: ServerStore + WriteStore
             .is_credential_active(w.credential_id)
             .await
             .expect("revoked cred inactive")
+    );
+    assert_eq!(
+        store
+            .step_run(StepId::new())
+            .await
+            .expect("step_run unknown"),
+        None
     );
 }

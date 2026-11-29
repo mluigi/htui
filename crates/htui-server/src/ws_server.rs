@@ -1,0 +1,420 @@
+//! WebSocket session registry, upgrade handler, RPC loop, and active-session revocation (MOD-47 M2).
+
+use core::fmt;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use futures_util::{SinkExt as _, StreamExt as _};
+use htui_core::model::{AuthenticatedWorker, BoxId, WorkerCredentialId, invalid_sha256_hash};
+use htui_core::store::{ServerStore, StoreError, WorkerHost, WorkerStore};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
+
+use crate::app::{ServerState, bearer_token, err_response};
+use crate::crypto::sha256_hex;
+use crate::rpc::dispatch_rpc;
+use crate::ws_protocol::{
+    ClientFrame, HelloPayload, RpcResult, ServerFrame, ServerPush, WS_CLOSE_REVOKED, WakeKind,
+    WireStoreError, negotiate_ws_headers,
+};
+
+const MAX_IN_FLIGHT_RPCS: usize = 64;
+const OUTBOUND_PUSH_CAP: usize = 64;
+
+#[derive(Debug, Clone)]
+enum PushCommand {
+    Push(ServerPush),
+    Revoke(String),
+}
+
+struct RegisteredSession {
+    box_id: BoxId,
+    credential_id: WorkerCredentialId,
+    tx: mpsc::Sender<PushCommand>,
+}
+
+/// Thread-safe registry of currently open worker WebSocket sessions (MOD-47 M2).
+#[derive(Clone, Default)]
+pub struct SessionRegistry {
+    inner: Arc<RwLock<RegistryState>>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    next_id: AtomicU64,
+    sessions: HashMap<u64, RegisteredSession>,
+}
+
+impl fmt::Debug for SessionRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.connected_count();
+        f.debug_struct("SessionRegistry")
+            .field("connected_count", &count)
+            .finish()
+    }
+}
+
+impl SessionRegistry {
+    /// Creates an empty session registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(
+        &self,
+        box_id: BoxId,
+        credential_id: WorkerCredentialId,
+        tx: mpsc::Sender<PushCommand>,
+    ) -> u64 {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = guard.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.sessions.insert(
+            id,
+            RegisteredSession {
+                box_id,
+                credential_id,
+                tx,
+            },
+        );
+        id
+    }
+
+    fn unregister(&self, session_id: u64) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sessions.remove(&session_id);
+    }
+
+    /// Number of currently connected worker sessions.
+    #[must_use]
+    pub fn connected_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .len()
+    }
+
+    /// Sends `Wake { kind }` to every connected worker session, returning how many received it.
+    #[must_use]
+    pub fn broadcast_wake(&self, kind: WakeKind) -> usize {
+        self.send_matching(|_| true, || PushCommand::Push(ServerPush::Wake { kind }))
+    }
+
+    /// Sends `Wake { kind }` to every connected session belonging to `box_id`.
+    #[must_use]
+    pub fn wake_box(&self, box_id: BoxId, kind: WakeKind) -> usize {
+        self.send_matching(
+            |s| s.box_id == box_id,
+            || PushCommand::Push(ServerPush::Wake { kind }),
+        )
+    }
+
+    /// Notifies and disconnects all open sessions for `box_id` with close code `4401`.
+    #[must_use]
+    pub fn disconnect_box(&self, box_id: BoxId, reason: &str) -> usize {
+        self.send_matching(
+            |s| s.box_id == box_id,
+            || PushCommand::Revoke(reason.to_owned()),
+        )
+    }
+
+    /// Notifies and disconnects all open sessions authenticated with `credential_id`.
+    #[must_use]
+    pub fn disconnect_credential(&self, credential_id: WorkerCredentialId, reason: &str) -> usize {
+        self.send_matching(
+            |s| s.credential_id == credential_id,
+            || PushCommand::Revoke(reason.to_owned()),
+        )
+    }
+
+    fn send_matching(
+        &self,
+        pred: impl Fn(&RegisteredSession) -> bool,
+        make: impl Fn() -> PushCommand,
+    ) -> usize {
+        let senders: Vec<mpsc::Sender<PushCommand>> = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .sessions
+                .values()
+                .filter(|s| pred(s))
+                .map(|s| s.tx.clone())
+                .collect()
+        };
+        let mut delivered = 0_usize;
+        for tx in senders {
+            if tx.try_send(make()).is_ok() {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+}
+
+/// Axum handler for `GET /v1/ws` upgrading authenticated enrolled workers to the RPC channel.
+pub(crate) async fn ws_upgrade<S>(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<ServerState<S>>>,
+    headers: HeaderMap,
+) -> Response
+where
+    S: ServerStore + WorkerHost + Clone + Send + Sync + 'static,
+{
+    let protocol_version =
+        match negotiate_ws_headers(&headers, state.protocol_min, state.protocol_max) {
+            Ok(v) => v,
+            Err(msg) => {
+                return err_response(StatusCode::UPGRADE_REQUIRED, "protocol_mismatch", msg);
+            }
+        };
+
+    let Some(token) = bearer_token(&headers) else {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or malformed Authorization Bearer token",
+        );
+    };
+
+    let key_hash = sha256_hex(token);
+    let authed = match state.store.authenticate_worker(&key_hash).await {
+        Ok(Some(worker)) => worker,
+        Ok(None) => {
+            return err_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "worker credential is invalid or revoked",
+            );
+        }
+        Err(StoreError::Constraint(msg)) => {
+            if msg == invalid_sha256_hash() {
+                return err_response(StatusCode::BAD_REQUEST, "bad_request", msg);
+            }
+            tracing::warn!(%msg, "unexpected constraint error in /v1/ws");
+            return err_response(StatusCode::BAD_REQUEST, "bad_request", "invalid request");
+        }
+        Err(err) => {
+            tracing::error!(%err, "store error during /v1/ws upgrade");
+            return err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "internal server error",
+            );
+        }
+    };
+
+    ws.on_upgrade(move |socket| handle_ws_session(socket, state, authed, protocol_version))
+}
+
+async fn handle_ws_session<S>(
+    socket: WebSocket,
+    state: Arc<ServerState<S>>,
+    authed: AuthenticatedWorker,
+    protocol_version: u16,
+) where
+    S: ServerStore + WorkerHost + Clone + Send + Sync + 'static,
+{
+    let (mut sink, mut stream) = socket.split();
+    let server_id = state
+        .store
+        .writer()
+        .map(|w| w.server_id().to_owned())
+        .unwrap_or_default();
+
+    let hello = ServerFrame::Hello(HelloPayload {
+        protocol_version,
+        server_id,
+        box_id: authed.box_id,
+        user_id: authed.user_id,
+        hostname: authed.hostname.clone(),
+        credential_id: authed.credential_id,
+    });
+    if send_frame(&mut sink, &hello).await.is_err() {
+        return;
+    }
+
+    let (push_tx, mut push_rx) = mpsc::channel::<PushCommand>(OUTBOUND_PUSH_CAP);
+    let session_id = state
+        .sessions
+        .register(authed.box_id, authed.credential_id, push_tx);
+    let _unregister = SessionGuard {
+        registry: state.sessions.clone(),
+        session_id,
+    };
+
+    let (resp_tx, mut resp_rx) = mpsc::channel::<ServerFrame>(MAX_IN_FLIGHT_RPCS * 2);
+    let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPCS));
+    let mut workers: JoinSet<()> = JoinSet::new();
+
+    let check_interval = state
+        .revocation_check_interval
+        .max(std::time::Duration::from_millis(20));
+    let mut ticker = tokio::time::interval(check_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Skip the immediate first tick so connect doesn't re-query right after authenticate_worker.
+    ticker.tick().await;
+
+    loop {
+        while workers.try_join_next().is_some() {}
+        tokio::select! {
+            maybe_msg = stream.next() => {
+                match maybe_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let frame: ClientFrame = match serde_json::from_str(text.as_str()) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                tracing::debug!(box_id = %authed.box_id, %err, "malformed WS client frame");
+                                let _ = close_revoked(&mut sink, WS_CLOSE_REVOKED, "malformed request frame").await;
+                                break;
+                            }
+                        };
+                        match frame {
+                            ClientFrame::Ping { seq } => {
+                                if send_frame(&mut sink, &ServerFrame::Pong { seq }).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ClientFrame::Request { id, op } => {
+                                let Ok(permit) = semaphore.clone().acquire_owned().await else {
+                                    break;
+                                };
+                                let state = state.clone();
+                                let authed = authed.clone();
+                                let resp_tx = resp_tx.clone();
+                                workers.spawn(async move {
+                                    let _permit = permit;
+                                    match state.store.is_credential_active(authed.credential_id).await {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            let _ = state.sessions.disconnect_credential(
+                                                authed.credential_id,
+                                                "worker credential revoked",
+                                            );
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(%err, "credential activity check failed before RPC");
+                                        }
+                                    }
+                                    let result = match dispatch_rpc(&state.store, &authed, *op).await {
+                                        Ok(val) => RpcResult::Ok(val),
+                                        Err(err) => RpcResult::Err(WireStoreError::from(&err)),
+                                    };
+                                    let _ = resp_tx.send(ServerFrame::Response { id, result }).await;
+                                });
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {
+                        tracing::debug!(box_id = %authed.box_id, "unexpected binary WS frame");
+                        break;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(err)) => {
+                        tracing::debug!(box_id = %authed.box_id, %err, "WS stream error");
+                        break;
+                    }
+                }
+            }
+            Some(frame) = resp_rx.recv() => {
+                if send_frame(&mut sink, &frame).await.is_err() {
+                    break;
+                }
+            }
+            Some(cmd) = push_rx.recv() => {
+                match cmd {
+                    PushCommand::Push(push) => {
+                        if send_frame(&mut sink, &ServerFrame::Push(push)).await.is_err() {
+                            break;
+                        }
+                    }
+                    PushCommand::Revoke(reason) => {
+                        let _ = close_revoked(&mut sink, WS_CLOSE_REVOKED, &reason).await;
+                        break;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                match state.store.is_credential_active(authed.credential_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = close_revoked(
+                            &mut sink,
+                            WS_CLOSE_REVOKED,
+                            "worker credential revoked",
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "periodic credential check failed");
+                    }
+                }
+            }
+        }
+    }
+
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+}
+
+struct SessionGuard {
+    registry: SessionRegistry,
+    session_id: u64,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.registry.unregister(self.session_id);
+    }
+}
+
+async fn send_frame<S>(sink: &mut S, frame: &ServerFrame) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let json = serde_json::to_string(frame).map_err(|_| ())?;
+    sink.send(Message::Text(json.into())).await.map_err(|_| ())
+}
+
+async fn close_revoked<S>(sink: &mut S, code: u16, reason: &str) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = send_frame(
+        sink,
+        &ServerFrame::Push(ServerPush::Revoked {
+            reason: reason.to_owned(),
+        }),
+    )
+    .await;
+    let _ = sink
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.to_owned().into(),
+        })))
+        .await;
+    sink.close().await.map_err(|_| ())
+}

@@ -8,7 +8,7 @@ use std::str::FromStr as _;
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId,
-    EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily, TargetId, UserId,
+    EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily, RunId, StepId, TargetId, UserId,
     WorkerCredentialId, box_target_names, enrolment_token_consumed, enrolment_token_expired,
     enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
     validate_enrol_request,
@@ -413,6 +413,15 @@ impl ServerStore for PgStore {
 
     async fn touch_enrolled_box(&self, box_id: BoxId, role: &Executor) -> Result<bool> {
         Self::touch_box(self, box_id, role).await
+    }
+
+    async fn step_run(&self, step: StepId) -> Result<Option<RunId>> {
+        let run_id: Option<Uuid> = sqlx::query_scalar("SELECT run_id FROM run_step WHERE id = $1")
+            .bind(step.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(run_id.map(Into::into))
     }
 }
 

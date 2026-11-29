@@ -8,7 +8,7 @@ use chrono::{Duration, Utc};
 use htui_core::model::{
     EnrolmentTokenId, NewEnrolmentToken, OsFamily, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN,
 };
-use htui_core::store::{MemStore, ServerStore, WriteStore};
+use htui_core::store::{MemStore, ServerStore, WorkerHost, WriteStore};
 use htui_server::{
     ClientError, EnrolClient, EnrollRequest, ServerState, TlsMode, generate_enrolment_token,
     load_tls_acceptor, router, serve, sha256_hex, validate_bind,
@@ -23,7 +23,7 @@ async fn spawn_test_server<S>(
     tls_cert_key: Option<(&std::path::Path, &std::path::Path)>,
 ) -> (SocketAddr, CancellationToken, tokio::task::JoinHandle<()>)
 where
-    S: ServerStore + Clone + Send + Sync + 'static,
+    S: ServerStore + WorkerHost + Clone + Send + Sync + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -60,7 +60,7 @@ fn enroll_req(token: String, hostname: &str) -> EnrollRequest {
 
 async fn exercise_enrolment_and_revocation<S>(store: S)
 where
-    S: ServerStore + WriteStore + Clone + Send + Sync + 'static,
+    S: ServerStore + WorkerHost + WriteStore + Clone + Send + Sync + 'static,
 {
     let actor = store.boxes().await.expect("boxes")[0].row.user_id;
     let raw_token = generate_enrolment_token().expect("token");

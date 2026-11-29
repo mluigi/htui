@@ -17,7 +17,7 @@ use htui_core::model::{
     enrolment_hostname_empty, enrolment_token_consumed, enrolment_token_expired,
     enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, negotiate_protocol,
 };
-use htui_core::store::{ServerStore, StoreError};
+use htui_core::store::{ServerStore, StoreError, WorkerHost};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
@@ -35,6 +35,11 @@ use crate::protocol::{
     EnrollRequest, EnrollResponse, ErrorBody, HealthResponse, WhoamiResponse,
     validate_protocol_header,
 };
+use crate::ws_protocol::WORKER_WS_PATH;
+use crate::ws_server::{SessionRegistry, ws_upgrade};
+
+/// Default interval between active-session credential revocation checks.
+const DEFAULT_REVOCATION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Shared application state for the control-plane HTTP/TLS server.
 #[derive(Clone)]
@@ -45,6 +50,10 @@ pub struct ServerState<S> {
     pub protocol_min: u16,
     /// Maximum supported worker protocol version.
     pub protocol_max: u16,
+    /// Registry of open worker WebSocket sessions.
+    pub sessions: SessionRegistry,
+    /// How often open WebSocket sessions re-check credential revocation.
+    pub revocation_check_interval: Duration,
 }
 
 impl<S> fmt::Debug for ServerState<S> {
@@ -52,6 +61,8 @@ impl<S> fmt::Debug for ServerState<S> {
         f.debug_struct("ServerState")
             .field("protocol_min", &self.protocol_min)
             .field("protocol_max", &self.protocol_max)
+            .field("sessions", &self.sessions)
+            .field("revocation_check_interval", &self.revocation_check_interval)
             .finish_non_exhaustive()
     }
 }
@@ -63,19 +74,37 @@ impl<S> ServerState<S> {
             store,
             protocol_min: WORKER_PROTOCOL_MIN,
             protocol_max: WORKER_PROTOCOL_MAX,
+            sessions: SessionRegistry::new(),
+            revocation_check_interval: DEFAULT_REVOCATION_CHECK_INTERVAL,
         }
+    }
+
+    /// Overrides the periodic credential revocation check interval for active WebSocket sessions.
+    #[must_use]
+    pub fn with_revocation_check_interval(mut self, interval: Duration) -> Self {
+        self.revocation_check_interval = interval;
+        self
+    }
+
+    /// Overrides the server's accepted worker protocol version range (`min..=max`).
+    #[must_use]
+    pub fn with_protocol_range(mut self, min: u16, max: u16) -> Self {
+        self.protocol_min = min;
+        self.protocol_max = max;
+        self
     }
 }
 
-/// Constructs the M1 control-plane [`Router`].
+/// Constructs the M1/M2 control-plane [`Router`].
 pub fn router<S>(state: ServerState<S>) -> Router
 where
-    S: ServerStore + Clone + Send + Sync + 'static,
+    S: ServerStore + WorkerHost + Clone + Send + Sync + 'static,
 {
     Router::new()
         .route("/healthz", get(healthz::<S>))
         .route("/v1/enroll", post(enroll::<S>))
         .route("/v1/whoami", get(whoami::<S>))
+        .route(WORKER_WS_PATH, get(ws_upgrade::<S>))
         .with_state(Arc::new(state))
 }
 
@@ -149,7 +178,7 @@ pub async fn serve(
                         svc.call(req).await
                     }
                 });
-            let conn = builder.serve_connection(io, service);
+            let conn = builder.serve_connection_with_upgrades(io, service);
             tokio::pin!(conn);
             tokio::select! {
                 () = conn_shutdown.cancelled() => {
@@ -326,7 +355,7 @@ where
     }
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = raw.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -363,7 +392,7 @@ fn map_enroll_constraint(msg: &str) -> Response {
     )
 }
 
-fn err_response(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
+pub(crate) fn err_response(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
     (
         status,
         Json(ErrorBody {

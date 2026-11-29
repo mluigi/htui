@@ -8,7 +8,7 @@ use std::future::Future;
 
 use crate::model::{
     AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId,
-    EnrolmentTokenRecord, Executor, NewEnrolmentToken, WorkerCredentialId,
+    EnrolmentTokenRecord, Executor, NewEnrolmentToken, RunId, StepId, WorkerCredentialId,
 };
 use crate::store::error::Result;
 
@@ -115,8 +115,7 @@ pub trait ServerStore: Send + Sync {
         id: WorkerCredentialId,
     ) -> impl Future<Output = Result<bool>> + Send;
 
-    /// Stamps `box.last_seen_at` (and `box.executor_seen_at` when `executor == role`) for `box_id`.
-    ///
+    /// Stamps `box.last_seen_at` (and `box.executor_seen_at` when `executor == role`) for `box_id`.\n    ///
     /// # Errors
     ///
     /// Whatever the backend reports.
@@ -125,4 +124,13 @@ pub trait ServerStore: Send + Sync {
         box_id: BoxId,
         role: &Executor,
     ) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Returns the owning `run.id` of `step`, or `None` if no such `run_step` exists.
+    ///
+    /// Used by `htui-server` RPC dispatch to verify box ownership on step-targeted writes.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the backend reports.
+    fn step_run(&self, step: StepId) -> impl Future<Output = Result<Option<RunId>>> + Send;
 }

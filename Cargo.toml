@@ -199,16 +199,19 @@ rataflow = { version = "0.1", default-features = false, features = ["crossterm"]
 # `listen`. 0.6.5 is already in the lock through `tokio` and `reqwest`, so nothing new is compiled.
 socket2 = "0.6"
 # MOD-47 M1: control-plane HTTP/TLS server and crypto helpers (all already in Cargo.lock).
-axum = { version = "0.8.9", default-features = false, features = ["json", "tokio", "http1", "http2"] }
+axum = { version = "0.8.9", default-features = false, features = ["json", "tokio", "http1", "http2", "ws"] }
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 hex = "0.4"
 http = "1.5"
 hyper = { version = "1.11", default-features = false, features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-auto", "http1", "http2"] }
+rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1.15", default-features = false, features = ["std"] }
 subtle = { version = "2.6", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tower = { version = "0.5", default-features = false }
 
 [workspace.lints.rust]
