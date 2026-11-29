@@ -25,3 +25,4 @@ pub use protocol::{
     WhoamiResponse,
 };
 pub use tls::{TlsError, TlsMode, load_tls_acceptor, validate_bind, validate_server_url};
+pub use tokio_rustls::TlsAcceptor;

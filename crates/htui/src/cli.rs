@@ -1,5 +1,6 @@
 //! Command line.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// `htui` command line.
@@ -171,6 +172,9 @@ pub enum Command {
     /// systemd credential `htui-dsn`, or `--dsn-stdin`; never argv or the environment.
     /// A step whose agent asks for a permission waits for an answer from a TUI's Runs pane.
     Worker(WorkerArgs),
+    /// Run the self-hosted `htui server` control plane or manage its enrolment tokens and enrolled
+    /// worker boxes (`R-ID-3`, `R-ID-7`, `R-ORCH-15`).
+    Server(ServerArgs),
     /// Install this htui build as the `htui-worker` service on a Linux host over your own `ssh`
     /// (system unit, sudo), with the DSN encrypted on that host by `systemd-creds`; then set the
     /// new box's executor to `worker`. The DSN comes from the OS keyring or `--dsn-stdin`; never
@@ -267,6 +271,9 @@ pub struct ProvisionArgs {
 /// `htui worker`'s flags. None reads the environment.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct WorkerArgs {
+    /// Optional worker action (e.g. `enroll`); omit to run queued jobs as the box worker.
+    #[command(subcommand)]
+    pub action: Option<WorkerAction>,
     /// Postgres connections, 2 to 8 (clamped).
     #[arg(long, value_name = "N", default_value_t = 4)]
     pub pool_size: u32,
@@ -277,6 +284,184 @@ pub struct WorkerArgs {
     /// instead of the keyring or the credential `htui-qdrant-key`.
     #[arg(long)]
     pub qdrant_key_stdin: bool,
+}
+
+/// `htui worker`'s subcommands.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
+pub enum WorkerAction {
+    /// Enrol this headless box against a running `htui server` using a single-use token on stdin.
+    Enroll(EnrollArgs),
+}
+
+/// `htui worker enroll`'s flags. None reads the environment.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct EnrollArgs {
+    /// Control-plane server URL (`https://...`, or `http://` for loopback only).
+    #[arg(long, value_name = "URL")]
+    pub server: String,
+    /// Read the single-use enrolment token from one line of stdin (always read from stdin; never argv).
+    #[arg(long)]
+    pub token_stdin: bool,
+    /// Enrolled target name to register (defaults to this machine's hostname).
+    #[arg(long, value_name = "NAME")]
+    pub target_name: Option<String>,
+    /// Write the revocable worker bearer key to this `0600` file instead of the OS keyring.
+    #[arg(long, value_name = "PATH")]
+    pub key_file: Option<PathBuf>,
+    /// Custom CA certificate PEM file used when connecting to an `https://` server.
+    #[arg(long, value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+    /// Override path for the non-secret `enrolled.toml` metadata file.
+    #[arg(long, value_name = "PATH")]
+    pub config_path: Option<PathBuf>,
+    /// Print JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `htui server`'s arguments (MOD-47 M1). None reads the environment.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ServerArgs {
+    /// Control-plane action to execute.
+    #[command(subcommand)]
+    pub action: ServerAction,
+}
+
+/// `htui server`'s verbs.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
+pub enum ServerAction {
+    /// Run the `htui server` HTTP/TLS control plane until SIGINT/SIGTERM.
+    Run(ServerRunArgs),
+    /// Manage single-use worker enrolment tokens.
+    Token(TokenCommand),
+    /// Manage enrolled worker boxes and credentials.
+    Worker(ServerWorkerCommand),
+}
+
+/// `htui server run`'s flags.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ServerRunArgs {
+    /// Socket address to bind (`IP:PORT`). Non-loopback binds require TLS or `--behind-tls-proxy`.
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:7433")]
+    pub bind: SocketAddr,
+    /// PEM-encoded TLS certificate chain for direct TLS termination.
+    #[arg(long, value_name = "PATH")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM-encoded private key matching `--tls-cert`.
+    #[arg(long, value_name = "PATH")]
+    pub tls_key: Option<PathBuf>,
+    /// Acknowledge that an external reverse proxy (Caddy/nginx/SSH tunnel) terminates TLS in front of this server.
+    #[arg(long)]
+    pub behind_tls_proxy: bool,
+    /// Postgres connections, 2 to 8 (clamped).
+    #[arg(long, value_name = "N", default_value_t = 4)]
+    pub pool_size: u32,
+    /// Read the Postgres DSN from one line of stdin instead of the keyring or `$CREDENTIALS_DIRECTORY`.
+    #[arg(long)]
+    pub dsn_stdin: bool,
+}
+
+/// `htui server token`'s verb wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct TokenCommand {
+    /// Token subcommand.
+    #[command(subcommand)]
+    pub action: TokenAction,
+}
+
+/// `htui server token`'s verbs.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
+pub enum TokenAction {
+    /// Mint a single-use enrolment token and print its raw value once.
+    Create(TokenCreateArgs),
+    /// List existing enrolment tokens.
+    List(TokenListArgs),
+    /// Revoke an unconsumed enrolment token before use.
+    Revoke(TokenRevokeArgs),
+}
+
+/// `htui server token create`'s flags.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct TokenCreateArgs {
+    /// Optional human-readable label recorded on the token row.
+    #[arg(long, value_name = "TEXT", default_value = "")]
+    pub label: String,
+    /// Time-to-live in minutes (must be >= 1; default 60).
+    #[arg(long, value_name = "N", default_value_t = 60)]
+    pub ttl_minutes: i64,
+    /// Read the Postgres DSN from one line of stdin instead of the keyring or `$CREDENTIALS_DIRECTORY`.
+    #[arg(long)]
+    pub dsn_stdin: bool,
+    /// Print JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `htui server token list`'s flags.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct TokenListArgs {
+    /// Read the Postgres DSN from one line of stdin instead of the keyring or `$CREDENTIALS_DIRECTORY`.
+    #[arg(long)]
+    pub dsn_stdin: bool,
+    /// Print JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `htui server token revoke`'s flags.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct TokenRevokeArgs {
+    /// Enrolment token UUID to revoke.
+    #[arg(value_name = "TOKEN_ID")]
+    pub token_id: String,
+    /// Read the Postgres DSN from one line of stdin instead of the keyring or `$CREDENTIALS_DIRECTORY`.
+    #[arg(long)]
+    pub dsn_stdin: bool,
+    /// Print JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `htui server worker`'s verb wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ServerWorkerCommand {
+    /// Worker management subcommand.
+    #[command(subcommand)]
+    pub action: ServerWorkerAction,
+}
+
+/// `htui server worker`'s verbs.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
+pub enum ServerWorkerAction {
+    /// List enrolled workers and their credential status.
+    List(ServerWorkerListArgs),
+    /// Revoke an enrolled worker credential (`worker_credential.id`) or all active credentials for a box (`box.id`).
+    Revoke(ServerWorkerRevokeArgs),
+}
+
+/// `htui server worker list`'s flags.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ServerWorkerListArgs {
+    /// Read the Postgres DSN from one line of stdin instead of the keyring or `$CREDENTIALS_DIRECTORY`.
+    #[arg(long)]
+    pub dsn_stdin: bool,
+    /// Print JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `htui server worker revoke`'s flags.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ServerWorkerRevokeArgs {
+    /// Credential UUID (`worker_credential.id`) or box UUID (`box.id`) to revoke.
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Read the Postgres DSN from one line of stdin instead of the keyring or `$CREDENTIALS_DIRECTORY`.
+    #[arg(long)]
+    pub dsn_stdin: bool,
+    /// Print JSON instead of human-readable output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// `htui claude`'s verb (MOD-93). The verb is required: `htui claude` alone is a usage error.
@@ -328,8 +513,10 @@ pub struct StateArgs {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, ClaudeArgs, ClaudeCommand, Command, EmitArgs, ProvisionArgs, ResumeArgs, StateArgs,
-        StopArgs, WorkerArgs,
+        Args, ClaudeArgs, ClaudeCommand, Command, EmitArgs, EnrollArgs, ProvisionArgs, ResumeArgs,
+        ServerAction, ServerArgs, ServerRunArgs, ServerWorkerAction, ServerWorkerCommand,
+        ServerWorkerListArgs, ServerWorkerRevokeArgs, StateArgs, StopArgs, TokenAction,
+        TokenCommand, TokenCreateArgs, TokenListArgs, TokenRevokeArgs, WorkerAction, WorkerArgs,
     };
     use clap::{CommandFactory as _, Parser as _};
 
@@ -410,6 +597,7 @@ mod tests {
         assert_eq!(
             args.command,
             Some(Command::Worker(WorkerArgs {
+                action: None,
                 pool_size: 6,
                 dsn_stdin: true,
                 qdrant_key_stdin: true,
@@ -419,6 +607,7 @@ mod tests {
         assert_eq!(
             args.command,
             Some(Command::Worker(WorkerArgs {
+                action: None,
                 pool_size: 4,
                 dsn_stdin: false,
                 qdrant_key_stdin: true,
@@ -428,6 +617,7 @@ mod tests {
         assert_eq!(
             args.command,
             Some(Command::Worker(WorkerArgs {
+                action: None,
                 pool_size: 4,
                 dsn_stdin: false,
                 qdrant_key_stdin: false,
@@ -1072,5 +1262,260 @@ mod tests {
             Args::command().render_version(),
             format!("htui {}\n", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn server_run_token_and_worker_subcommands_parse_all_flags() {
+        let args = Args::try_parse_from(["htui", "server", "run"]).expect("parse server run");
+        assert_eq!(
+            args.command,
+            Some(Command::Server(ServerArgs {
+                action: ServerAction::Run(ServerRunArgs {
+                    bind: "127.0.0.1:7433".parse().unwrap(),
+                    tls_cert: None,
+                    tls_key: None,
+                    behind_tls_proxy: false,
+                    pool_size: 4,
+                    dsn_stdin: false,
+                }),
+            }))
+        );
+
+        let args = Args::try_parse_from([
+            "htui",
+            "server",
+            "run",
+            "--bind",
+            "0.0.0.0:8443",
+            "--tls-cert",
+            "cert.pem",
+            "--tls-key",
+            "key.pem",
+            "--behind-tls-proxy",
+            "--pool-size",
+            "8",
+            "--dsn-stdin",
+        ])
+        .expect("parse server run flags");
+        assert_eq!(
+            args.command,
+            Some(Command::Server(ServerArgs {
+                action: ServerAction::Run(ServerRunArgs {
+                    bind: "0.0.0.0:8443".parse().unwrap(),
+                    tls_cert: Some("cert.pem".into()),
+                    tls_key: Some("key.pem".into()),
+                    behind_tls_proxy: true,
+                    pool_size: 8,
+                    dsn_stdin: true,
+                }),
+            }))
+        );
+
+        let args = Args::try_parse_from([
+            "htui",
+            "server",
+            "token",
+            "create",
+            "--label",
+            "gpu-1",
+            "--ttl-minutes",
+            "30",
+            "--dsn-stdin",
+            "--json",
+        ])
+        .expect("parse token create");
+        assert_eq!(
+            args.command,
+            Some(Command::Server(ServerArgs {
+                action: ServerAction::Token(TokenCommand {
+                    action: TokenAction::Create(TokenCreateArgs {
+                        label: "gpu-1".to_owned(),
+                        ttl_minutes: 30,
+                        dsn_stdin: true,
+                        json: true,
+                    }),
+                }),
+            }))
+        );
+
+        let args = Args::try_parse_from(["htui", "server", "token", "list", "--json"])
+            .expect("parse token list");
+        assert_eq!(
+            args.command,
+            Some(Command::Server(ServerArgs {
+                action: ServerAction::Token(TokenCommand {
+                    action: TokenAction::List(TokenListArgs {
+                        dsn_stdin: false,
+                        json: true,
+                    }),
+                }),
+            }))
+        );
+
+        let args = Args::try_parse_from([
+            "htui",
+            "server",
+            "token",
+            "revoke",
+            "01950000-0000-7000-8000-000000000001",
+            "--dsn-stdin",
+            "--json",
+        ])
+        .expect("parse token revoke");
+        assert_eq!(
+            args.command,
+            Some(Command::Server(ServerArgs {
+                action: ServerAction::Token(TokenCommand {
+                    action: TokenAction::Revoke(TokenRevokeArgs {
+                        token_id: "01950000-0000-7000-8000-000000000001".to_owned(),
+                        dsn_stdin: true,
+                        json: true,
+                    }),
+                }),
+            }))
+        );
+
+        let args = Args::try_parse_from(["htui", "server", "worker", "list", "--dsn-stdin"])
+            .expect("parse server worker list");
+        assert_eq!(
+            args.command,
+            Some(Command::Server(ServerArgs {
+                action: ServerAction::Worker(ServerWorkerCommand {
+                    action: ServerWorkerAction::List(ServerWorkerListArgs {
+                        dsn_stdin: true,
+                        json: false,
+                    }),
+                }),
+            }))
+        );
+
+        let args = Args::try_parse_from([
+            "htui",
+            "server",
+            "worker",
+            "revoke",
+            "01950000-0000-7000-8000-000000000002",
+            "--json",
+        ])
+        .expect("parse server worker revoke");
+        assert_eq!(
+            args.command,
+            Some(Command::Server(ServerArgs {
+                action: ServerAction::Worker(ServerWorkerCommand {
+                    action: ServerWorkerAction::Revoke(ServerWorkerRevokeArgs {
+                        id: "01950000-0000-7000-8000-000000000002".to_owned(),
+                        dsn_stdin: false,
+                        json: true,
+                    }),
+                }),
+            }))
+        );
+    }
+
+    #[test]
+    fn worker_enroll_parses_all_flags_and_never_accepts_token_or_env() {
+        let args = Args::try_parse_from([
+            "htui",
+            "worker",
+            "enroll",
+            "--server",
+            "https://ctl.example.test:7433",
+            "--token-stdin",
+            "--target-name",
+            "gpu-box",
+            "--key-file",
+            "/etc/htui/worker.key",
+            "--ca-cert",
+            "/etc/htui/ca.pem",
+            "--config-path",
+            "/etc/htui/enrolled.toml",
+            "--json",
+        ])
+        .expect("parse worker enroll");
+        assert_eq!(
+            args.command,
+            Some(Command::Worker(WorkerArgs {
+                action: Some(WorkerAction::Enroll(EnrollArgs {
+                    server: "https://ctl.example.test:7433".to_owned(),
+                    token_stdin: true,
+                    target_name: Some("gpu-box".to_owned()),
+                    key_file: Some("/etc/htui/worker.key".into()),
+                    ca_cert: Some("/etc/htui/ca.pem".into()),
+                    config_path: Some("/etc/htui/enrolled.toml".into()),
+                    json: true,
+                })),
+                pool_size: 4,
+                dsn_stdin: false,
+                qdrant_key_stdin: false,
+            }))
+        );
+        assert!(
+            Args::try_parse_from([
+                "htui",
+                "worker",
+                "enroll",
+                "--server",
+                "https://ctl.example.test",
+                "--token",
+                "secret"
+            ])
+            .is_err(),
+            "enrolment token must never be accepted on argv"
+        );
+        assert!(
+            Args::try_parse_from(["htui", "server"]).is_err(),
+            "`htui server` requires a subcommand"
+        );
+    }
+
+    #[test]
+    fn no_server_or_worker_enroll_argument_reads_the_environment() {
+        let mut command = Args::command();
+        command.build();
+        let server = command
+            .find_subcommand("server")
+            .expect("`server` subcommand");
+        for path in [
+            vec!["run"],
+            vec!["token", "create"],
+            vec!["token", "list"],
+            vec!["token", "revoke"],
+            vec!["worker", "list"],
+            vec!["worker", "revoke"],
+        ] {
+            let mut cur = server;
+            for seg in &path {
+                cur = cur.find_subcommand(seg).unwrap_or_else(|| panic!("{seg}"));
+            }
+            for arg in cur.get_arguments() {
+                if arg.get_id() == "log" {
+                    assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new("HTUI_LOG")));
+                } else {
+                    assert_eq!(
+                        arg.get_env(),
+                        None,
+                        "`htui server {} --{}` must not read env",
+                        path.join(" "),
+                        arg.get_id()
+                    );
+                }
+            }
+        }
+        let enroll = command
+            .find_subcommand("worker")
+            .and_then(|w| w.find_subcommand("enroll"))
+            .expect("`worker enroll` subcommand");
+        for arg in enroll.get_arguments() {
+            if arg.get_id() == "log" {
+                assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new("HTUI_LOG")));
+            } else {
+                assert_eq!(
+                    arg.get_env(),
+                    None,
+                    "`htui worker enroll --{}` must not read env",
+                    arg.get_id()
+                );
+            }
+        }
     }
 }

@@ -33,6 +33,10 @@ htui-orch          = { workspace = true }
 htui-worker        = { workspace = true }
 # MOD-11 D6: `htui mcp`, the stdio relay an agent starts as its htui MCP server.
 htui-mcp           = { workspace = true }
+# MOD-47 M1: self-hosted `htui server` control plane, worker enrolment client, and key store.
+htui-server        = { workspace = true }
+gethostname        = { workspace = true }
+url                = { workspace = true }
 htui-core          = { workspace = true, features = ["demo"] }
 # MOD-10 D15: `secrets::KeyringInfisical` builds the process's one `InfisicalProvider` from the
 # keyring's URL and identity. A workspace member already in the lock; nothing new is compiled.

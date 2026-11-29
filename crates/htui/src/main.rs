@@ -97,6 +97,7 @@ fn sentry_options(args: &htui::cli::Args) -> Option<sentry::ClientOptions> {
         "htui_orch",
         "htui_worker",
         "htui_mcp",
+        "htui_server",
     ];
     Some(options)
 }
@@ -141,6 +142,11 @@ fn exit_code(error: &anyhow::Error) -> u8 {
     error
         .downcast_ref::<htui::worker_cmd::WorkerExit>()
         .map(htui::worker_cmd::WorkerExit::code)
+        .or_else(|| {
+            error
+                .downcast_ref::<htui::server_cmd::ServerExit>()
+                .map(htui::server_cmd::ServerExit::code)
+        })
         .or_else(|| {
             error
                 .downcast_ref::<htui::provision::ProvisionExit>()
@@ -236,6 +242,7 @@ mod tests {
     use htui::keys::{KeyFileError, KeysError};
     use htui::mcp_cmd::McpExit;
     use htui::provision::ProvisionExit;
+    use htui::server_cmd::ServerExit;
     use htui::state_cmd::StateExit;
     use htui::target_install_cmd::TargetInstallExit;
     use htui::target_session_cmd::TargetSessionExit;
@@ -491,6 +498,22 @@ mod tests {
             assert_eq!(super::exit_code(&wrapped), code, "{wrapped:#}");
             assert!(!reports_to_sentry(&wrapped, code), "{wrapped:#}");
         }
+    }
+
+    /// MOD-47 M1: `htui server` and `htui worker enroll` exit 2 on refusal (skip Sentry) and
+    /// 1 on failure (report to Sentry), whether or not wrapped in anyhow context.
+    #[test]
+    fn server_exits_are_2_1_and_refusals_skip_sentry() {
+        let refused = anyhow::Error::from(ServerExit::Refused("non-loopback bind".into()));
+        assert_eq!(super::exit_code(&refused), 2);
+        assert!(!reports_to_sentry(&refused, 2));
+        let refused_wrapped = refused.context("starting htui server");
+        assert_eq!(super::exit_code(&refused_wrapped), 2);
+        assert!(!reports_to_sentry(&refused_wrapped, 2));
+
+        let failed = anyhow::Error::from(ServerExit::Failed("listener died".into()));
+        assert_eq!(super::exit_code(&failed), 1);
+        assert!(reports_to_sentry(&failed, 1));
     }
 
     /// MOD-41 review RF-4: a body that panics while a blocking task never ends still leaves

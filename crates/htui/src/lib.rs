@@ -49,6 +49,7 @@ pub mod requirements;
 pub mod run_worker;
 pub(crate) mod secrets;
 pub mod secrets_settings;
+pub mod server_cmd;
 pub mod skill_import;
 pub mod skills;
 pub mod state_cmd;
@@ -141,8 +142,19 @@ pub async fn run(args: cli::Args) -> anyhow::Result<()> {
             .map_err(anyhow::Error::from);
     }
     if let Some(cli::Command::Worker(worker)) = args.command.clone() {
+        if let Some(cli::WorkerAction::Enroll(enroll)) = worker.action {
+            return server_cmd::run_worker_enroll(enroll, args.log.as_deref())
+                .await
+                .map_err(anyhow::Error::from);
+        }
         // The worker installs its own subscriber (stderr without `--log`), MOD-41 plan D14.
         return worker_cmd::run(worker, args.log.as_deref())
+            .await
+            .map_err(anyhow::Error::from);
+    }
+    if let Some(cli::Command::Server(server)) = args.command.clone() {
+        // The control plane installs its own stderr/`--log` subscriber matching `worker_cmd`.
+        return server_cmd::run(server, args.log.as_deref())
             .await
             .map_err(anyhow::Error::from);
     }

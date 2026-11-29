@@ -60,6 +60,7 @@ mod replay;
 mod reveal;
 mod runs_pg;
 mod secrets_settings;
+mod server_cmd;
 mod settings;
 mod settings_documents;
 mod settings_memory;
