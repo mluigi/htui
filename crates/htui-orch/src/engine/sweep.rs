@@ -545,6 +545,38 @@ where
                     continue;
                 }
             };
+            // A cancel pending on a run the adoption just took: `cancels_first` (D3) read the
+            // pending rows before this lease lapsed, so it never saw it, and recovering the run
+            // would retry its interrupted step (a new attempt) for a cancel to end a tick later.
+            // The cancel is applied here, under the lease just renewed, and its row resolved: the
+            // run ends `cancelled` with nothing retried.
+            match self.pending_cancel(run.id, fence).await {
+                Ok(Some(command)) => {
+                    let next = match self.cancel_leased(&run).await {
+                        Ok(CommandOutcome::Cancelled { rest }) => {
+                            self.resolve_cancel(run.id, command).await;
+                            Next::Finished(rest)
+                        }
+                        // `cancel_leased` answers `Cancelled` alone.
+                        Ok(other) => {
+                            tracing::warn!(run = %run.id, ?other, "a sweep's cancel answered another outcome");
+                            self.release_lease(run.id).await;
+                            Next::Error(format!("the sweep's cancel answered {other:?}"))
+                        }
+                        Err(err) => self.unrecovered(&run, &err).await,
+                    };
+                    swept.push(Adopted { run: run.id, next });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    swept.push(Adopted {
+                        run: run.id,
+                        next: self.unrecovered(&run, &err).await,
+                    });
+                    continue;
+                }
+            }
             // MOD-42 L-1: the fence holds the run, so no session of this process is live on it,
             // and the lease just renewed is this owner's: any request it lists is a dropped
             // walk's (a dead walk the pre-pass released, re-adopted under the same owner).
@@ -577,6 +609,48 @@ where
             swept.push(Adopted { run: run.id, next });
         }
         Ok(swept)
+    }
+
+    /// The pending cancel of `run` this process may apply, read after the adoption took its lease
+    /// (`pending_commands` lists a run whose lease is this owner's).
+    ///
+    /// None while a chat the fence names is live on a step of the run (B-10): that cancel stays
+    /// pending, as the poll and `cancels_first` leave it.
+    async fn pending_cancel<F: RunFence>(
+        &self,
+        run: RunId,
+        fence: &F,
+    ) -> Result<Option<htui_core::model::RunCommandId>, EngineError> {
+        let pending = self
+            .parts
+            .store
+            .pending_commands(self.parts.owner, self.parts.box_id)
+            .await?;
+        let Some(row) = pending.into_iter().find(|row| row.run_id == run) else {
+            return Ok(None);
+        };
+        let steps = self.parts.store.run_steps(run).await?;
+        Ok((!fence.chat_live(&steps)).then_some(row.id))
+    }
+
+    /// Resolves the cancel row `pending_cancel` found, once the run is cancelled. A row already
+    /// resolved elsewhere (the poll's own application) is no error; a failed write is warned and
+    /// the row stays pending for the poll, whose cancel then reads the run `cancelled`.
+    async fn resolve_cancel(&self, run: RunId, command: htui_core::model::RunCommandId) {
+        match self
+            .parts
+            .store
+            .resolve_command(command, htui_core::model::RunCommandStatus::Applied, None)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(%run, %command, "the sweep's cancel row was resolved elsewhere")
+            }
+            Err(err) => {
+                tracing::warn!(%run, %command, %err, "the sweep's cancel row was not resolved")
+            }
+        }
     }
 
     /// MOD-4 plan D161: which of `Unblock`'s four cases `item` is in, read-only — the item, then

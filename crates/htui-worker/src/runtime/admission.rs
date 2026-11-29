@@ -436,7 +436,16 @@ pub(super) async fn adopt<H: htui_core::store::WorkerHost, P: ReplySink>(ctx: &T
     };
     let driver = |candidate: &SnapshotCandidate, _key: &SessionKey<'_>| kit.driver(candidate);
     let engine = kit.engine(&driver);
-    let adopted = match engine.sweep_fenced(&ctx.shared.locks).await {
+    let fence = ChatFence {
+        locks: &ctx.shared.locks,
+        live: ctx
+            .shared
+            .last_live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+    };
+    let adopted = match engine.sweep_fenced(&fence).await {
         Ok(adopted) => adopted,
         Err(err) => {
             tracing::warn!(%err, "the sweep failed");
@@ -558,6 +567,26 @@ pub(super) async fn cancels_first<H: htui_core::store::WorkerHost, P: ReplySink>
         ctx.shared.until_applied(row.id).await;
     }
     true
+}
+
+/// The worker's run locks, plus the chats live in this process (B-10): the engine's sweep applies
+/// a cancel that lapsed in under `cancels_first`, except on a run a chat drives, whose cancel the
+/// poll refuses and keeps pending.
+struct ChatFence<'a, L> {
+    locks: &'a L,
+    live: LiveChats,
+}
+
+impl<L: RunFence> RunFence for ChatFence<'_, L> {
+    type Guard = L::Guard;
+
+    fn hold(&self, run: RunId) -> Option<Self::Guard> {
+        self.locks.hold(run)
+    }
+
+    fn chat_live(&self, steps: &[htui_core::model::RunStep]) -> bool {
+        chat_free(steps, &self.live).is_err()
+    }
 }
 
 /// D158: an adopted run's walk, resumed on its own task under its lock.

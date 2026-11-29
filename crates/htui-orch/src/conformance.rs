@@ -916,6 +916,8 @@ pub const CASES: &[&str] = &[
     "a_topology_mismatch_parks_a_running_run",
     // R-28 (plan D179): a cancel meets a live lease elsewhere and writes nothing.
     "cancel_meets_a_live_lease_and_writes_nothing",
+    // MOD-24 D3: a cancel pending when the lease lapses is applied by the adoption, not retried.
+    "a_pending_cancel_ends_an_adopted_run_before_its_recovery",
     // Criterion 17, first half (`:2131-2134`, plan D163): a promotion keeps the step's row and
     // writes no chat run.
     "promote_keeps_the_step_and_writes_no_chat_run",
@@ -1573,6 +1575,9 @@ fn earlier_case<'a, H: CaseHarness>(
         "cancel_meets_a_live_lease_and_writes_nothing" => {
             Box::pin(cancel_meets_a_live_lease_and_writes_nothing(harness))
         }
+        "a_pending_cancel_ends_an_adopted_run_before_its_recovery" => Box::pin(
+            a_pending_cancel_ends_an_adopted_run_before_its_recovery(harness),
+        ),
         "promote_keeps_the_step_and_writes_no_chat_run" => {
             Box::pin(promote_keeps_the_step_and_writes_no_chat_run(harness))
         }

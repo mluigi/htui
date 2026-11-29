@@ -22,8 +22,8 @@ fn cases_are_unique_and_counted() {
     assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
     assert_eq!(
         CASES.len(),
-        350,
-        "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1 + 1 + 6: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
+        351,
+        "18 + 5 + 13 + 6 + 10 + 18 + 2 + 1 + 1 + 1 + 11 + 1 + 5 + 1 + 1 + 6 + 3 + 5 + 1 + 6 + 3 + 9 + 13 + 17 + 2 + 1 + 10 + 1 + 2 + 1 + 5 + 1 + 6 + 13 + 9 + 6 + 14 + 2 + 4 + 10 + 3 + 2 + 12 + 3 + 1 + 16 + 3 + 4 + 4 + 10 + 11 + 1 + 1 + 6 + 1: eighteen before milestone 4 (six ANA-2 §12 criteria, four §4.2 \
              contract lines, the `finish_run` seam, the three gate-table cells only an edited \
              gate reaches, plan D5's intermediate position, milestone 3's two verify outcomes \
              and `CancelRun`), milestone 4's five stage-1 cases (the `allowed_warning` \
@@ -163,7 +163,8 @@ fn cases_are_unique_and_counted() {
              here) 344, and MOD-145 T6's six folder and repo-less cases (plan P15-P17, P19: a \
              folder-only run copied back after each done step, a folder conflict parked, a \
              repo-less run's session folder and its promotion, a folder-only step finished on \
-             recovery, a driven run over a folder refused) 350"
+             recovery, a driven run over a folder refused) 350, \
+         and MOD-24's one (a cancel pending when a lease lapses is applied by the adoption, not retried) 351"
     );
 }
 

@@ -15,7 +15,7 @@ impl CaseHarness for Demo {
 fn cases_len_is_pinned() {
     assert_eq!(
         CASES.len(),
-        350,
+        351,
         "73 before MOD-41; CLEAN-4 makes it 74, T1's fenced capture (plan D1) 75, T9's eleven hand-back \
          cases (plan D12, OQ-6) 86, MOD-37 review L1's crashed rejection handed back 87, MOD-26's \
          five persona cases (plan D9, D12, D13) 92, MOD-37 M4's R-49 admission pin 93, MOD-73's \
@@ -111,7 +111,8 @@ fn cases_len_is_pinned() {
          notes and lease kept here) 344, and MOD-145 T6's six folder and repo-less cases (plan \
          P15-P17, P19: a folder-only run copied back after each done step, a folder conflict \
          parked, a repo-less run's session folder and its promotion, a folder-only step finished \
-         on recovery, a driven run over a folder refused) 350"
+         on recovery, a driven run over a folder refused) 350, \
+         and MOD-24's one (a cancel pending when a lease lapses is applied by the adoption, not retried) 351"
     );
 }
 

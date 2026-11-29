@@ -493,6 +493,13 @@ pub trait RunFence: Sync {
 
     /// The run's fence when nobody holds it, or `None` when a command or walk does.
     fn hold(&self, run: RunId) -> Option<Self::Guard>;
+
+    /// Whether a chat of this process is live on one of `steps`, a run's steps (B-10): a cancel
+    /// pending on such a run is the chat's to refuse, so the sweep leaves it pending rather than
+    /// apply it. Every run is free of chats by default.
+    fn chat_live(&self, _steps: &[RunStep]) -> bool {
+        false
+    }
 }
 
 /// The fence of a caller that runs one command at a time: every run is free.

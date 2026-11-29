@@ -871,6 +871,59 @@ pub(super) async fn cancel_meets_a_live_lease_and_writes_nothing<H: CaseHarness>
     assert_eq!(harness_cleanups(&other), 0, "nothing was cleaned up");
 }
 
+/// MOD-24 D3 under a lapsing lease: a cancel is pending on a crashed run, and the lease lapses
+/// after the tick's pending rows were read but before the adoption (`cancels_first` saw none).
+/// The adoption applies the cancel itself, under the lease it just took: the run ends `cancelled`
+/// with its interrupted step cancelled in place, no second attempt, nothing reset or done, and
+/// the cancel's row resolved.
+pub(super) async fn a_pending_cancel_ends_an_adopted_run_before_its_recovery<H: CaseHarness>(
+    harness: &H,
+) {
+    let orch = harness.fresh();
+    primary_repo(&orch).await;
+    feat_3_gated(&orch, Gate::Never, |_| {}).await;
+    let stalled = orch.stall_after_done("prd", 1, None, false);
+    let run = crash(&orch, ids::HTUI_FEAT_3, &stalled).await;
+
+    let other = orch.restarted();
+    other
+        .store()
+        .request_cancel(run, ids::USER, ids::BOX)
+        .await
+        .expect("MemStore queues the cancel");
+    let adopted = other.sweep().await.expect("the sweep adopts");
+    assert!(
+        matches!(
+            adopted.as_slice(),
+            [Adopted {
+                run: adopted_run,
+                next: Next::Finished(Rest {
+                    run: RunStatus::Cancelled,
+                    ..
+                }),
+            }] if *adopted_run == run
+        ),
+        "the adoption cancelled it: {adopted:?}"
+    );
+    let steps = steps_of(&other, run).await;
+    assert!(
+        steps.iter().all(|step| step.attempt == 1),
+        "no attempt was started: {steps:?}"
+    );
+    assert_eq!(at(&steps, 0, 1).status, StepStatus::Cancelled);
+    assert_eq!(other.isolator().resets(), 0, "no recovery reset a tree");
+    assert_eq!(run_of(&other, run).await.status, RunStatus::Cancelled);
+    assert!(
+        other
+            .store()
+            .pending_commands(other.owner(), ids::BOX)
+            .await
+            .expect("MemStore never fails a read")
+            .is_empty(),
+        "the cancel's row is resolved"
+    );
+}
+
 // -- MOD-4 milestone 6: the maintainer drives it (plan D161, D163, D166, D167) -------------------
 
 /// The HTUI project's active runs, graph and chat alike: a chat run is created `running`, so a
