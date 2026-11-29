@@ -3,4 +3,6 @@
 pub mod fixture;
 pub mod grader;
 pub mod report;
+pub mod runner;
+pub mod search;
 pub mod tasks;

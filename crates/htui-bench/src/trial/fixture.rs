@@ -113,7 +113,8 @@ impl ItemIdSeed {
     }
 }
 
-async fn seed_trial_into<S: WriteStore>(
+/// Seeds the 3-project 136-item trial fixture into any [`WriteStore`] (`MemStore` or `PgStore`).
+pub(crate) async fn seed_trial_into<S: WriteStore>(
     store: &S,
     user: UserId,
     box_id: htui_core::model::BoxId,

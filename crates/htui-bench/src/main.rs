@@ -1,12 +1,29 @@
 //! `htui-bench`: the MOD-162 retrieval benchmark's command line (`docs/htui-bench.md`).
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::Parser as _;
 use htui_bench::run::{self, CorpusSource, RunConfig};
+use htui_bench::trial::fixture::seed_trial_fixture;
+use htui_bench::trial::grader::load_overrides;
+use htui_bench::trial::report::{
+    TrialResults, regrade, summarize as summarize_trial, write as write_trial,
+};
+use htui_bench::trial::runner::{
+    AgentBackend, ArmHost, CallAccumulator, CliAgent, DEFAULT_RUNS_PER_ARM,
+    DEFAULT_TASK_TIMEOUT_SECS, StubAgent, TrialRunConfig, run_trial,
+};
+use htui_bench::trial::search::{BenchConceptSearch, index_trial_collection};
+use htui_bench::trial::tasks::{self as trial_tasks, DEFAULT_TRIAL_FILE};
 use htui_bench::{Backend, corpus, queries, report, workspace_corpus};
+use htui_core::fixtures::ids as demo_ids;
+use htui_core::model::UserId;
 use htui_core::qdrant::QdrantUrl;
+use htui_mcp::{Address, CallObserver, ENV_ADDR, ENV_TOKEN, McpHost, Token, relay};
+use htui_store::PgStore;
 use htui_store::qdrant_settings::QdrantSettings;
 
 #[derive(Debug, clap::Parser)]
@@ -26,6 +43,103 @@ enum Command {
     Freeze(FreezeArgs),
     /// Compare two runs (results.json files or their directories).
     Compare(CompareArgs),
+    /// M3 agent A/B trial over real MCP read tools vs read tools + search_concepts.
+    #[command(subcommand)]
+    Trial(TrialCommand),
+    /// Hidden stdio MCP relay invoked by trial agents (`htui-bench mcp`).
+    #[command(hide = true)]
+    Mcp,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum TrialCommand {
+    /// Verify the trial task set's sha256 sidecar, shape, and targets against the corpus.
+    Validate(TrialSetArgs),
+    /// Write the trial task file's sha256 sidecar.
+    Freeze(TrialFreezeArgs),
+    /// Execute Arm A (reads only) vs Arm B (reads + search_concepts) over isolated MCP sessions.
+    Run(TrialRunArgs),
+    /// Re-grade an existing trial_results.json (optionally applying manual overrides).
+    Grade(TrialGradeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct TrialSetArgs {
+    /// Frozen trial task file; its sidecar is `<file>.sha256`.
+    #[arg(long, default_value = DEFAULT_TRIAL_FILE)]
+    tasks: PathBuf,
+    /// Use the built-in 136-item 3-project trial fixture instead of Postgres.
+    #[arg(long, conflicts_with = "workspace")]
+    fixture: bool,
+    /// Workspace slug or UUID in Postgres.
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Source Postgres DSN for --workspace (defaults to HTUI_BENCH_DATABASE_URL / HTUI_TEST_DATABASE_URL).
+    #[arg(long, env = "HTUI_BENCH_SOURCE_DATABASE_URL", hide_env_values = true)]
+    source_database_url: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct TrialFreezeArgs {
+    /// Trial task JSON file to freeze.
+    #[arg(long, default_value = DEFAULT_TRIAL_FILE)]
+    tasks: PathBuf,
+    /// Overwrite an existing sidecar holding a different hash.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum TrialAgentKind {
+    Claude,
+    Agy,
+    Stub,
+    Custom,
+}
+
+#[derive(Debug, clap::Args)]
+struct TrialRunArgs {
+    #[command(flatten)]
+    set: TrialSetArgs,
+    /// Output directory for trial_results.json and trial_report.md.
+    #[arg(long)]
+    out: PathBuf,
+    /// Overwrite an existing trial_results.json.
+    #[arg(long)]
+    force: bool,
+    /// Independent runs per arm.
+    #[arg(long, default_value_t = DEFAULT_RUNS_PER_ARM)]
+    runs: usize,
+    /// Agent backend to invoke.
+    #[arg(long, value_enum, default_value_t = TrialAgentKind::Claude)]
+    agent: TrialAgentKind,
+    /// Shell command passed to `sh -c` when `--agent custom` is selected.
+    #[arg(long)]
+    agent_cmd: Option<String>,
+    /// Optional model name passed to `--agent claude` or `--agent agy`.
+    #[arg(long)]
+    model: Option<String>,
+    /// Per-task wall-clock timeout in seconds.
+    #[arg(long, default_value_t = DEFAULT_TASK_TIMEOUT_SECS)]
+    timeout_secs: u64,
+    /// Qdrant gRPC URL; falls back to HTUI_TEST_QDRANT_URL.
+    #[arg(long, env = "HTUI_BENCH_QDRANT_URL", hide_env_values = true)]
+    qdrant_url: Option<String>,
+    /// Scratch Qdrant collection (must start with `htui_bench`).
+    #[arg(long)]
+    collection: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct TrialGradeArgs {
+    /// Path to `trial_results.json` or its containing directory.
+    results: PathBuf,
+    /// Optional `grades-override.json` manual adjudication file.
+    #[arg(long)]
+    overrides: Option<PathBuf>,
+    /// Output directory for updated `trial_results.json` and `trial_report.md` (defaults to input dir).
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -128,6 +242,13 @@ async fn main() -> anyhow::Result<()> {
         Command::Validate(args) => validate(&args).await,
         Command::Freeze(args) => freeze(&args),
         Command::Compare(args) => compare(&args),
+        Command::Trial(cmd) => match cmd {
+            TrialCommand::Validate(args) => trial_validate(&args).await,
+            TrialCommand::Freeze(args) => trial_freeze(&args),
+            TrialCommand::Run(args) => trial_run(args).await,
+            TrialCommand::Grade(args) => trial_grade(&args),
+        },
+        Command::Mcp => run_mcp_relay().await,
     }
 }
 
@@ -325,6 +446,294 @@ fn compare(args: &CompareArgs) -> anyhow::Result<()> {
         );
     }
     print!("{}", report::render_comparison(&comparison));
+    Ok(())
+}
+
+async fn run_mcp_relay() -> anyhow::Result<()> {
+    let addr = std::env::var(ENV_ADDR)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("{ENV_ADDR} is not set"))?;
+    let token_raw = std::env::var(ENV_TOKEN)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("{ENV_TOKEN} is not set"))?;
+    let token = Token::parse(&token_raw)
+        .with_context(|| format!("{ENV_TOKEN} is not a valid htui session token"))?;
+    relay(
+        &Address::new(addr),
+        &token,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("mcp relay failed: {err}"))
+}
+
+async fn trial_validate(args: &TrialSetArgs) -> anyhow::Result<()> {
+    let frozen = trial_tasks::read_verified(&args.tasks)?;
+    let (corpus, label) = if args.fixture || args.workspace.is_none() {
+        let (store, ws) = seed_trial_fixture().await;
+        let corpus = workspace_corpus::build_from_store(&store, &ws).await?;
+        (corpus, format!("fixture:{}", ws.slug))
+    } else {
+        let ws = args.workspace.as_deref().context("--workspace required")?;
+        let dsn = resolve_source_dsn(args.source_database_url.clone(), None)?;
+        let corpus = workspace_corpus::load_from_pg(&dsn, ws).await?;
+        (corpus, format!("workspace:{ws}"))
+    };
+    trial_tasks::check_targets(&corpus, &frozen.set)?;
+    println!(
+        "{} trial tasks (sha256 {}) valid against {} ({} documents)",
+        frozen.set.tasks.len(),
+        frozen.sha256,
+        label,
+        corpus.docs.len()
+    );
+    Ok(())
+}
+
+fn trial_freeze(args: &TrialFreezeArgs) -> anyhow::Result<()> {
+    let sha = trial_tasks::freeze(&args.tasks, args.force)?;
+    println!("froze {} at {sha}", args.tasks.display());
+    Ok(())
+}
+
+async fn trial_run(args: TrialRunArgs) -> anyhow::Result<()> {
+    let results_path = args.out.join("trial_results.json");
+    if results_path.exists() && !args.force {
+        bail!(
+            "{} exists; pass --force to overwrite it",
+            results_path.display()
+        );
+    }
+    if !args.set.fixture && args.set.workspace.is_none() {
+        bail!("pass either --fixture or --workspace <SLUG>");
+    }
+    let frozen = trial_tasks::read_verified(&args.set.tasks)?;
+    let qdrant_url = resolve(
+        args.qdrant_url,
+        "HTUI_BENCH_QDRANT_URL",
+        "HTUI_TEST_QDRANT_URL",
+        "Qdrant URL",
+    )?;
+    let url = QdrantUrl::parse(&qdrant_url)
+        .map_err(|e| anyhow::anyhow!("the Qdrant URL is not valid: {e}"))?;
+    let api_key = std::env::var("HTUI_BENCH_QDRANT_API_KEY").ok();
+    let qdrant_settings = QdrantSettings::new(url, api_key);
+    let self_bin = std::env::current_exe().context("resolving htui-bench binary path")?;
+    let work_dir = std::env::current_dir().context("resolving current working directory")?;
+
+    let results = if args.set.fixture {
+        let (store, ws) = seed_trial_fixture().await;
+        let corpus = workspace_corpus::build_from_store(&store, &ws).await?;
+        trial_tasks::check_targets(&corpus, &frozen.set)?;
+        let collection = args
+            .collection
+            .unwrap_or_else(|| run::collection_name("trial_fixture_platform"));
+        let embedder = run::load_embedder().await?;
+        let qdrant_store =
+            index_trial_collection(&qdrant_settings, &collection, embedder, &corpus).await?;
+
+        let acc_a = Arc::new(CallAccumulator::new());
+        let host_a = Arc::new(
+            McpHost::new(htui_store::Backend::memory(store.clone()))
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_binary(self_bin.clone())
+                .with_observer(Arc::clone(&acc_a) as Arc<dyn CallObserver>),
+        );
+        let acc_b = Arc::new(CallAccumulator::new());
+        let host_b = Arc::new(
+            McpHost::new(htui_store::Backend::memory(store))
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_binary(self_bin)
+                .with_search(Arc::new(BenchConceptSearch::new(qdrant_store)))
+                .with_observer(Arc::clone(&acc_b) as Arc<dyn CallObserver>),
+        );
+        let config = TrialRunConfig {
+            workspace_label: format!("fixture:{}", ws.slug),
+            runs_per_arm: args.runs,
+            timeout: Duration::from_secs(args.timeout_secs),
+            user: demo_ids::USER,
+            workspace_id: ws.workspace_id,
+            anchor_project_id: ws.projects[0].project_id,
+            workspace_slug: ws.slug,
+        };
+        dispatch_trial_agent(
+            args.agent,
+            args.agent_cmd,
+            args.model,
+            work_dir,
+            &config,
+            ArmHost {
+                host: &host_a,
+                observer: &acc_a,
+            },
+            ArmHost {
+                host: &host_b,
+                observer: &acc_b,
+            },
+            &frozen,
+            &corpus,
+        )
+        .await?
+    } else {
+        let ws_selector = args
+            .set
+            .workspace
+            .as_deref()
+            .context("--workspace required")?;
+        let dsn = resolve_source_dsn(args.set.source_database_url, None)?;
+        let pg = PgStore::connect_read_only(&dsn, None, Duration::from_secs(10))
+            .await
+            .map_err(|_| anyhow::anyhow!("connecting read-only to source Postgres failed"))?;
+        let workspaces = pg.workspaces().await.context("listing workspaces")?;
+        let ws = workspaces
+            .into_iter()
+            .find(|w| w.slug == ws_selector || w.workspace_id.to_string() == ws_selector)
+            .with_context(|| format!("workspace {ws_selector:?} not found in Postgres"))?;
+        let anchor_project_id = ws
+            .projects
+            .first()
+            .map(|p| p.project_id)
+            .with_context(|| format!("workspace {} has no member projects", ws.slug))?;
+        let corpus = workspace_corpus::build_from_store(&pg, &ws).await?;
+        trial_tasks::check_targets(&corpus, &frozen.set)?;
+        let collection = args
+            .collection
+            .unwrap_or_else(|| run::collection_name(&format!("trial_ws_{}", ws.slug)));
+        let embedder = run::load_embedder().await?;
+        let qdrant_store =
+            index_trial_collection(&qdrant_settings, &collection, embedder, &corpus).await?;
+
+        let acc_a = Arc::new(CallAccumulator::new());
+        let host_a = Arc::new(
+            McpHost::new(pg.clone())
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_binary(self_bin.clone())
+                .with_observer(Arc::clone(&acc_a) as Arc<dyn CallObserver>),
+        );
+        let acc_b = Arc::new(CallAccumulator::new());
+        let host_b = Arc::new(
+            McpHost::new(pg)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .with_binary(self_bin)
+                .with_search(Arc::new(BenchConceptSearch::new(qdrant_store)))
+                .with_observer(Arc::clone(&acc_b) as Arc<dyn CallObserver>),
+        );
+        let config = TrialRunConfig {
+            workspace_label: format!("workspace:{}", ws.slug),
+            runs_per_arm: args.runs,
+            timeout: Duration::from_secs(args.timeout_secs),
+            user: UserId::new(),
+            workspace_id: ws.workspace_id,
+            anchor_project_id,
+            workspace_slug: ws.slug,
+        };
+        dispatch_trial_agent(
+            args.agent,
+            args.agent_cmd,
+            args.model,
+            work_dir,
+            &config,
+            ArmHost {
+                host: &host_a,
+                observer: &acc_a,
+            },
+            ArmHost {
+                host: &host_b,
+                observer: &acc_b,
+            },
+            &frozen,
+            &corpus,
+        )
+        .await?
+    };
+
+    write_trial(&results, &args.out)?;
+    let summary = summarize_trial(&results);
+    println!("{}", args.out.join("trial_results.json").display());
+    println!("{}", args.out.join("trial_report.md").display());
+    println!(
+        "Arm A lenient {}/{}, Arm B lenient {}/{} (McNemar p={:.4})",
+        summary.arm_a.overall.lenient,
+        summary.arm_a.overall.n,
+        summary.arm_b.overall.lenient,
+        summary.arm_b.overall.n,
+        summary.mcnemar_lenient.p_value
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_trial_agent<H: htui_core::store::WorkerHost>(
+    agent_kind: TrialAgentKind,
+    agent_cmd: Option<String>,
+    model: Option<String>,
+    work_dir: PathBuf,
+    config: &TrialRunConfig,
+    arm_a: ArmHost<'_, H>,
+    arm_b: ArmHost<'_, H>,
+    frozen: &trial_tasks::FrozenTrialTasks,
+    corpus: &corpus::Corpus,
+) -> anyhow::Result<TrialResults> {
+    match agent_kind {
+        TrialAgentKind::Stub => {
+            let agent = StubAgent::new(
+                Arc::clone(arm_a.host),
+                Arc::clone(arm_b.host),
+                &frozen.set.tasks,
+            );
+            run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
+        }
+        TrialAgentKind::Claude => {
+            let agent = CliAgent::new(AgentBackend::Claude { model }, work_dir);
+            run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
+        }
+        TrialAgentKind::Agy => {
+            let agent = CliAgent::new(AgentBackend::Agy { model }, work_dir);
+            run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
+        }
+        TrialAgentKind::Custom => {
+            let command = agent_cmd.context("--agent-cmd is required when --agent custom")?;
+            let agent = CliAgent::new(AgentBackend::Custom { command }, work_dir);
+            run_trial(config, arm_a, arm_b, frozen, corpus, &agent).await
+        }
+    }
+}
+
+fn trial_grade(args: &TrialGradeArgs) -> anyhow::Result<()> {
+    let json_path = if args.results.is_dir() {
+        args.results.join("trial_results.json")
+    } else {
+        args.results.clone()
+    };
+    let bytes =
+        std::fs::read(&json_path).with_context(|| format!("reading {}", json_path.display()))?;
+    let mut results: TrialResults = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing {}", json_path.display()))?;
+    let overrides = match &args.overrides {
+        Some(path) => load_overrides(path)?,
+        None => Vec::new(),
+    };
+    regrade(&mut results, &overrides)?;
+    let out_dir = args.out.clone().unwrap_or_else(|| {
+        json_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
+    });
+    write_trial(&results, &out_dir)?;
+    let summary = summarize_trial(&results);
+    println!("{}", out_dir.join("trial_results.json").display());
+    println!("{}", out_dir.join("trial_report.md").display());
+    println!(
+        "Regraded: Arm A lenient {}/{}, Arm B lenient {}/{} (McNemar p={:.4})",
+        summary.arm_a.overall.lenient,
+        summary.arm_a.overall.n,
+        summary.arm_b.overall.lenient,
+        summary.arm_b.overall.n,
+        summary.mcnemar_lenient.p_value
+    );
     Ok(())
 }
 
@@ -530,5 +939,34 @@ mod tests {
                 .expect("blank explicit falls back"),
             "postgres://fallback"
         );
+    }
+
+    #[test]
+    fn trial_subcommands_parse() {
+        let cli = parse(&["trial", "validate", "--fixture"]).expect("trial validate");
+        assert!(matches!(
+            cli.command,
+            Command::Trial(TrialCommand::Validate(a)) if a.fixture
+        ));
+
+        let cli = parse(&[
+            "trial",
+            "run",
+            "--fixture",
+            "--out",
+            "target/bench/trial1",
+            "--runs",
+            "3",
+            "--agent",
+            "stub",
+        ])
+        .expect("trial run");
+        assert!(matches!(
+            cli.command,
+            Command::Trial(TrialCommand::Run(a)) if a.set.fixture && a.runs == 3
+        ));
+
+        let cli = parse(&["mcp"]).expect("mcp");
+        assert!(matches!(cli.command, Command::Mcp));
     }
 }

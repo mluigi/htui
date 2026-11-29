@@ -136,3 +136,40 @@ Carried over from ANA-37 §5.9, plus what this rebuild adds:
   order. What guards production behaviour is the unit test that compares the built request byte for byte with
   the pre-MOD-162 builder (`hybrid_request_is_the_request_search_sent_before_mod_162`).
 - **Latency** depends on the host's load, which the report records.
+
+## Agent trial (M3)
+
+`htui-bench trial` runs the workspace-scale A/B trial (`docs/ANA-37.md` §5.6–§5.10) over real,
+isolated per-task `htui-mcp` sessions:
+
+- **Arm A (`a`)**: read-only `ToolScope` (`item_id: None`, `output_kind: None`, `command_queue: false`,
+  `coordinator: None`) advertising the 6 read/profile tools (`box_profile`, `item_query`,
+  `item_read`, `document_read`, `requirement_query`, `requirement_read`) with `search_concepts`
+  omitted.
+- **Arm B (`b`)**: identical `ToolScope` plus `search_concepts` backed by `BenchConceptSearch` over
+  a scratch Qdrant collection (`htui_bench_*`).
+- **Task sets & >1-read fixture**: `crates/htui-bench/queries/trial-workspace-fixture.json` (18 tasks:
+  7 duplicate-check, 6 vocabulary-mismatch, 5 none-exists, hash-frozen with `.sha256`) runs against
+  `seed_trial_fixture()` (3 member projects `alpha`, `beta`, `gamma` + `@platform`, 136 items —
+  exceeding `ITEM_QUERY_LIMIT_MAX = 50` and `READ_BUDGET = 48 KiB`).
+- **Grading & host-counted calls**: agents return `{"found_ids": [...], "confidence": 0.0..1.0,
+  "reasoning": "..."}` (raw JSON or fenced block). `McpHost::with_observer` counts every `tools/call`
+  on the host side. Results are graded deterministically (lenient, strict, trap hits) across `--runs`
+  (default `3`), summarized with Wilson 95% intervals, per-run variance, and exact paired McNemar,
+  and can be re-graded with `grades-override.json` (`--overrides`).
+
+```bash
+# Validate the frozen fixture task set against the 136-item workspace fixture
+cargo run -p htui-bench -- trial validate --fixture
+
+# Run the live A/B trial on the fixture (requires scratch Qdrant and agent CLI)
+export HTUI_BENCH_QDRANT_URL=http://localhost:6334
+cargo run -p htui-bench --release -- trial run --fixture --runs 3 --agent claude --out target/bench/trial-fixture
+
+# Run against a multi-project workspace in Postgres
+export HTUI_BENCH_SOURCE_DATABASE_URL=postgres://...
+cargo run -p htui-bench --release -- trial run --workspace platform --tasks path/to/tasks.json --runs 3 --agent claude --out target/bench/trial-ws
+
+# Re-grade with optional manual adjudication overrides
+cargo run -p htui-bench -- trial grade target/bench/trial-fixture --overrides path/to/grades-override.json
+```
