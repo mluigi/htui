@@ -274,9 +274,9 @@ pub struct WorkerArgs {
     /// Optional worker action (e.g. `enroll`); omit to run queued jobs as the box worker.
     #[command(subcommand)]
     pub action: Option<WorkerAction>,
-    /// Postgres connections, 2 to 8 (clamped).
-    #[arg(long, value_name = "N", default_value_t = 4)]
-    pub pool_size: u32,
+    /// Postgres connections, 2 to 8 (clamped, default 4).
+    #[arg(long, value_name = "N")]
+    pub pool_size: Option<u32>,
     /// Read the DSN from one line of stdin instead of the keyring or the credential.
     #[arg(long)]
     pub dsn_stdin: bool,
@@ -285,22 +285,22 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub qdrant_key_stdin: bool,
     /// Connect to `htui server` via WebSocket RPC instead of Postgres (MOD-47 M2).
-    #[arg(long, conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    #[arg(long, conflicts_with_all = ["pool_size", "dsn_stdin", "qdrant_key_stdin"])]
     pub enrolled: bool,
     /// Override `server_url` from `enrolled.toml` when running as an enrolled worker.
-    #[arg(long, value_name = "URL", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    #[arg(long, value_name = "URL", conflicts_with_all = ["pool_size", "dsn_stdin", "qdrant_key_stdin"])]
     pub server: Option<String>,
     /// Read the worker bearer key (`htui_wk_...`) from a `0600` file instead of the OS keyring.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin", "key_stdin"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["pool_size", "dsn_stdin", "qdrant_key_stdin", "key_stdin"])]
     pub key_file: Option<PathBuf>,
     /// Read the worker bearer key (`htui_wk_...`) from one line of stdin.
-    #[arg(long, conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin", "key_file"])]
+    #[arg(long, conflicts_with_all = ["pool_size", "dsn_stdin", "qdrant_key_stdin", "key_file"])]
     pub key_stdin: bool,
     /// Custom CA PEM file for `https://`/`wss://` control-plane certificate validation.
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["pool_size", "dsn_stdin", "qdrant_key_stdin"])]
     pub ca_cert: Option<PathBuf>,
     /// Override `enrolled.toml` path (defaults to `<config_root>/enrolled.toml`).
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["dsn_stdin", "qdrant_key_stdin"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["pool_size", "dsn_stdin", "qdrant_key_stdin"])]
     pub config_path: Option<PathBuf>,
 }
 
@@ -629,7 +629,7 @@ mod tests {
             args.command,
             Some(Command::Worker(WorkerArgs {
                 action: None,
-                pool_size: 6,
+                pool_size: Some(6),
                 dsn_stdin: true,
                 qdrant_key_stdin: true,
                 enrolled: false,
@@ -645,7 +645,7 @@ mod tests {
             args.command,
             Some(Command::Worker(WorkerArgs {
                 action: None,
-                pool_size: 4,
+                pool_size: None,
                 dsn_stdin: false,
                 qdrant_key_stdin: true,
                 enrolled: false,
@@ -661,7 +661,7 @@ mod tests {
             args.command,
             Some(Command::Worker(WorkerArgs {
                 action: None,
-                pool_size: 4,
+                pool_size: None,
                 dsn_stdin: false,
                 qdrant_key_stdin: false,
                 enrolled: false,
@@ -695,7 +695,7 @@ mod tests {
             enrolled.command,
             Some(Command::Worker(WorkerArgs {
                 action: None,
-                pool_size: 4,
+                pool_size: None,
                 dsn_stdin: false,
                 qdrant_key_stdin: false,
                 enrolled: true,
@@ -709,6 +709,10 @@ mod tests {
         assert!(
             Args::try_parse_from(["htui", "worker", "--enrolled", "--dsn-stdin"]).is_err(),
             "--enrolled and --dsn-stdin must conflict"
+        );
+        assert!(
+            Args::try_parse_from(["htui", "worker", "--enrolled", "--pool-size", "8"]).is_err(),
+            "--enrolled and --pool-size must conflict"
         );
         assert!(
             Args::try_parse_from(["htui", "worker", "--key-file", "worker.key", "--key-stdin"])
@@ -1532,7 +1536,7 @@ mod tests {
                     config_path: Some("/etc/htui/enrolled.toml".into()),
                     json: true,
                 })),
-                pool_size: 4,
+                pool_size: None,
                 dsn_stdin: false,
                 qdrant_key_stdin: false,
                 enrolled: false,

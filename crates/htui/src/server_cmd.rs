@@ -280,6 +280,7 @@ pub fn spawn_hint_bridge(
     let forwarder = tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 () = shutdown.cancelled() => break,
                 msg = rx.recv() => match msg {
                     Some(
@@ -1118,7 +1119,7 @@ mod tests {
                     config_path: Some(PathBuf::from("enrolled.toml")),
                     json: false,
                 })),
-                pool_size: 8,
+                pool_size: Some(8),
                 dsn_stdin: true,
                 qdrant_key_stdin: false,
                 enrolled: false,
@@ -1164,7 +1165,7 @@ mod tests {
                     config_path: Some(PathBuf::from("enrolled.toml")),
                     json: false,
                 })),
-                pool_size: 4,
+                pool_size: None,
                 dsn_stdin: false,
                 qdrant_key_stdin: false,
                 enrolled: true,

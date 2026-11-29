@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use chrono::TimeDelta;
 use htui_core::model::{
     AuthenticatedWorker, BoxId, BoxInfo, MemoryBody, MemoryRevalidation, MemorySubject,
-    NewRunMemory, OsFamily, RunId, StepId, SuspectNote,
+    NewRunMemory, OsFamily, RunId, StepId, SuspectNote, UserId,
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{
@@ -29,6 +29,17 @@ fn verify_box_scope(authed: &AuthenticatedWorker, box_id: BoxId) -> Result<(), S
         Err(StoreError::Constraint(format!(
             "box scope mismatch: session belongs to box {}, request targeted {box_id}",
             authed.box_id
+        )))
+    }
+}
+
+fn verify_user_scope(authed: &AuthenticatedWorker, user_id: UserId) -> Result<(), StoreError> {
+    if user_id == authed.user_id {
+        Ok(())
+    } else {
+        Err(StoreError::Constraint(format!(
+            "user scope mismatch: session belongs to user {}, request attributed to {user_id}",
+            authed.user_id
         )))
     }
 }
@@ -318,18 +329,37 @@ where
         WorkerRpc::Draft { id } => encode(w.draft(id).await?),
         WorkerRpc::DraftOfItem { item } => encode(w.draft_of_item(item).await?),
         WorkerRpc::PendingDrafts { scope } => encode(w.pending_drafts(&scope).await?),
-        WorkerRpc::AcceptDraft { accept } => encode(w.accept_draft(accept).await?),
-        WorkerRpc::RejectDraft { id, by, reason } => encode(w.reject_draft(id, by, reason).await?),
+        WorkerRpc::AcceptDraft { accept } => {
+            verify_user_scope(authed, accept.item.created_by)?;
+            if let Some(b) = accept.item.box_id {
+                verify_box_scope(authed, b)?;
+            }
+            encode(w.accept_draft(accept).await?)
+        }
+        WorkerRpc::RejectDraft { id, by, reason } => {
+            verify_user_scope(authed, by)?;
+            encode(w.reject_draft(id, by, reason).await?)
+        }
         WorkerRpc::CloseOutWithFollowUps {
             item,
             accept,
             follow_ups,
             summary,
             commits,
-        } => encode(
-            w.close_out_with_follow_ups(item, &accept, &follow_ups, *summary, &commits)
-                .await?,
-        ),
+        } => {
+            verify_user_scope(authed, follow_ups.decided_by)?;
+            verify_user_scope(authed, summary.created_by)?;
+            if let Some(b) = follow_ups.box_id {
+                verify_box_scope(authed, b)?;
+            }
+            if let Some(step) = summary.produced_by_step_id {
+                verify_step_owner(store, authed, step).await?;
+            }
+            encode(
+                w.close_out_with_follow_ups(item, &accept, &follow_ups, *summary, &commits)
+                    .await?,
+            )
+        }
         WorkerRpc::ProposeFollowUp {
             fence,
             new,
@@ -365,9 +395,14 @@ where
             encode(w.requirement_drafts_touching(&projects).await?)
         }
         WorkerRpc::AcceptRequirementDraft { accept } => {
+            verify_user_scope(authed, accept.decided_by)?;
+            if let Some(b) = accept.box_id {
+                verify_box_scope(authed, b)?;
+            }
             encode(w.accept_requirement_draft(accept).await?)
         }
         WorkerRpc::RejectRequirementDraft { id, by, reason } => {
+            verify_user_scope(authed, by)?;
             encode(w.reject_requirement_draft(id, by, reason).await?)
         }
         WorkerRpc::ProposeStatusRequest { fence, new } => {
@@ -382,8 +417,12 @@ where
         WorkerRpc::PendingStatusRequests { scope } => {
             encode(w.pending_status_requests(&scope).await?)
         }
-        WorkerRpc::AcceptStatusRequest { id, by } => encode(w.accept_status_request(id, by).await?),
+        WorkerRpc::AcceptStatusRequest { id, by } => {
+            verify_user_scope(authed, by)?;
+            encode(w.accept_status_request(id, by).await?)
+        }
         WorkerRpc::RejectStatusRequest { id, by, reason } => {
+            verify_user_scope(authed, by)?;
             encode(w.reject_status_request(id, by, reason).await?)
         }
         _ => unreachable!("routed only DraftStore RPCs"),
@@ -479,6 +518,21 @@ where
             encode(store.prune_finished_entries(box_id).await?)
         }
         WorkerRpc::CloseDrainedBatch { batch, seen, at } => {
+            match store.open_batch_of(authed.box_id).await? {
+                Some(open) if open.id == batch => {}
+                Some(open) => {
+                    return Err(StoreError::Constraint(format!(
+                        "box scope mismatch: session open batch is {}, request targeted {batch}",
+                        open.id
+                    )));
+                }
+                None => {
+                    return Err(StoreError::Constraint(format!(
+                        "box scope mismatch: box {} has no open batch {batch}",
+                        authed.box_id
+                    )));
+                }
+            }
             encode(store.close_drained_batch(batch, &seen, at).await?)
         }
         WorkerRpc::BatchSpend { batch } => encode(store.batch_spend(batch).await?),
@@ -550,7 +604,16 @@ where
             encode(w.workspace_box_paths(workspace).await?)
         }
         WorkerRpc::Transition { id, from, to } => encode(w.transition(id, from, to).await?),
-        WorkerRpc::BlockIfIdle { note } => encode(w.block_if_idle(note).await?),
+        WorkerRpc::BlockIfIdle { note } => {
+            verify_user_scope(authed, note.created_by)?;
+            if let Some(b) = note.box_id {
+                verify_box_scope(authed, b)?;
+            }
+            if let Some(step) = note.via_step_id {
+                verify_step_owner(store, authed, step).await?;
+            }
+            encode(w.block_if_idle(note).await?)
+        }
         WorkerRpc::SetStepPrompt {
             fence,
             step,
@@ -912,6 +975,7 @@ where
             at,
         } => {
             verify_run_owner(store, authed, run).await?;
+            verify_user_scope(authed, user)?;
             encode(w.request_collect(run, &consents, user, at).await?)
         }
         WorkerRpc::SettleCollect {
@@ -929,19 +993,36 @@ where
             accept,
             summary,
             commits,
-        } => encode(
-            w.close_out_accepted(item, &accept, summary, &commits)
-                .await?,
-        ),
+        } => {
+            verify_user_scope(authed, summary.created_by)?;
+            if let Some(step) = summary.produced_by_step_id {
+                verify_step_owner(store, authed, step).await?;
+            }
+            encode(
+                w.close_out_accepted(item, &accept, summary, &commits)
+                    .await?,
+            )
+        }
         WorkerRpc::AddNote { note } => {
+            verify_user_scope(authed, note.created_by)?;
             if let Some(b) = note.box_id {
                 verify_box_scope(authed, b)?;
             }
+            if let Some(step) = note.via_step_id {
+                verify_step_owner(store, authed, step).await?;
+            }
             encode(w.add_note(note).await?)
         }
-        WorkerRpc::WriteDocument { new } => encode(w.write_document(new).await?),
+        WorkerRpc::WriteDocument { new } => {
+            verify_user_scope(authed, new.created_by)?;
+            if let Some(step) = new.produced_by_step_id {
+                verify_step_owner(store, authed, step).await?;
+            }
+            encode(w.write_document(new).await?)
+        }
         WorkerRpc::RequestCancel { run, user, box_id } => {
             verify_box_scope(authed, box_id)?;
+            verify_user_scope(authed, user)?;
             verify_run_owner(store, authed, run).await?;
             encode(w.request_cancel(run, user, box_id).await?)
         }
@@ -954,18 +1035,26 @@ where
             encode(w.resolve_command(id, to, resolution).await?)
         }
         WorkerRpc::WriteStepDocument { fence, new } => {
-            if let Some(step) = new.produced_by_step_id {
-                verify_step_owner(store, authed, step).await?;
-            }
+            verify_user_scope(authed, new.created_by)?;
+            let Some(step) = new.produced_by_step_id else {
+                return Err(StoreError::Constraint(
+                    "step-scoped document write requires produced_by_step_id".to_owned(),
+                ));
+            };
+            verify_step_owner(store, authed, step).await?;
             encode(w.write_step_document(fence, new).await?)
         }
         WorkerRpc::AddStepNote { fence, note } => {
+            verify_user_scope(authed, note.created_by)?;
             if let Some(b) = note.box_id {
                 verify_box_scope(authed, b)?;
             }
-            if let Some(step) = note.via_step_id {
-                verify_step_owner(store, authed, step).await?;
-            }
+            let Some(step) = note.via_step_id else {
+                return Err(StoreError::Constraint(
+                    "step-scoped note write requires via_step_id".to_owned(),
+                ));
+            };
+            verify_step_owner(store, authed, step).await?;
             encode(w.add_step_note(fence, note).await?)
         }
         WorkerRpc::WriteRunMemory { fence, step, new } => {
@@ -1046,6 +1135,7 @@ where
         }
         WorkerRpc::EnqueueCommand { new } => {
             verify_box_scope(authed, new.box_id)?;
+            verify_step_owner(store, authed, new.run_step_id).await?;
             encode(w.enqueue_command(new).await?)
         }
         WorkerRpc::ClaimCommand {

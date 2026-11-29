@@ -45,6 +45,7 @@ const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BUFFERED_EVENTS: usize = 8_192;
 const DEFAULT_MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 const OUTBOUND_QUEUE_CAP: usize = 256;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Configuration for [`crate::RemoteWorkerStore::connect`].
 #[derive(Clone)]
@@ -220,16 +221,27 @@ impl EventBuffer {
         Some(front)
     }
 
-    fn push_front_unchecked(&mut self, batch: BufferedBatch) {
-        self.total_events += batch.events.len();
-        self.total_bytes += batch.byte_len;
-        self.batches.push_front(batch);
-    }
-
     fn clear_all(&mut self) {
         self.batches.clear();
         self.total_events = 0;
         self.total_bytes = 0;
+    }
+}
+
+struct PendingGuard<'a> {
+    pending: &'a StdMutex<HashMap<u64, oneshot::Sender<Result<Value, StoreError>>>>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+        }
     }
 }
 
@@ -396,6 +408,11 @@ impl RemoteClientInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, tx);
+        let mut guard = PendingGuard {
+            pending: &self.pending,
+            id,
+            armed: true,
+        };
 
         if sender
             .send(ClientFrame::Request {
@@ -405,26 +422,19 @@ impl RemoteClientInner {
             .await
             .is_err()
         {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
             return Err(StoreError::Unreachable("websocket disconnected".to_owned()));
         }
 
         match tokio::time::timeout(self.config.request_timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(StoreError::Unreachable("websocket disconnected".to_owned())),
-            Err(_) => {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&id);
-                Err(StoreError::Unreachable(format!(
-                    "worker RPC {id} timed out after {:?}",
-                    self.config.request_timeout
-                )))
+            Ok(Ok(res)) => {
+                guard.armed = false;
+                res
             }
+            Ok(Err(_)) => Err(StoreError::Unreachable("websocket disconnected".to_owned())),
+            Err(_) => Err(StoreError::Unreachable(format!(
+                "worker RPC {id} timed out after {:?}",
+                self.config.request_timeout
+            ))),
         }
     }
 
@@ -439,31 +449,47 @@ impl RemoteClientInner {
         Ok(())
     }
 
-    /// Drains any buffered event batches FIFO before issuing `finish_step` / `set_step_usage` or
-    /// subsequent event appends.
-    pub(crate) async fn drain_buffered_events(&self) -> Result<(), StoreError> {
-        let mut buf = self.buffer.lock().await;
-        while let Some(batch) = buf.pop_front() {
-            if let Some(step) = buf.first_fenced_step(&batch.events) {
+    async fn drain_buf_locked(
+        &self,
+        buf: &mut EventBuffer,
+        check_fenced_for: Option<&[SessionEvent]>,
+    ) -> Result<(), StoreError> {
+        while let Some(front) = buf.batches.front() {
+            if self.revoked_token.is_cancelled() {
+                buf.clear_all();
+                self.buffered_events.store(0, Ordering::Release);
+                return Err(StoreError::Unreachable(
+                    "worker credential was revoked".to_owned(),
+                ));
+            }
+            if self.shutdown_token.is_cancelled() {
+                return Err(StoreError::Unreachable(
+                    "remote worker store closed".to_owned(),
+                ));
+            }
+            if let Some(step) = buf.first_fenced_step(&front.events) {
+                let _ = buf.pop_front();
                 self.buffered_events
                     .store(buf.total_events, Ordering::Release);
                 tracing::debug!(%step, "dropping buffered events for fenced step");
                 continue;
             }
             if !self.is_connected() {
-                buf.push_front_unchecked(batch);
                 self.buffered_events
                     .store(buf.total_events, Ordering::Release);
                 return Err(StoreError::Unreachable("websocket disconnected".to_owned()));
             }
+            let fence = front.fence;
+            let events_clone = front.events.clone();
             match self
                 .raw_rpc(WorkerRpc::AppendEvents {
-                    fence: batch.fence,
-                    events: batch.events.clone(),
+                    fence,
+                    events: events_clone,
                 })
                 .await
             {
                 Ok(_) => {
+                    let _ = buf.pop_front();
                     self.buffered_events
                         .store(buf.total_events, Ordering::Release);
                 }
@@ -471,15 +497,29 @@ impl RemoteClientInner {
                     buf.mark_fenced_and_drop_step(step);
                     self.buffered_events
                         .store(buf.total_events, Ordering::Release);
+                    if let Some(target) = check_fenced_for
+                        && target.iter().any(|e| e.run_step_id == step)
+                    {
+                        return Err(StoreError::Fenced { step });
+                    }
                 }
                 Err(err @ StoreError::Unreachable(_)) => {
-                    buf.push_front_unchecked(batch);
-                    self.buffered_events
-                        .store(buf.total_events, Ordering::Release);
+                    if self.revoked_token.is_cancelled() {
+                        buf.clear_all();
+                        self.buffered_events.store(0, Ordering::Release);
+                    } else {
+                        self.buffered_events
+                            .store(buf.total_events, Ordering::Release);
+                    }
                     return Err(err);
                 }
+                Err(err @ (StoreError::NotFound { .. } | StoreError::Constraint(_))) => {
+                    let _ = buf.pop_front();
+                    self.buffered_events
+                        .store(buf.total_events, Ordering::Release);
+                    tracing::warn!(%err, "dropping unrecoverable buffered event batch");
+                }
                 Err(other) => {
-                    buf.push_front_unchecked(batch);
                     self.buffered_events
                         .store(buf.total_events, Ordering::Release);
                     return Err(other);
@@ -491,6 +531,13 @@ impl RemoteClientInner {
         Ok(())
     }
 
+    /// Drains any buffered event batches FIFO before issuing `finish_step` / `set_step_usage` or
+    /// subsequent event appends.
+    pub(crate) async fn drain_buffered_events(&self) -> Result<(), StoreError> {
+        let mut buf = self.buffer.lock().await;
+        self.drain_buf_locked(&mut buf, None).await
+    }
+
     pub(crate) async fn append_events_buffered(
         &self,
         fence: StepFence,
@@ -499,60 +546,44 @@ impl RemoteClientInner {
         if events.is_empty() {
             return Ok(0);
         }
+
+        let mut buf = self.buffer.lock().await;
         if self.revoked_token.is_cancelled() {
+            buf.clear_all();
+            self.buffered_events.store(0, Ordering::Release);
             return Err(StoreError::Unreachable(
                 "worker credential was revoked".to_owned(),
             ));
         }
-
-        let mut buf = self.buffer.lock().await;
+        if self.shutdown_token.is_cancelled() {
+            return Err(StoreError::Unreachable(
+                "remote worker store closed".to_owned(),
+            ));
+        }
         if let Some(step) = buf.first_fenced_step(&events) {
             return Err(StoreError::Fenced { step });
         }
 
         if self.is_connected() {
             // Drain earlier buffered batches FIFO first so `seq` order stays intact.
-            while let Some(batch) = buf.pop_front() {
-                if let Some(step) = buf.first_fenced_step(&batch.events) {
+            match self.drain_buf_locked(&mut buf, Some(&events)).await {
+                Ok(()) => {}
+                Err(err @ StoreError::Unreachable(_)) => {
+                    if self.revoked_token.is_cancelled() {
+                        buf.clear_all();
+                        self.buffered_events.store(0, Ordering::Release);
+                        return Err(err);
+                    }
+                    if self.shutdown_token.is_cancelled() {
+                        return Err(err);
+                    }
+                    let count = events.len();
+                    buf.push(fence, events)?;
                     self.buffered_events
                         .store(buf.total_events, Ordering::Release);
-                    tracing::debug!(%step, "discarding buffered batch for already-fenced step");
-                    continue;
+                    return Ok(count);
                 }
-                match self
-                    .raw_rpc(WorkerRpc::AppendEvents {
-                        fence: batch.fence,
-                        events: batch.events.clone(),
-                    })
-                    .await
-                {
-                    Ok(_) => {
-                        self.buffered_events
-                            .store(buf.total_events, Ordering::Release);
-                    }
-                    Err(StoreError::Fenced { step }) => {
-                        buf.mark_fenced_and_drop_step(step);
-                        self.buffered_events
-                            .store(buf.total_events, Ordering::Release);
-                        if events.iter().any(|e| e.run_step_id == step) {
-                            return Err(StoreError::Fenced { step });
-                        }
-                    }
-                    Err(StoreError::Unreachable(_)) => {
-                        buf.push_front_unchecked(batch);
-                        let count = events.len();
-                        buf.push(fence, events)?;
-                        self.buffered_events
-                            .store(buf.total_events, Ordering::Release);
-                        return Ok(count);
-                    }
-                    Err(other) => {
-                        buf.push_front_unchecked(batch);
-                        self.buffered_events
-                            .store(buf.total_events, Ordering::Release);
-                        return Err(other);
-                    }
-                }
+                Err(other) => return Err(other),
             }
 
             let count = events.len();
@@ -574,7 +605,15 @@ impl RemoteClientInner {
                         .store(buf.total_events, Ordering::Release);
                     return Err(StoreError::Fenced { step });
                 }
-                Err(StoreError::Unreachable(_)) => {
+                Err(err @ StoreError::Unreachable(_)) => {
+                    if self.revoked_token.is_cancelled() {
+                        buf.clear_all();
+                        self.buffered_events.store(0, Ordering::Release);
+                        return Err(err);
+                    }
+                    if self.shutdown_token.is_cancelled() {
+                        return Err(err);
+                    }
                     buf.push(fence, events)?;
                     self.buffered_events
                         .store(buf.total_events, Ordering::Release);
@@ -728,6 +767,14 @@ async fn drive_connection(
     mut outbound_rx: mpsc::Receiver<ClientFrame>,
 ) -> DriveExit {
     let (mut sink, mut stream) = ws.split();
+    let pong_timeout = inner.config.request_timeout.max(Duration::from_secs(1));
+    let mut ping_interval = tokio::time::interval(KEEPALIVE_INTERVAL.min(pong_timeout));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+    let mut last_rx = tokio::time::Instant::now();
+    let mut awaiting_pong_since: Option<tokio::time::Instant> = None;
+    let mut next_ping_seq = 1_u64;
+
     loop {
         tokio::select! {
             () = inner.shutdown_token.cancelled() => {
@@ -736,6 +783,23 @@ async fn drive_connection(
             }
             () = inner.revoked_token.cancelled() => {
                 return DriveExit::Revoked("revoked".to_owned());
+            }
+            _ = ping_interval.tick() => {
+                if let Some(sent_at) = awaiting_pong_since {
+                    if sent_at.elapsed() >= pong_timeout {
+                        tracing::debug!("WS keepalive pong timed out; reconnecting");
+                        return DriveExit::Disconnected;
+                    }
+                } else if last_rx.elapsed() >= KEEPALIVE_INTERVAL {
+                    let seq = next_ping_seq;
+                    next_ping_seq = next_ping_seq.wrapping_add(1);
+                    if let Ok(txt) = serde_json::to_string(&ClientFrame::Ping { seq }) {
+                        if sink.send(Message::Text(txt.into())).await.is_err() {
+                            return DriveExit::Disconnected;
+                        }
+                        awaiting_pong_since = Some(tokio::time::Instant::now());
+                    }
+                }
             }
             maybe_out = outbound_rx.recv() => {
                 let Some(frame) = maybe_out else {
@@ -753,6 +817,10 @@ async fn drive_connection(
                 }
             }
             maybe_in = stream.next() => {
+                if matches!(maybe_in, Some(Ok(_))) {
+                    last_rx = tokio::time::Instant::now();
+                    awaiting_pong_since = None;
+                }
                 match maybe_in {
                     Some(Ok(Message::Text(txt))) => {
                         match serde_json::from_str::<ServerFrame>(txt.as_str()) {

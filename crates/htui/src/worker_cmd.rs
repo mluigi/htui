@@ -93,7 +93,7 @@ async fn serve(args: WorkerArgs, ship: ShipHandle) -> Result<(), WorkerExit> {
         return serve_enrolled(args, shutdown).await;
     }
     // Before any setting is read (PRD D7): the pool is the flag's, clamped.
-    let pool = PoolSize::clamped(args.pool_size);
+    let pool = PoolSize::clamped(args.pool_size.unwrap_or(4));
     let (dsn, key_line) = tokio::select! {
         biased;
         () = &mut shutdown => return stopped_before_ready(),

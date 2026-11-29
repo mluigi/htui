@@ -133,11 +133,11 @@ Available flags (all mutually exclusive with `--dsn-stdin` and `--qdrant-key-std
 ## Exit codes
 
 - `0`: clean shutdown (`SIGINT`/`SIGTERM`) or management command succeeded.
-- `1`: runtime failure after startup (listener error, unexpected store failure, or revoked worker
-  credential).
-- `2`: operator/configuration refusal (invalid flags or URLs, plaintext non-loopback bind,
-  pending/unknown schema, empty token, missing worker key, rejected handshake, invalid/unknown ID).
-  Never reported to Sentry.
+- `1`: runtime failure after startup (listener error, unexpected store failure, or mid-run
+  revocation of an active worker credential).
+- `2`: operator/configuration or startup refusal (invalid/conflicting flags or URLs, plaintext
+  non-loopback bind, pending/unknown schema, empty token, missing worker key, rejected initial
+  handshake / unauthorized key on startup, invalid/unknown ID). Never reported to Sentry.
 
 ## Milestones
 

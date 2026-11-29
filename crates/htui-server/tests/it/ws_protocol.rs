@@ -562,7 +562,102 @@ async fn idempotent_append_events_wake_push_and_active_revocation_closes_4401() 
         other => panic!("expected box scope mismatch, got {other:?}"),
     }
 
-    // 3. SessionRegistry::broadcast_wake delivers ServerPush::Wake.
+    // 3. Spoofed UserId & cross-box EnqueueCommand step are rejected with scope mismatch.
+    for (req_id, op) in [
+        (
+            13_u64,
+            WorkerRpc::EnqueueCommand {
+                new: htui_core::model::NewCommandRun {
+                    id: htui_core::model::ids::CommandRunId::new(),
+                    run_step_id: other_step_id,
+                    box_id,
+                    class: "build".to_owned(),
+                    command: "true".to_owned(),
+                    cwd: "/tmp".to_owned(),
+                    status: htui_core::model::CommandRunStatus::Queued,
+                    exit_code: None,
+                    output: None,
+                    queued_at: Utc::now(),
+                    started_at: None,
+                    finished_at: None,
+                },
+            },
+        ),
+        (
+            14_u64,
+            WorkerRpc::RejectDraft {
+                id: htui_core::model::ids::DraftId::new(),
+                by: htui_core::model::UserId::new(),
+                reason: Some("spoof".to_owned()),
+            },
+        ),
+    ] {
+        ws.send(Message::Text(
+            serde_json::to_string(&ClientFrame::Request {
+                id: req_id,
+                op: Box::new(op),
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        match recv_frame(&mut ws).await {
+            ServerFrame::Response {
+                id,
+                result: RpcResult::Err(err),
+            } => {
+                assert_eq!(id, req_id);
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("box scope mismatch") || msg.contains("user scope mismatch"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected scope mismatch, got {other:?}"),
+        }
+    }
+
+    // 4. Malformed JSON client frame closes with 1007 without revoking the credential.
+    let (mut bad_ws, _) =
+        connect_async_tls_with_config(ws_request(&uri, &key, 1, 1), None, false, None)
+            .await
+            .expect("second ws connect");
+    assert!(matches!(
+        recv_frame(&mut bad_ws).await,
+        ServerFrame::Hello(_)
+    ));
+    bad_ws
+        .send(Message::Text("{not valid json".into()))
+        .await
+        .unwrap();
+    let mut bad_saw_revoked = false;
+    let mut bad_close_code = None;
+    while let Some(msg) = tokio::time::timeout(Duration::from_secs(2), bad_ws.next())
+        .await
+        .expect("malformed close timeout")
+    {
+        match msg {
+            Ok(Message::Text(txt)) => {
+                if matches!(
+                    serde_json::from_str::<ServerFrame>(txt.as_str()),
+                    Ok(ServerFrame::Push(ServerPush::Revoked { .. }))
+                ) {
+                    bad_saw_revoked = true;
+                }
+            }
+            Ok(Message::Close(frame)) => {
+                bad_close_code = frame.map(|f| u16::from(f.code));
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(!bad_saw_revoked, "malformed frame must NOT emit Revoked");
+    assert_eq!(bad_close_code, Some(1007));
+
+    // 5. SessionRegistry::broadcast_wake delivers ServerPush::Wake.
     assert_eq!(sessions.broadcast_wake(WakeKind::Hint), 1);
     match recv_frame(&mut ws).await {
         ServerFrame::Push(ServerPush::Wake { kind }) => assert_eq!(kind, WakeKind::Hint),

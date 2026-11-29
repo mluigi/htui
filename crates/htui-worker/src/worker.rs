@@ -84,6 +84,10 @@ pub async fn run_with<H>(
         tokio::select! {
             biased;
             () = &mut shutdown => break,
+            () = in_flight(&mut beating), if beating.is_some() => beating = None,
+            _ = beat.tick(), if beating.is_none() => {
+                beating = Some(tokio::spawn(beat_once(host.clone())));
+            }
             () = wait_wake(wake.as_deref()) => {
                 runtime.sweep_with(&host, &Unaddressed);
                 runtime.poll_commands_with(&host, &Unaddressed, LiveChats::default());
@@ -93,10 +97,6 @@ pub async fn run_with<H>(
             _ = commands.tick() => {
                 runtime.poll_commands_with(&host, &Unaddressed, LiveChats::default());
             }
-            _ = beat.tick(), if beating.is_none() => {
-                beating = Some(tokio::spawn(beat_once(host.clone())));
-            }
-            () = in_flight(&mut beating), if beating.is_some() => beating = None,
         }
     }
     if let Some(beat) = beating {

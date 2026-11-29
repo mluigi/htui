@@ -34,6 +34,23 @@ use uuid::Uuid;
 use crate::rpc::WorkerRpc;
 use crate::ws_client::{RemoteClientInner, RemoteConnectError, RemoteWorkerConfig};
 
+#[derive(Debug)]
+struct ClientDropGuard(Arc<RemoteClientInner>);
+
+impl core::ops::Deref for ClientDropGuard {
+    type Target = RemoteClientInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ClientDropGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Remote worker store backed by an authenticated WebSocket RPC session to `htui server`
 /// (MOD-47 M2).
 ///
@@ -42,7 +59,7 @@ use crate::ws_client::{RemoteClientInner, RemoteConnectError, RemoteWorkerConfig
 /// fails lease heartbeats fast while offline so workers self-fence before TTL expiration.
 #[derive(Clone, Debug)]
 pub struct RemoteWorkerStore {
-    inner: Arc<RemoteClientInner>,
+    inner: Arc<ClientDropGuard>,
 }
 
 impl RemoteWorkerStore {
@@ -57,7 +74,9 @@ impl RemoteWorkerStore {
         config: RemoteWorkerConfig,
     ) -> std::result::Result<Self, RemoteConnectError> {
         let inner = RemoteClientInner::connect(config).await?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(ClientDropGuard(inner)),
+        })
     }
 
     /// Authorized `box.id` returned in the server's `Hello` frame.

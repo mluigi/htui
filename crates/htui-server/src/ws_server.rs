@@ -12,7 +12,7 @@ use axum::response::Response;
 use futures_util::{SinkExt as _, StreamExt as _};
 use htui_core::model::{AuthenticatedWorker, BoxId, WorkerCredentialId, invalid_sha256_hash};
 use htui_core::store::{ServerStore, StoreError, WorkerHost, WorkerStore};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
@@ -26,17 +26,13 @@ use crate::ws_protocol::{
 
 const MAX_IN_FLIGHT_RPCS: usize = 64;
 const OUTBOUND_PUSH_CAP: usize = 64;
-
-#[derive(Debug, Clone)]
-enum PushCommand {
-    Push(ServerPush),
-    Revoke(String),
-}
+const WS_CLOSE_INVALID_PAYLOAD: u16 = 1007;
 
 struct RegisteredSession {
     box_id: BoxId,
     credential_id: WorkerCredentialId,
-    tx: mpsc::Sender<PushCommand>,
+    tx: mpsc::Sender<ServerPush>,
+    revoke_tx: watch::Sender<Option<String>>,
 }
 
 /// Thread-safe registry of currently open worker WebSocket sessions (MOD-47 M2).
@@ -71,7 +67,8 @@ impl SessionRegistry {
         &self,
         box_id: BoxId,
         credential_id: WorkerCredentialId,
-        tx: mpsc::Sender<PushCommand>,
+        tx: mpsc::Sender<ServerPush>,
+        revoke_tx: watch::Sender<Option<String>>,
     ) -> u64 {
         let mut guard = self
             .inner
@@ -84,6 +81,7 @@ impl SessionRegistry {
                 box_id,
                 credential_id,
                 tx,
+                revoke_tx,
             },
         );
         id
@@ -110,42 +108,33 @@ impl SessionRegistry {
     /// Sends `Wake { kind }` to every connected worker session, returning how many received it.
     #[must_use]
     pub fn broadcast_wake(&self, kind: WakeKind) -> usize {
-        self.send_matching(|_| true, || PushCommand::Push(ServerPush::Wake { kind }))
+        self.send_matching(|_| true, || ServerPush::Wake { kind })
     }
 
     /// Sends `Wake { kind }` to every connected session belonging to `box_id`.
     #[must_use]
     pub fn wake_box(&self, box_id: BoxId, kind: WakeKind) -> usize {
-        self.send_matching(
-            |s| s.box_id == box_id,
-            || PushCommand::Push(ServerPush::Wake { kind }),
-        )
+        self.send_matching(|s| s.box_id == box_id, || ServerPush::Wake { kind })
     }
 
     /// Notifies and disconnects all open sessions for `box_id` with close code `4401`.
     #[must_use]
     pub fn disconnect_box(&self, box_id: BoxId, reason: &str) -> usize {
-        self.send_matching(
-            |s| s.box_id == box_id,
-            || PushCommand::Revoke(reason.to_owned()),
-        )
+        self.revoke_matching(|s| s.box_id == box_id, reason)
     }
 
     /// Notifies and disconnects all open sessions authenticated with `credential_id`.
     #[must_use]
     pub fn disconnect_credential(&self, credential_id: WorkerCredentialId, reason: &str) -> usize {
-        self.send_matching(
-            |s| s.credential_id == credential_id,
-            || PushCommand::Revoke(reason.to_owned()),
-        )
+        self.revoke_matching(|s| s.credential_id == credential_id, reason)
     }
 
     fn send_matching(
         &self,
         pred: impl Fn(&RegisteredSession) -> bool,
-        make: impl Fn() -> PushCommand,
+        make: impl Fn() -> ServerPush,
     ) -> usize {
-        let senders: Vec<mpsc::Sender<PushCommand>> = {
+        let senders: Vec<mpsc::Sender<ServerPush>> = {
             let guard = self
                 .inner
                 .read()
@@ -160,6 +149,35 @@ impl SessionRegistry {
         let mut delivered = 0_usize;
         for tx in senders {
             if tx.try_send(make()).is_ok() {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    fn revoke_matching(&self, pred: impl Fn(&RegisteredSession) -> bool, reason: &str) -> usize {
+        let senders: Vec<watch::Sender<Option<String>>> = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .sessions
+                .values()
+                .filter(|s| pred(s))
+                .map(|s| s.revoke_tx.clone())
+                .collect()
+        };
+        let mut delivered = 0_usize;
+        for tx in senders {
+            if tx.send_if_modified(|cur| {
+                if cur.is_none() {
+                    *cur = Some(reason.to_owned());
+                    true
+                } else {
+                    false
+                }
+            }) {
                 delivered += 1;
             }
         }
@@ -245,14 +263,20 @@ async fn handle_ws_session<S>(
         hostname: authed.hostname.clone(),
         credential_id: authed.credential_id,
     });
-    if send_frame(&mut sink, &hello).await.is_err() {
+    let hello_sent = tokio::select! {
+        () = state.shutdown.cancelled() => return,
+        res = tokio::time::timeout(std::time::Duration::from_secs(5), send_frame(&mut sink, &hello)) => res,
+    };
+    if !matches!(hello_sent, Ok(Ok(()))) {
         return;
     }
 
-    let (push_tx, mut push_rx) = mpsc::channel::<PushCommand>(OUTBOUND_PUSH_CAP);
-    let session_id = state
-        .sessions
-        .register(authed.box_id, authed.credential_id, push_tx);
+    let (push_tx, mut push_rx) = mpsc::channel::<ServerPush>(OUTBOUND_PUSH_CAP);
+    let (revoke_tx, mut revoke_rx) = watch::channel::<Option<String>>(None);
+    let session_id =
+        state
+            .sessions
+            .register(authed.box_id, authed.credential_id, push_tx, revoke_tx);
     let _unregister = SessionGuard {
         registry: state.sessions.clone(),
         session_id,
@@ -260,6 +284,7 @@ async fn handle_ws_session<S>(
 
     let (resp_tx, mut resp_rx) = mpsc::channel::<ServerFrame>(MAX_IN_FLIGHT_RPCS * 2);
     let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPCS));
+    let mut next_permit: Option<OwnedSemaphorePermit> = None;
     let mut workers: JoinSet<()> = JoinSet::new();
 
     let check_interval = state
@@ -272,20 +297,47 @@ async fn handle_ws_session<S>(
 
     loop {
         while workers.try_join_next().is_some() {}
+        let revoked = revoke_rx.borrow().clone();
+        if let Some(reason) = revoked {
+            let _ = close_revoked(&mut sink, WS_CLOSE_REVOKED, &reason).await;
+            break;
+        }
         tokio::select! {
             () = state.shutdown.cancelled() => {
                 let _ = sink.send(Message::Close(None)).await;
                 let _ = sink.close().await;
                 break;
             }
-            maybe_msg = stream.next() => {
+            changed = revoke_rx.changed() => {
+                let revoked = revoke_rx.borrow().clone();
+                if let Some(reason) = revoked {
+                    let _ = close_revoked(&mut sink, WS_CLOSE_REVOKED, &reason).await;
+                    break;
+                }
+                if changed.is_err() {
+                    break;
+                }
+            }
+            permit_res = semaphore.clone().acquire_owned(), if next_permit.is_none() => {
+                match permit_res {
+                    Ok(permit) => next_permit = Some(permit),
+                    Err(_) => break,
+                }
+            }
+            maybe_msg = stream.next(), if next_permit.is_some() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
                         let frame: ClientFrame = match serde_json::from_str(text.as_str()) {
                             Ok(f) => f,
                             Err(err) => {
                                 tracing::debug!(box_id = %authed.box_id, %err, "malformed WS client frame");
-                                let _ = close_revoked(&mut sink, WS_CLOSE_REVOKED, "malformed request frame").await;
+                                let _ = sink
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: WS_CLOSE_INVALID_PAYLOAD,
+                                        reason: "malformed request frame".into(),
+                                    })))
+                                    .await;
+                                let _ = sink.close().await;
                                 break;
                             }
                         };
@@ -296,8 +348,8 @@ async fn handle_ws_session<S>(
                                 }
                             }
                             ClientFrame::Request { id, op } => {
-                                let Ok(permit) = semaphore.clone().acquire_owned().await else {
-                                    break;
+                                let Some(permit) = next_permit.take() else {
+                                    unreachable!("stream.next() arm only enabled with next_permit.is_some()");
                                 };
                                 let state = state.clone();
                                 let authed = authed.clone();
@@ -315,6 +367,13 @@ async fn handle_ws_session<S>(
                                         }
                                         Err(err) => {
                                             tracing::warn!(%err, "credential activity check failed before RPC");
+                                            let _ = resp_tx
+                                                .send(ServerFrame::Response {
+                                                    id,
+                                                    result: RpcResult::Err(WireStoreError::from(&err)),
+                                                })
+                                                .await;
+                                            return;
                                         }
                                     }
                                     let result = match dispatch_rpc(&state.store, &authed, *op).await {
@@ -348,17 +407,9 @@ async fn handle_ws_session<S>(
                     break;
                 }
             }
-            Some(cmd) = push_rx.recv() => {
-                match cmd {
-                    PushCommand::Push(push) => {
-                        if send_frame(&mut sink, &ServerFrame::Push(push)).await.is_err() {
-                            break;
-                        }
-                    }
-                    PushCommand::Revoke(reason) => {
-                        let _ = close_revoked(&mut sink, WS_CLOSE_REVOKED, &reason).await;
-                        break;
-                    }
+            Some(push) = push_rx.recv() => {
+                if send_frame(&mut sink, &ServerFrame::Push(push)).await.is_err() {
+                    break;
                 }
             }
             _ = ticker.tick() => {

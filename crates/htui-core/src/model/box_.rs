@@ -331,7 +331,15 @@ impl Serialize for Executor {
 
 impl<'de> Deserialize<'de> for Executor {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        executor_lenient(deserializer)
+        let s = String::deserialize(deserializer)?;
+        if s.is_empty() {
+            return Err(serde::de::Error::custom("executor cannot be empty"));
+        }
+        Ok(match s.as_str() {
+            "tui" => Self::Tui,
+            "worker" => Self::Worker,
+            _ => Self::Other(s),
+        })
     }
 }
 

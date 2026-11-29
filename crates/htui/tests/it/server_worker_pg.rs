@@ -35,10 +35,18 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-async fn prepare_run_and_step(store: &PgStore, box_id: BoxId) -> (RunId, StepId) {
-    let default_box = WriteStore::boxes(store).await.expect("boxes")[0]
-        .row
-        .clone();
+async fn prepare_run_and_step(
+    store: &PgStore,
+    box_id: BoxId,
+    seed_box_id: BoxId,
+) -> (RunId, StepId) {
+    let default_box = WriteStore::boxes(store)
+        .await
+        .expect("boxes")
+        .into_iter()
+        .find(|b| b.row.id == seed_box_id)
+        .expect("seeded demo box present")
+        .row;
     WriteStore::record_box_probe(
         store,
         &BoxProbe {
@@ -245,12 +253,18 @@ async fn enrolled_worker_operates_without_pg_dsn_receives_hint_wakes_and_stops_o
         .expect("box exists in PG");
     assert!(pg_box.last_seen_at >= before_box.last_seen_at);
 
-    // Drain any initial `Heard::Listening` wake if `LISTEN` completed after connect.
+    // Drain any initial `Heard::Listening` wake, then register/enable the waiter before `create_run`
+    // so the subsequent `NOTIFY htui_hint` wake is captured cleanly without racing.
     let _ = tokio::time::timeout(Duration::from_millis(100), remote.wake_notify().notified()).await;
     assert_eq!(sessions.connected_count(), 1);
+    let wake = remote.wake_notify();
+    let wake_notified = wake.notified();
+    tokio::pin!(wake_notified);
+    wake_notified.as_mut().enable();
 
-    let (run_id, step_id) = prepare_run_and_step(&control_pg, enrolled.box_id).await;
-    tokio::time::timeout(Duration::from_secs(5), remote.wake_notify().notified())
+    let (run_id, step_id) =
+        prepare_run_and_step(&control_pg, enrolled.box_id, db.store.this_box()).await;
+    tokio::time::timeout(Duration::from_secs(5), wake_notified)
         .await
         .expect("Postgres NOTIFY htui_hint should wake connected RemoteWorkerStore");
 
@@ -375,15 +389,21 @@ async fn enrolled_worker_operates_without_pg_dsn_receives_hint_wakes_and_stops_o
         .await
         .expect("join server task")
         .expect("clean server shutdown");
+    control_pg.pool().close().await;
     db.drop_db().await;
 }
 
 #[test]
-fn enrolled_worker_cli_refuses_non_loopback_http_or_missing_key_with_exit_2() {
+fn enrolled_worker_cli_refuses_non_loopback_http_and_missing_key_with_exit_2() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let missing_key = temp.path().join("does-not-exist.key");
-    let out = Command::new(env!("CARGO_BIN_EXE_htui"))
-        .env_clear()
+    let present_key = temp.path().join("present.key");
+    WorkerKeyStore::save_key_file(&present_key, "htui_wk_dummy").expect("write dummy key file");
+
+    let mut cmd1 = Command::new(env!("CARGO_BIN_EXE_htui"));
+    #[cfg(unix)]
+    cmd1.env_clear();
+    let bad_url_out = cmd1
+        .env_remove("CREDENTIALS_DIRECTORY")
         .env("HOME", temp.path())
         .env("XDG_CONFIG_HOME", temp.path())
         .args([
@@ -393,9 +413,38 @@ fn enrolled_worker_cli_refuses_non_loopback_http_or_missing_key_with_exit_2() {
             "http://control.example.com:7433",
             "--key-file",
         ])
+        .arg(&present_key)
+        .output()
+        .expect("run htui worker --enrolled with plaintext remote URL");
+    assert_eq!(bad_url_out.status.code(), Some(2));
+    let stderr1 = String::from_utf8_lossy(&bad_url_out.stderr);
+    assert!(
+        stderr1.contains("loopback") || stderr1.contains("https"),
+        "expected TLS/loopback refusal, got: {stderr1}"
+    );
+
+    let missing_key = temp.path().join("does-not-exist.key");
+    let mut cmd2 = Command::new(env!("CARGO_BIN_EXE_htui"));
+    #[cfg(unix)]
+    cmd2.env_clear();
+    let missing_key_out = cmd2
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .env("HOME", temp.path())
+        .env("XDG_CONFIG_HOME", temp.path())
+        .args([
+            "worker",
+            "--enrolled",
+            "--server",
+            "https://127.0.0.1:7433",
+            "--key-file",
+        ])
         .arg(&missing_key)
         .output()
-        .expect("run htui worker --enrolled");
-
-    assert_eq!(out.status.code(), Some(2));
+        .expect("run htui worker --enrolled with missing key file");
+    assert_eq!(missing_key_out.status.code(), Some(2));
+    let stderr2 = String::from_utf8_lossy(&missing_key_out.stderr);
+    assert!(
+        stderr2.contains("does-not-exist.key") || stderr2.contains("I/O error"),
+        "expected key file refusal, got: {stderr2}"
+    );
 }

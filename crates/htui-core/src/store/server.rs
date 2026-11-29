@@ -115,7 +115,7 @@ pub trait ServerStore: Send + Sync {
         id: WorkerCredentialId,
     ) -> impl Future<Output = Result<bool>> + Send;
 
-    /// Stamps `box.last_seen_at` (and `box.executor_seen_at` when `executor == role`) for `box_id`.\n    ///
+    /// Stamps `box.last_seen_at` (and `box.executor_seen_at` when `executor == role`) for `box_id`.
     /// # Errors
     ///
     /// Whatever the backend reports.
