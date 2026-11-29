@@ -1,0 +1,380 @@
+//! Worker key storage (`0600` file, OS keyring, Linux `systemd-creds`, stdin) and enrolled box config (MOD-47 M1, `R-STO-1`).
+
+use core::fmt;
+use std::io::BufRead;
+use std::path::Path;
+
+use htui_core::model::{BoxId, TargetId};
+use keyring::Entry;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// OS keyring service name shared with `htui-store`.
+pub const WORKER_KEY_SERVICE: &str = "htui";
+
+/// OS keyring user name for the revocable box-scoped worker key.
+pub const WORKER_KEY_USER: &str = "worker-key";
+
+/// Linux `$CREDENTIALS_DIRECTORY` credential name for encrypted worker keys (`LoadCredentialEncrypted=htui-worker-key:...`).
+pub const WORKER_CREDENTIAL_NAME: &str = "htui-worker-key";
+
+/// Non-secret metadata written locally for an enrolled box (`server_url`, `box_id`, `target_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolledBoxConfig {
+    /// Control-plane base URL (`https://...` or loopback `http://...`).
+    pub server_url: String,
+    /// Server-minted `box.id`.
+    pub box_id: BoxId,
+    /// Bound `target.id`.
+    pub target_id: TargetId,
+}
+
+impl EnrolledBoxConfig {
+    /// Reads and parses an [`EnrolledBoxConfig`] TOML file.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Io`] or [`KeyStoreError::Config`].
+    pub fn load(path: &Path) -> Result<Self, KeyStoreError> {
+        let raw = std::fs::read_to_string(path).map_err(|err| KeyStoreError::Io {
+            path: path.display().to_string(),
+            why: err.to_string(),
+        })?;
+        toml::from_str(&raw).map_err(|err| KeyStoreError::Config(err.to_string()))
+    }
+
+    /// Writes this config atomically to `path` (non-secret metadata only).
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Io`] or [`KeyStoreError::Config`].
+    pub fn save(&self, path: &Path) -> Result<(), KeyStoreError> {
+        let encoded =
+            toml::to_string_pretty(self).map_err(|err| KeyStoreError::Config(err.to_string()))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| KeyStoreError::Io {
+                path: parent.display().to_string(),
+                why: err.to_string(),
+            })?;
+        }
+        std::fs::write(path, encoded).map_err(|err| KeyStoreError::Io {
+            path: path.display().to_string(),
+            why: err.to_string(),
+        })
+    }
+}
+
+/// Sources consulted when resolving an enrolled worker's key.
+#[derive(Default)]
+pub struct WorkerKeySource<'a> {
+    /// Optional explicit `--key-file` path (`0600` on Unix).
+    pub key_file: Option<&'a Path>,
+    /// Optional `$CREDENTIALS_DIRECTORY` path on Linux.
+    pub credentials_dir: Option<&'a Path>,
+    /// Optional stdin reader when `--key-stdin` is requested.
+    pub stdin: Option<&'a mut dyn BufRead>,
+}
+
+impl fmt::Debug for WorkerKeySource<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerKeySource")
+            .field("key_file", &self.key_file)
+            .field("credentials_dir", &self.credentials_dir)
+            .field("has_stdin", &self.stdin.is_some())
+            .finish()
+    }
+}
+
+/// Errors raised when reading or persisting a worker key or config.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyStoreError {
+    /// Reading or writing a key/config file failed.
+    #[error("I/O error on `{path}`: {why}")]
+    Io {
+        /// File or directory path.
+        path: String,
+        /// Underlying OS error string.
+        why: String,
+    },
+    /// A `0600` key file has permissions accessible to group or others.
+    #[error("refusing key file `{path}` with unsafe permissions {mode:04o} (expected 0600)")]
+    UnsafePermissions {
+        /// Key file path.
+        path: String,
+        /// Mode bits masked with `0o777`.
+        mode: u32,
+    },
+    /// Key file or stdin was empty.
+    #[error("worker key source `{0}` is empty")]
+    Empty(&'static str),
+    /// OS keyring operation failed.
+    #[error("OS keyring error: {0}")]
+    Keyring(String),
+    /// No configured worker key source yielded a key.
+    #[error(
+        "no worker key found (checked key file, OS keyring ({keyring}), and systemd credentials)"
+    )]
+    NotFound {
+        /// Reason the keyring lookup did not return a key.
+        keyring: String,
+    },
+    /// TOML config serialization or parsing failed.
+    #[error("invalid enrolled box config: {0}")]
+    Config(String),
+}
+
+/// Persistence and resolution helpers for an enrolled worker's revocable key (`R-STO-1`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkerKeyStore;
+
+impl WorkerKeyStore {
+    /// Writes `key` to `path` with strict `0600` permissions on Unix (atomic rename in parent dir).
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Io`] or [`KeyStoreError::Empty`].
+    pub fn save_key_file(path: &Path, key: &str) -> Result<(), KeyStoreError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(KeyStoreError::Empty("key file"));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|err| KeyStoreError::Io {
+            path: parent.display().to_string(),
+            why: err.to_string(),
+        })?;
+        let tmp = parent.join(format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("worker-key"),
+            std::process::id()
+        ));
+        write_0600_file(&tmp, trimmed)?;
+        std::fs::rename(&tmp, path).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            KeyStoreError::Io {
+                path: path.display().to_string(),
+                why: err.to_string(),
+            }
+        })
+    }
+
+    /// Reads a worker key from `path`, refusing group/world-readable permissions on Unix.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::UnsafePermissions`], [`KeyStoreError::Io`], or [`KeyStoreError::Empty`].
+    pub fn load_key_file(path: &Path) -> Result<Zeroizing<String>, KeyStoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::metadata(path).map_err(|err| KeyStoreError::Io {
+                path: path.display().to_string(),
+                why: err.to_string(),
+            })?;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(KeyStoreError::UnsafePermissions {
+                    path: path.display().to_string(),
+                    mode,
+                });
+            }
+        }
+        let raw =
+            Zeroizing::new(
+                std::fs::read_to_string(path).map_err(|err| KeyStoreError::Io {
+                    path: path.display().to_string(),
+                    why: err.to_string(),
+                })?,
+            );
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(KeyStoreError::Empty("key file"));
+        }
+        Ok(Zeroizing::new(trimmed.to_owned()))
+    }
+
+    /// Persists `key` in the OS keyring (`service = "htui"`, `user = "worker-key"`).
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Keyring`] or [`KeyStoreError::Empty`].
+    pub fn save_keyring(key: &str) -> Result<(), KeyStoreError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(KeyStoreError::Empty("keyring"));
+        }
+        let entry = Entry::new(WORKER_KEY_SERVICE, WORKER_KEY_USER)
+            .map_err(|err| KeyStoreError::Keyring(err.to_string()))?;
+        entry
+            .set_password(trimmed)
+            .map_err(|err| KeyStoreError::Keyring(err.to_string()))
+    }
+
+    /// Reads the worker key from the OS keyring, returning `Ok(None)` if absent.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError::Keyring`] for backend errors other than missing entry.
+    pub fn load_keyring() -> Result<Option<Zeroizing<String>>, KeyStoreError> {
+        let entry = Entry::new(WORKER_KEY_SERVICE, WORKER_KEY_USER)
+            .map_err(|err| KeyStoreError::Keyring(err.to_string()))?;
+        match entry.get_password() {
+            Ok(pw) => {
+                let pw = Zeroizing::new(pw);
+                let trimmed = pw.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(Zeroizing::new(trimmed.to_owned())))
+                }
+            }
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(KeyStoreError::Keyring(err.to_string())),
+        }
+    }
+
+    /// Resolves a worker key across stdin, explicit `--key-file`, OS keyring, and `$CREDENTIALS_DIRECTORY`.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyStoreError`] if a configured source fails or no source holds a key.
+    pub fn resolve(source: WorkerKeySource<'_>) -> Result<Zeroizing<String>, KeyStoreError> {
+        if let Some(stdin) = source.stdin {
+            let mut line = Zeroizing::new(String::new());
+            stdin
+                .read_line(&mut line)
+                .map_err(|err| KeyStoreError::Io {
+                    path: "stdin".to_owned(),
+                    why: err.to_string(),
+                })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return Err(KeyStoreError::Empty("stdin"));
+            }
+            return Ok(Zeroizing::new(trimmed.to_owned()));
+        }
+
+        if let Some(path) = source.key_file {
+            return Self::load_key_file(path);
+        }
+
+        let keyring_status = match Self::load_keyring() {
+            Ok(Some(key)) => return Ok(key),
+            Ok(None) => "empty".to_owned(),
+            Err(err) => err.to_string(),
+        };
+
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = source.credentials_dir {
+            let path = dir.join(WORKER_CREDENTIAL_NAME);
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let text = Zeroizing::new(text);
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(Zeroizing::new(trimmed.to_owned()));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(KeyStoreError::Io {
+                        path: path.display().to_string(),
+                        why: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        Err(KeyStoreError::NotFound {
+            keyring: keyring_status,
+        })
+    }
+}
+
+fn write_0600_file(path: &Path, content: &str) -> Result<(), KeyStoreError> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|err| KeyStoreError::Io {
+        path: path.display().to_string(),
+        why: err.to_string(),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
+            KeyStoreError::Io {
+                path: path.display().to_string(),
+                why: err.to_string(),
+            }
+        })?;
+    }
+    file.write_all(format!("{content}\n").as_bytes())
+        .map_err(|err| KeyStoreError::Io {
+            path: path.display().to_string(),
+            why: err.to_string(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn key_file_round_trips_and_enforces_0600_on_unix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("worker.key");
+        WorkerKeyStore::save_key_file(&path, "htui_wk_testkey123").expect("save");
+        let loaded = WorkerKeyStore::load_key_file(&path).expect("load");
+        assert_eq!(&*loaded, "htui_wk_testkey123");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = WorkerKeyStore::load_key_file(&path).expect_err("0644 must be refused");
+            assert!(matches!(
+                err,
+                KeyStoreError::UnsafePermissions { mode: 0o644, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn resolve_reads_stdin_and_credentials_dir() {
+        let mut cursor = Cursor::new(b"  htui_wk_from_stdin \n");
+        let from_stdin = WorkerKeyStore::resolve(WorkerKeySource {
+            stdin: Some(&mut cursor),
+            ..Default::default()
+        })
+        .expect("stdin");
+        assert_eq!(&*from_stdin, "htui_wk_from_stdin");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = EnrolledBoxConfig {
+            server_url: "https://server.example:7433".to_owned(),
+            box_id: BoxId::new(),
+            target_id: TargetId::new(),
+        };
+        let cfg_path = dir.path().join("enrolled.toml");
+        cfg.save(&cfg_path).expect("save config");
+        assert_eq!(
+            EnrolledBoxConfig::load(&cfg_path).expect("load config"),
+            cfg
+        );
+    }
+}

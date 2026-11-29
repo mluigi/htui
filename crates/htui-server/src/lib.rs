@@ -1,0 +1,27 @@
+//! Self-hosted `htui server` control plane, enrolment client, and worker key store (MOD-47 M1).
+//!
+//! Keeps no durable state of its own (`R-ID-3`): every token and worker credential persists in
+//! Postgres through [`htui_core::store::ServerStore`] as a SHA-256 hex digest only.
+//! Must never link terminal crates (`ratatui`, `crossterm`), pinned by `tests/it/deps.rs`.
+
+pub mod app;
+pub mod client;
+pub mod crypto;
+pub mod key_store;
+pub mod protocol;
+pub mod tls;
+
+pub use app::{ServerState, router, serve};
+pub use client::{ClientError, EnrolClient};
+pub use crypto::{
+    CryptoError, constant_time_eq, generate_enrolment_token, generate_worker_key, sha256_hex,
+};
+pub use key_store::{
+    EnrolledBoxConfig, KeyStoreError, WORKER_CREDENTIAL_NAME, WORKER_KEY_SERVICE, WORKER_KEY_USER,
+    WorkerKeySource, WorkerKeyStore,
+};
+pub use protocol::{
+    EnrollRequest, EnrollResponse, ErrorBody, HealthResponse, PROTOCOL_VERSION_HEADER,
+    WhoamiResponse,
+};
+pub use tls::{TlsError, TlsMode, load_tls_acceptor, validate_bind, validate_server_url};
