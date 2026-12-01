@@ -4,7 +4,7 @@ use std::fmt;
 
 use http::HeaderMap;
 use htui_core::model::{
-    BoxId, ParseEnumError, StepId, UserId, WorkerCredentialId, negotiate_protocol,
+    BoxId, LiveDelta, ParseEnumError, StepId, UserId, WorkerCredentialId, negotiate_protocol,
 };
 use htui_core::store::StoreError;
 use serde::{Deserialize, Serialize};
@@ -186,6 +186,10 @@ pub enum ClientFrame {
         /// Monotonic client sequence number echoed in [`ServerFrame::Pong`].
         seq: u64,
     },
+    /// A live text delta of the worker's open recorder row (MOD-47 M4 D4/D5). Fire and forget:
+    /// never answered, droppable. Sent only on a connection negotiated at protocol 2 or more;
+    /// a v1 server would close the session on this frame.
+    Live(LiveDelta),
 }
 
 /// Server-to-client WebSocket JSON text frame.
@@ -396,6 +400,23 @@ mod tests {
             let back: WireStoreError = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(back.into_store_error(), err);
         }
+    }
+
+    #[test]
+    fn a_live_client_frame_round_trips() {
+        let frame = ClientFrame::Live(LiveDelta {
+            run_id: htui_core::model::RunId::new(),
+            step_id: StepId::new(),
+            base_seq: 7,
+            message_id: Some("m-1".to_owned()),
+            thought: true,
+            offset: 12,
+            text: "hello \u{1F600} world".to_owned(),
+        });
+        let json = serde_json::to_string(&frame).expect("serialize");
+        assert!(json.starts_with("{\"Live\":{"), "externally tagged: {json}");
+        let back: ClientFrame = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, frame);
     }
 
     #[test]

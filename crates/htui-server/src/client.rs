@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use http::{HeaderValue, StatusCode};
-use htui_core::model::WORKER_PROTOCOL_MAX;
+use htui_core::model::WORKER_PROTOCOL_MIN;
 use reqwest::header::CONTENT_TYPE;
 use url::Url;
 
@@ -87,7 +87,8 @@ impl EnrolClient {
         Ok(Self {
             base_url,
             http,
-            protocol_version: WORKER_PROTOCOL_MAX,
+            // The legacy single-version header: 1 is inside every server's range (N-1, MOD-47 M4 D4).
+            protocol_version: WORKER_PROTOCOL_MIN,
         })
     }
 

@@ -178,6 +178,52 @@ async fn enrolment_lifecycle_over_http_with_mem_store() {
 }
 
 #[tokio::test]
+async fn a_v2_client_enrols_and_authenticates_against_a_v1_server() {
+    let store = MemStore::demo();
+    let actor = store.boxes().await.expect("boxes")[0].row.user_id;
+    let raw_token = generate_enrolment_token().expect("token");
+    store
+        .create_enrolment_token(NewEnrolmentToken {
+            id: EnrolmentTokenId::new(),
+            token_hash: sha256_hex(&raw_token),
+            label: "v1-server".to_owned(),
+            expires_at: Utc::now() + Duration::hours(1),
+            created_by: actor,
+        })
+        .await
+        .expect("create token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let shutdown = CancellationToken::new();
+    let app = router(ServerState::new(store).with_protocol_range(1, 1));
+    let task = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            serve(listener, None, app, shutdown).await.expect("serve");
+        }
+    });
+    let client = EnrolClient::new(Url::parse(&format!("http://{addr}")).unwrap(), None).unwrap();
+
+    // `htui worker enroll`'s request shape: the worker's whole range, the server picks 1.
+    let enrolled = client
+        .enroll(&enroll_req((*raw_token).clone(), "v2-worker"))
+        .await
+        .expect("a v2 worker enrols against a v1 server");
+    assert_eq!(enrolled.protocol_version, 1);
+
+    // The default legacy single version is inside every server's range (N-1).
+    let me = client
+        .whoami(&enrolled.worker_key)
+        .await
+        .expect("whoami with the default version");
+    assert_eq!(me.box_id, enrolled.box_id);
+
+    shutdown.cancel();
+    task.await.expect("server shuts down");
+}
+
+#[tokio::test]
 async fn enrolment_lifecycle_over_http_with_pg_store() {
     let Some(db) = common::fresh_db().await else {
         return;

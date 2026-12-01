@@ -6,11 +6,16 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
+use crate::live_protocol::LiveTicket;
+
 /// Prefix identifying raw single-use enrolment tokens.
 pub const ENROLMENT_TOKEN_PREFIX: &str = "htui_et_";
 
 /// Prefix identifying raw revocable worker bearer keys.
 pub const WORKER_KEY_PREFIX: &str = "htui_wk_";
+
+/// Prefix identifying raw single-use live relay tickets (MOD-47 M4 D7).
+pub const LIVE_TICKET_PREFIX: &str = "htui_lt_";
 
 /// Failure reading OS randomness.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,6 +38,15 @@ pub fn generate_enrolment_token() -> Result<Zeroizing<String>, CryptoError> {
 /// [`CryptoError`] if the OS CSPRNG fails.
 pub fn generate_worker_key() -> Result<Zeroizing<String>, CryptoError> {
     generate_prefixed(WORKER_KEY_PREFIX)
+}
+
+/// Generates a fresh 256-bit single-use live relay ticket (`htui_lt_<base64url>`).
+///
+/// # Errors
+///
+/// [`CryptoError`] if the OS CSPRNG fails.
+pub fn generate_live_ticket() -> Result<LiveTicket, CryptoError> {
+    generate_prefixed(LIVE_TICKET_PREFIX).map(LiveTicket)
 }
 
 fn generate_prefixed(prefix: &str) -> Result<Zeroizing<String>, CryptoError> {
@@ -74,6 +88,18 @@ mod tests {
         assert!(k1.starts_with(WORKER_KEY_PREFIX));
         assert_ne!(&*k1, &*k2);
         assert!(is_sha256_hex(&sha256_hex(&k1)));
+    }
+
+    #[test]
+    fn a_live_ticket_has_its_prefix_and_differs_each_time() {
+        let a = generate_live_ticket().expect("ticket a");
+        let b = generate_live_ticket().expect("ticket b");
+        assert!(a.as_str().starts_with(LIVE_TICKET_PREFIX));
+        assert_ne!(a.as_str(), b.as_str());
+        // 8 prefix chars + 43 base64url chars of 32 bytes.
+        assert_eq!(a.as_str().len(), 8 + 43);
+        assert!(is_sha256_hex(&a.hash()));
+        assert_eq!(a.hash(), sha256_hex(a.as_str()));
     }
 
     #[test]

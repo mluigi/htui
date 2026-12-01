@@ -8,6 +8,7 @@ pub mod app;
 pub mod client;
 pub mod crypto;
 pub mod key_store;
+pub mod live_protocol;
 pub mod protocol;
 pub mod remote_store;
 pub mod rpc;
@@ -19,11 +20,17 @@ pub mod ws_server;
 pub use app::{ServerState, router, serve};
 pub use client::{ClientError, EnrolClient};
 pub use crypto::{
-    CryptoError, constant_time_eq, generate_enrolment_token, generate_worker_key, sha256_hex,
+    CryptoError, LIVE_TICKET_PREFIX, constant_time_eq, generate_enrolment_token,
+    generate_live_ticket, generate_worker_key, sha256_hex,
 };
 pub use key_store::{
     EnrolledBoxConfig, KeyStoreError, WORKER_CREDENTIAL_NAME, WORKER_KEY_SERVICE, WORKER_KEY_USER,
     WorkerKeySource, WorkerKeyStore,
+};
+pub use live_protocol::{
+    LIVE_HUB_CAPACITY, LIVE_MAX_SUBSCRIBERS, LIVE_PROTOCOL_MAX, LIVE_PROTOCOL_MIN, LIVE_WS_PATH,
+    LiveConnectError, LiveConnection, LiveEvent, LivePermission, LiveServerFrame,
+    LiveSubscriberFrame, LiveTicket, connect_live, live_ws_uri,
 };
 pub use protocol::{
     EnrollRequest, EnrollResponse, ErrorBody, HealthResponse, PROTOCOL_VERSION_HEADER,

@@ -48,7 +48,7 @@ const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BUFFERED_EVENTS: usize = 8_192;
 const DEFAULT_MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 const OUTBOUND_QUEUE_CAP: usize = 256;
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Configuration for [`crate::RemoteWorkerStore::connect`].
 #[derive(Clone)]
@@ -1080,10 +1080,14 @@ fn build_ws_uri(server_url: &Url) -> Result<String, RemoteConnectError> {
     Ok(url.into())
 }
 
-fn build_tls_connector(ca_cert: Option<&Path>) -> Result<Connector, RemoteConnectError> {
+pub(crate) fn build_tls_connector(ca_cert: Option<&Path>) -> Result<Connector, RemoteConnectError> {
     install_crypto_provider();
     let mut roots = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
+    // A bad `SSL_CERT_FILE` leaves no roots; name why at debug (no secret is in these errors).
+    for err in &native.errors {
+        tracing::debug!(%err, "native root certificate error");
+    }
     for cert in native.certs {
         let _ = roots.add(cert);
     }

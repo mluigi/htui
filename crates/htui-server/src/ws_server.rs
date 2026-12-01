@@ -353,6 +353,15 @@ async fn handle_ws_session<S>(
                                     break;
                                 }
                             }
+                            ClientFrame::Live(delta) => {
+                                // The hub that publishes it arrives in MOD-47 M4 T4; until
+                                // then a delta is dropped, and the permit stays for the next frame.
+                                tracing::debug!(
+                                    box_id = %authed.box_id,
+                                    step_id = %delta.step_id,
+                                    "dropping a live delta: no hub yet"
+                                );
+                            }
                             ClientFrame::Request { id, op } => {
                                 let Some(permit) = next_permit.take() else {
                                     unreachable!("stream.next() arm only enabled with next_permit.is_some()");
