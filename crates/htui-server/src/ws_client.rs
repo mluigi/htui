@@ -4,16 +4,16 @@
 use core::fmt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::Duration;
 
 use crate::ws_server::WS_MAX_MESSAGE_BYTES;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::Request;
 use htui_core::model::{
-    BoxId, SessionEvent, StepId, UserId, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN,
-    WorkerCredentialId,
+    BoxId, LIVE_DELTA_MAX_TEXT, LiveDelta, LiveSink, SessionEvent, StepId, UserId,
+    WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN, WorkerCredentialId,
 };
 use htui_core::store::{StepFence, StoreError};
 use rustls::{ClientConfig, RootCertStore};
@@ -48,6 +48,17 @@ const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_BUFFERED_EVENTS: usize = 8_192;
 const DEFAULT_MAX_BUFFERED_BYTES: usize = 16 * 1024 * 1024;
 const OUTBOUND_QUEUE_CAP: usize = 256;
+
+/// How long the live pump merges deltas before it sends what it holds (D5).
+pub(crate) const LIVE_PUMP_INTERVAL: Duration = Duration::from_millis(100);
+/// Deltas the pump's channel holds; a full channel drops the offer (D5).
+const LIVE_PUMP_QUEUE_CAP: usize = 256;
+/// Steps the pump merges at once; a delta of a further step is dropped.
+const LIVE_PUMP_MAX_STEPS: usize = 256;
+/// Most text one step's merged delta holds before it is replaced by the newest.
+const LIVE_PUMP_MAX_PENDING_TEXT: usize = 1 << 20;
+/// The first worker protocol version whose server accepts [`ClientFrame::Live`] (D4).
+const LIVE_FRAME_MIN_PROTOCOL: u16 = 2;
 pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Configuration for [`crate::RemoteWorkerStore::connect`].
@@ -308,6 +319,10 @@ pub(crate) struct RemoteClientInner {
     connector: Connector,
     config: RemoteWorkerConfig,
     connected: AtomicBool,
+    /// The protocol version of the current connection, refreshed by every `Hello` (D4).
+    negotiated: AtomicU16,
+    /// The live delta pump's front (D5).
+    live: Arc<LivePump>,
     /// How many times the supervisor has reopened the link after a drop (not the first connect).
     reconnects: AtomicU64,
     buffered_events: AtomicUsize,
@@ -352,6 +367,8 @@ impl RemoteClientInner {
         let (ws_stream, hello) = establish_connection(&ws_uri, &config, connector.clone()).await?;
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<ClientFrame>(OUTBOUND_QUEUE_CAP);
+        let (live_tx, live_rx) = mpsc::channel::<LiveDelta>(LIVE_PUMP_QUEUE_CAP);
+        let negotiated = AtomicU16::new(hello.protocol_version);
         let buffer = EventBuffer::new(config.max_buffered_events, config.max_buffered_bytes);
         let inner = Arc::new(Self {
             hello,
@@ -359,6 +376,8 @@ impl RemoteClientInner {
             connector,
             config,
             connected: AtomicBool::new(true),
+            negotiated,
+            live: Arc::new(LivePump { tx: live_tx }),
             reconnects: AtomicU64::new(0),
             buffered_events: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
@@ -371,6 +390,11 @@ impl RemoteClientInner {
             supervisor: StdMutex::new(None),
         });
 
+        tokio::spawn(run_live_pump(
+            Arc::downgrade(&inner),
+            live_rx,
+            inner.shutdown_token.clone(),
+        ));
         let handle = tokio::spawn(run_supervisor(inner.clone(), ws_stream, outbound_rx));
         *inner
             .supervisor
@@ -393,6 +417,56 @@ impl RemoteClientInner {
 
     pub(crate) fn protocol_version(&self) -> u16 {
         self.hello.protocol_version
+    }
+
+    /// The sink the recorder offers live deltas to.
+    pub(crate) fn live_sink(&self) -> Arc<dyn LiveSink> {
+        self.live.clone()
+    }
+
+    /// Queues one live frame when the link is up, negotiated v2 or later and not closed; a full
+    /// outbound queue drops it. Never waits, never buffers, never retries.
+    pub(crate) fn try_send_live(&self, delta: LiveDelta) -> bool {
+        if !self.connected.load(Ordering::Acquire)
+            || self.negotiated.load(Ordering::Acquire) < LIVE_FRAME_MIN_PROTOCOL
+            || self.revoked_token.is_cancelled()
+            || self.shutdown_token.is_cancelled()
+        {
+            return false;
+        }
+        let guard = self
+            .outbound_tx
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|tx| queue_live(tx, delta))
+    }
+
+    /// Sends `delta` in frames of at most [`LIVE_DELTA_MAX_TEXT`], cutting at char boundaries;
+    /// the first frame that is dropped drops the rest (a consumer discards a gapped tail).
+    fn send_live_split(&self, mut delta: LiveDelta) {
+        while delta.text.len() > LIVE_DELTA_MAX_TEXT {
+            let mut cut = LIVE_DELTA_MAX_TEXT;
+            while !delta.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let rest = delta.text.split_off(cut);
+            let next_offset = u32::try_from(cut)
+                .ok()
+                .and_then(|cut| delta.offset.checked_add(cut));
+            let head = LiveDelta {
+                text: std::mem::take(&mut delta.text),
+                ..delta.clone()
+            };
+            if !self.try_send_live(head) {
+                return;
+            }
+            let Some(offset) = next_offset else { return };
+            delta.offset = offset;
+            delta.text = rest;
+        }
+        if !delta.text.is_empty() {
+            self.try_send_live(delta);
+        }
     }
 
     pub(crate) fn server_id(&self) -> &str {
@@ -763,6 +837,102 @@ impl RemoteClientInner {
 
 type WsConn = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// The front of the live pump: [`LiveSink::offer`] is a `try_send`, a full channel drops (D5).
+#[derive(Debug)]
+pub(crate) struct LivePump {
+    tx: mpsc::Sender<LiveDelta>,
+}
+
+impl LiveSink for LivePump {
+    fn offer(&self, delta: LiveDelta) {
+        let _ = self.tx.try_send(delta);
+    }
+}
+
+/// Queues one live frame on `tx` without waiting; a full queue drops it.
+fn queue_live(tx: &mpsc::Sender<ClientFrame>, delta: LiveDelta) -> bool {
+    tx.try_send(ClientFrame::Live(delta)).is_ok()
+}
+
+/// The deltas the pump holds between two sends: at most one per step.
+#[derive(Debug, Default)]
+struct LivePending {
+    steps: HashMap<StepId, LiveDelta>,
+}
+
+impl LivePending {
+    /// Folds `delta` into the step's pending one. Same `base_seq`, same row and an offset inside
+    /// or at the end of the pending text: truncate to it and append (a contiguous offset just
+    /// appends). A higher `base_seq`, a reset or any other offset replaces; a lower `base_seq`
+    /// is stale and ignored.
+    fn merge(&mut self, delta: LiveDelta) {
+        let Some(cur) = self.steps.get_mut(&delta.step_id) else {
+            if self.steps.len() < LIVE_PUMP_MAX_STEPS {
+                self.steps.insert(delta.step_id, delta);
+            }
+            return;
+        };
+        if delta.base_seq < cur.base_seq {
+            return;
+        }
+        let keep = (delta.offset as usize).checked_sub(cur.offset as usize);
+        let same_row = delta.base_seq == cur.base_seq
+            && delta.run_id == cur.run_id
+            && delta.thought == cur.thought
+            && delta.offset != 0;
+        match keep {
+            Some(keep)
+                if same_row
+                    && keep <= cur.text.len()
+                    && cur.text.is_char_boundary(keep)
+                    && keep + delta.text.len() <= LIVE_PUMP_MAX_PENDING_TEXT =>
+            {
+                cur.text.truncate(keep);
+                cur.text.push_str(&delta.text);
+            }
+            _ => *cur = delta,
+        }
+    }
+
+    fn take(&mut self) -> Vec<LiveDelta> {
+        self.steps.drain().map(|(_, delta)| delta).collect()
+    }
+}
+
+/// Merges what the sink is offered and sends each step's pending delta once per
+/// [`LIVE_PUMP_INTERVAL`] (D5); ends with the client.
+async fn run_live_pump(
+    inner: Weak<RemoteClientInner>,
+    mut rx: mpsc::Receiver<LiveDelta>,
+    shutdown: CancellationToken,
+) {
+    let mut pending = LivePending::default();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let due = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            got = rx.recv() => {
+                let Some(delta) = got else { return };
+                pending.merge(delta);
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + LIVE_PUMP_INTERVAL);
+            }
+            () = due => {
+                deadline = None;
+                let Some(inner) = inner.upgrade() else { return };
+                for delta in pending.take() {
+                    inner.send_live_split(delta);
+                }
+            }
+        }
+    }
+}
+
 async fn run_supervisor(
     inner: Arc<RemoteClientInner>,
     initial_ws: WsConn,
@@ -799,8 +969,11 @@ async fn run_supervisor(
         }
 
         match establish_connection(&inner.ws_uri, &inner.config, inner.connector.clone()).await {
-            Ok((ws, _hello)) => {
+            Ok((ws, hello)) => {
                 let (tx, rx) = mpsc::channel(OUTBOUND_QUEUE_CAP);
+                inner
+                    .negotiated
+                    .store(hello.protocol_version, Ordering::Release);
                 *inner
                     .outbound_tx
                     .write()
@@ -1115,4 +1288,106 @@ pub(crate) fn build_tls_connector(ca_cert: Option<&Path>) -> Result<Connector, R
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Connector::Rustls(Arc::new(cfg)))
+}
+
+#[cfg(test)]
+mod tests {
+    use htui_core::model::RunId;
+
+    use super::*;
+
+    fn delta(step: StepId, base_seq: i32, offset: u32, text: &str) -> LiveDelta {
+        LiveDelta {
+            run_id: RunId::new(),
+            step_id: step,
+            base_seq,
+            message_id: None,
+            thought: false,
+            offset,
+            text: text.to_owned(),
+        }
+    }
+
+    fn only(pending: &mut LivePending) -> LiveDelta {
+        let mut all = pending.take();
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    }
+
+    #[test]
+    fn contiguous_offsets_of_one_row_concatenate() {
+        let step = StepId::new();
+        let mut pending = LivePending::default();
+        let first = delta(step, 4, 10, "ab");
+        let mut second = delta(step, 4, 12, "cd");
+        second.run_id = first.run_id;
+        pending.merge(first);
+        pending.merge(second);
+        let got = only(&mut pending);
+        assert_eq!((got.offset, got.text.as_str()), (10, "abcd"));
+        assert!(pending.take().is_empty(), "take empties the pending set");
+    }
+
+    #[test]
+    fn a_reset_a_higher_base_seq_or_a_gap_replaces_and_a_lower_one_is_ignored() {
+        let step = StepId::new();
+        let run = RunId::new();
+        let at = |base_seq, offset, text: &str| LiveDelta {
+            run_id: run,
+            ..delta(step, base_seq, offset, text)
+        };
+        let mut pending = LivePending::default();
+        pending.merge(at(4, 0, "abc"));
+        pending.merge(at(4, 0, "xy"));
+        assert_eq!(only(&mut pending).text, "xy", "a reset replaces");
+        pending.merge(at(4, 0, "abc"));
+        pending.merge(at(5, 0, "next"));
+        let got = only(&mut pending);
+        assert_eq!((got.base_seq, got.text.as_str()), (5, "next"));
+        pending.merge(at(5, 0, "abc"));
+        pending.merge(at(4, 3, "stale"));
+        assert_eq!(only(&mut pending).text, "abc", "a lower base_seq is stale");
+        pending.merge(at(5, 0, "abc"));
+        pending.merge(at(5, 9, "gap"));
+        let got = only(&mut pending);
+        assert_eq!((got.offset, got.text.as_str()), (9, "gap"));
+    }
+
+    #[test]
+    fn an_offset_inside_the_pending_text_truncates_then_appends() {
+        let step = StepId::new();
+        let run = RunId::new();
+        let at = |offset, text: &str| LiveDelta {
+            run_id: run,
+            ..delta(step, 1, offset, text)
+        };
+        let mut pending = LivePending::default();
+        pending.merge(at(2, "abcdef"));
+        pending.merge(at(5, "XY"));
+        let got = only(&mut pending);
+        assert_eq!((got.offset, got.text.as_str()), (2, "abcXY"));
+    }
+
+    #[test]
+    fn steps_merge_apart_and_the_step_count_is_capped() {
+        let mut pending = LivePending::default();
+        for _ in 0..LIVE_PUMP_MAX_STEPS + 10 {
+            pending.merge(delta(StepId::new(), 1, 0, "x"));
+        }
+        assert_eq!(pending.take().len(), LIVE_PUMP_MAX_STEPS);
+    }
+
+    #[test]
+    fn a_full_outbound_queue_drops_the_frame_and_keeps_what_is_queued() {
+        let (tx, mut rx) = mpsc::channel::<ClientFrame>(1);
+        let step = StepId::new();
+        assert!(queue_live(&tx, delta(step, 1, 0, "first")));
+        assert!(!queue_live(&tx, delta(step, 1, 5, "second")));
+        match rx.try_recv() {
+            Ok(ClientFrame::Live(got)) => assert_eq!(got.text, "first"),
+            other => panic!("expected the first frame, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "the dropped frame is gone");
+        assert!(queue_live(&tx, delta(step, 1, 5, "third")), "room again");
+    }
 }

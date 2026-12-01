@@ -5,27 +5,32 @@
 
 use std::net::SocketAddr;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::{SinkExt as _, StreamExt as _};
 use htui_core::model::ids::{PermissionId, RelaySessionId};
 use htui_core::model::{
     BoxId, BoxProbe, Claim, EnrolWorkerRequest, EnrolmentTokenId, EventKind, EventRole, Executor,
-    GraphSnapshot, ItemFilter, NewEnrolmentToken, NewRun, NewRunStep, OpenPermission, OsFamily,
-    RelayOption, RelayOptionKind, RunCommandStatus, RunId, RunMode, Scope, SessionEvent, StepId,
-    StepOutcome, StepRole, WorkerCredentialId,
+    GraphSnapshot, ItemFilter, LiveDelta, LiveTicketId, NewEnrolmentToken, NewLiveTicket, NewRun,
+    NewRunStep, OpenPermission, OsFamily, RelayOption, RelayOptionKind, RunCommandStatus, RunId,
+    RunMode, Scope, SessionEvent, StepId, StepOutcome, StepRole, UserId, WorkerCredentialId,
 };
 use htui_core::store::{
-    BoxHeartbeat, MemStore, RecorderStore, RelayStore, ServerStore, StepFence, StoreError,
-    WorkerHost, WorkerStore, WriteStore,
+    BoxHeartbeat, LiveTicketStore, MemStore, RecorderStore, RelayStore, ServerStore, StepFence,
+    StoreError, WorkerHost, WorkerStore, WriteStore,
 };
 use htui_orch::recover::{Heartbeat, LeaseTimes, heartbeat};
 use htui_server::{
-    RemoteWorkerConfig, RemoteWorkerStore, ServerState, generate_enrolment_token,
-    generate_worker_key, load_tls_acceptor, router, serve, sha256_hex,
+    ClientFrame, HelloPayload, LiveConnection, LiveEvent, RemoteWorkerConfig, RemoteWorkerStore,
+    RpcResult, ServerFrame, ServerState, connect_live, generate_enrolment_token,
+    generate_live_ticket, generate_worker_key, load_tls_acceptor, router, serve, sha256_hex,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::{Notify, broadcast};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
@@ -671,4 +676,447 @@ async fn active_revocation_stops_reconnect_and_buffer_cap_fails_fast() {
         .expect_err("overflow past cap must return Unreachable");
     assert!(matches!(cap_err, StoreError::Unreachable(_)));
     remote2.close();
+}
+
+// ---- MOD-47 M4 T5b: the worker's live delta pump -------------------------------------------
+
+/// A run claimed by `box_id` with one step: the shape the server's ownership check accepts.
+async fn claimed_step(store: &MemStore, box_id: BoxId) -> (RunId, StepId) {
+    let (run, step) = prepare_run_and_step(store, box_id).await;
+    assert_eq!(
+        WriteStore::claim_run(
+            store,
+            run,
+            box_id,
+            Uuid::now_v7(),
+            Utc::now(),
+            ChronoDuration::seconds(600)
+        )
+        .await
+        .expect("claim"),
+        Claim::Admitted
+    );
+    (run, step)
+}
+
+fn live_delta(run: RunId, step: StepId, base_seq: i32, offset: u32, text: &str) -> LiveDelta {
+    LiveDelta {
+        run_id: run,
+        step_id: step,
+        base_seq,
+        message_id: None,
+        thought: false,
+        offset,
+        text: text.to_owned(),
+    }
+}
+
+/// An in-process view of a server's hub plus one real subscriber session, which the hub needs
+/// before it publishes anything.
+struct Viewer {
+    events: broadcast::Receiver<Arc<LiveEvent>>,
+    _session: LiveConnection,
+}
+
+async fn viewer(store: &MemStore, state: &ServerState<MemStore>, addr: SocketAddr) -> Viewer {
+    let events = state.live.subscribe();
+    let ticket = generate_live_ticket().expect("ticket");
+    store
+        .mint_live_ticket(NewLiveTicket {
+            id: LiveTicketId::new(),
+            ticket_hash: ticket.hash(),
+            box_id: store.boxes().await.expect("boxes")[0].row.id,
+            ttl_seconds: 60,
+        })
+        .await
+        .expect("mint");
+    let url = Url::parse(&format!("http://{addr}")).expect("url");
+    let session = connect_live(&url, &ticket, Duration::from_secs(5))
+        .await
+        .expect("subscribe");
+    Viewer {
+        events,
+        _session: session,
+    }
+}
+
+/// Every delta the hub carries within `window`.
+async fn deltas_within(
+    events: &mut broadcast::Receiver<Arc<LiveEvent>>,
+    window: Duration,
+) -> Vec<LiveDelta> {
+    let mut out = Vec::new();
+    let end = tokio::time::Instant::now() + window;
+    while let Ok(Ok(event)) = tokio::time::timeout_at(end, events.recv()).await {
+        if let LiveEvent::Delta(delta) = &*event {
+            out.push(delta.clone());
+        }
+    }
+    out
+}
+
+fn worker_config(addr: SocketAddr, key: String) -> RemoteWorkerConfig {
+    let mut cfg =
+        RemoteWorkerConfig::new(Url::parse(&format!("http://{addr}")).unwrap(), key.into());
+    cfg.reconnect_base = Duration::from_millis(30);
+    cfg.reconnect_max = Duration::from_millis(80);
+    cfg
+}
+
+async fn wait_disconnected(remote: &RemoteWorkerStore) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while remote.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("client notices disconnect");
+}
+
+/// What a fake worker endpoint saw.
+#[derive(Default)]
+struct Seen {
+    live: usize,
+    requests: usize,
+}
+
+/// A bare WebSocket endpoint that greets with `protocol_version`, answers every request `true`
+/// and counts what it receives. With `hold` it reads nothing until the notify fires.
+fn spawn_spy(
+    listener: TcpListener,
+    protocol_version: u16,
+    hold: Option<Arc<Notify>>,
+) -> (Arc<Mutex<Seen>>, tokio::task::JoinHandle<()>) {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let task = tokio::spawn({
+        let seen = seen.clone();
+        async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let hello = ServerFrame::Hello(HelloPayload {
+                    protocol_version,
+                    server_id: "spy".to_owned(),
+                    box_id: BoxId::new(),
+                    user_id: UserId::new(),
+                    hostname: "spy".to_owned(),
+                    credential_id: WorkerCredentialId::new(),
+                });
+                let hello = serde_json::to_string(&hello).unwrap();
+                if ws.send(Message::Text(hello.into())).await.is_err() {
+                    continue;
+                }
+                if let Some(hold) = &hold {
+                    hold.notified().await;
+                }
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    match serde_json::from_str::<ClientFrame>(text.as_str()) {
+                        Ok(ClientFrame::Live(_)) => seen.lock().unwrap().live += 1,
+                        Ok(ClientFrame::Request { id, .. }) => {
+                            seen.lock().unwrap().requests += 1;
+                            let reply = ServerFrame::Response {
+                                id,
+                                result: RpcResult::Ok(json!(true)),
+                            };
+                            let reply = serde_json::to_string(&reply).unwrap();
+                            if ws.send(Message::Text(reply.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(ClientFrame::Ping { seq }) => {
+                            let pong = serde_json::to_string(&ServerFrame::Pong { seq }).unwrap();
+                            if ws.send(Message::Text(pong.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    });
+    (seen, task)
+}
+
+#[tokio::test]
+async fn deltas_offered_to_the_sink_reach_the_hub_coalesced() {
+    let store = MemStore::demo();
+    let (box_id, _, key) = enrol_worker(&store, "live-pump").await;
+    let (run, step) = claimed_step(&store, box_id).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = ServerState::new(store.clone());
+    let mut watch = viewer_after(&store, &state, listener, addr).await;
+    let remote = RemoteWorkerStore::connect(worker_config(addr, key))
+        .await
+        .expect("connect");
+    assert_eq!(remote.protocol_version(), 2);
+    let sink = remote
+        .live_sink()
+        .expect("a remote worker store has a live sink");
+
+    let mut expected = String::new();
+    for i in 0..50_u32 {
+        let piece = format!("{i:02}");
+        sink.offer(live_delta(
+            run,
+            step,
+            3,
+            u32::try_from(expected.len()).unwrap(),
+            &piece,
+        ));
+        expected.push_str(&piece);
+    }
+    let got = deltas_within(&mut watch.viewer.events, Duration::from_millis(700)).await;
+    assert!(
+        (1..=2).contains(&got.len()),
+        "50 offers inside one pump interval coalesce, got {} events",
+        got.len()
+    );
+    let mut joined = String::new();
+    for delta in &got {
+        assert_eq!(
+            (delta.run_id, delta.step_id, delta.base_seq),
+            (run, step, 3)
+        );
+        assert_eq!(delta.offset as usize, joined.len(), "contiguous offsets");
+        joined.push_str(&delta.text);
+    }
+    assert_eq!(joined, expected);
+    remote.close();
+    watch.stop().await;
+}
+
+/// A running server plus its viewer.
+struct Watch {
+    viewer: Viewer,
+    shutdown: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Watch {
+    async fn stop(self) {
+        drop(self.viewer);
+        self.shutdown.cancel();
+        self.task.await.unwrap();
+    }
+}
+
+/// Serves `state` on `listener` and attaches a viewer to it.
+async fn viewer_after(
+    store: &MemStore,
+    state: &ServerState<MemStore>,
+    listener: TcpListener,
+    addr: SocketAddr,
+) -> Watch {
+    let (shutdown, task) = spawn_server_on(listener, state.clone(), None).await;
+    let viewer = viewer(store, state, addr).await;
+    Watch {
+        viewer,
+        shutdown,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn a_v1_server_gets_no_live_frame_and_the_session_stays_up() {
+    // A real server limited to v1: the offers go nowhere and every RPC still answers.
+    let store = MemStore::demo();
+    let (box_id, _, key) = enrol_worker(&store, "live-v1").await;
+    let (run, step) = claimed_step(&store, box_id).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = ServerState::new(store.clone()).with_protocol_range(1, 1);
+    let mut watch = viewer_after(&store, &state, listener, addr).await;
+    let remote = RemoteWorkerStore::connect(worker_config(addr, key.clone()))
+        .await
+        .expect("connect");
+    assert_eq!(remote.protocol_version(), 1);
+    let sink = remote.live_sink().expect("sink");
+    for i in 0..5_u32 {
+        sink.offer(live_delta(run, step, 1, i, "x"));
+    }
+    assert!(
+        deltas_within(&mut watch.viewer.events, Duration::from_millis(400))
+            .await
+            .is_empty()
+    );
+    BoxHeartbeat::touch_box(&remote, &Executor::Worker)
+        .await
+        .expect("an RPC still answers");
+    assert!(remote.is_connected());
+    assert_eq!(
+        remote.reconnect_count(),
+        0,
+        "the server never closed the session"
+    );
+    remote.close();
+    watch.stop().await;
+
+    // The same against a bare endpoint that counts frames: none is a Live frame.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen, spy) = spawn_spy(listener, 1, None);
+    let remote = RemoteWorkerStore::connect(worker_config(addr, key))
+        .await
+        .expect("connect spy");
+    let sink = remote.live_sink().expect("sink");
+    for i in 0..5_u32 {
+        sink.offer(live_delta(run, step, 1, i, "x"));
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    BoxHeartbeat::touch_box(&remote, &Executor::Worker)
+        .await
+        .expect("an RPC still answers");
+    assert_eq!(
+        seen.lock().unwrap().live,
+        0,
+        "a v1 session sends no Live frame"
+    );
+    assert_eq!(seen.lock().unwrap().requests, 1);
+    remote.close();
+    spy.abort();
+}
+
+#[tokio::test]
+async fn offers_while_disconnected_are_dropped_not_buffered() {
+    let store = MemStore::demo();
+    let (box_id, _, key) = enrol_worker(&store, "live-offline").await;
+    let (run, step) = claimed_step(&store, box_id).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = ServerState::new(store.clone());
+    let watch = viewer_after(&store, &state, listener, addr).await;
+    let remote = RemoteWorkerStore::connect(worker_config(addr, key))
+        .await
+        .expect("connect");
+    let sink = remote.live_sink().expect("sink");
+
+    watch.stop().await;
+    wait_disconnected(&remote).await;
+    for i in 0..10_u32 {
+        sink.offer(live_delta(run, step, 5, i, "x"));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        remote.buffered_event_count(),
+        0,
+        "a delta is never an event"
+    );
+
+    let wake = remote.wake_notify();
+    let notified = wake.notified();
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let state = ServerState::new(store.clone());
+    let mut watch = viewer_after(&store, &state, listener, addr).await;
+    tokio::time::timeout(Duration::from_secs(3), notified)
+        .await
+        .expect("reconnect wake");
+    assert!(
+        deltas_within(&mut watch.viewer.events, Duration::from_millis(500))
+            .await
+            .is_empty(),
+        "nothing offered offline is replayed"
+    );
+    assert_eq!(remote.buffered_event_count(), 0);
+    // The link carries live text again.
+    sink.offer(live_delta(run, step, 6, 0, "back"));
+    let got = deltas_within(&mut watch.viewer.events, Duration::from_millis(700)).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].text, "back");
+    remote.close();
+    watch.stop().await;
+}
+
+#[tokio::test]
+async fn the_negotiated_version_follows_a_reconnect() {
+    let store = MemStore::demo();
+    let (box_id, _, key) = enrol_worker(&store, "live-renegotiate").await;
+    let (run, step) = claimed_step(&store, box_id).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = ServerState::new(store.clone());
+    let mut watch = viewer_after(&store, &state, listener, addr).await;
+    let remote = RemoteWorkerStore::connect(worker_config(addr, key))
+        .await
+        .expect("connect");
+    let sink = remote.live_sink().expect("sink");
+    sink.offer(live_delta(run, step, 1, 0, "v2"));
+    let got = deltas_within(&mut watch.viewer.events, Duration::from_millis(700)).await;
+    assert_eq!(got.len(), 1, "the v2 server relays");
+
+    // A v1 endpoint takes the port: the client renegotiates and sends no Live frame to it.
+    watch.stop().await;
+    wait_disconnected(&remote).await;
+    let wake = remote.wake_notify();
+    let notified = wake.notified();
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let (seen, spy) = spawn_spy(listener, 1, None);
+    tokio::time::timeout(Duration::from_secs(3), notified)
+        .await
+        .expect("reconnect wake");
+    for i in 0..5_u32 {
+        sink.offer(live_delta(run, step, 2, i, "x"));
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    BoxHeartbeat::touch_box(&remote, &Executor::Worker)
+        .await
+        .expect("an RPC answers on the v1 session");
+    assert_eq!(
+        seen.lock().unwrap().live,
+        0,
+        "no Live frame after the downgrade"
+    );
+    assert!(remote.is_connected());
+    remote.close();
+    spy.abort();
+}
+
+#[tokio::test]
+async fn a_full_outbound_queue_drops_deltas_not_rpcs() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hold = Arc::new(Notify::new());
+    let (seen, spy) = spawn_spy(listener, 2, Some(hold.clone()));
+    let remote = RemoteWorkerStore::connect(worker_config(addr, "htui_wk_spy".to_owned()))
+        .await
+        .expect("connect");
+    let sink = remote.live_sink().expect("sink");
+
+    // The endpoint reads nothing: the socket buffers fill, then the 256-frame outbound queue.
+    let text = "y".repeat(60 * 1024);
+    let rounds = 4;
+    for _ in 0..rounds {
+        for _ in 0..256 {
+            sink.offer(live_delta(RunId::new(), StepId::new(), 1, 0, &text));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let rpc = tokio::spawn({
+        let remote = remote.clone();
+        async move { BoxHeartbeat::touch_box(&remote, &Executor::Worker).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hold.notify_one();
+    let touched = tokio::time::timeout(Duration::from_secs(20), rpc)
+        .await
+        .expect("the RPC is not starved")
+        .expect("join");
+    assert!(touched.expect("the RPC was queued, not dropped"));
+    let live = seen.lock().unwrap().live;
+    assert!(live > 0, "deltas reached the endpoint before the stall");
+    assert!(
+        live < rounds * 256,
+        "a full queue dropped some deltas: {live} of {}",
+        rounds * 256
+    );
+    assert!(remote.is_connected());
+    assert_eq!(remote.reconnect_count(), 0);
+    remote.close();
+    spy.abort();
 }

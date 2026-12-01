@@ -14,14 +14,14 @@ use htui_core::model::{
     AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId,
     BoxInfo, BoxProfile, BoxRow, CitationProposal, CloseOutAccept, CloseOutFollowUps,
     CloseOutWritten, Component, ComponentId, DocumentHead, Draft, DraftId, EnrolledProbeReport,
-    Executor, FollowUpSettle, Item, ItemId, ItemSummary, NewCitationProposal, NewComponent,
-    NewDocument, NewDraft, NewRequirementDraft, NewStatusRequest, OpenPermission, PermissionChoice,
-    PermissionId, PermissionStatus, PhaseAgent, PhaseId, ProjectId, ProjectUse, PromptTemplate,
-    QueueBatch, QueueEntry, QueuedFollowUp, RepoBoxPath, ResolveScope, ResolvedGraph, Run,
-    RunCommandId, RunId, RunStep, RunStepCommit, RunSummary, Scope, SessionEvent, SettleOutcome,
-    StatusRequest, StatusRequestId, StepGraphId, StepId, StepPermission, StoredRequirementDraft,
-    UserId, WaitingDraft, WaitingStatusRequest, WorkerCredentialId, WorkspaceComponents,
-    WorkspaceId, WorkspaceSummary,
+    Executor, FollowUpSettle, Item, ItemId, ItemSummary, LiveSink, NewCitationProposal,
+    NewComponent, NewDocument, NewDraft, NewRequirementDraft, NewStatusRequest, OpenPermission,
+    PermissionChoice, PermissionId, PermissionStatus, PhaseAgent, PhaseId, ProjectId, ProjectUse,
+    PromptTemplate, QueueBatch, QueueEntry, QueuedFollowUp, RepoBoxPath, ResolveScope,
+    ResolvedGraph, Run, RunCommandId, RunId, RunStep, RunStepCommit, RunSummary, Scope,
+    SessionEvent, SettleOutcome, StatusRequest, StatusRequestId, StepGraphId, StepId,
+    StepPermission, StoredRequirementDraft, UserId, WaitingDraft, WaitingStatusRequest,
+    WorkerCredentialId, WorkspaceComponents, WorkspaceId, WorkspaceSummary,
 };
 use htui_core::store::{
     BoxHeartbeat, CollectBundleAccess, ComponentStore, DraftStore, EnrolledProbeSink,
@@ -171,6 +171,10 @@ impl BoxHeartbeat for RemoteWorkerStore {
 }
 
 impl RecorderStore for RemoteWorkerStore {
+    fn live_sink(&self) -> Option<Arc<dyn LiveSink>> {
+        Some(self.inner.live_sink())
+    }
+
     async fn append_events(&self, fence: StepFence, events: &[SessionEvent]) -> Result<usize> {
         self.inner
             .append_events_buffered(fence, events.to_vec())
