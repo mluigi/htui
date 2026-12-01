@@ -31,6 +31,8 @@ const DRAIN_GRACE: Duration = Duration::from_secs(10);
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 
 use crate::crypto::{generate_worker_key, sha256_hex};
+use crate::live_hub::{LiveHub, live_upgrade};
+use crate::live_protocol::LIVE_WS_PATH;
 use crate::protocol::{
     EnrollRequest, EnrollResponse, ErrorBody, HealthResponse, WhoamiResponse,
     validate_protocol_header,
@@ -56,6 +58,8 @@ pub struct ServerState<S> {
     pub revocation_check_interval: Duration,
     /// Cancellation token signalling open WebSocket sessions to close on server shutdown.
     pub shutdown: CancellationToken,
+    /// The live relay hub worker sessions publish into and `/v1/live` subscribers read.
+    pub live: LiveHub,
 }
 
 impl<S> fmt::Debug for ServerState<S> {
@@ -66,6 +70,7 @@ impl<S> fmt::Debug for ServerState<S> {
             .field("sessions", &self.sessions)
             .field("revocation_check_interval", &self.revocation_check_interval)
             .field("shutdown_cancelled", &self.shutdown.is_cancelled())
+            .field("live", &self.live)
             .finish_non_exhaustive()
     }
 }
@@ -80,6 +85,7 @@ impl<S> ServerState<S> {
             sessions: SessionRegistry::new(),
             revocation_check_interval: DEFAULT_REVOCATION_CHECK_INTERVAL,
             shutdown: CancellationToken::new(),
+            live: LiveHub::new(),
         }
     }
 
@@ -116,6 +122,7 @@ where
         .route("/v1/enroll", post(enroll::<S>))
         .route("/v1/whoami", get(whoami::<S>))
         .route(WORKER_WS_PATH, get(ws_upgrade::<S>))
+        .route(LIVE_WS_PATH, get(live_upgrade::<S>))
         .with_state(Arc::new(state))
 }
 

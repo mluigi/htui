@@ -8,6 +8,7 @@ pub mod app;
 pub mod client;
 pub mod crypto;
 pub mod key_store;
+pub mod live_hub;
 pub mod live_protocol;
 pub mod protocol;
 pub mod remote_store;
@@ -27,6 +28,7 @@ pub use key_store::{
     EnrolledBoxConfig, KeyStoreError, WORKER_CREDENTIAL_NAME, WORKER_KEY_SERVICE, WORKER_KEY_USER,
     WorkerKeySource, WorkerKeyStore,
 };
+pub use live_hub::LiveHub;
 pub use live_protocol::{
     LIVE_HUB_CAPACITY, LIVE_MAX_SUBSCRIBERS, LIVE_PROTOCOL_MAX, LIVE_PROTOCOL_MIN, LIVE_WS_PATH,
     LiveConnectError, LiveConnection, LiveEvent, LivePermission, LiveServerFrame,

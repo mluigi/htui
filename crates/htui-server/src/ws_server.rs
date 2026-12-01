@@ -18,6 +18,8 @@ use tokio::time::MissedTickBehavior;
 
 use crate::app::{ServerState, bearer_token, err_response};
 use crate::crypto::sha256_hex;
+use crate::live_hub::{LiveGate, publish_permission};
+use crate::rpc::WorkerRpc;
 use crate::rpc::dispatch_rpc;
 use crate::ws_protocol::{
     ClientFrame, HelloPayload, RpcResult, ServerFrame, ServerPush, WS_CLOSE_REVOKED, WakeKind,
@@ -292,6 +294,7 @@ async fn handle_ws_session<S>(
     let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPCS));
     let mut next_permit: Option<OwnedSemaphorePermit> = None;
     let mut workers: JoinSet<()> = JoinSet::new();
+    let live_gate = LiveGate::new();
 
     let check_interval = state
         .revocation_check_interval
@@ -354,13 +357,8 @@ async fn handle_ws_session<S>(
                                 }
                             }
                             ClientFrame::Live(delta) => {
-                                // The hub that publishes it arrives in MOD-47 M4 T4; until
-                                // then a delta is dropped, and the permit stays for the next frame.
-                                tracing::debug!(
-                                    box_id = %authed.box_id,
-                                    step_id = %delta.step_id,
-                                    "dropping a live delta: no hub yet"
-                                );
+                                // No RPC permit: the permit stays for the next frame.
+                                live_gate.relay(&state, &authed, protocol_version, delta, &mut workers);
                             }
                             ClientFrame::Request { id, op } => {
                                 let Some(permit) = next_permit.take() else {
@@ -369,6 +367,13 @@ async fn handle_ws_session<S>(
                                 let state = state.clone();
                                 let authed = authed.clone();
                                 let resp_tx = resp_tx.clone();
+                                // A served `OpenPermission` is announced to live subscribers (D1).
+                                let permission = match &*op {
+                                    WorkerRpc::OpenPermission { open } => {
+                                        Some((open.run_id, open.run_step_id, open.id))
+                                    }
+                                    _ => None,
+                                };
                                 workers.spawn(async move {
                                     let _permit = permit;
                                     match state.store.is_credential_active(authed.credential_id).await {
@@ -391,11 +396,16 @@ async fn handle_ws_session<S>(
                                             return;
                                         }
                                     }
-                                    let result = match dispatch_rpc(&state.store, &authed, *op).await {
+                                    let outcome = dispatch_rpc(&state.store, &authed, *op).await;
+                                    let announce = permission.filter(|_| outcome.is_ok());
+                                    let result = match outcome {
                                         Ok(val) => RpcResult::Ok(val),
                                         Err(err) => RpcResult::Err(WireStoreError::from(&err)),
                                     };
                                     let _ = resp_tx.send(ServerFrame::Response { id, result }).await;
+                                    if let Some((run_id, step_id, permission_id)) = announce {
+                                        publish_permission(&state, run_id, step_id, permission_id).await;
+                                    }
                                 });
                             }
                         }
