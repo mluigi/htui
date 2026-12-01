@@ -25,6 +25,7 @@ use std::time::Duration;
 use htui_agent::target_channel::{
     ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel,
 };
+use htui_core::model::RepoId;
 
 use crate::isolate::IsolateError;
 use crate::isolate::git::{Cli, TRANSFER_TIMEOUT, VERB_TIMEOUT};
@@ -59,6 +60,27 @@ pub struct SeedRequest {
     pub remote_url: Option<String>,
     /// An absolute directory on this box the bundle is written to and removed from.
     pub scratch: PathBuf,
+}
+
+/// What [`clone_local`] is asked to make (MOD-47 M3 D4): an enrolled box's clone of one repo, made
+/// by that box itself, from its own checkout or the repo's remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneRequest {
+    /// The repo; it names the sentences of [`PrepareRefusal::NoSource`] and
+    /// [`PrepareRefusal::CloneFailed`].
+    pub repo: RepoId,
+    /// This box's own checkout of the repo: the first source, cloned with `--no-hardlinks`.
+    pub checkout: Option<PathBuf>,
+    /// The repo's remote, the second source, fetched with the box's own git credentials. It must
+    /// carry no credential (as for [`seed`]); when a checkout is the source it also becomes the
+    /// clone's `origin`.
+    pub remote_url: Option<String>,
+    /// The branch of the source the run branch starts from: `repo.default_branch`, a short name.
+    pub base_branch: String,
+    /// The clone's directory on the box; a relative one is relative to the channel's root.
+    pub target_dir: String,
+    /// The branch the clone is left on, at the base: a short name (`htui/run/…`).
+    pub run_branch: String,
 }
 
 /// What [`seed`] made.
@@ -111,6 +133,21 @@ pub enum PrepareRefusal {
         /// The base it was seeded at.
         base: String,
     },
+    /// An enrolled box holds no checkout of the repo and the repo has no remote URL (MOD-47 M3
+    /// D4): there is nothing to clone from.
+    #[error("{}", no_source(*.repo))]
+    NoSource {
+        /// The repo.
+        repo: RepoId,
+    },
+    /// `git clone` on an enrolled box failed.
+    #[error("{}", clone_failed(*.repo, .why))]
+    CloneFailed {
+        /// The repo.
+        repo: RepoId,
+        /// `git`'s last stderr line, or the exit status when it wrote none.
+        why: String,
+    },
     /// A `git` verb on the target exited non-zero.
     #[error("{}", target_git_failed(.verb, .dir, .stderr))]
     TargetGit {
@@ -129,6 +166,24 @@ pub enum PrepareRefusal {
 #[must_use]
 pub fn occupied(dir: &str) -> String {
     format!("the target directory {dir} is not empty and holds no clone htui seeded")
+}
+
+/// [`PrepareRefusal::NoSource`].
+#[must_use]
+pub fn no_source(repo: RepoId) -> String {
+    format!(
+        "repo {repo} has no checkout on this box and no remote URL, so there is nothing to clone \
+         it from: add the checkout to this box or give the repo a remote URL"
+    )
+}
+
+/// [`PrepareRefusal::CloneFailed`]; `why` is `git`'s, so its control characters are escaped.
+#[must_use]
+pub fn clone_failed(repo: RepoId, why: &str) -> String {
+    format!(
+        "cloning repo {repo} on this box failed: {}",
+        escape_controls(why)
+    )
 }
 
 /// [`PrepareRefusal::SeededOther`].
@@ -311,6 +366,118 @@ pub async fn seed(
         .git_in_ok("config", &["config", SEEDED_BASE_KEY, &base])
         .await?;
     drop(quarantine);
+    Ok(Seeded {
+        base,
+        reused: false,
+    })
+}
+
+/// MOD-47 M3 D4: clones `req.target_dir` on the box behind `channel` (an enrolled worker's own
+/// box) from `req.checkout`, else `req.remote_url`, and leaves it on `req.run_branch` at
+/// `origin/<base_branch>`, the way [`seed`] leaves its clone: `remote.origin.pushurl` is
+/// [`PUSH_REFUSED`] and `htui.seededBase` (the commit `HEAD` is at) is written last.
+///
+/// A checkout is cloned with `--no-hardlinks`, a remote over the box's own git configuration and
+/// credentials. A directory that already holds a marked clone with the run branch is reused at
+/// the marker's base (the directory is the run's own, so no source is read); an unmarked one is
+/// [`PrepareRefusal::Occupied`], for [`clear_unfinished`] to clear.
+///
+/// # Errors
+/// [`PrepareRefusal::Git`] for a bad request, [`PrepareRefusal::CredentialInUrl`],
+/// [`PrepareRefusal::NoSource`], [`PrepareRefusal::CloneFailed`] when `git clone` exits non-zero,
+/// [`PrepareRefusal::Channel`], [`PrepareRefusal::Occupied`], [`PrepareRefusal::NoRunBranch`] and
+/// [`PrepareRefusal::TargetGit`] for any other failing verb.
+pub async fn clone_local(
+    channel: &dyn TargetChannel,
+    req: &CloneRequest,
+) -> Result<Seeded, PrepareRefusal> {
+    let dir = req.target_dir.as_str();
+    if dir.is_empty() || dir.starts_with('-') {
+        return Err(IsolateError::Refused(bad_target_dir(dir)).into());
+    }
+    let full_branch = format!("refs/heads/{}", req.run_branch);
+    for (branch, full) in [
+        (req.run_branch.as_str(), full_branch.clone()),
+        (
+            req.base_branch.as_str(),
+            format!("refs/heads/{}", req.base_branch),
+        ),
+    ] {
+        if branch.is_empty()
+            || branch.starts_with('-')
+            || branch.starts_with("refs/")
+            || gix::validate::reference::name(full.as_bytes().into()).is_err()
+        {
+            return Err(IsolateError::Refused(bad_run_branch(dir, branch)).into());
+        }
+    }
+    if let Some(host) = req.remote_url.as_deref().and_then(credential_host) {
+        return Err(PrepareRefusal::CredentialInUrl { host });
+    }
+
+    let target = Target { channel, dir };
+    if let Some(reused) = target.resume(&full_branch).await? {
+        return Ok(reused);
+    }
+
+    let mut clone = vec!["git".to_owned(), "clone".to_owned(), "--quiet".to_owned()];
+    clone.push("--no-checkout".to_owned());
+    let source = match (&req.checkout, &req.remote_url) {
+        (Some(checkout), _) => {
+            clone.push("--no-hardlinks".to_owned());
+            checkout.display().to_string()
+        }
+        (None, Some(url)) => url.clone(),
+        (None, None) => return Err(PrepareRefusal::NoSource { repo: req.repo }),
+    };
+    clone.extend(["--".to_owned(), source, dir.to_owned()]);
+    let out = target
+        .exec("clone", clone, StdinFrom::Null, TRANSFER_TIMEOUT)
+        .await?;
+    if !out.ok() {
+        return Err(PrepareRefusal::CloneFailed {
+            repo: req.repo,
+            why: last_stderr_line(&out),
+        });
+    }
+
+    if let (Some(_), Some(url)) = (&req.checkout, &req.remote_url) {
+        target
+            .git_in_ok("remote set-url", &["remote", "set-url", "origin", url])
+            .await?;
+    }
+    let start = format!("refs/remotes/origin/{}", req.base_branch);
+    target
+        .git_in_ok(
+            "checkout",
+            &["checkout", "--quiet", "-B", &req.run_branch, &start, "--"],
+        )
+        .await?;
+    target
+        .git_in_ok("config", &["config", "remote.origin.pushurl", PUSH_REFUSED])
+        .await?;
+    let head = target
+        .run(
+            "rev-parse",
+            git_in(dir, &["rev-parse", "--verify", "HEAD"]),
+            StdinFrom::Null,
+            VERB_TIMEOUT,
+        )
+        .await?;
+    let base = head.stdout.trim().to_owned();
+    if base.len() != 40 || !base.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(PrepareRefusal::TargetGit {
+            verb: "rev-parse",
+            dir: dir.to_owned(),
+            stderr: format!(
+                "answered {:?}, not a full lowercase hash",
+                base.chars().take(80).collect::<String>()
+            ),
+        });
+    }
+    target
+        .git_in_ok("config", &["config", SEEDED_BASE_KEY, &base])
+        .await?;
     Ok(Seeded {
         base,
         reused: false,
@@ -526,6 +693,12 @@ impl Target<'_> {
             }
             _ => {}
         }
+        self.ensure_vacant().await?;
+        Ok(None)
+    }
+
+    /// [`PrepareRefusal::Occupied`] unless the directory is absent or empty (`ls -A`).
+    async fn ensure_vacant(&self) -> Result<(), PrepareRefusal> {
         let listing = self
             .exec(
                 "ls",
@@ -544,7 +717,40 @@ impl Target<'_> {
                 dir: self.dir.to_owned(),
             });
         }
-        Ok(None)
+        Ok(())
+    }
+
+    /// What a resumed clone leaves: `Some` for a marked clone that has the run branch (its own,
+    /// at the base the marker names), `None` for an absent or empty directory, a refusal for
+    /// anything else. Unlike [`probe`](Self::probe) it has no base to compare with: the
+    /// directory is the run's own, under [`RUNS_DIR`].
+    async fn resume(&self, full_branch: &str) -> Result<Option<Seeded>, PrepareRefusal> {
+        let marker = self.marker().await?;
+        match marker.code {
+            Some(0) => {
+                if self.has_ref(full_branch).await? {
+                    Ok(Some(Seeded {
+                        base: marker.stdout.trim().to_owned(),
+                        reused: true,
+                    }))
+                } else {
+                    Err(PrepareRefusal::NoRunBranch {
+                        dir: self.dir.to_owned(),
+                        branch: full_branch
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(full_branch)
+                            .to_owned(),
+                    })
+                }
+            }
+            Some(1) => Err(PrepareRefusal::Occupied {
+                dir: self.dir.to_owned(),
+            }),
+            _ => {
+                self.ensure_vacant().await?;
+                Ok(None)
+            }
+        }
     }
 
     /// `git --git-dir=<dir>/.git config --local --get htui.seededBase`: exit 0 with the base on

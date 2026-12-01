@@ -27,6 +27,9 @@
 //! MOD-131 M2 adds [`kinds`]: [`kinds::KindTargets`], a worker's docker and ssh targets behind one
 //! [`ops::TargetOps`] (P29).
 //!
+//! MOD-47 M3 adds [`enrolled`]: [`ops::ChannelTargets`] over an enrolled box's own disk, which
+//! clones from its checkout or remote and returns its run branch as a bundle through the store.
+//!
 //! MOD-131 M3 adds [`ssh_docker`]: [`ops::ChannelTargets`] over an ssh_docker host, a container
 //! per run on a remote machine's docker reached by ssh, the third side of [`kinds::KindTargets`]
 //! (P44).
@@ -34,6 +37,7 @@
 pub mod bundle;
 pub mod collect;
 pub mod docker;
+pub mod enrolled;
 pub mod enrolled_collect;
 pub mod isolate;
 pub mod kinds;
