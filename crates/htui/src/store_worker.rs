@@ -78,6 +78,7 @@ use crate::follow::{FOLLOW_POLL, Follower, Followers, HintBatch, HintGate};
 use crate::hand_written::{self, DocumentFormContext, HandText};
 use crate::hierarchy::{self, HierarchySnapshot, InferReport, MirrorAfterDelete, ScopeWrite};
 use crate::item_writes::{self, ItemDivergence, ItemFormContext, ItemWrite};
+use crate::live_relay::{LiveHeard, LiveLink, LiveSlot};
 use crate::memory::{self, MemoryDetail, MemoryWrite};
 use crate::owner_documents::{self, DocumentOwner};
 use crate::persona_import::PersonaImports;
@@ -1399,15 +1400,37 @@ struct HintSlot {
     tx: mpsc::UnboundedSender<Heard>,
     /// The running [`hints::listen`] task.
     task: Option<tokio::task::JoinHandle<()>>,
+    /// MOD-47 M4 D10: the live relay's task, started and stopped with the listener.
+    live: LiveSlot,
+    /// The loop's end of the relay's channel; held here so the loop's receiver never closes.
+    live_tx: mpsc::UnboundedSender<LiveHeard>,
 }
 
 impl HintSlot {
-    const fn new(enabled: bool, tx: mpsc::UnboundedSender<Heard>) -> Self {
+    fn new(
+        enabled: bool,
+        tx: mpsc::UnboundedSender<Heard>,
+        live_tx: mpsc::UnboundedSender<LiveHeard>,
+    ) -> Self {
         Self {
             enabled,
             tx,
             task: None,
+            live: LiveSlot::new(),
+            live_tx,
         }
+    }
+
+    /// Where the live relay stands, for Settings > Live relay (MOD-47 M4 D10).
+    #[allow(dead_code, reason = "read by the Settings section (MOD-47 M4 T6c)")]
+    pub(crate) fn live_link(&self) -> watch::Receiver<LiveLink> {
+        self.live.link()
+    }
+
+    /// Cuts the live relay's current wait short (MOD-47 M4 D10).
+    #[allow(dead_code, reason = "used by the Settings section (MOD-47 M4 T6c)")]
+    pub(crate) fn live_nudge(&self) -> Arc<tokio::sync::Notify> {
+        self.live.nudge()
     }
 
     /// (Re)starts the listener over `backend`'s server, when this worker keeps one and the
@@ -1422,13 +1445,19 @@ impl HintSlot {
                 self.tx.clone(),
                 hints::HINT_PROBE,
             )));
+            // MOD-47 M4 D10: the relay lives and dies with the listener.
+            self.live.start(pg.clone(), self.live_tx.clone());
         }
     }
 
     /// A slot that never starts a listener, for the tests that call `go_offline` directly.
     #[cfg(test)]
     fn off() -> Self {
-        Self::new(false, mpsc::unbounded_channel().0)
+        Self::new(
+            false,
+            mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
+        )
     }
 
     /// Aborts the listener, if one runs. Its `LISTEN` connection closes with its pool.
@@ -1436,6 +1465,7 @@ impl HintSlot {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.live.stop();
     }
 }
 

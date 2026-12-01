@@ -286,6 +286,16 @@ impl Followers {
             .collect()
     }
 
+    /// Every follower of `step`, as the `(origin, seq)` its frames go to (MOD-47 M4 D10).
+    #[must_use]
+    pub fn of_step(&self, step: StepId) -> Vec<(Origin, Seq)> {
+        self.by_origin
+            .iter()
+            .filter(|(_, follower)| follower.step == step)
+            .map(|(origin, follower)| (origin.clone(), follower.seq))
+            .collect()
+    }
+
     /// Forgets every follower's last status, so each one's next read sends (MOD-43 M2 P-FC 2):
     /// the listener (re)connected, and what moved meanwhile was not heard.
     pub fn forget_states(&mut self) {
@@ -352,6 +362,37 @@ mod tests {
     }
     fn seqs(rows: &[SessionEvent]) -> Vec<i32> {
         rows.iter().map(|row| row.seq).collect()
+    }
+
+    #[test]
+    fn of_step_lists_each_follower_of_the_step() {
+        let follower = |n: u128, seq: Seq| Follower {
+            seq,
+            step: step(n),
+            run: None,
+            next: 0,
+            above: BTreeMap::new(),
+            status: None,
+        };
+        let mut followers = Followers::default();
+        assert!(followers.of_step(step(1)).is_empty());
+        followers.start(Origin::App, follower(1, 4));
+        followers.start(
+            Origin::Tab(crate::ui::tabs::chat::ChatTab::ID),
+            follower(2, 5),
+        );
+        assert_eq!(followers.of_step(step(1)), [(Origin::App, 4)]);
+        assert_eq!(
+            followers.of_step(step(2)),
+            [(Origin::Tab(crate::ui::tabs::chat::ChatTab::ID), 5)]
+        );
+        assert!(followers.of_step(step(3)).is_empty());
+        // A second replay at the same origin replaces the follower, so the step moves with it.
+        followers.start(Origin::App, follower(2, 6));
+        let mut both = followers.of_step(step(2));
+        both.sort_by_key(|(_, seq)| *seq);
+        assert_eq!(both.len(), 2);
+        assert!(followers.of_step(step(1)).is_empty());
     }
 
     #[test]

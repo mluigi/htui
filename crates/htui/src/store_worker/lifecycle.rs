@@ -321,7 +321,9 @@ pub(crate) fn spawn_with_concepts(
         // MOD-43 M2 P7: the hint listener's channel and slot, the throttle, and the followed
         // steps. The slot keeps the sender, so `hints_rx` never closes while the loop lives.
         let (hints_tx, mut hints_rx) = mpsc::unbounded_channel();
-        let mut listener = HintSlot::new(hints, hints_tx);
+        // MOD-47 M4 D10: the live relay's channel, held by the same slot.
+        let (live_tx, mut live_rx) = mpsc::unbounded_channel();
+        let mut listener = HintSlot::new(hints, hints_tx, live_tx);
         let mut gate = HintGate::default();
         let mut followers = Followers::default();
         // The last `Heard::Lost` sentence, so a listener that keeps failing the same way warns
@@ -838,6 +840,20 @@ pub(crate) fn spawn_with_concepts(
                     }
                 }
 
+                // MOD-47 M4 D10: what the live relay heard. Nothing waits on it.
+                Some(heard) = live_rx.recv() => {
+                    hear_live(
+                        heard,
+                        &mut gate,
+                        &runs,
+                        &backend,
+                        &mut followers,
+                        &mut follow_poll,
+                        &tx,
+                    )
+                    .await;
+                }
+
                 // MOD-43 M2 P7: the throttle's trailing edge.
                 () = hint_deadline(gate.deadline()) => {
                     if let Some(batch) = gate.flush(tokio::time::Instant::now()) {
@@ -1256,6 +1272,60 @@ pub(super) async fn flush_hints(
     if backend.writable().is_some() {
         let woken = followers.woken_by(batch);
         wake(backend, followers, &woken, tx).await;
+    }
+}
+
+/// What the live relay heard (MOD-47 M4 D10), applied by the loop.
+///
+/// A delta goes unasked, as a [`StoreReply::StepLive`], to each follower of its step, and is
+/// dropped when nobody follows it. A permission notice is only a wake: it goes through the same
+/// throttle and flush as a NOTIFY hint, so the Runs pane, the waiting reads and the followers
+/// refresh exactly as they would on one. A (re)connect and a lag both catch the followers up from
+/// Postgres. A `Down` is logged at `debug` and nothing else: no error reaches a tab.
+pub(super) async fn hear_live(
+    heard: LiveHeard,
+    gate: &mut HintGate,
+    runs: &RunRuntime,
+    backend: &Backend,
+    followers: &mut Followers,
+    follow_poll: &mut tokio::time::Interval,
+    tx: &mpsc::UnboundedSender<ReplyEnvelope>,
+) {
+    match heard {
+        LiveHeard::Delta(delta) => {
+            for (origin, seq) in followers.of_step(delta.step_id) {
+                let _ = tx.send(ReplyEnvelope {
+                    seq,
+                    origin,
+                    reply: StoreReply::StepLive {
+                        step_id: delta.step_id,
+                        delta: delta.clone(),
+                    },
+                });
+            }
+        }
+        LiveHeard::Permission(notice) => {
+            let item = notice.item_id;
+            let run = notice.run_id;
+            // The `step_permission` insert is a `Rows` hint on NOTIFY; the step's own wake follows.
+            let hints = [
+                hints::Hint::Rows { item, run },
+                hints::Hint::Events {
+                    item,
+                    run,
+                    step: notice.step_id,
+                },
+            ];
+            for hint in hints {
+                if let Some(batch) = gate.heard(hint, tokio::time::Instant::now()) {
+                    flush_hints(&batch, runs, backend, followers, tx).await;
+                }
+            }
+        }
+        LiveHeard::Up | LiveHeard::Lagged(_) => {
+            catch_up(backend, followers, follow_poll, tx).await;
+        }
+        LiveHeard::Down(why) => tracing::debug!(%why, "live relay: not subscribed"),
     }
 }
 

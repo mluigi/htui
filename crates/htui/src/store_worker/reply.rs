@@ -77,6 +77,15 @@ pub enum StoreReply {
         /// Whether the step is still followed: `false` on the follow's last frame.
         live: bool,
     },
+    /// MOD-47 M4 D10: text the live relay heard for a followed step's open recorder row, unasked,
+    /// at the `(origin, seq)` of the `StepEvents` that opened its replay, like a
+    /// [`StoreReply::StepTail`] frame. Droppable: the flushed rows supersede it.
+    StepLive {
+        /// The followed step.
+        step_id: StepId,
+        /// The delta the replay shows as its pending tail.
+        delta: htui_core::model::LiveDelta,
+    },
     /// Answer to [`StoreRequest::PromptPreview`] (MOD-2 D102), from the deferred task's own task.
     ///
     /// Boxed for the reason [`StoreReply::Item`] is: it carries a whole assembled prompt — the

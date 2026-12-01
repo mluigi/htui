@@ -202,6 +202,7 @@ fn tool_scope() -> htui_orch::tools::ToolScope {
 }
 
 mod agent_requests;
+mod live_relay;
 mod loop_basics;
 mod offline;
 mod queue_requests;
