@@ -47,6 +47,7 @@ mod ssh_live;
 mod ssh_locator;
 mod ssh_probe;
 mod target_channel;
+mod target_channel_local;
 mod target_install;
 mod tool_archive;
 mod tool_manager;

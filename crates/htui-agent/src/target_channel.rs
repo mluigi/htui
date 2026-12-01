@@ -9,7 +9,8 @@
 //! from an offset; stdout is a tail or a fresh private file with a byte cap; stderr is always a
 //! tail; a deadline kills the command.
 //!
-//! Three implementations: [`StandInChannel`] (feature `test-support`), which runs the argv on
+//! Four implementations: [`LocalChannel`], which runs the argv on this box under its real `HOME`
+//! (an enrolled worker's own target); [`StandInChannel`] (feature `test-support`), which runs the argv on
 //! this box under a throwaway `home`; [`DockerChannel`](crate::docker::channel::DockerChannel)
 //! (MOD-44), which runs it in a container through `docker exec`; and
 //! [`SshChannel`](crate::ssh::channel::SshChannel) (MOD-131), which runs it on another machine
@@ -181,8 +182,11 @@ pub trait TargetChannel: Send + Sync + fmt::Debug {
     fn exec<'a>(&'a self, spec: &'a ExecSpec) -> ChannelFuture<'a, ExecOutput>;
 }
 
+mod local;
 mod remote;
 pub(crate) mod supervise;
+
+pub use local::LocalChannel;
 
 pub(crate) use remote::started;
 pub use remote::{KILL_SCRIPT, KILL_TIMEOUT, STARTED, strip_started};
