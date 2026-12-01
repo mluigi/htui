@@ -1902,7 +1902,7 @@ fn a_stale_delta_is_ignored() {
     delta(&mut tab, &shell, ids::STEP_PLAN, 0, 0, "older news");
     assert!(!shows(&tab, &shell, "old news"));
     assert!(!shows(&tab, &shell, "older news"));
-    assert!(tab.replay().expect("open").live.is_none());
+    assert!(tab.replay().expect("open").live_tail.is_none());
 }
 
 /// MOD-47 M4 T6b: `offset > len` drops the tail, and an offset-0 delta restores one; `offset <
@@ -1923,7 +1923,7 @@ fn a_gap_drops_the_tail_and_a_reset_restores_it() {
     assert!(!shows(&tab, &shell, "tail"));
     // Without a tail, a delta that does not start at 0 cannot start one.
     delta(&mut tab, &shell, ids::STEP_PLAN, 2, 6, "more");
-    assert!(tab.replay().expect("open").live.is_none());
+    assert!(tab.replay().expect("open").live_tail.is_none());
     // A reset restores it.
     delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "restored");
     assert!(shows(&tab, &shell, "restored"));
@@ -1971,7 +1971,7 @@ fn a_replay_that_is_not_following_ignores_deltas() {
     replay(&mut tab, &shell, two_rows());
     delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "nobody follows");
     assert!(!shows(&tab, &shell, "nobody follows"));
-    assert!(tab.replay().expect("open").live.is_none());
+    assert!(tab.replay().expect("open").live_tail.is_none());
     // No replay at all: nothing opens.
     let mut bare = live(&shell);
     delta(&mut bare, &shell, ids::STEP_PLAN, 2, 0, "nobody follows");
@@ -1985,7 +1985,7 @@ fn a_delta_for_another_step_is_ignored() {
     let mut tab = followed(&shell);
     delta(&mut tab, &shell, StepId::new(), 2, 0, "elsewhere");
     assert!(!shows(&tab, &shell, "elsewhere"));
-    assert!(tab.replay().expect("open").live.is_none());
+    assert!(tab.replay().expect("open").live_tail.is_none());
 }
 
 /// MOD-47 M4 T6b: the follow's last frame drops what was pending: the step rested, and rows are
@@ -2002,7 +2002,7 @@ fn the_end_of_the_follow_drops_the_tail() {
         "{:#?}",
         body_of(&tab, &shell)
     );
-    assert!(tab.replay().expect("open").live.is_none());
+    assert!(tab.replay().expect("open").live_tail.is_none());
     delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "after the end");
     assert!(!shows(&tab, &shell, "after the end"));
 }

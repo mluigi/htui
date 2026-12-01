@@ -225,7 +225,7 @@ pub struct ReplayState {
     pub following: bool,
     /// MOD-47 M4 T6b: the open recorder row's text the live relay heard, ahead of its flush
     /// (D3). At most one per replay; never in [`ReplayState::log`].
-    pub live: Option<LiveTail>,
+    pub live_tail: Option<LiveTail>,
 }
 
 /// The pending text of a followed step's open recorder row (MOD-47 M4 D3), as the live relay
@@ -258,14 +258,14 @@ impl ReplayState {
             missing: events.is_none(),
             log,
             following: false,
-            live: None,
+            live_tail: None,
         }
     }
 
     /// Puts the pending tail on the transcript.
     fn sync_tail(&mut self) {
         let tail = self
-            .live
+            .live_tail
             .as_ref()
             .map(|tail| (tail.text.as_str(), tail.thought));
         self.transcript.set_live_tail(tail);
@@ -296,7 +296,7 @@ impl ReplayState {
             thought: delta.thought,
             text: delta.text.clone(),
         };
-        match self.live.as_mut() {
+        match self.live_tail.as_mut() {
             Some(tail) if tail.base_seq == delta.base_seq => {
                 if offset <= tail.text.len() && tail.text.is_char_boundary(offset) {
                     tail.text.truncate(offset);
@@ -305,12 +305,12 @@ impl ReplayState {
                     tail.thought = delta.thought;
                 } else {
                     // A gap, or a cut inside a character: nothing to trust until a reset.
-                    self.live = None;
+                    self.live_tail = None;
                 }
             }
             Some(tail) if delta.base_seq < tail.base_seq => return,
-            Some(_) | None if offset == 0 => self.live = Some(fresh()),
-            Some(_) | None => self.live = None,
+            Some(_) | None if offset == 0 => self.live_tail = Some(fresh()),
+            Some(_) | None => self.live_tail = None,
         }
         self.sync_tail();
     }
@@ -353,14 +353,14 @@ impl ReplayState {
         }
         self.following = live;
         // The row the tail was the start of has flushed, or the follow ended: rows are the record.
-        let flushed = self.live.as_ref().is_some_and(|tail| {
+        let flushed = self.live_tail.as_ref().is_some_and(|tail| {
             self.log
                 .keys()
                 .next_back()
                 .is_some_and(|held| *held >= tail.base_seq)
         });
         if !live || flushed {
-            self.live = None;
+            self.live_tail = None;
         }
         self.sync_tail();
     }
@@ -374,7 +374,7 @@ impl ReplayState {
 fn replay_body(replay: &ReplayState) -> Option<&'static str> {
     if replay.missing {
         Some("this step is not on this box")
-    } else if replay.transcript.is_empty() && replay.live.is_none() {
+    } else if replay.transcript.is_empty() && replay.live_tail.is_none() {
         Some("this step recorded nothing")
     } else {
         None

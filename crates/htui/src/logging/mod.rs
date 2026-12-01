@@ -449,7 +449,33 @@ pub fn parse_filter(directive: &str) -> Result<EnvFilter, LoggingError> {
     if directive.trim().is_empty() {
         return Err(refuse("it is empty".to_owned()));
     }
-    EnvFilter::try_new(directive).map_err(|err| refuse(one_line(&err.to_string())))
+    EnvFilter::try_new(directive)
+        .map(without_handshake_records)
+        .map_err(|err| refuse(one_line(&err.to_string())))
+}
+
+/// MOD-47 M4 A2: the one directive every filter htui builds ends with, whatever the user sets.
+/// tungstenite logs the handshake request, `Authorization` header included, at `trace`
+/// (`tungstenite::handshake::client`), and that header holds a live-relay ticket or an enrolled
+/// worker's long-lived key.
+pub(crate) const HANDSHAKE_OFF: &str = "tungstenite::handshake=off";
+
+/// `filter` with [`HANDSHAKE_OFF`] added last: a more specific target than any a user writes
+/// beats a bare `trace`, and one written for exactly that target is replaced.
+pub(crate) fn without_handshake_records(filter: EnvFilter) -> EnvFilter {
+    filter.add_directive(
+        HANDSHAKE_OFF
+            .parse()
+            .expect("HANDSHAKE_OFF is a valid filter directive"),
+    )
+}
+
+/// The filter of the headless commands (`htui server`, `htui worker`): `HTUI_LOG_FILTER`, or
+/// `info`, always without the handshake records.
+pub(crate) fn env_filter() -> EnvFilter {
+    without_handshake_records(
+        EnvFilter::try_from_env(FILTER_VAR).unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER)),
+    )
 }
 
 /// `text` with every run of whitespace, line breaks included, as one space.
@@ -817,6 +843,55 @@ mod tests {
     /// `LevelFilter::current()` (its `tracing-log` feature, on by default), so a run-time filter
     /// reaches them with nothing of htui's own; this pins it. `LevelFilter::current()` is the
     /// widest over every live subscriber, so only a raise is certain while other tests run.
+    /// MOD-47 M4 A2: tungstenite traces the handshake request, `Authorization` header and all; no
+    /// filter a user sets keeps that target, at startup or after a reload, and the headless
+    /// commands' filter drops it too. Other targets are as the user set them.
+    #[test]
+    fn a_user_filter_of_trace_still_drops_the_handshake_target() {
+        let handshake = "tungstenite::handshake::client";
+        let logging = Logging::build(Startup {
+            file: None,
+            filter: Some("trace".to_owned()),
+        })
+        .expect("built");
+        let emit = |logging: &Logging| {
+            under(logging, || {
+                tracing::trace!(target: "tungstenite::handshake::client", "Request: secret");
+                tracing::trace!(target: "tungstenite::protocol", "frame");
+            });
+        };
+        emit(&logging);
+        assert_eq!(texts(&logging), ["frame"], "startup, {handshake}");
+
+        // The last asks for nothing but the handshake target: it still gets nothing.
+        for (directive, kept) in [
+            ("trace", vec!["frame"]),
+            ("tungstenite=trace", vec!["frame"]),
+            ("tungstenite::handshake=trace", Vec::new()),
+        ] {
+            let logging = Logging::build(Startup::default()).expect("built");
+            logging.control().set_filter(directive).expect("valid");
+            emit(&logging);
+            assert_eq!(texts(&logging), kept, "{directive}");
+        }
+
+        // The headless commands' filter, over the same event.
+        use tracing_subscriber::Layer as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let buffer = LogBuffer::new();
+        let subscriber = tracing_subscriber::registry().with(
+            MemoryLayer::new(buffer.clone()).with_filter(super::without_handshake_records(
+                tracing_subscriber::EnvFilter::new("trace"),
+            )),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(target: "tungstenite::handshake::client", "Request: secret");
+            tracing::trace!(target: "tungstenite::protocol", "frame");
+        });
+        let lines: Vec<String> = buffer.since(0).lines.into_iter().map(|l| l.text).collect();
+        assert_eq!(lines, ["frame"]);
+    }
+
     #[test]
     fn a_reload_raises_the_log_crates_level() {
         let logging = Logging::build(Startup::default()).expect("built");

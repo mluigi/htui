@@ -930,8 +930,8 @@ fn init_stderr_tracing(log: Option<&Path>) -> Result<(), ServerExit> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let filter = tracing_subscriber::EnvFilter::try_from_env("HTUI_LOG_FILTER")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // MOD-47 M4 A2: whatever `HTUI_LOG_FILTER` says, never the handshake request's headers.
+    let filter = crate::logging::env_filter();
     let fmt_layer = if let Some(path) = log {
         let file = std::fs::OpenOptions::new()
             .create(true)
