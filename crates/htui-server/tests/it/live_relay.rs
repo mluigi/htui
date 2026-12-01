@@ -18,9 +18,10 @@ use htui_core::store::{
 };
 use htui_server::{
     ClientFrame, LIVE_HUB_CAPACITY, LIVE_MAX_SUBSCRIBERS, LIVE_WS_PATH, LiveConnectError,
-    LiveConnection, LiveEvent, LivePermission, LiveServerFrame, LiveTicket, PROTOCOL_MAX_HEADER,
-    PROTOCOL_MIN_HEADER, RpcResult, ServerFrame, ServerState, WorkerRpc, connect_live,
-    generate_enrolment_token, generate_live_ticket, generate_worker_key, router, serve, sha256_hex,
+    LiveConnection, LiveEvent, LiveHub, LivePermission, LiveServerFrame, LiveTicket,
+    PROTOCOL_MAX_HEADER, PROTOCOL_MIN_HEADER, RpcResult, ServerFrame, ServerState, WorkerRpc,
+    connect_live, generate_enrolment_token, generate_live_ticket, generate_worker_key, router,
+    serve, sha256_hex,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -43,10 +44,15 @@ struct Server {
 
 impl Server {
     async fn start(store: &MemStore) -> Self {
+        Self::start_with(store, LiveHub::new()).await
+    }
+
+    async fn start_with(store: &MemStore, live: LiveHub) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let shutdown = CancellationToken::new();
         let state = ServerState::new(store.clone())
+            .with_live_hub(live)
             .with_shutdown(shutdown.clone())
             .with_revocation_check_interval(Duration::from_secs(30));
         let app = router(state.clone());
@@ -372,7 +378,7 @@ async fn a_valid_ticket_subscribes_and_gets_hello() {
     let server = Server::start(&store).await;
     let mut sub = subscribe(&server, &store, box_id).await;
     assert_eq!(server.state.live.subscriber_count(), 1);
-    // The keepalive path: a Ping the subscriber sends is answered, the connection stays open.
+    // Nothing is relayed to a subscriber that has not asked for anything.
     expect_silence(&mut sub).await;
     drop(sub);
     server.stop().await;
@@ -711,4 +717,83 @@ async fn shutdown_closes_live_sessions() {
         .expect("the session ends");
     assert!(closed.is_none(), "{closed:?}");
     server.task.await.expect("server task");
+}
+
+/// A raw subscriber past its Hello: it reads and writes frames by hand, so the test controls
+/// exactly what the server hears from it.
+async fn raw_subscriber(server: &Server, store: &MemStore, box_id: BoxId) -> Ws {
+    let ticket = mint(store, box_id, 60).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(live_request(server.addr, Some(ticket.as_str()), (1, 1)))
+            .await
+            .expect("connect");
+    let hello = ws.next().await.expect("a frame").expect("ok");
+    assert!(matches!(hello, Message::Text(_)), "the Hello frame");
+    ws
+}
+
+async fn subscribers_settle_at(server: &Server, want: usize, within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while Instant::now() < until {
+        if server.state.live.subscriber_count() == want {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.state.live.subscriber_count() == want
+}
+
+#[tokio::test]
+async fn a_silent_subscriber_is_dropped_and_its_slot_freed() {
+    let store = MemStore::demo();
+    let box_id = store.boxes().await.expect("boxes")[0].row.id;
+    let idle = Duration::from_millis(300);
+    let server = Server::start_with(&store, LiveHub::new().with_idle_limit(idle)).await;
+    // Neither of these ever reads again after the Hello; only the second one writes.
+    let _silent = raw_subscriber(&server, &store, box_id).await;
+    let mut talking = raw_subscriber(&server, &store, box_id).await;
+    assert_eq!(server.state.live.subscriber_count(), 2);
+
+    // The talker pings well inside the limit for more than twice the limit.
+    let until = Instant::now() + idle * 3;
+    let mut seq = 0_u64;
+    while Instant::now() < until {
+        let ping = format!(r#"{{"Ping":{{"seq":{seq}}}}}"#);
+        talking
+            .send(Message::Text(ping.into()))
+            .await
+            .expect("ping");
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        subscribers_settle_at(&server, 1, WAIT).await,
+        "the silent subscriber's slot is freed, the talking one keeps its own"
+    );
+    drop(talking);
+    assert!(subscribers_settle_at(&server, 0, WAIT).await);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_server_answers_a_subscriber_ping_with_a_pong() {
+    let store = MemStore::demo();
+    let box_id = store.boxes().await.expect("boxes")[0].row.id;
+    let server = Server::start(&store).await;
+    let mut ws = raw_subscriber(&server, &store, box_id).await;
+    ws.send(Message::Text(r#"{"Ping":{"seq":7}}"#.into()))
+        .await
+        .expect("ping");
+    let answer = tokio::time::timeout(WAIT, async {
+        loop {
+            let Message::Text(text) = ws.next().await.expect("a frame").expect("ok") else {
+                continue;
+            };
+            return serde_json::from_str::<LiveServerFrame>(text.as_str()).expect("live frame");
+        }
+    })
+    .await
+    .expect("an answer in time");
+    assert_eq!(answer, LiveServerFrame::Pong { seq: 7 });
+    server.stop().await;
 }

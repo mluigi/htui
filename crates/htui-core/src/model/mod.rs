@@ -341,10 +341,10 @@ pub use run::{
 pub use scope::{PromptScope, Scope};
 pub use server::{
     AuthenticatedWorker, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenRecord,
-    NewEnrolmentToken, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN, enrolment_field_nul,
-    enrolment_hostname_empty, enrolment_token_consumed, enrolment_token_expired,
-    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
-    negotiate_protocol, validate_enrol_request,
+    NewEnrolmentToken, WORKER_LIVE_PROTOCOL_MIN, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN,
+    enrolment_field_nul, enrolment_hostname_empty, enrolment_token_consumed,
+    enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
+    is_sha256_hex, negotiate_protocol, validate_enrol_request,
 };
 pub use skill::{
     Activation, Attachment, Binding, BindingChange, BindingKey, BindingKind, BindingLevel,

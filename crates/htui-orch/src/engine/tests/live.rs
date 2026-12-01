@@ -146,28 +146,62 @@ async fn a_walked_step_offers_its_text_through_the_stores_sink() {
     );
 }
 
-/// A store with no sink (the default): the same walk offers nothing and stores the same text.
-#[tokio::test(start_paused = true)]
-async fn no_sink_no_offer() {
+/// The stored rows of the `prd` step after a walk, as (kind, seq, payload), with the store's
+/// sink set to `sink`.
+/// `detach` takes the sink away again before the walk.
+async fn walked_rows(sink: Option<Arc<Capture>>, detach: bool) -> Vec<(EventKind, i32, Value)> {
     let harness = Harness::new().await;
     feat_3_with_prd_ungated(&harness).await;
     harness.orch.script("prd", 1, writes_prd("the prd"));
-    let capture = Arc::new(Capture::default());
-    harness.orch.store.set_live_sink(Some(capture.clone()));
-    harness.orch.store.set_live_sink(None);
-
+    harness
+        .orch
+        .store
+        .set_live_sink(sink.map(|sink| sink as Arc<dyn LiveSink>));
+    if detach {
+        harness.orch.store.set_live_sink(None);
+    }
     let Ok(CommandOutcome::Started { run, .. }) = harness.dispatch(start_feat_3()).await else {
         panic!("the walk started");
     };
-
     let (_, log) = prd_log(&harness.orch, run).await;
-    let row = log
-        .iter()
-        .find(|row| row.kind == EventKind::AssistantText)
-        .expect("the step stored its text");
-    assert_eq!(text_of(row), chunked_text());
+    // The session-started row carries a random session id; every other row is deterministic.
+    log.iter()
+        .map(|row| {
+            let payload = if row.kind == EventKind::Other {
+                Value::Null
+            } else {
+                row.payload.clone()
+            };
+            (row.kind, row.seq, payload)
+        })
+        .collect()
+}
+
+/// A store with no sink (the default): the same walk stores the same rows as one with a sink,
+/// and a sink that is taken away again hears nothing.
+#[tokio::test(start_paused = true)]
+async fn no_sink_no_offer() {
+    let capture = Arc::new(Capture::default());
+    let with_sink = walked_rows(Some(capture.clone()), false).await;
     assert!(
-        capture.deltas().is_empty(),
-        "nothing is offered without a sink"
+        !capture.deltas().is_empty(),
+        "the walk with a sink offers text, so the comparison below is not vacuous"
+    );
+    assert!(
+        with_sink
+            .iter()
+            .any(|(kind, ..)| *kind == EventKind::AssistantText),
+        "the step stored its text"
+    );
+
+    let removed = Arc::new(Capture::default());
+    let without_sink = walked_rows(Some(removed.clone()), true).await;
+    assert_eq!(
+        without_sink, with_sink,
+        "a sink changes nothing a walk stores"
+    );
+    assert!(
+        removed.deltas().is_empty(),
+        "a removed sink is never offered"
     );
 }

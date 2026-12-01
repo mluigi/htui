@@ -103,6 +103,13 @@ impl<S> ServerState<S> {
         self
     }
 
+    /// Replaces the live relay hub, for example one with a shorter idle limit or verdict TTL.
+    #[must_use]
+    pub fn with_live_hub(mut self, live: LiveHub) -> Self {
+        self.live = live;
+        self
+    }
+
     /// Overrides the server's accepted worker protocol version range (`min..=max`).
     #[must_use]
     pub fn with_protocol_range(mut self, min: u16, max: u16) -> Self {

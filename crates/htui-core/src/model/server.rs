@@ -18,6 +18,10 @@ pub const WORKER_PROTOCOL_MIN: u16 = 1;
 ///   connection negotiated at 2 (N-1: against a version 1 server it sends none).
 pub const WORKER_PROTOCOL_MAX: u16 = 2;
 
+/// The first worker protocol version whose server accepts `ClientFrame::Live` and whose client
+/// sends it (MOD-47 M4 D4). A session negotiated below it carries no live frame in either direction.
+pub const WORKER_LIVE_PROTOCOL_MIN: u16 = 2;
+
 /// Negotiates the highest mutually supported protocol version between a worker and the server.
 ///
 /// Returns `None` when the ranges do not overlap or either range is inverted (`min > max`).

@@ -5,7 +5,7 @@ use core::fmt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use crate::ws_server::WS_MAX_MESSAGE_BYTES;
@@ -13,7 +13,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use http::Request;
 use htui_core::model::{
     BoxId, LIVE_DELTA_MAX_TEXT, LiveDelta, LiveSink, SessionEvent, StepId, UserId,
-    WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN, WorkerCredentialId,
+    WORKER_LIVE_PROTOCOL_MIN, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN, WorkerCredentialId,
 };
 use htui_core::store::{StepFence, StoreError};
 use rustls::{ClientConfig, RootCertStore};
@@ -57,8 +57,9 @@ const LIVE_PUMP_QUEUE_CAP: usize = 256;
 const LIVE_PUMP_MAX_STEPS: usize = 256;
 /// Most text one step's merged delta holds before it is replaced by the newest.
 const LIVE_PUMP_MAX_PENDING_TEXT: usize = 1 << 20;
-/// The first worker protocol version whose server accepts [`ClientFrame::Live`] (D4).
-const LIVE_FRAME_MIN_PROTOCOL: u16 = 2;
+/// Live frames the writer holds ahead of the wire: a second queue, apart from the RPC and
+/// heartbeat one, so a delta is never queued ahead of an RPC (D5). A full queue drops the frame.
+const LIVE_OUT_QUEUE_CAP: usize = 16;
 pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Configuration for [`crate::RemoteWorkerStore::connect`].
@@ -323,6 +324,9 @@ pub(crate) struct RemoteClientInner {
     negotiated: AtomicU16,
     /// The live delta pump's front (D5).
     live: Arc<LivePump>,
+    /// The writer's live queue, kept across reconnects; the writer drains it only while the RPC
+    /// queue is empty.
+    live_out: mpsc::Sender<LiveDelta>,
     /// How many times the supervisor has reopened the link after a drop (not the first connect).
     reconnects: AtomicU64,
     buffered_events: AtomicUsize,
@@ -368,6 +372,8 @@ impl RemoteClientInner {
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<ClientFrame>(OUTBOUND_QUEUE_CAP);
         let (live_tx, live_rx) = mpsc::channel::<LiveDelta>(LIVE_PUMP_QUEUE_CAP);
+        let (live_out, live_out_rx) = mpsc::channel::<LiveDelta>(LIVE_OUT_QUEUE_CAP);
+        let first_version = hello.protocol_version;
         let negotiated = AtomicU16::new(hello.protocol_version);
         let buffer = EventBuffer::new(config.max_buffered_events, config.max_buffered_bytes);
         let inner = Arc::new(Self {
@@ -378,6 +384,7 @@ impl RemoteClientInner {
             connected: AtomicBool::new(true),
             negotiated,
             live: Arc::new(LivePump { tx: live_tx }),
+            live_out,
             reconnects: AtomicU64::new(0),
             buffered_events: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
@@ -395,7 +402,13 @@ impl RemoteClientInner {
             live_rx,
             inner.shutdown_token.clone(),
         ));
-        let handle = tokio::spawn(run_supervisor(inner.clone(), ws_stream, outbound_rx));
+        let handle = tokio::spawn(run_supervisor(
+            inner.clone(),
+            ws_stream,
+            outbound_rx,
+            live_out_rx,
+            first_version,
+        ));
         *inner
             .supervisor
             .lock()
@@ -425,20 +438,17 @@ impl RemoteClientInner {
     }
 
     /// Queues one live frame when the link is up, negotiated v2 or later and not closed; a full
-    /// outbound queue drops it. Never waits, never buffers, never retries.
+    /// live queue drops it. Never waits, never buffers, never retries. The check here only spares
+    /// the queue: the writer decides again against the version of the connection it writes to.
     pub(crate) fn try_send_live(&self, delta: LiveDelta) -> bool {
         if !self.connected.load(Ordering::Acquire)
-            || self.negotiated.load(Ordering::Acquire) < LIVE_FRAME_MIN_PROTOCOL
+            || self.negotiated.load(Ordering::Acquire) < WORKER_LIVE_PROTOCOL_MIN
             || self.revoked_token.is_cancelled()
             || self.shutdown_token.is_cancelled()
         {
             return false;
         }
-        let guard = self
-            .outbound_tx
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().is_some_and(|tx| queue_live(tx, delta))
+        queue_live(&self.live_out, delta)
     }
 
     /// Sends `delta` in frames of at most [`LIVE_DELTA_MAX_TEXT`], cutting at char boundaries;
@@ -850,8 +860,8 @@ impl LiveSink for LivePump {
 }
 
 /// Queues one live frame on `tx` without waiting; a full queue drops it.
-fn queue_live(tx: &mpsc::Sender<ClientFrame>, delta: LiveDelta) -> bool {
-    tx.try_send(ClientFrame::Live(delta)).is_ok()
+fn queue_live(tx: &mpsc::Sender<LiveDelta>, delta: LiveDelta) -> bool {
+    tx.try_send(delta).is_ok()
 }
 
 /// The deltas the pump holds between two sends: at most one per step.
@@ -937,13 +947,15 @@ async fn run_supervisor(
     inner: Arc<RemoteClientInner>,
     initial_ws: WsConn,
     initial_rx: mpsc::Receiver<ClientFrame>,
+    mut live_rx: mpsc::Receiver<LiveDelta>,
+    first_version: u16,
 ) {
-    let mut current = Some((initial_ws, initial_rx));
+    let mut current = Some((initial_ws, initial_rx, first_version));
     let mut backoff = inner.config.reconnect_base.max(Duration::from_millis(10));
 
     loop {
-        if let Some((ws, rx)) = current.take() {
-            let outcome = drive_connection(&inner, ws, rx).await;
+        if let Some((ws, rx, version)) = current.take() {
+            let outcome = drive_connection(&inner, ws, rx, &mut live_rx, version).await;
             inner.connected.store(false, Ordering::Release);
             *inner
                 .outbound_tx
@@ -989,7 +1001,8 @@ async fn run_supervisor(
                     inner_drain.wake_notify.notify_one();
                 });
 
-                let outcome = drive_connection(&inner, ws, rx).await;
+                let outcome =
+                    drive_connection(&inner, ws, rx, &mut live_rx, hello.protocol_version).await;
                 inner.connected.store(false, Ordering::Release);
                 *inner
                     .outbound_tx
@@ -1025,11 +1038,18 @@ enum DriveExit {
     Shutdown,
 }
 
+/// Drives one connection. `version` is what this connection negotiated: a live frame is written
+/// only when it is at least [`WORKER_LIVE_PROTOCOL_MIN`], and only while the RPC queue is empty.
 async fn drive_connection(
     inner: &RemoteClientInner,
     ws: WsConn,
     mut outbound_rx: mpsc::Receiver<ClientFrame>,
+    live_rx: &mut mpsc::Receiver<LiveDelta>,
+    version: u16,
 ) -> DriveExit {
+    // What an earlier connection left queued is stale: a consumer discards a gapped tail anyway.
+    while live_rx.try_recv().is_ok() {}
+    let live_ok = version >= WORKER_LIVE_PROTOCOL_MIN;
     let (mut sink, mut stream) = ws.split();
     let pong_timeout = inner.config.request_timeout.max(Duration::from_secs(1));
     let mut ping_interval = tokio::time::interval(KEEPALIVE_INTERVAL.min(pong_timeout));
@@ -1077,6 +1097,22 @@ async fn drive_connection(
                     }
                     Err(err) => {
                         tracing::error!(%err, "failed to serialize WS client frame");
+                    }
+                }
+            }
+            // After the RPC queue: a live frame is never written while an RPC waits.
+            Some(delta) = live_rx.recv(), if outbound_rx.is_empty() => {
+                if !live_ok {
+                    continue;
+                }
+                match serde_json::to_string(&ClientFrame::Live(delta)) {
+                    Ok(txt) => {
+                        if sink.send(Message::Text(txt.into())).await.is_err() {
+                            return DriveExit::Disconnected;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(%err, "failed to serialize WS live frame");
                     }
                 }
             }
@@ -1128,12 +1164,12 @@ async fn establish_connection(
     let mut req: Request<()> = ws_uri
         .into_client_request()
         .map_err(|err| RemoteConnectError::Transport(err.to_string()))?;
-    req.headers_mut().insert(
-        http::header::AUTHORIZATION,
-        format!("Bearer {}", config.worker_key.as_str())
-            .parse()
-            .map_err(|err| RemoteConnectError::Transport(format!("auth header: {err}")))?,
-    );
+    // The header text is wiped when it drops; the `HeaderValue` copy is marked sensitive.
+    let bearer = Zeroizing::new(format!("Bearer {}", config.worker_key.as_str()));
+    let mut auth = http::HeaderValue::from_str(bearer.as_str())
+        .map_err(|err| RemoteConnectError::Transport(format!("auth header: {err}")))?;
+    auth.set_sensitive(true);
+    req.headers_mut().insert(http::header::AUTHORIZATION, auth);
     req.headers_mut().insert(
         PROTOCOL_MIN_HEADER,
         config
@@ -1253,8 +1289,17 @@ fn build_ws_uri(server_url: &Url) -> Result<String, RemoteConnectError> {
     Ok(url.into())
 }
 
+/// The connector for the system roots alone (no extra CA): built once, since loading the native
+/// roots reads files and every live connect attempt asks for it.
+static DEFAULT_CONNECTOR: OnceLock<Connector> = OnceLock::new();
+
 pub(crate) fn build_tls_connector(ca_cert: Option<&Path>) -> Result<Connector, RemoteConnectError> {
     install_crypto_provider();
+    if ca_cert.is_none()
+        && let Some(cached) = DEFAULT_CONNECTOR.get()
+    {
+        return Ok(cached.clone());
+    }
     let mut roots = RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     // A bad `SSL_CERT_FILE` leaves no roots; name why at debug (no secret is in these errors).
@@ -1287,7 +1332,11 @@ pub(crate) fn build_tls_connector(ca_cert: Option<&Path>) -> Result<Connector, R
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Connector::Rustls(Arc::new(cfg)))
+    let connector = Connector::Rustls(Arc::new(cfg));
+    if ca_cert.is_none() {
+        let _ = DEFAULT_CONNECTOR.set(connector.clone());
+    }
+    Ok(connector)
 }
 
 #[cfg(test)]
@@ -1379,12 +1428,12 @@ mod tests {
 
     #[test]
     fn a_full_outbound_queue_drops_the_frame_and_keeps_what_is_queued() {
-        let (tx, mut rx) = mpsc::channel::<ClientFrame>(1);
+        let (tx, mut rx) = mpsc::channel::<LiveDelta>(1);
         let step = StepId::new();
         assert!(queue_live(&tx, delta(step, 1, 0, "first")));
         assert!(!queue_live(&tx, delta(step, 1, 5, "second")));
         match rx.try_recv() {
-            Ok(ClientFrame::Live(got)) => assert_eq!(got.text, "first"),
+            Ok(got) => assert_eq!(got.text, "first"),
             other => panic!("expected the first frame, got {other:?}"),
         }
         assert!(rx.try_recv().is_err(), "the dropped frame is gone");

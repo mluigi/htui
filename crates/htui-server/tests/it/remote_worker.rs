@@ -778,6 +778,8 @@ async fn wait_disconnected(remote: &RemoteWorkerStore) {
 struct Seen {
     live: usize,
     requests: usize,
+    /// Live frames that arrived after the first request frame.
+    live_after_request: usize,
 }
 
 /// A bare WebSocket endpoint that greets with `protocol_version`, answers every request `true`
@@ -816,7 +818,13 @@ fn spawn_spy(
                 while let Some(Ok(msg)) = ws.next().await {
                     let Message::Text(text) = msg else { continue };
                     match serde_json::from_str::<ClientFrame>(text.as_str()) {
-                        Ok(ClientFrame::Live(_)) => seen.lock().unwrap().live += 1,
+                        Ok(ClientFrame::Live(_)) => {
+                            let mut seen = seen.lock().unwrap();
+                            seen.live += 1;
+                            if seen.requests > 0 {
+                                seen.live_after_request += 1;
+                            }
+                        }
                         Ok(ClientFrame::Request { id, .. }) => {
                             seen.lock().unwrap().requests += 1;
                             let reply = ServerFrame::Response {
@@ -1108,8 +1116,15 @@ async fn a_full_outbound_queue_drops_deltas_not_rpcs() {
         .expect("the RPC is not starved")
         .expect("join");
     assert!(touched.expect("the RPC was queued, not dropped"));
-    let live = seen.lock().unwrap().live;
+    let (live, after_request) = {
+        let seen = seen.lock().unwrap();
+        (seen.live, seen.live_after_request)
+    };
     assert!(live > 0, "deltas reached the endpoint before the stall");
+    assert!(
+        after_request > 0,
+        "the RPC overtook the deltas still queued: it is never behind a delta"
+    );
     assert!(
         live < rounds * 256,
         "a full queue dropped some deltas: {live} of {}",

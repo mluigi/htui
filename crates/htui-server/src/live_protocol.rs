@@ -42,9 +42,15 @@ pub const LIVE_HUB_CAPACITY: usize = 256;
 /// Most subscribers one server serves at once.
 pub const LIVE_MAX_SUBSCRIBERS: usize = 64;
 
-/// How long a connection may stay silent before it counts as dead: the server answers every
-/// keepalive ping, so three missed intervals mean the peer is gone.
-const SILENCE_LIMIT: Duration = Duration::from_secs(KEEPALIVE_INTERVAL.as_secs() * 3);
+/// How long a live connection may stay silent before it counts as dead, in either direction: the
+/// subscriber pings every keepalive interval and the server answers each ping, so three missed
+/// intervals mean the peer is gone. The server drops a subscriber session that sends nothing for
+/// this long; the client drops a connection that hears nothing for this long.
+pub const LIVE_IDLE_LIMIT: Duration = Duration::from_secs(KEEPALIVE_INTERVAL.as_secs() * 3);
+
+/// Most characters of a 426 body kept in a [`LiveConnectError::ProtocolMismatch`]: the body comes
+/// from whatever host the URL setting names and ends up in a status line.
+const MISMATCH_BODY_MAX_CHARS: usize = 200;
 
 /// A permission the server served for a worker: a wake, not the permission itself (D1). The TUI
 /// still reads the `step_permission` row and answers through its own DSN.
@@ -192,6 +198,15 @@ impl fmt::Debug for LiveConnection {
     }
 }
 
+/// `body` as text with control characters dropped, cut to [`MISMATCH_BODY_MAX_CHARS`].
+fn bounded_body(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MISMATCH_BODY_MAX_CHARS)
+        .collect()
+}
+
 fn map_connect_err(err: tokio_tungstenite::tungstenite::Error) -> LiveConnectError {
     use tokio_tungstenite::tungstenite::Error;
     match err {
@@ -202,7 +217,7 @@ fn map_connect_err(err: tokio_tungstenite::tungstenite::Error) -> LiveConnectErr
                 426 => LiveConnectError::ProtocolMismatch(
                     resp.body()
                         .as_ref()
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .map(|b| bounded_body(b))
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "426 Upgrade Required".to_owned()),
                 ),
@@ -234,8 +249,9 @@ pub async fn connect_live(
         .as_str()
         .into_client_request()
         .map_err(|err| LiveConnectError::Transport(err.to_string()))?;
-    let mut auth: http::HeaderValue = format!("Bearer {}", ticket.as_str())
-        .parse()
+    // The header text is wiped when it drops; the `HeaderValue` copy is marked sensitive.
+    let bearer = Zeroizing::new(format!("Bearer {}", ticket.as_str()));
+    let mut auth = http::HeaderValue::from_str(bearer.as_str())
         .map_err(|_| LiveConnectError::Transport("auth header is not valid".to_owned()))?;
     auth.set_sensitive(true);
     let headers = req.headers_mut();
@@ -368,7 +384,7 @@ impl LiveConnection {
                     }
                 }
                 _ = self.keepalive.tick() => {
-                    if self.last_heard.elapsed() > SILENCE_LIMIT {
+                    if self.last_heard.elapsed() > LIVE_IDLE_LIMIT {
                         return Some(Err(self.fail(
                             LiveConnectError::Transport("live connection went silent".to_owned()),
                         )));
@@ -685,5 +701,15 @@ mod tests {
             serde_json::from_str::<LiveSubscriberFrame>(&json).expect("de"),
             ping
         );
+    }
+
+    #[test]
+    fn a_426_body_is_cut_and_stripped_of_control_characters() {
+        let body = format!("bad\x1b[31m\n{}", "x".repeat(500));
+        let got = bounded_body(body.as_bytes());
+        assert_eq!(got.chars().count(), MISMATCH_BODY_MAX_CHARS);
+        assert!(got.starts_with("bad[31m"), "{got}");
+        assert!(!got.chars().any(char::is_control));
+        assert_eq!(bounded_body(b"\n\x07"), "");
     }
 }

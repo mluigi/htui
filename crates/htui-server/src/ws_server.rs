@@ -294,7 +294,7 @@ async fn handle_ws_session<S>(
     let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPCS));
     let mut next_permit: Option<OwnedSemaphorePermit> = None;
     let mut workers: JoinSet<()> = JoinSet::new();
-    let live_gate = LiveGate::new();
+    let live_gate = LiveGate::new(state.live.verdict_ttl());
 
     let check_interval = state
         .revocation_check_interval
@@ -358,7 +358,7 @@ async fn handle_ws_session<S>(
                             }
                             ClientFrame::Live(delta) => {
                                 // No RPC permit: the permit stays for the next frame.
-                                live_gate.relay(&state, &authed, protocol_version, delta, &mut workers);
+                                live_gate.publish_delta(&state, &authed, protocol_version, delta, &mut workers);
                             }
                             ClientFrame::Request { id, op } => {
                                 let Some(permit) = next_permit.take() else {

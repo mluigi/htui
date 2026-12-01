@@ -158,7 +158,7 @@ async fn deleting_the_box_deletes_its_tickets() {
         .fetch_one(&db.pool)
         .await
         .expect("count");
-    assert_eq!(left, 1, "only the other box's ticket is left");
+    assert_eq!(left, 1, "only this box's ticket is left");
     db.drop_db().await;
 }
 
