@@ -6,7 +6,8 @@ single source of truth (`R-ID-3`); the server process stores no local database s
 
 This document covers Milestones 1 and 2 (server core, single-use enrolment, revocable box-scoped
 credentials, and the versioned WebSocket worker protocol) and Milestone 3 (an enrolled box as a
-runnable target; see [Enrolled targets](#enrolled-targets-milestone-3)).
+runnable target; see [Enrolled targets](#enrolled-targets-milestone-3)), and Milestone 4 (an optional
+live relay to the TUI; see [Live relay](#live-relay-milestone-4)).
 
 ## Running `htui server`
 
@@ -219,6 +220,69 @@ step below goes through Postgres and `htui server`.
   running and connected.
 - The target reads `unreachable` after a revoke: enrol the box again with a new token.
 
+## Live relay (Milestone 4)
+
+The live relay is an optional, fail-open second path from `htui server` to the TUI. The TUI already
+learns of new rows from Postgres `NOTIFY` and its follow poll; the relay adds text before it is
+durable. It carries two kinds of event and nothing else:
+
+- **Text deltas** of an enrolled worker's open recorder row (assistant or thought text), before the
+  row is flushed to Postgres. A delta is droppable and superseded by the flushed rows; it is scrubbed
+  as the durable rows are, and carries only the stable prefix of the open row.
+- **Permission notices**, published by the server when it serves a worker's permission request. A
+  notice is only a wake: the TUI still reads the `step_permission` row and answers through its own
+  DSN.
+
+Only enrolled boxes emit. A worker on a DSN and the TUI's own runs never do.
+
+### Turning it on
+
+In the TUI open **Settings > Live relay** and set the server's base URL (the same URL workers enrol
+against, for example `https://htui-ctl.example.com:7433`). An empty value is off. Plain `http://` is
+accepted for loopback hosts only; the URL has no path, user info, query or fragment. The section's
+status row shows whether the link is off, connecting, up or down and why; nothing else in the TUI
+reports it.
+
+### How the TUI authenticates
+
+For each connect attempt the TUI mints a single-use ticket (`htui_lt_...`, 60 seconds) by writing
+its SHA-256 hash through its own Postgres DSN, then connects to `GET /v1/live` with the raw ticket in
+`Authorization: Bearer ...` (never in the URL). The server redeems the hash against the Postgres it
+already uses, so it needs no new setting. An unknown, used or expired ticket is refused with
+`401`. Every subscriber receives every event: the ticket proves its holder can read the whole database
+already.
+
+A reverse proxy must pass the WebSocket upgrade on `/v1/live` as it does on `/v1/ws`.
+
+### Private CAs
+
+The TUI validates `https://` with the platform's native roots. `SSL_CERT_FILE` or `SSL_CERT_DIR` in
+the TUI's environment **replace** those roots; they do not add to them. Point them at a bundle that
+holds the public roots plus the private CA. A path that cannot be read leaves no roots, and every
+handshake then fails as an unknown issuer.
+
+### Fail-open behaviour
+
+The relay never shows an error in a tab. If the URL is empty, the machine is no registered box, the
+server is down or a ticket is refused, the TUI carries on with `NOTIFY` and its poll as before. After
+a failure it retries with a backoff from 1 second to 60 seconds, with jitter, reading the URL again
+before each attempt. When a subscription opens, or the TUI fell behind the server's buffer, the TUI
+catches up from Postgres.
+
+### Worker protocol 2 and the N-1 rule
+
+The worker protocol goes to 2 (minimum stays 1); version 2 only means the server accepts a worker's
+`Live` frames. A version 2 worker enrols, authenticates and connects to a Milestone 3 server at
+protocol 1 and sends no deltas there. A Milestone 3 worker on a version 2 server works unchanged: it
+sends no deltas, and its permission notices are still published.
+
+### Troubleshooting
+
+- `unauthorized`: the TUI and the server use different Postgres databases, or the ticket was
+  already used or its 60 seconds lapsed (the TTL is counted by Postgres, not by either clock).
+- `protocol mismatch`: the server and the TUI share no live protocol version; upgrade the older one.
+- `too many subscribers`: the server serves at most 64 live subscribers; close other TUIs.
+
 ## Exit codes
 
 - `0`: clean shutdown (`SIGINT`/`SIGTERM`) or management command succeeded.
@@ -234,7 +298,8 @@ step below goes through Postgres and `htui server`.
   (`/v1/enroll`), bearer verification (`/v1/whoami`), CLI management verbs, key storage, versioned
   WebSocket worker RPC protocol (`/v1/ws` + `N-1` negotiation), `RemoteWorkerStore` + disconnect
   buffering/self-fencing, active-session revocation, `htui_hint` wake bridge, and `--enrolled` mode.
-- **M3 (current):** `TargetKind::Enrolled` orchestration routing: the worker's self-probe, queued runs
+- **M3:** `TargetKind::Enrolled` orchestration routing: the worker's self-probe, queued runs
   claimed by the enrolled worker on the hint, the clone from the box's checkout or `remote_url`, the
   branch returned as a bundle through Postgres and collected on the person's box.
-- **M4 (follow-on):** optional fail-open TUI live-relay WebSocket.
+- **M4 (current):** the optional fail-open live relay: worker text deltas and permission notices
+  pushed to the TUI over `/v1/live`, worker protocol 2.
