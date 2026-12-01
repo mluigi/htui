@@ -1176,7 +1176,7 @@ where
 /// A ninth list beside [`CASES`], [`READ_CASES`], [`WORKER_LOG_CASES`], [`ACTIVITY_CASES`],
 /// [`INDEXER_LEASE_CASES`] and the rest, for the reason the indexer lease list is one: these cases
 /// need a bound `enrolled` target, which no [`WriteStore`] verb creates (only
-/// [`ServerStore::redeem_enrolment_token`] does), and `local_target` is a [`WorkerStore`] read.
+/// `ServerStore::redeem_enrolment_token` does), and `local_target` is a `WorkerStore` read.
 /// Each case writes, so [`run_all_enrolled_targets`] builds a fresh store per case.
 pub const ENROLLED_TARGET_CASES: &[&str] = &[
     "box_target_of_an_enrolled_box_is_its_enrolled_target",
