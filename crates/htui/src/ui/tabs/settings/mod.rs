@@ -21,6 +21,8 @@ pub mod component_catalogue;
 pub mod connection;
 pub mod hierarchy;
 pub mod kinds;
+/// The live relay settings section (MOD-47 M4 D9).
+pub mod live_relay;
 /// The logging section (MOD-122).
 pub mod logging;
 /// A project's memory pane, opened from Settings › Hierarchy (MOD-163 D20).
@@ -63,6 +65,7 @@ pub use component_catalogue::ComponentCatalogueSection;
 pub use connection::ConnectionSection;
 pub use hierarchy::HierarchySection;
 pub use kinds::KindsSection;
+pub use live_relay::LiveRelaySection;
 pub use logging::LoggingSection;
 pub use personas::PersonasSection;
 pub use project_types::ProjectTypesSection;

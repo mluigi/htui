@@ -69,6 +69,7 @@ const fn context_position(context: Context) -> usize {
         Context::Choice => 56,
         Context::Answer => 57,
         Context::Compose => 58,
+        Context::SettingsLiveRelay => 59,
     }
 }
 
@@ -79,7 +80,8 @@ fn every_context_is_listed_once_in_all() {
     // MOD-117 M1 D14: `settings.catalogue`, after `settings.logging`, 57.
     // MOD-44 M3 P43: `settings.targets`, after `settings.catalogue`, 58.
     // MOD-118 M3 D16: `compose`, after `answer`, 59.
-    assert_eq!(Context::ALL.len(), 59);
+    // MOD-47 M4 T6c: `settings.live_relay`, appended after `compose`, 60.
+    assert_eq!(Context::ALL.len(), 60);
     for (index, context) in Context::ALL.iter().enumerate() {
         assert_eq!(
             context_position(*context),
@@ -1271,6 +1273,11 @@ fn context_tables_and_headings() {
         (Context::Choice, "choice", "Choice"),
         (Context::Answer, "answer", "Answer"),
         (Context::Compose, "compose", "New item / requirement"),
+        (
+            Context::SettingsLiveRelay,
+            "settings.live_relay",
+            "Live relay",
+        ),
     ];
     assert_eq!(table.len(), Context::ALL.len());
     for (context, name, heading) in table {
@@ -1292,6 +1299,8 @@ fn context_tables_and_headings() {
     assert!(Context::SettingsCatalogue.is_view() && !Context::SettingsCatalogue.is_shared());
     // MOD-44 M3 P43: the Targets section is a view.
     assert!(Context::SettingsTargets.is_view() && !Context::SettingsTargets.is_shared());
+    // MOD-47 M4 T6c: the Live relay section is a view.
+    assert!(Context::SettingsLiveRelay.is_view() && !Context::SettingsLiveRelay.is_shared());
     // MOD-163 D22: the Hierarchy memory pane is a view.
     assert!(Context::SettingsMemory.is_view() && !Context::SettingsMemory.is_shared());
     // MOD-147 M3 D9: the Hierarchy owner documents pane is a view.

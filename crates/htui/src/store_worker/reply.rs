@@ -365,6 +365,12 @@ pub enum StoreReply {
     /// The answer to [`StoreRequest::QdrantOldUrlCheck`]: whether this box's keyring holds the
     /// retired Qdrant URL (MOD-158 R1, C-M2).
     QdrantOldUrl(bool),
+    /// The answer to every Settings > Live relay request that read or wrote (MOD-47 M4 D9); the
+    /// store loop stamps the relay's link into it.
+    LiveRelay(crate::live_relay_settings::LiveRelaySnapshot),
+    /// A relay URL compare-and-set found the row changed: the snapshot now, so the section takes
+    /// the new token from it (MOD-47 M4 D9).
+    LiveRelayStale(Box<crate::live_relay_settings::LiveRelaySnapshot>),
     /// The answer to [`StoreRequest::ProbeQdrant`] (MOD-160 D9): what a model-free look at this
     /// process's Qdrant says. `None` when nothing was probed: offline, no concepts runtime (the
     /// harness), or `--demo`. Carries no key: each sentence is a settings or a probe sentence.

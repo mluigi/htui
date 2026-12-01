@@ -3,7 +3,7 @@ source: crates/htui/tests/it/component_catalogue.rs
 expression: frame
 ---
 Graphics   ¹Workspaces  ²Backlog  ³Skills  ⁴Settings  ⁵Chat  ⁶Logs              0 waiting ·  ?  keys
-╭‹ Connection  Qdrant  Boxes  Personas  Secrets  Queue  Project types  Logging  Catalogue  Targets ╮
+╭‹ Qdrant  Boxes  Personas  Secrets  Queue  Project types  Logging  Catalogue  Targets  Live relay ╮
 │▌bundled only · no published URL set · r1 · updated today                                         │
 │ database                                                                                         │
 │ MySQL · mysql · mysql:8.4 · :3306 · bundled                                                      │

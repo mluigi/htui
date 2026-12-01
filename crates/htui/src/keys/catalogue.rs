@@ -193,6 +193,9 @@ pub enum Context {
     /// with MOD-119, a new item) is described, rewritten and reviewed in: its size keys, the
     /// scope picker and the review's verbs.
     Compose,
+    /// `[settings.live_relay]`: the Live relay section (no own action; overrides only; MOD-47 M4
+    /// T6c). Appended last, so no other context's position moved.
+    SettingsLiveRelay,
 }
 
 impl Context {
@@ -258,6 +261,7 @@ impl Context {
         Self::Choice,
         Self::Answer,
         Self::Compose,
+        Self::SettingsLiveRelay,
     ];
 
     /// The TOML table name: `global`, `overlay`, `list`, ..., `settings.agents`, `concepts`.
@@ -323,6 +327,7 @@ impl Context {
             Self::Choice => "choice",
             Self::Answer => "answer",
             Self::Compose => "compose",
+            Self::SettingsLiveRelay => "settings.live_relay",
         }
     }
 
@@ -390,6 +395,7 @@ impl Context {
             Self::Choice => "Choice",
             Self::Answer => "Answer",
             Self::Compose => "New item / requirement",
+            Self::SettingsLiveRelay => "Live relay",
         }
     }
 
@@ -445,6 +451,7 @@ impl Context {
                 | Self::Picker
                 | Self::Leave
                 | Self::Compose
+                | Self::SettingsLiveRelay
         )
     }
 

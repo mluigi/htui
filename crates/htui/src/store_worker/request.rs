@@ -1396,6 +1396,23 @@ pub enum StoreRequest {
     /// launch's status-line notice and nothing else: no row, no key. Answered with
     /// [`StoreReply::QdrantOldUrl`].
     QdrantOldUrlCheck,
+    /// Settings > Live relay's read (MOD-47 M4 D9): the `live_relay_url` row and this TUI's relay
+    /// link. Answered with [`StoreReply::LiveRelay`].
+    LiveRelayInfo,
+    /// MOD-47 M4 D9: the database-wide relay URL, compare-and-set. `expected: None` means "I
+    /// expect no row". Answered with [`StoreReply::LiveRelay`], or [`StoreReply::LiveRelayStale`]
+    /// on a miss.
+    SetLiveRelayUrl {
+        /// The URL, already checked by D9.
+        url: htui_core::model::LiveRelayUrl,
+        /// The row's token as the section read it, or `None` for no row.
+        expected: Option<DateTime<Utc>>,
+    },
+    /// MOD-47 M4 D9: removes the URL row whose token is `expected`, for every box.
+    ClearLiveRelayUrl {
+        /// The row's token as the section read it.
+        expected: DateTime<Utc>,
+    },
     // MOD-10 milestone 4: Settings > Secrets.
     /// The keyring rows of `Settings > Secrets` (D2). Answered with [`StoreReply::Secrets`].
     SecretsInfo,
@@ -1910,6 +1927,14 @@ impl StoreRequest {
         crate::qdrant_settings_info::REQUEST_NAMES.contains(&self.name())
     }
 
+    /// Whether this is one of the Settings > Live relay requests
+    /// ([`REQUEST_NAMES`](crate::live_relay_settings::REQUEST_NAMES)), served by
+    /// `live_relay_settings` (MOD-47 M4 D9); pinned to the variants by its test.
+    #[must_use]
+    pub fn is_live_relay(&self) -> bool {
+        crate::live_relay_settings::REQUEST_NAMES.contains(&self.name())
+    }
+
     /// MOD-160 D5: whether this request writes or clears the database-wide `qdrant_url` row, after
     /// which the loop tells the concepts index to read its `search_concepts` offer again.
     #[must_use]
@@ -2108,6 +2133,10 @@ impl StoreRequest {
             Self::AdoptOldQdrantUrl => "adopt_old_qdrant_url",
             Self::DiscardOldQdrantUrl => "discard_old_qdrant_url",
             Self::QdrantOldUrlCheck => "qdrant_old_url_check",
+            // The three of `live_relay_settings::REQUEST_NAMES`, in that order (MOD-47 M4 D9).
+            Self::LiveRelayInfo => "live_relay_info",
+            Self::SetLiveRelayUrl { .. } => "set_live_relay_url",
+            Self::ClearLiveRelayUrl { .. } => "clear_live_relay_url",
             // The five of `secrets_settings::REQUEST_NAMES`, in that order, then the checks and
             // the scope write (MOD-10 M4).
             Self::SecretsInfo => "secrets_info",

@@ -1,0 +1,7 @@
+---
+source: crates/htui/tests/it/live_relay_settings.rs
+expression: frame
+---
+▌Server URL  https://relay.example:7433
+             speeds up enrolled boxes only; Postgres stays the source of truth
+ Status      live since 09:36

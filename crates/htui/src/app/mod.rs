@@ -20,8 +20,8 @@ use crate::ui::overlay::{
 };
 use crate::ui::tabs::settings::{
     AgentsSection, BoxesSection, ComponentCatalogueSection, ConnectionSection, HierarchySection,
-    KindsSection, LoggingSection, PersonasSection, ProjectTypesSection, PromptSection,
-    QdrantSection, QueueSection, SecretsSection, TargetsSection,
+    KindsSection, LiveRelaySection, LoggingSection, PersonasSection, ProjectTypesSection,
+    PromptSection, QdrantSection, QueueSection, SecretsSection, TargetsSection,
 };
 use crate::ui::tabs::{BacklogTab, ChatTab, LogsTab, SettingsTab, SkillsTab, WorkspacesTab};
 
@@ -99,6 +99,8 @@ pub fn register_all(app: &mut App) {
         Box::new(ComponentCatalogueSection::new()),
         // Last (MOD-44 M3, P37): appending moves no existing section's line.
         Box::new(TargetsSection::new()),
+        // Last (MOD-47 M4 T6c, D9): appending moves no existing section's line.
+        Box::new(LiveRelaySection::new()),
     ])));
     app.register_tab(Box::new(ChatTab::new()));
     // Last (MOD-122 D4): `6` since MOD-118 M1 D14 removed the Requirements tab. The buffer is

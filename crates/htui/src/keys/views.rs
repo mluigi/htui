@@ -604,6 +604,16 @@ pub const QDRANT_BROWSE: Stack<'static> = Stack::new(&[
     GLOBAL,
 ]);
 
+/// Settings > Live relay, browsing (MOD-47 M4 T6c): the URL row's edit and clear, and the re-read.
+pub const LIVE_RELAY_BROWSE: Stack<'static> = Stack::new(&[
+    Layer::view(Context::SettingsLiveRelay, &[]),
+    SETTINGS,
+    Layer::only(Context::Common, &[Act::Edit, Act::Clear, Act::Reload]),
+    LIST,
+    HISTORY,
+    GLOBAL,
+]);
+
 /// Settings > Qdrant, the clear question.
 pub const QDRANT_CONFIRM: Stack<'static> =
     Stack::new(&[Layer::view(Context::SettingsQdrant, &[]), CONFIRM, MODAL]);
@@ -1929,6 +1939,7 @@ mod tests {
         source!("ui/tabs/settings/qdrant.rs"),
         source!("ui/tabs/settings/queue.rs"),
         source!("ui/tabs/settings/project_types.rs"),
+        source!("ui/tabs/settings/live_relay.rs"),
         source!("ui/tabs/settings/logging.rs"),
         source!("ui/tabs/settings/component_catalogue.rs"),
         source!("ui/tabs/settings/targets.rs"),
@@ -2083,6 +2094,7 @@ mod tests {
         CONNECTION_CONFIRM,
         QDRANT_BROWSE,
         QDRANT_CONFIRM,
+        LIVE_RELAY_BROWSE,
         BOXES_BROWSE,
         BOXES_EDITOR,
         BOXES_EXECUTOR,
@@ -2195,6 +2207,7 @@ mod tests {
         ("PROMPT_BROWSE", &[SETTINGS_TAB_RS]),
         ("CONNECTION_BROWSE", &[SETTINGS_TAB_RS]),
         ("QDRANT_BROWSE", &[SETTINGS_TAB_RS]),
+        ("LIVE_RELAY_BROWSE", &[SETTINGS_TAB_RS]),
         ("BOXES_BROWSE", &[SETTINGS_TAB_RS]),
         ("BOXES_TOOLS", &[SETTINGS_TAB_RS]),
         ("BOXES_CONSENT", &[SETTINGS_TAB_RS]),

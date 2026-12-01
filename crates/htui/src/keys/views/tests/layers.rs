@@ -158,7 +158,8 @@ fn every_view_layer_comes_first_and_every_modal_stack_ends_modal() {
     // MOD-154 D8: Backlog's status request review modal, 129.
     // MOD-131 M4 P60: Settings › Targets' agents list and install question, 131.
     // MOD-145 P21: the Hierarchy archive question, 132.
-    assert_eq!(views.len(), 132);
+    // MOD-47 M4 T6c: Settings › Live relay's browse, 133.
+    assert_eq!(views.len(), 133);
     for &&(phrase, stack) in &views {
         let first = stack.layers()[0];
         assert!(first.inherits(), "{phrase}: layer 0 is not a view layer");

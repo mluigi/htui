@@ -812,6 +812,13 @@ async fn try_serve(backend: &Backend, request: &StoreRequest) -> StoreResult<Sto
         | StoreRequest::QdrantOldUrlCheck => {
             crate::qdrant_settings_info::serve(backend, request).await?
         }
+        // The three `Settings > Live relay` requests ([`StoreRequest::is_live_relay`]), or-ed like the
+        // Qdrant ones: the loop stamps the relay's link into the reply (MOD-47 M4 D9).
+        StoreRequest::LiveRelayInfo
+        | StoreRequest::SetLiveRelayUrl { .. }
+        | StoreRequest::ClearLiveRelayUrl { .. } => {
+            crate::live_relay_settings::serve(backend, request).await?
+        }
         // The five keyring requests of `Settings > Secrets`, or-ed for the reason the arms above
         // are (MOD-15 M3 plan F-12; MOD-10 M4 D2). They need no loop state, so the loop's
         // `other => try_serve` serves them too: the loop, the harness and `--demo` agree.
@@ -1422,13 +1429,11 @@ impl HintSlot {
     }
 
     /// Where the live relay stands, for Settings > Live relay (MOD-47 M4 D10).
-    #[allow(dead_code, reason = "read by the Settings section (MOD-47 M4 T6c)")]
     pub(crate) fn live_link(&self) -> watch::Receiver<LiveLink> {
         self.live.link()
     }
 
     /// Cuts the live relay's current wait short (MOD-47 M4 D10).
-    #[allow(dead_code, reason = "used by the Settings section (MOD-47 M4 T6c)")]
     pub(crate) fn live_nudge(&self) -> Arc<tokio::sync::Notify> {
         self.live.nudge()
     }

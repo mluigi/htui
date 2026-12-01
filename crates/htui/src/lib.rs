@@ -32,6 +32,7 @@ pub mod hierarchy;
 pub mod item_writes;
 pub mod keys;
 pub mod live_relay;
+pub mod live_relay_settings;
 pub mod logging;
 pub mod mcp_cmd;
 pub mod mcp_search;

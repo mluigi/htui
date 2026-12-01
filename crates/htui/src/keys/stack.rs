@@ -474,6 +474,8 @@ pub static DECLARED: &[(&str, Stack<'static>)] = &[
         "in the Hierarchy archive question",
         views::HIERARCHY_ARCHIVE,
     ),
+    // MOD-47 M4 T6c: Settings › Live relay's browse, appended likewise.
+    ("in Settings > Live relay", views::LIVE_RELAY_BROWSE),
 ];
 
 impl Keys {
@@ -588,7 +590,8 @@ mod tests {
         // MOD-154 D8: Backlog's status request review modal, 136.
         // MOD-131 M4 P60: Settings › Targets' agents list and install question, 138.
         // MOD-145 P21: the Hierarchy archive question, 139.
-        assert_eq!(DECLARED.len(), 139);
+        // MOD-47 M4 T6c: Settings › Live relay's browse, 140.
+        assert_eq!(DECLARED.len(), 140);
         assert_eq!(
             DECLARED[54],
             (

@@ -399,3 +399,35 @@ fn queue_settings_requests_are_named_as_request_names_lists_them() {
         queue_settings::REQUEST_NAMES
     );
 }
+
+/// MOD-47 M4 T6c: the three live relay requests are named exactly as
+/// `live_relay_settings::REQUEST_NAMES` lists them, and `is_live_relay` picks only them.
+#[test]
+fn live_relay_requests_are_named_as_live_relay_settings_lists_them() {
+    let url = htui_core::model::LiveRelayUrl::parse("https://relay.example").expect("a URL");
+    let requests = [
+        StoreRequest::LiveRelayInfo,
+        StoreRequest::SetLiveRelayUrl {
+            url,
+            expected: None,
+        },
+        StoreRequest::ClearLiveRelayUrl {
+            expected: Utc::now(),
+        },
+    ];
+    assert_eq!(
+        requests.each_ref().map(StoreRequest::name),
+        [
+            "live_relay_info",
+            "set_live_relay_url",
+            "clear_live_relay_url"
+        ]
+    );
+    assert_eq!(
+        requests.each_ref().map(StoreRequest::name),
+        crate::live_relay_settings::REQUEST_NAMES
+    );
+    assert!(requests.iter().all(StoreRequest::is_live_relay));
+    assert!(!StoreRequest::QdrantInfo.is_live_relay());
+    assert!(!StoreRequest::BoxInfo.is_live_relay());
+}

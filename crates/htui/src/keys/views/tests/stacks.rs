@@ -52,6 +52,12 @@ fn the_view_stacks_resolve_as_designed() {
     assert_eq!(resolve(AGENTS_FORM, "enter"), [Act::FieldSubmit]);
     assert_eq!(resolve(AGENTS_FORM, "ctrl-right"), []);
     assert_eq!(resolve(QUEUE_BROWSE, "enter"), [Act::Edit]);
+    // MOD-47 M4 T6c: Settings > Live relay edits, clears and re-reads; `Enter` is no default here.
+    assert_eq!(resolve(LIVE_RELAY_BROWSE, "e"), [Act::Edit]);
+    assert_eq!(resolve(LIVE_RELAY_BROWSE, "c"), [Act::Clear]);
+    assert_eq!(resolve(LIVE_RELAY_BROWSE, "r"), [Act::Reload]);
+    assert_eq!(resolve(LIVE_RELAY_BROWSE, "l"), [Act::NextSection]);
+    assert_eq!(resolve(LIVE_RELAY_BROWSE, "enter"), []);
     assert_eq!(resolve(PROJECT_TYPES_BROWSE, "j"), [Act::ListDown]);
     assert_eq!(resolve(PROJECT_TYPES_BROWSE, "k"), [Act::ListUp]);
     assert_eq!(resolve(PROJECT_TYPES_BROWSE, "l"), [Act::NextSection]);

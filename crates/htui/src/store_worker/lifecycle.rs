@@ -773,7 +773,7 @@ pub(crate) fn spawn_with_concepts(
                                 concepts.url_changed();
                             }
                             match served {
-                                Ok(reply) => reply,
+                                Ok(reply) => stamp_live_link(&listener, other, reply),
                                 Err(err) => failed_for(other, &err),
                             }
                         }
@@ -1277,6 +1277,33 @@ pub(super) async fn flush_hints(
 
 /// What the live relay heard (MOD-47 M4 D10), applied by the loop.
 ///
+/// MOD-47 M4 D10: a Settings > Live relay reply leaves with the relay's link as it stands now, and
+/// an applied set or clear cuts the relay's current wait short, so a new URL is tried at once.
+/// Any other reply is returned as it is.
+fn stamp_live_link(listener: &HintSlot, request: &StoreRequest, reply: StoreReply) -> StoreReply {
+    if !request.is_live_relay() {
+        return reply;
+    }
+    let link = listener.live_link().borrow().clone();
+    match reply {
+        StoreReply::LiveRelay(mut snapshot) => {
+            snapshot.link = link;
+            if matches!(
+                request,
+                StoreRequest::SetLiveRelayUrl { .. } | StoreRequest::ClearLiveRelayUrl { .. }
+            ) {
+                listener.live_nudge().notify_one();
+            }
+            StoreReply::LiveRelay(snapshot)
+        }
+        StoreReply::LiveRelayStale(mut snapshot) => {
+            snapshot.link = link;
+            StoreReply::LiveRelayStale(snapshot)
+        }
+        other => other,
+    }
+}
+
 /// A delta goes unasked, as a [`StoreReply::StepLive`], to each follower of its step, and is
 /// dropped when nobody follows it. A permission notice is only a wake: it goes through the same
 /// throttle and flush as a NOTIFY hint, so the Runs pane, the waiting reads and the followers
