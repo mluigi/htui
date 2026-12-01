@@ -16,6 +16,8 @@ mod draft;
 mod index_changes;
 mod indexer_lease;
 mod latest_runs;
+mod live_relay_url;
+mod live_ticket;
 mod memory_neighbours;
 mod read;
 mod relay;

@@ -8,10 +8,10 @@ use std::str::FromStr as _;
 use chrono::{DateTime, Utc};
 use htui_core::model::{
     AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId,
-    EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily, RunId, StepId, TargetId, UserId,
-    WorkerCredentialId, box_target_names, enrolment_token_consumed, enrolment_token_expired,
-    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
-    validate_enrol_request,
+    EnrolmentTokenRecord, Executor, LiveTicketRedeemed, NewEnrolmentToken, OsFamily, RunId, StepId,
+    TargetId, UserId, WorkerCredentialId, box_target_names, enrolment_token_consumed,
+    enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
+    is_sha256_hex, validate_enrol_request,
 };
 use htui_core::store::{Result, ServerStore, StoreError};
 use sqlx::{Connection as _, Row as _};
@@ -266,6 +266,10 @@ impl ServerStore for PgStore {
             last_used_at: None,
             revoked_at: None,
         })
+    }
+
+    async fn redeem_live_ticket(&self, ticket_hash: &str) -> Result<Option<LiveTicketRedeemed>> {
+        self.redeem_live_ticket_impl(ticket_hash).await
     }
 
     async fn authenticate_worker(

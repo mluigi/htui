@@ -7,7 +7,9 @@ use htui_core::model::{
     NewEnrolmentToken, OsFamily,
 };
 use htui_core::store::StoreError;
-use htui_core::store::server::conformance::{SERVER_CASES, run_server_case};
+use htui_core::store::server::conformance::{
+    LIVE_TICKET_CASES, SERVER_CASES, run_live_ticket_case, run_server_case,
+};
 use htui_core::store::{ServerStore, WriteStore};
 use htui_store::testkit as common;
 
@@ -19,6 +21,18 @@ async fn server_cases_pass_on_pg() {
             return;
         };
         Box::pin(run_server_case(name, &db.store)).await;
+        db.drop_db().await;
+    }
+}
+
+/// MOD-47 M4 T2: the live relay ticket cases, each over a fresh database.
+#[tokio::test]
+async fn live_ticket_cases_pass_on_pg() {
+    for name in LIVE_TICKET_CASES {
+        let Some(db) = Box::pin(common::fresh_db()).await else {
+            return;
+        };
+        Box::pin(run_live_ticket_case(name, &db.store)).await;
         db.drop_db().await;
     }
 }
