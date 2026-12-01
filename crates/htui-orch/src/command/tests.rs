@@ -1631,7 +1631,8 @@ fn start_enabled_is_the_law() {
 }
 
 /// MOD-132 M3 P3: `collect_enabled` is `Engine::collect_run`'s guard, moved: a local run is
-/// refused as not driven; a driven run is admitted only `awaiting_approval` with its
+/// refused as not driven unless a `collect` stage row says it is staged (MOD-47 M3 D2); a staged
+/// run is admitted only `awaiting_approval` with its
 /// `collect` stage row `awaiting_approval`, and refused with its status otherwise.
 #[test]
 fn collect_enabled_is_collect_runs_guard() {
@@ -1668,7 +1669,17 @@ fn collect_enabled_is_collect_runs_guard() {
         collect_enabled(&driven, &parked).is_ok(),
         "parked at collect"
     );
-    assert_eq!(why(collect_enabled(&local, &parked)), not_driven());
+    assert!(
+        collect_enabled(&local, &parked).is_ok(),
+        "a collect stage row says it is staged, whatever the box ids (MOD-47 M3 D2)"
+    );
+    for rows in [Vec::new(), vec![stage(PREPARE_KEY, StepStatus::Done)]] {
+        assert_eq!(
+            why(collect_enabled(&local, &rows)),
+            not_driven(),
+            "a local run has no collect stage row"
+        );
+    }
     for status in [RunStatus::Queued, RunStatus::Running, RunStatus::Done] {
         let mut walking = driven.clone();
         walking.status = status;

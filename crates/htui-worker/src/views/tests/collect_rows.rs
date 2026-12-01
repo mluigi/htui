@@ -114,7 +114,9 @@ fn a_collect_row_is_since_the_stage_rows_last_change() {
 }
 
 /// MOD-132 M3 P6: the `collect` verdict is `collect_enabled`'s: a driven run parked at
-/// `collect` asks nothing yet; a local run and a walking one carry the engine's sentence.
+/// `collect` asks nothing yet; a local run (no `collect` stage row) and a walking one carry the
+/// engine's sentence, and a staged run the same box holds (an enrolled worker's) is as collectable
+/// as a driven one (MOD-47 M3 D2).
 #[test]
 fn verdicts_collect_refuses_a_local_run_and_a_walking_run() {
     let parked = collect_parked();
@@ -122,8 +124,16 @@ fn verdicts_collect_refuses_a_local_run_and_a_walking_run() {
     let collect = |candidate: &WaitingCandidate| verdict(candidate).runs[&run].collect.clone();
     assert_eq!(collect(&parked), Ok(CollectAsk::default()));
 
-    let mut local = parked.clone();
-    local.runs[0].0.executing_box_id = Some(local.runs[0].0.target_box_id);
+    let mut staged = parked.clone();
+    staged.runs[0].0.executing_box_id = Some(staged.runs[0].0.target_box_id);
+    assert_eq!(
+        collect(&staged),
+        Ok(CollectAsk::default()),
+        "the collect stage row says it is staged, whatever the box ids"
+    );
+
+    let mut local = staged.clone();
+    local.runs[0].1.clear();
     assert_eq!(
         collect(&local),
         Err(format!(
