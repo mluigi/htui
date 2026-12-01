@@ -118,9 +118,24 @@ fn is_commit_hash(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The sentence for a bundle hash column that is not lowercase hex of the right length.
+/// The longest value a refusal sentence echoes back: what a worker sent is untrusted text.
+const ECHOED_CHARS: usize = 64;
+
+/// `value` cut to [`ECHOED_CHARS`] characters, with an ellipsis when it was longer.
+fn echoed(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut head: String = chars.by_ref().take(ECHOED_CHARS).collect();
+    if chars.next().is_some() {
+        head.push('\u{2026}');
+    }
+    head
+}
+
+/// The sentence for a bundle hash column that is not lowercase hex of the right length. The
+/// echoed `value` is cut to 64 characters.
 #[must_use]
 pub fn collect_bundle_bad_hash(column: &str, value: &str) -> String {
+    let value = echoed(value);
     format!(
         "run_collect_bundle.{column} `{value}` is not the lowercase hex digest it must be \
          (40 characters for a commit, 64 for the bundle's sha256)"
@@ -137,6 +152,7 @@ pub fn collect_bundle_too_large(size: u64, cap: u64) -> String {
 /// branch has nothing past its base.
 #[must_use]
 pub fn collect_bundle_marker_mismatch(size: u64, tip: &str, base: &str) -> String {
+    let (tip, base) = (echoed(tip), echoed(base));
     format!(
         "a branch bundle is empty exactly when its tip equals its base, and this one has {size} \
          bytes with tip {tip} and base {base}"
@@ -210,6 +226,31 @@ mod tests {
             announce(ENROLLED_BUNDLE_CAP, TIP, BASE, &sha).refusal(),
             None
         );
+    }
+
+    #[test]
+    fn a_refusal_echoes_at_most_64_characters_of_what_was_sent() {
+        let long = "x".repeat(10_000);
+        let sha = "ab".repeat(32);
+        for refusal in [
+            announce(10, &long, BASE, &sha).refusal(),
+            announce(10, TIP, &long, &sha).refusal(),
+            announce(10, TIP, BASE, &long).refusal(),
+        ] {
+            let sentence = refusal.expect("a bad hash is refused");
+            assert!(sentence.len() < 400, "{} bytes", sentence.len());
+            assert!(sentence.contains(&format!("{}\u{2026}", "x".repeat(64))));
+            assert!(!sentence.contains(&"x".repeat(65)));
+        }
+        let wide = "é".repeat(100);
+        let sentence = collect_bundle_bad_hash("tip", &wide);
+        assert!(sentence.contains(&format!("{}\u{2026}", "é".repeat(64))));
+        // A value of exactly 64 characters is echoed whole, with no ellipsis.
+        let exact = "y".repeat(64);
+        let sentence = collect_bundle_marker_mismatch(5, &exact, BASE);
+        assert!(sentence.contains(&format!("tip {exact} and")));
+        // A well-formed hash passes through untouched.
+        assert!(collect_bundle_bad_hash("tip", TIP).contains(TIP));
     }
 
     #[test]

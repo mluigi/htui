@@ -35,6 +35,8 @@ pub const COLLECT_BUNDLE_CASES: &[&str] = &[
     "begin_refuses_a_bad_announcement",
     "hand_over_collect_moves_a_parked_enrolled_run",
     "hand_over_collect_answers_false_for_every_other_run",
+    "hand_over_collect_answers_false_for_a_run_parked_at_a_gate",
+    "hand_over_collect_answers_false_for_an_unknown_box",
 ];
 
 /// Runs a single named [`CollectBundleAccess`] conformance case.
@@ -66,6 +68,12 @@ where
         }
         "hand_over_collect_answers_false_for_every_other_run" => {
             hand_over_collect_answers_false_for_every_other_run(store).await;
+        }
+        "hand_over_collect_answers_false_for_a_run_parked_at_a_gate" => {
+            hand_over_collect_answers_false_for_a_run_parked_at_a_gate(store).await;
+        }
+        "hand_over_collect_answers_false_for_an_unknown_box" => {
+            hand_over_collect_answers_false_for_an_unknown_box(store).await;
         }
         other => panic!(
             "unknown collect-bundle case `{other}`; COLLECT_BUNDLE_CASES and \
@@ -333,6 +341,24 @@ async fn running_stage<S: WriteStore>(store: &S, run: RunId, position: i32, key:
     step
 }
 
+/// Writes the `run_collect` row prepare writes for `repo` (nothing when the run has it already).
+async fn record_row<S: WriteStore>(store: &S, run: RunId, repo: RepoId, fence: StepFence) {
+    store
+        .record_prepared(
+            fence,
+            &NewRunCollect {
+                run_id: run,
+                repo_id: repo,
+                target_dir: format!("htui-runs/{run}/{repo}"),
+                run_branch: format!("htui/run/{run}"),
+                base: BASE.to_owned(),
+                local_branch: format!("htui/run/{run}"),
+            },
+        )
+        .await
+        .expect("record prepared");
+}
+
 /// Walks `run` to its collect stage and parks it: prepare records `repo` (when `with_rows`)
 /// and passes, the collect stage parks the run.
 async fn park_at_collect<S: WriteStore>(
@@ -345,22 +371,7 @@ async fn park_at_collect<S: WriteStore>(
     let fence = StepFence::Lease(owner);
     if with_rows {
         let prepare = running_stage(store, run, PREPARE_POSITION, PREPARE_KEY).await;
-        assert!(
-            store
-                .record_prepared(
-                    fence,
-                    &NewRunCollect {
-                        run_id: run,
-                        repo_id: repo,
-                        target_dir: format!("htui-runs/{run}/{repo}"),
-                        run_branch: format!("htui/run/{run}"),
-                        base: BASE.to_owned(),
-                        local_branch: format!("htui/run/{run}"),
-                    },
-                )
-                .await
-                .expect("record prepared")
-        );
+        record_row(store, run, repo, fence).await;
         assert!(
             store
                 .pass_step(
@@ -383,8 +394,19 @@ async fn park_at_collect<S: WriteStore>(
     );
 }
 
-/// An enrolled worker's running run over a fresh repo, and the fence it holds.
+/// An enrolled worker's running run over a fresh repo, and the fence it holds. The run has its
+/// `run_collect` row (prepare writes it before any upload), `prepared` and with no stage rows.
 async fn enrolled_running_run<S: WriteStore + ServerStore>(
+    store: &S,
+    name: &str,
+) -> (RunId, RepoId, StepFence, (BoxId, TargetId)) {
+    let (run, repo, fence, worker) = enrolled_bare_run(store, name).await;
+    record_row(store, run, repo, fence).await;
+    (run, repo, fence, worker)
+}
+
+/// [`enrolled_running_run`] with no `run_collect` row.
+async fn enrolled_bare_run<S: WriteStore + ServerStore>(
     store: &S,
     name: &str,
 ) -> (RunId, RepoId, StepFence, (BoxId, TargetId)) {
@@ -392,6 +414,20 @@ async fn enrolled_running_run<S: WriteStore + ServerStore>(
     let repo = fresh_repo(store, name).await;
     let (run, owner) = claimed_run(store, name, repo, worker, None, worker.0).await;
     (run, repo, StepFence::Lease(owner), worker)
+}
+
+/// An enrolled run parked at its collect stage with its `run_collect` rows `waiting`: what a
+/// hand-over takes. For a test of another store seam that needs one.
+pub(crate) async fn parked_enrolled_run<S: WriteStore + ServerStore>(
+    store: &S,
+    name: &str,
+) -> RunId {
+    let (run, repo, fence, _) = enrolled_bare_run(store, name).await;
+    let StepFence::Lease(owner) = fence else {
+        unreachable!("the fixture leases its run");
+    };
+    park_at_collect(store, run, repo, owner, true).await;
+    run
 }
 
 async fn run_of<S: ReadStore>(store: &S, run: RunId) -> Run {
@@ -734,6 +770,11 @@ where
             repo: RepoId::new(),
             ..good.clone()
         },
+        // A real repo the run's prepare never recorded: the bundle belongs to a run_collect row.
+        NewCollectBundle {
+            repo: fresh_repo(store, "bundle-unprepared").await,
+            ..good.clone()
+        },
     ];
     for new in &bad {
         assert!(
@@ -795,7 +836,7 @@ where
     // A running enrolled run.
     let (running, _, _, _) = enrolled_running_run(store, "hand-over-running").await;
     // An enrolled run parked with no `run_collect` row.
-    let (bare, bare_repo, bare_fence, _) = enrolled_running_run(store, "hand-over-bare").await;
+    let (bare, bare_repo, bare_fence, _) = enrolled_bare_run(store, "hand-over-bare").await;
     let StepFence::Lease(bare_owner) = bare_fence else {
         unreachable!("the fixture leases its run");
     };
@@ -885,4 +926,76 @@ where
             "{what}: nothing changed"
         );
     }
+}
+
+async fn hand_over_collect_answers_false_for_a_run_parked_at_a_gate<S>(store: &S)
+where
+    S: WriteStore + ServerStore + WorkerHost,
+{
+    let access = access(store);
+    // An enrolled run whose prepare recorded its `run_collect` row (`prepared`) and which an
+    // ordinary step approval gate parks long before its collect stage.
+    let (run, _, fence, _) = enrolled_running_run(store, "hand-over-gate").await;
+    let gate = store
+        .create_step(NewRunStep {
+            id: StepId::new(),
+            run_id: run,
+            position: 0,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: "review".to_owned(),
+            agent_id: None,
+            model: None,
+            role: StepRole::Step,
+            parent_step_id: None,
+            node_key: None,
+        })
+        .await
+        .expect("create the gated step")
+        .id;
+    assert!(
+        store
+            .transition_step(
+                gate,
+                StepStatus::Pending,
+                StepStatus::Running,
+                Utc::now().trunc_subsecs(TIMESTAMPTZ_DIGITS),
+            )
+            .await
+            .expect("start the gated step")
+    );
+    assert_eq!(
+        store.park_step(fence, gate).await.expect("park"),
+        ParkOutcome::Parked
+    );
+    let parked = run_of(store, run).await;
+    assert_eq!(parked.status, RunStatus::AwaitingApproval);
+
+    assert!(
+        !access
+            .hand_over_collect(run, ids::BOX)
+            .await
+            .expect("hand over"),
+        "a run parked at a step gate is not at its collect stage"
+    );
+    assert_eq!(run_of(store, run).await, parked, "and nothing changed");
+}
+
+async fn hand_over_collect_answers_false_for_an_unknown_box<S>(store: &S)
+where
+    S: WriteStore + ServerStore + WorkerHost,
+{
+    let access = access(store);
+    let run = parked_enrolled_run(store, "hand-over-unknown-box").await;
+    let parked = run_of(store, run).await;
+    assert_eq!(parked.status, RunStatus::AwaitingApproval);
+
+    assert!(
+        !access
+            .hand_over_collect(run, BoxId::new())
+            .await
+            .expect("an unknown box is an answer, not an error"),
+        "a box that does not exist takes nothing"
+    );
+    assert_eq!(run_of(store, run).await, parked, "and nothing changed");
 }

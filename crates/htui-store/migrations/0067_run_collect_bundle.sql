@@ -9,24 +9,27 @@
 -- marker and has no chunks. The collecting box reads the chunks of a complete bundle, and the
 -- rows are dropped once the repo is collected.
 --
--- The rows go with their run (ON DELETE CASCADE). They do not reference run_collect: an upload may
--- begin before the worker's prepare row is visible to the store that serves it, and the bundle is
--- not a collect state. repo_id's key is checked at commit (DEFERRABLE INITIALLY DEFERRED) for
--- 0043's reason: a project delete cascades to its runs and its repos in one statement. There is
--- no hint trigger: the run_collect state change already hints the collecting box.
+-- A bundle belongs to a run_collect row: (run_id, repo_id) references run_collect and goes with it
+-- (ON DELETE CASCADE), so a worker holding its own run's lease can open a bundle only for a repo
+-- its prepare stage recorded for that run, never for any repo id. The run_collect row is written
+-- at prepare, before any upload. A project or repo delete reaches the bundle through run_collect:
+-- 0043's repo key is deferred (checked at commit), and the cascade from the run removes the
+-- run_collect row, and with it the bundle, before the commit. There is no hint trigger: the
+-- run_collect state change already hints the collecting box.
 --
 -- Not mirrored (MIRRORED_TABLES is unchanged). cache_meta.schema_version moves to 67 through
 -- PgStore::schema_version().
 
 CREATE TABLE run_collect_bundle (
     run_id      UUID        NOT NULL REFERENCES run(id) ON DELETE CASCADE,
-    repo_id     UUID        NOT NULL REFERENCES repo(id) DEFERRABLE INITIALLY DEFERRED,
+    repo_id     UUID        NOT NULL,
     tip         TEXT        NOT NULL
         CONSTRAINT chk_run_collect_bundle_tip CHECK (tip ~ '^[0-9a-f]{40}$'),
     base        TEXT        NOT NULL
         CONSTRAINT chk_run_collect_bundle_base CHECK (base ~ '^[0-9a-f]{40}$'),
     size        BIGINT      NOT NULL
-        CONSTRAINT chk_run_collect_bundle_size CHECK (size >= 0 AND ((size = 0) = (tip = base))),
+        CONSTRAINT chk_run_collect_bundle_size CHECK (size >= 0 AND size <= 536870912
+                                                  AND ((size = 0) = (tip = base))),
     sha256      TEXT        NOT NULL
         CONSTRAINT chk_run_collect_bundle_sha256 CHECK (sha256 ~ '^[0-9a-f]{64}$'),
     chunks      INTEGER     NOT NULL DEFAULT 0
@@ -35,7 +38,8 @@ CREATE TABLE run_collect_bundle (
     uploaded_by UUID        REFERENCES box(id),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (run_id, repo_id)
+    PRIMARY KEY (run_id, repo_id),
+    FOREIGN KEY (run_id, repo_id) REFERENCES run_collect (run_id, repo_id) ON DELETE CASCADE
 );
 
 CREATE TABLE run_collect_bundle_chunk (

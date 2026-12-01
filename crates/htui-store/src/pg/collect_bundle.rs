@@ -90,16 +90,20 @@ impl PgStore {
             Err(StoreError::Fenced { .. }) => return Ok(false),
             Err(other) => return Err(other),
         };
-        let repo = sqlx::query_scalar::<_, Uuid>("SELECT id FROM repo WHERE id = $1 FOR KEY SHARE")
-            .bind(new.repo.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        if repo.is_none() {
+        // The bundle's foreign key, checked here for the sentence (mem refuses the same way).
+        let collect = sqlx::query_scalar::<_, Uuid>(
+            "SELECT run_id FROM run_collect WHERE run_id = $1 AND repo_id = $2 FOR KEY SHARE",
+        )
+        .bind(new.run.as_uuid())
+        .bind(new.repo.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if collect.is_none() {
             return Err(StoreError::Constraint(references_no_row(
-                "run_collect_bundle.repo_id",
-                new.repo,
-                "repo",
+                "run_collect_bundle.(run_id, repo_id)",
+                format!("({}, {})", new.run, new.repo),
+                "run_collect",
             )));
         }
         sqlx::query("DELETE FROM run_collect_bundle WHERE run_id = $1 AND repo_id = $2")
@@ -325,11 +329,15 @@ impl PgStore {
                FROM run r JOIN target t ON t.id = r.target_id \
               WHERE r.id = $1 AND r.status = 'awaiting_approval' AND t.kind = 'enrolled' \
                 AND EXISTS (SELECT 1 FROM run_collect rc WHERE rc.run_id = r.id) \
+                AND EXISTS (SELECT 1 FROM run_step s \
+                             WHERE s.run_id = r.id AND s.role = 'stage' AND s.node_key = $3 \
+                               AND s.status = 'awaiting_approval') \
                 AND EXISTS (SELECT 1 FROM box b WHERE b.id = $2 AND b.user_id = r.started_by) \
                 FOR NO KEY UPDATE OF r",
         )
         .bind(run.as_uuid())
         .bind(to.as_uuid())
+        .bind(COLLECT_KEY)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;

@@ -7,8 +7,8 @@ use sha2::{Digest as _, Sha256};
 use crate::model::BoxId;
 use crate::model::{
     COLLECT_BUNDLE_CHUNK, COLLECT_KEY, CollectBundleMeta, NewCollectBundle, RepoId, RunId,
-    RunStatus, TargetKind, collect_bundle_bad_chunk, collect_bundle_hash_mismatch,
-    collect_bundle_incomplete, collect_bundle_not_begun,
+    RunStatus, StepRole, StepStatus, TargetKind, collect_bundle_bad_chunk,
+    collect_bundle_hash_mismatch, collect_bundle_incomplete, collect_bundle_not_begun,
 };
 use crate::store::MemStore;
 use crate::store::enrolled::{CollectBundleAccess, CollectBundleFuture};
@@ -52,7 +52,8 @@ fn not_begun(run: RunId, repo: RepoId) -> StoreError {
 
 impl State {
     /// [`CollectBundleAccess::begin`]: the shape, the run, the fence (a stale one is `false`), the
-    /// repo, then the insert that replaces an earlier upload.
+    /// run's `run_collect` row for that repo (the bundle's foreign key in Postgres), then the insert
+    /// that replaces an earlier upload.
     fn begin_collect_bundle(
         &mut self,
         fence: StepFence,
@@ -67,11 +68,11 @@ impl State {
             Err(StoreError::Fenced { .. }) => return Ok(false),
             Err(other) => return Err(other),
         }
-        if !self.repos.contains_key(&new.repo) {
+        if !self.run_collects.contains_key(&(new.run, new.repo)) {
             return Err(StoreError::Constraint(references_no_row(
-                "run_collect_bundle.repo_id",
-                new.repo,
-                "repo",
+                "run_collect_bundle.(run_id, repo_id)",
+                format!("({}, {})", new.run, new.repo),
+                "run_collect",
             )));
         }
         self.collect_bundles.insert(
@@ -160,8 +161,11 @@ impl State {
         Ok(true)
     }
 
-    /// [`CollectBundleAccess::hand_over_collect`]: only a parked run of an enrolled target that
-    /// holds a `run_collect` row is handed over.
+    /// [`CollectBundleAccess::hand_over_collect`], in Postgres's terms: only a run of an enrolled
+    /// target that is parked at its `collect` stage (a stage row of that key is
+    /// `awaiting_approval`, not an ordinary step approval gate) and holds a `run_collect` row is
+    /// handed over, and only to a box of the run's own user. A box that is not one, or is another
+    /// user's, answers `false`.
     fn hand_over_collect(&mut self, run: RunId, to: BoxId, now: DateTime<Utc>) -> Result<bool> {
         let Some(row) = self.runs.get(&run) else {
             return Ok(false);
@@ -170,18 +174,23 @@ impl State {
             .target_id
             .and_then(|id| self.targets.get(&id))
             .is_some_and(|target| target.kind == TargetKind::Enrolled);
+        let at_collect = self.steps.values().any(|step| {
+            step.run_id == run
+                && step.role == StepRole::Stage
+                && step.node_key.as_deref() == Some(COLLECT_KEY)
+                && step.status == StepStatus::AwaitingApproval
+        });
+        let own_box = self
+            .boxes
+            .get(&to)
+            .is_some_and(|candidate| candidate.user_id == row.started_by);
         if row.status != RunStatus::AwaitingApproval
             || !enrolled
+            || !at_collect
+            || !own_box
             || self.run_collect_rows(run).is_empty()
         {
             return Ok(false);
-        }
-        if !self.boxes.contains_key(&to) {
-            return Err(StoreError::Constraint(references_no_row(
-                "run.executing_box_id",
-                to,
-                "box",
-            )));
         }
         let row = self
             .runs
@@ -273,6 +282,47 @@ mod tests {
     #[tokio::test]
     async fn collect_bundle_cases_pass_on_mem_store() {
         run_all_collect_bundle(|| async { MemStore::demo() }).await;
+    }
+
+    /// The conformance suite has one user, so the cross-user answer is pinned here: a parked
+    /// enrolled run is handed only to a box of the user who started it (Postgres joins on it).
+    #[tokio::test]
+    async fn mem_store_hands_over_only_to_a_box_of_the_runs_user() {
+        use crate::fixtures::ids;
+        use crate::model::UserId;
+        use crate::store::enrolled::conformance::parked_enrolled_run;
+
+        let store = MemStore::demo();
+        let run = parked_enrolled_run(&store, "mem-cross-user").await;
+        let access = store.collect_bundles().expect("the seam");
+        store.write(|state| {
+            state
+                .boxes
+                .get_mut(&ids::BOX)
+                .expect("the fixture box")
+                .user_id = UserId::new();
+        });
+        assert!(
+            !access
+                .hand_over_collect(run, ids::BOX)
+                .await
+                .expect("hand over"),
+            "another user's box takes nothing"
+        );
+        store.write(|state| {
+            let owner = state.runs.get(&run).expect("the run").started_by;
+            state
+                .boxes
+                .get_mut(&ids::BOX)
+                .expect("the fixture box")
+                .user_id = owner;
+        });
+        assert!(
+            access
+                .hand_over_collect(run, ids::BOX)
+                .await
+                .expect("hand over")
+        );
     }
 
     #[test]
