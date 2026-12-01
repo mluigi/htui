@@ -38,6 +38,13 @@ use crate::isolate::IsolateError;
 use crate::isolate::git::{Cli, TRANSFER_TIMEOUT, VERB_TIMEOUT};
 use crate::tools::ToolHost;
 
+/// What an upload-only [`CollectBundleAccess`] (an enrolled worker's remote store) answers, as a
+/// `StoreError::Constraint`, to every verb that is not an upload. The same sentence as
+/// `htui-server`'s `NOT_AVAILABLE`, which cannot be reached from this crate (it does not depend
+/// on it, and `htui-core` has no home for it yet): a test pins the text, and the server's own
+/// test pins its side.
+pub const UPLOAD_ONLY_REFUSAL: &str = "not available to an enrolled worker";
+
 /// How many times a staging upload is begun before its store failure is the refusal.
 const UPLOAD_ATTEMPTS: u32 = 3;
 
@@ -396,7 +403,8 @@ async fn upload_once(
 }
 
 /// The store as the collecting side reads it: an upload-only handle (an enrolled worker's
-/// `RemoteWorkerStore`) answers a `Constraint` for `meta`, read here as "no bundle".
+/// `RemoteWorkerStore`) answers a `Constraint` of [`UPLOAD_ONLY_REFUSAL`] for `meta`, read here
+/// as "no bundle". Any other `Constraint` is a real refusal and passes through.
 #[derive(Debug)]
 struct UploadOnlyAsAbsent<'a>(&'a dyn CollectBundleAccess);
 
@@ -427,7 +435,7 @@ impl CollectBundleAccess for UploadOnlyAsAbsent<'_> {
     ) -> CollectBundleFuture<'_, Option<htui_core::model::CollectBundleMeta>> {
         Box::pin(async move {
             match self.0.meta(run, repo).await {
-                Err(StoreError::Constraint(_)) => Ok(None),
+                Err(StoreError::Constraint(why)) if why == UPLOAD_ONLY_REFUSAL => Ok(None),
                 other => other,
             }
         })
@@ -471,7 +479,12 @@ impl RunHost for LocalRunHost {
     ) -> OpsFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let dir = self.dir(run);
-            tokio::fs::create_dir_all(&dir).await.map_err(|err| {
+            // Private to this user: a clone holds the run's work (F2).
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(&dir).await.map_err(|err| {
                 format!(
                     "the run directory {} could not be made: {err}",
                     dir.display()

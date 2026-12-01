@@ -257,6 +257,11 @@ struct World {
 
 impl World {
     async fn new(files: &[(&'static str, &'static str)]) -> Option<Self> {
+        Self::build(files, true).await
+    }
+
+    /// [`Self::new`], over the item's own graph (`ungated` false): its gate parks the run.
+    async fn build(files: &[(&'static str, &'static str)], ungated: bool) -> Option<Self> {
         skip_without_git!()?;
         let root = tempfile::tempdir().expect("a temporary directory");
         let (a_host, b_host) = (root.path().join("a-host"), root.path().join("b-host"));
@@ -280,7 +285,9 @@ impl World {
             .finish_run(ids::RUN_2, RunStatus::Cancelled, None, orch.clock.now())
             .await
             .expect("the seeded run is queued and cancellable");
-        ungate(store, ids::HTUI_FEAT_3).await;
+        if ungated {
+            ungate(store, ids::HTUI_FEAT_3).await;
+        }
         orch.script("review", 1, ScriptedStep::review("approve", "fine"));
         let repo = RepoId::new();
         store
@@ -701,4 +708,49 @@ async fn a_collect_from_a_box_that_does_not_execute_never_hands_over() {
     assert_eq!(row.executing_box_id, Some(world.worker));
     assert!(world.meta(run).await, "the bundle is kept");
     assert_eq!(world.local_tips(), Vec::<String>::new());
+}
+
+/// F2: a run parked at a phase gate, not at its `collect` stage, is not handed over by a
+/// `Collect` that is stale or early: the store refuses the hand-over, the engine refuses the
+/// collect, and the worker still holds the run.
+#[tokio::test]
+async fn a_collect_on_a_gate_parked_enrolled_run_hands_nothing_over() {
+    let Some(world) = World::build(&[("agent.txt", "work\n")], false).await else {
+        return;
+    };
+    let run = with_engine!(world, world.orch.box_id(), &*world.a_targets, |engine| {
+        Box::pin(engine.enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None))
+            .await
+            .expect("the enrolled target is runnable")
+    });
+    let outcome = with_engine!(world, world.worker, &*world.a_targets, |engine| {
+        Box::pin(engine.claim(run))
+            .await
+            .expect("the worker claims the run")
+    });
+    let CommandOutcome::Started { rest, .. } = outcome else {
+        panic!("`claim` answers `Started`, not {outcome:?}");
+    };
+    assert_eq!(rest.run, RunStatus::AwaitingApproval, "{rest:?}");
+    let before = world.run(run).await;
+    assert_eq!(before.executing_box_id, Some(world.worker));
+    assert!(
+        !world.meta(run).await,
+        "nothing is staged before the collect stage"
+    );
+
+    let mut person = world.runtime(Role::Tui, world.b_targets());
+    let answer = world.collect(&mut person, run).await;
+    assert!(!requested(&answer, run), "{answer:?}");
+
+    let row = world.run(run).await;
+    assert_eq!(row.executing_box_id, Some(world.worker), "no hand-over");
+    assert_eq!(row.status, RunStatus::AwaitingApproval);
+    assert!(
+        world
+            .states(run)
+            .await
+            .iter()
+            .all(|state| *state == CollectState::Prepared)
+    );
 }

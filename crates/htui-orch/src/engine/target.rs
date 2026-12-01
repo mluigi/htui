@@ -40,12 +40,28 @@ use crate::isolate::{
     PartTip, PinView, Prepared, ResetReport, RunBranches,
 };
 use crate::land::short_hash;
-use crate::target::collect::{CollectOutcome, Consent};
+use crate::target::collect::{CollectOutcome, CollectRefusal, Consent};
 use crate::target::ops::{
     CollectRepo, PlaceRepo, PrepareRepo, RunPlace, TargetOps, TreeSnapshot, no_target_ops,
     run_branch, target_dir,
 };
 use crate::verify::{VerifierFuture, VerifyReport, VerifyRequest};
+
+/// MOD-47 M3 F2: the pauses between the staging attempts of one repo: five attempts over two
+/// minutes, so a short outage of the store or the transport does not fail a finished run.
+const STAGE_BACKOFF: [std::time::Duration; 4] = [
+    std::time::Duration::from_secs(8),
+    std::time::Duration::from_secs(16),
+    std::time::Duration::from_secs(32),
+    std::time::Duration::from_secs(64),
+];
+
+/// Whether a staging refusal may clear by itself: a channel or store failure
+/// ([`CollectRefusal::Channel`], [`CollectRefusal::Git`]). Every other refusal (no branch, a
+/// bundle over its cap, no bundle store) answers the same on a retry.
+fn is_transient(refusal: &CollectRefusal) -> bool {
+    matches!(refusal, CollectRefusal::Channel(_) | CollectRefusal::Git(_))
+}
 
 /// What [`Engine::collect_run`] did (MOD-132 M2 P9).
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +133,8 @@ pub fn waiting_to_collect(repos: &[String], target: &str) -> String {
 }
 
 /// MOD-47 M3 T6: the run's failure when the enrolled worker could not stage `repo`'s run branch
-/// for the person's collect. The work stays on the worker's disk for diagnosis.
+/// for the person's collect. The run's clone is kept on the worker's disk (F2): it holds the
+/// finished work, and no run-end or sweep release removes it.
 #[must_use]
 pub fn collect_staging_failed(repo: &str, reason: &str) -> String {
     format!("could not stage repo `{repo}` for collect: {reason}")
@@ -527,12 +544,11 @@ where
         }
         let mut released = Vec::new();
         for &run in held {
-            let gone = self
-                .parts
-                .store
-                .run(run)
-                .await?
-                .is_none_or(|row| row.status.is_terminal());
+            let row = self.parts.store.run(run).await?;
+            let gone = match &row {
+                None => true,
+                Some(row) => row.status.is_terminal() && !self.work_kept(row).await?,
+            };
             if gone {
                 self.release_run_host(run).await;
                 released.push(run);
@@ -600,12 +616,49 @@ where
                 extra_confirm_paths: Vec::new(),
                 consent: None,
             };
-            if let Err(refusal) = Box::pin(targets.stage_collect(&binding, &request)).await {
+            let mut retries = 0;
+            let refusal = loop {
+                match Box::pin(targets.stage_collect(&binding, &request)).await {
+                    Ok(_) => break None,
+                    Err(refusal) if is_transient(&refusal) && retries < STAGE_BACKOFF.len() => {
+                        tracing::warn!(
+                            run = %row.id, %refusal, retry = retries + 1,
+                            "staging a run branch for collect failed; retrying after a pause"
+                        );
+                        tokio::time::sleep(STAGE_BACKOFF[retries]).await;
+                        retries += 1;
+                    }
+                    Err(refusal) => break Some(refusal),
+                }
+            };
+            if let Some(refusal) = refusal {
                 let name = repo_name(&repos, collect.repo_id);
                 return Ok(Some(collect_staging_failed(&name, &refusal.to_string())));
             }
         }
         Ok(None)
+    }
+
+    /// MOD-47 M3 F2: whether `row` is a run that failed at its `collect` stage because staging
+    /// was refused: `failed`, a `collect` stage row, and a repo still `prepared` (the stage's
+    /// `await_collect` moves every repo to `waiting`, so one still `prepared` never got
+    /// there). Its clone holds the finished work, so neither the run's end nor the run-host
+    /// sweep gives the place back.
+    pub(super) async fn work_kept(&self, row: &Run) -> Result<bool, EngineError> {
+        if row.status != RunStatus::Failed {
+            return Ok(false);
+        }
+        let steps = self.parts.store.run_steps(row.id).await?;
+        if !steps.iter().any(|step| is_stage(step, COLLECT_KEY)) {
+            return Ok(false);
+        }
+        Ok(self
+            .parts
+            .store
+            .run_collects(row.id)
+            .await?
+            .iter()
+            .any(|collect| collect.state == CollectState::Prepared))
     }
 
     /// MOD-132 M2 P8: a driven run past its last node parks at its `collect` stage instead of
@@ -660,8 +713,10 @@ where
             }
         };
         // MOD-47 M3 D3: before the run parks, each repo's run branch is staged where the person's
-        // box can fetch it (the default, `NotNeeded`, is every other target's). A refusal fails the
-        // run; the work stays on the worker's disk and the run-host sweep gives it back later.
+        // box can fetch it (the default, `NotNeeded`, is every other target's). A transient
+        // refusal is retried with a backoff ([`STAGE_BACKOFF`]); one that stays refused fails the
+        // run, but its clone is kept ([`Self::work_kept`]): the finished work is on the worker's
+        // disk and neither the run's end nor the run-host sweep deletes it.
         if let Some(failure) = self.stage_collects(row).await? {
             let now = self.now();
             self.parts

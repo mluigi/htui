@@ -237,7 +237,8 @@ where
         if self.parts.targets.is_some() {
             let row = self.run(run).await?;
             // MOD-47 M3 D2: staged, so an enrolled worker's ended run gives its place back too.
-            if row.status.is_terminal() && self.staged(&row).await? {
+            if row.status.is_terminal() && self.staged(&row).await? && !self.work_kept(&row).await?
+            {
                 self.release_run_host(run).await;
             }
         }

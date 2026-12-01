@@ -23,7 +23,7 @@ use htui_orch::engine::{DeadWalks, Engine, EngineParts, FirstCandidate, SessionK
 use htui_orch::fake::{FakeOrchestrator, FakeTargets, HostCall, ScriptedStep};
 use htui_orch::isolate::Clock as _;
 use htui_orch::secrets::RunSecrets;
-use htui_orch::target::collect::CollectOutcome;
+use htui_orch::target::collect::{CollectOutcome, CollectRefusal};
 use htui_orch::target::ops::StagedCollect;
 
 /// An `Engine` over the world's store, fakes and targets as the box `$box_id`, bound to
@@ -259,6 +259,20 @@ impl World {
 
     fn targets(&self) -> &FakeTargets {
         &self.orch.targets
+    }
+
+    /// The failed run's place was not given back at its end, and the run-host sweep leaves it.
+    async fn assert_clone_kept(&self, run: RunId) {
+        assert!(
+            self.targets().released().is_empty(),
+            "the run's end kept its place"
+        );
+        let swept = with_engine!(self, self.worker, |engine| engine
+            .sweep_held_runs(&[run])
+            .await
+            .expect("the sweep reads the store"));
+        assert!(swept.is_empty(), "the sweep kept it: {swept:?}");
+        assert!(self.targets().released().is_empty());
     }
 
     /// `FEAT-3` enqueued on the enrolled target by this box, never by the worker.
@@ -514,12 +528,14 @@ async fn nothing_staged_still_parks_and_the_persons_collect_ends_the_run() {
     assert_eq!(world.run(run).await.status, RunStatus::Done);
 }
 
-/// A staging refusal fails the run with its sentence, before the run parks: the rows never
-/// reached `waiting`.
+/// A permanent staging refusal fails the run with its sentence, before the run parks: the rows
+/// never reached `waiting`, nothing is retried, and the clone is kept (F2).
 #[tokio::test]
 async fn a_staging_refusal_fails_the_run_before_it_parks() {
     let world = World::new().await;
-    world.targets().refuse_staging("the bundle is over its cap");
+    let refusal = CollectRefusal::BundleTooLarge { size: 9, cap: 4 };
+    let sentence = refusal.to_string();
+    world.targets().script_staging_refusal(refusal);
     let run = world.enqueue().await;
     let rest = world.claim(run).await;
     assert_eq!(rest.run, RunStatus::Failed, "{rest:?}");
@@ -531,10 +547,7 @@ async fn a_staging_refusal_fails_the_run_before_it_parks() {
     } else {
         "docs"
     };
-    assert_eq!(
-        failure,
-        collect_staging_failed(name, "the bundle is over its cap")
-    );
+    assert_eq!(failure, collect_staging_failed(name, &sentence));
     let rows = world.collects(run).await;
     assert!(
         rows.iter().all(|row| row.state == CollectState::Prepared),
@@ -542,6 +555,52 @@ async fn a_staging_refusal_fails_the_run_before_it_parks() {
     );
     let collect = stage_of(&world.orch.steps(run).await, COLLECT_KEY).expect("the collect row");
     assert_ne!(collect.status, StepStatus::AwaitingApproval);
+    world.assert_clone_kept(run).await;
+}
+
+/// A staging failure that clears on a retry (a short outage) does not fail the run: it parks
+/// at `collect` as if nothing had happened, after a pause between the attempts.
+#[tokio::test(start_paused = true)]
+async fn a_transient_staging_failure_clears_on_retry_and_the_run_parks() {
+    let world = World::new().await;
+    world.targets().refuse_staging("the store is unreachable");
+    world.targets().refuse_staging("the store is unreachable");
+    let started = tokio::time::Instant::now();
+    let run = world.enqueue().await;
+    let rest = world.claim(run).await;
+    assert_eq!(rest.run, RunStatus::AwaitingApproval, "{rest:?}");
+    // Two refusals, then the first repo answers and the second repo is staged once.
+    assert_eq!(world.targets().stage_calls().len(), 4);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(24),
+        "the retries paused: {:?}",
+        started.elapsed()
+    );
+    let rows = world.collects(run).await;
+    assert!(
+        rows.iter().all(|row| row.state == CollectState::Waiting),
+        "{rows:?}"
+    );
+    assert!(world.targets().released().is_empty());
+}
+
+/// A transient failure that never clears fails the run after five attempts, over about two
+/// minutes, and keeps the clone: the run's end and the run-host sweep both leave it.
+#[tokio::test(start_paused = true)]
+async fn a_staging_failure_that_never_clears_fails_the_run_and_keeps_the_clone() {
+    let world = World::new().await;
+    for _ in 0..5 {
+        world.targets().refuse_staging("the store is unreachable");
+    }
+    let started = tokio::time::Instant::now();
+    let run = world.enqueue().await;
+    let rest = world.claim(run).await;
+    assert_eq!(rest.run, RunStatus::Failed, "{rest:?}");
+    assert_eq!(world.targets().stage_calls().len(), 5, "five attempts");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(120));
+    let failure = world.run(run).await.failure.expect("a failed run says why");
+    assert!(failure.contains("the store is unreachable"), "{failure}");
+    world.assert_clone_kept(run).await;
 }
 
 /// After the hand-over the collecting box drives the run: request and collect end it `done`

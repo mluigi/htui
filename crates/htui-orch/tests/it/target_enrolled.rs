@@ -14,16 +14,19 @@ use htui_agent::target_channel::STAND_IN_MARKER;
 use htui_core::fixtures::{demo_data, ids};
 use htui_core::model::{
     BoxId, CollectBundleMeta, EMPTY_SHA256, GraphSnapshot, NewCollectBundle, NewRepo, NewRun,
-    RepoId, RunId, RunMode, Target, TargetBinding, TargetId, TargetKind, Vcs,
+    NewRunCollect, RepoId, RunId, RunMode, Target, TargetBinding, TargetId, TargetKind, Vcs,
 };
 use htui_core::store::{
-    CollectBundleAccess, CollectBundleFuture, MemStore, ReadStore as _, StepFence, WriteStore as _,
+    CollectBundleAccess, CollectBundleFuture, MemStore, ReadStore as _, StepFence, StoreError,
+    WriteStore as _,
 };
 use htui_orch::isolate::git::testkit::repo_with_one_commit;
 use htui_orch::isolate::git::{Cli, SCRUBBED_ENV, branch_target};
 use htui_orch::skip_without_git;
 use htui_orch::target::collect::{CollectOutcome, CollectRefusal};
-use htui_orch::target::enrolled::{EnrolledParts, EnrolledTargets, enrolled_targets};
+use htui_orch::target::enrolled::{
+    EnrolledParts, EnrolledTargets, UPLOAD_ONLY_REFUSAL, enrolled_targets,
+};
 use htui_orch::target::ops::{
     CollectRepo, PlaceRepo, PrepareRepo, StagedCollect, TargetOps, run_branch, target_dir,
 };
@@ -91,6 +94,21 @@ async fn world() -> Option<World> {
         .expect("a repo")
         .id;
     let (run, owner) = claimed_run(&store).await;
+    // The bundle references the repo's `run_collect` row, which prepare writes (F1).
+    store
+        .record_prepared(
+            StepFence::Lease(owner),
+            &NewRunCollect {
+                run_id: run,
+                repo_id: repo,
+                target_dir: target_dir(run, repo),
+                run_branch: run_branch(run),
+                base: base.clone(),
+                local_branch: run_branch(run),
+            },
+        )
+        .await
+        .expect("the run's collect row");
     Some(World {
         _root: root,
         host,
@@ -719,4 +737,145 @@ async fn the_quarantine_file_is_gone_after_a_dropped_future() {
         "{:?}",
         world.bundle_files()
     );
+}
+
+/// The store, except that `meta` answers a `Constraint` of `answer`.
+#[derive(Debug)]
+struct MetaConstraint {
+    inner: Arc<MemStore>,
+    answer: String,
+}
+
+impl CollectBundleAccess for MetaConstraint {
+    fn begin(&self, fence: StepFence, new: &NewCollectBundle) -> CollectBundleFuture<'_, bool> {
+        self.inner.begin(fence, new)
+    }
+
+    fn put_chunk(
+        &self,
+        fence: StepFence,
+        run: RunId,
+        repo: RepoId,
+        seq: u32,
+        data: Vec<u8>,
+    ) -> CollectBundleFuture<'_, ()> {
+        self.inner.put_chunk(fence, run, repo, seq, data)
+    }
+
+    fn finish(&self, fence: StepFence, run: RunId, repo: RepoId) -> CollectBundleFuture<'_, bool> {
+        self.inner.finish(fence, run, repo)
+    }
+
+    fn meta(
+        &self,
+        _run: RunId,
+        _repo: RepoId,
+    ) -> CollectBundleFuture<'_, Option<CollectBundleMeta>> {
+        let answer = self.answer.clone();
+        Box::pin(async move { Err(StoreError::Constraint(answer)) })
+    }
+
+    fn read_chunk(
+        &self,
+        run: RunId,
+        repo: RepoId,
+        seq: u32,
+    ) -> CollectBundleFuture<'_, Option<Vec<u8>>> {
+        self.inner.read_chunk(run, repo, seq)
+    }
+
+    fn drop_bundle(&self, run: RunId, repo: RepoId) -> CollectBundleFuture<'_, ()> {
+        self.inner.drop_bundle(run, repo)
+    }
+
+    fn hand_over_collect(&self, run: RunId, to: BoxId) -> CollectBundleFuture<'_, bool> {
+        self.inner.hand_over_collect(run, to)
+    }
+}
+
+/// F2: only the upload-only adapter's own sentence reads as "no bundle"; any other
+/// `Constraint` of `meta` is a real refusal and is not hidden.
+#[tokio::test]
+async fn only_the_upload_only_marker_reads_as_no_bundle() {
+    let Some(world) = world().await else { return };
+    assert_eq!(UPLOAD_ONLY_REFUSAL, "not available to an enrolled worker");
+    let collect_with = async |answer: &str| {
+        let mut parts = world.parts(&[(world.repo, &world.host)], 1 << 20);
+        parts.bundles = Some(Arc::new(MetaConstraint {
+            inner: Arc::clone(&world.store),
+            answer: answer.to_owned(),
+        }));
+        enrolled_targets(parts)
+            .collect(&binding(), &world.collect_req(&world.base))
+            .await
+            .expect_err("no bundle to collect")
+    };
+    let marker = collect_with(UPLOAD_ONLY_REFUSAL).await;
+    assert!(
+        matches!(marker, CollectRefusal::NoBundle { .. }),
+        "{marker:?}"
+    );
+    let real = collect_with("a real constraint failed").await;
+    assert!(!matches!(real, CollectRefusal::NoBundle { .. }), "{real:?}");
+    assert!(
+        real.to_string().contains("a real constraint failed"),
+        "{real}"
+    );
+}
+
+/// F2: a run's directory (and `htui-runs` above it) is made private to its user.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_runs_directory_is_made_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(world) = world().await else { return };
+    world
+        .worker()
+        .open(&binding(), world.run)
+        .await
+        .expect("open");
+    let runs = world.run_root.join("htui-runs");
+    for dir in [runs.clone(), runs.join(world.run.to_string())] {
+        let mode = std::fs::metadata(&dir)
+            .expect("the directory is there")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{dir:?}");
+    }
+}
+
+/// F2: a remote URL that starts with `-` is stored as the origin's URL, never parsed as an
+/// option of `git remote set-url`.
+#[tokio::test]
+async fn a_remote_url_that_starts_with_a_dash_is_not_an_option() {
+    let Some(world) = world().await else { return };
+    let url = "-oProxyCommand=false".to_owned();
+    world
+        .worker()
+        .prepare(&binding(), &world.prepare_req(Some(url.clone())))
+        .await
+        .expect("prepare");
+    assert_eq!(
+        world.stdout(&world.clone_dir(), &["remote", "get-url", "origin"]),
+        url
+    );
+}
+
+/// F2: a base branch the box's checkout holds only as a remote-tracking ref is not in the clone:
+/// the refusal names it.
+#[tokio::test]
+async fn a_base_held_only_as_a_remote_ref_is_named_in_the_refusal() {
+    let Some(world) = world().await else { return };
+    let second = world.second_checkout();
+    let detached = world.git(&second, &["checkout", "--quiet", "--detach"]);
+    assert!(detached.status.success(), "{detached:?}");
+    let dropped = world.git(&second, &["branch", "-D", "main"]);
+    assert!(dropped.status.success(), "{dropped:?}");
+    let targets = enrolled_targets(world.parts(&[(world.repo, &second)], 1 << 20));
+    let err = targets
+        .prepare(&binding(), &world.prepare_req(None))
+        .await
+        .expect_err("the base is not in the clone");
+    assert!(matches!(err, PrepareRefusal::CloneFailed { .. }), "{err:?}");
+    assert!(err.to_string().contains("`main`"), "{err}");
 }

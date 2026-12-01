@@ -443,10 +443,24 @@ pub async fn clone_local(
 
     if let (Some(_), Some(url)) = (&req.checkout, &req.remote_url) {
         target
-            .git_in_ok("remote set-url", &["remote", "set-url", "origin", url])
+            .git_in_ok(
+                "remote set-url",
+                &["remote", "set-url", "origin", "--", url],
+            )
             .await?;
     }
     let start = format!("refs/remotes/origin/{}", req.base_branch);
+    // A clone of a checkout carries its local branches as `origin/*`, never its remote-tracking
+    // ones: a base the box holds only as `refs/remotes/...` is not in the clone (F2).
+    if !target.has_ref(&start).await? {
+        return Err(PrepareRefusal::CloneFailed {
+            repo: req.repo,
+            why: format!(
+                "the base branch `{}` is not a branch of the source (a remote-tracking branch is not cloned)",
+                req.base_branch
+            ),
+        });
+    }
     target
         .git_in_ok(
             "checkout",

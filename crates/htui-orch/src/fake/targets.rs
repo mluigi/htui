@@ -110,6 +110,18 @@ impl FakeTargets {
             )));
     }
 
+    /// MOD-47 M3 F2: queues `refusal` for the next unanswered `stage_collect`, so a case can
+    /// script a permanent one ([`refuse_staging`](Self::refuse_staging)'s is transient).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn script_staging_refusal(&self, refusal: CollectRefusal) {
+        self.staged
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push_back(Err(refusal));
+    }
+
     /// Every `stage_collect` so far, in order, with the target it was asked of.
     ///
     /// # Panics
