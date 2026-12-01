@@ -435,6 +435,10 @@ mod tests {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
             let mut tx = Some(tx);
+            #[allow(
+                clippy::result_large_err,
+                reason = "tungstenite's accept_hdr_async callback fixes the ErrorResponse type"
+            )]
             let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
                 if let Some(tx) = tx.take() {
                     let _ = tx.send(Seen {

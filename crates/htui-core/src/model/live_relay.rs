@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn the_ticket_bounds_agree() {
-        assert!(LIVE_TICKET_TTL_SECONDS <= LIVE_TICKET_MAX_TTL_SECONDS);
-        assert!(LIVE_SCAN_STEP < LIVE_DELTA_MAX_TEXT);
+        const { assert!(LIVE_TICKET_TTL_SECONDS <= LIVE_TICKET_MAX_TTL_SECONDS) };
+        const { assert!(LIVE_SCAN_STEP < LIVE_DELTA_MAX_TEXT) };
     }
 }
