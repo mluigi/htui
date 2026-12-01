@@ -2,15 +2,17 @@
 
 use std::collections::BTreeSet;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::TimeDelta;
 use htui_core::model::{
-    AuthenticatedWorker, BoxId, BoxInfo, MemoryBody, MemoryRevalidation, MemorySubject,
-    NewRunMemory, OsFamily, RunId, StepId, SuspectNote, UserId,
+    AuthenticatedWorker, BoxId, BoxInfo, COLLECT_BUNDLE_CHUNK, MemoryBody, MemoryRevalidation,
+    MemorySubject, NewRunMemory, OsFamily, RunId, StepId, SuspectNote, UserId,
 };
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{
-    ComponentStore, DraftStore, RecorderStore, RelayStore, ServerStore, StoreError, WorkerHost,
-    WorkerStore,
+    CollectBundleAccess, ComponentStore, DraftStore, RecorderStore, RelayStore, ServerStore,
+    StoreError, WorkerHost, WorkerStore,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -212,7 +214,92 @@ where
         | WorkerRpc::BatchSpend { .. }
         | WorkerRpc::ProjectSettings { .. } => dispatch_host(store, authed, op).await,
 
+        WorkerRpc::ReportProbe { .. }
+        | WorkerRpc::BundleBegin { .. }
+        | WorkerRpc::BundleChunk { .. }
+        | WorkerRpc::BundleFinish { .. } => dispatch_enrolled(store, authed, op).await,
+
         _ => dispatch_worker(store, authed, op).await,
+    }
+}
+
+/// The collect-bundle seam of `store`, for a run this session's box owns or targets.
+///
+/// `verify_run_owner` passes for a run that does not exist, so the run is read here: no row is
+/// `NotFound`, another box's run a scope `Constraint`.
+async fn bundle_access<S>(
+    store: &S,
+    authed: &AuthenticatedWorker,
+    run_id: RunId,
+) -> Result<std::sync::Arc<dyn CollectBundleAccess>, StoreError>
+where
+    S: ServerStore + WorkerHost,
+{
+    let run = store
+        .run(run_id)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "run",
+            id: run_id.to_string(),
+        })?;
+    if run.executing_box_id != Some(authed.box_id) && run.target_box_id != authed.box_id {
+        return Err(StoreError::Constraint(format!(
+            "box scope mismatch: run {run_id} belongs to box {}, not {}",
+            run.executing_box_id.unwrap_or(run.target_box_id),
+            authed.box_id
+        )));
+    }
+    store
+        .collect_bundles()
+        .ok_or_else(|| StoreError::Constraint("no bundle store".to_owned()))
+}
+
+/// Decodes one uploaded chunk, refusing a text that could not hold at most
+/// `COLLECT_BUNDLE_CHUNK` bytes before it allocates.
+fn decode_chunk(data_b64: &str) -> Result<Vec<u8>, StoreError> {
+    if data_b64.len() > COLLECT_BUNDLE_CHUNK.div_ceil(3) * 4 {
+        return Err(StoreError::Constraint(format!(
+            "a bundle chunk is at most {COLLECT_BUNDLE_CHUNK} bytes"
+        )));
+    }
+    BASE64
+        .decode(data_b64)
+        .map_err(|err| StoreError::Constraint(format!("bundle chunk is not base64: {err}")))
+}
+
+async fn dispatch_enrolled<S>(
+    store: &S,
+    authed: &AuthenticatedWorker,
+    op: WorkerRpc,
+) -> Result<Value, StoreError>
+where
+    S: ServerStore + WorkerHost,
+{
+    match op {
+        WorkerRpc::ReportProbe { report } => {
+            store.apply_enrolled_probe(authed.box_id, &report).await?;
+            encode(())
+        }
+        WorkerRpc::BundleBegin { fence, new } => {
+            let access = bundle_access(store, authed, new.run).await?;
+            encode(access.begin(fence, &new).await?)
+        }
+        WorkerRpc::BundleChunk {
+            fence,
+            run,
+            repo,
+            seq,
+            data_b64,
+        } => {
+            let access = bundle_access(store, authed, run).await?;
+            let data = decode_chunk(&data_b64)?;
+            encode(access.put_chunk(fence, run, repo, seq, data).await?)
+        }
+        WorkerRpc::BundleFinish { fence, run, repo } => {
+            let access = bundle_access(store, authed, run).await?;
+            encode(access.finish(fence, run, repo).await?)
+        }
+        _ => unreachable!("only the enrolled verbs are routed here"),
     }
 }
 

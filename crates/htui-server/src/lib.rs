@@ -40,4 +40,4 @@ pub use ws_protocol::{
     ClientFrame, HelloPayload, PROTOCOL_MAX_HEADER, PROTOCOL_MIN_HEADER, RpcResult, ServerFrame,
     ServerPush, WORKER_WS_PATH, WS_CLOSE_REVOKED, WakeKind, WireStoreError, negotiate_ws_headers,
 };
-pub use ws_server::SessionRegistry;
+pub use ws_server::{SessionRegistry, WS_MAX_MESSAGE_BYTES};

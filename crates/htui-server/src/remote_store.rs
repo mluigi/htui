@@ -1,6 +1,7 @@
 //! [`RemoteWorkerStore`] implementation of [`WorkerHost`], [`RecorderStore`], [`RelayStore`],
 //! [`ComponentStore`], [`DraftStore`], and [`BoxHeartbeat`] over WebSocket RPC (MOD-47 M2).
 
+mod collect_bundle;
 mod worker_store;
 
 use std::collections::BTreeMap;
@@ -12,9 +13,9 @@ use htui_core::model::{
     AcceptDraft, AcceptRequirementDraft, AcceptedDraft, AcceptedRequirementDraft, AgentBox,
     AgentId, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId,
     BoxInfo, BoxProfile, BoxRow, CitationProposal, CloseOutAccept, CloseOutFollowUps,
-    CloseOutWritten, Component, ComponentId, DocumentHead, Draft, DraftId, Executor,
-    FollowUpSettle, Item, ItemId, ItemSummary, NewCitationProposal, NewComponent, NewDocument,
-    NewDraft, NewRequirementDraft, NewStatusRequest, OpenPermission, PermissionChoice,
+    CloseOutWritten, Component, ComponentId, DocumentHead, Draft, DraftId, EnrolledProbeReport,
+    Executor, FollowUpSettle, Item, ItemId, ItemSummary, NewCitationProposal, NewComponent,
+    NewDocument, NewDraft, NewRequirementDraft, NewStatusRequest, OpenPermission, PermissionChoice,
     PermissionId, PermissionStatus, PhaseAgent, PhaseId, ProjectId, ProjectUse, PromptTemplate,
     QueueBatch, QueueEntry, QueuedFollowUp, RepoBoxPath, ResolveScope, ResolvedGraph, Run,
     RunCommandId, RunId, RunStep, RunStepCommit, RunSummary, Scope, SessionEvent, SettleOutcome,
@@ -23,8 +24,8 @@ use htui_core::model::{
     WorkspaceId, WorkspaceSummary,
 };
 use htui_core::store::{
-    BoxHeartbeat, ComponentStore, DraftStore, RecorderStore, RelayStore, Result, StepFence,
-    WorkerHost,
+    BoxHeartbeat, CollectBundleAccess, ComponentStore, DraftStore, EnrolledProbeSink,
+    RecorderStore, RelayStore, Result, StepFence, WorkerHost,
 };
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -136,6 +137,16 @@ impl RemoteWorkerStore {
     /// Closes the WebSocket supervisor task and fails any in-flight RPCs.
     pub fn close(&self) {
         self.inner.close();
+    }
+}
+
+impl EnrolledProbeSink for RemoteWorkerStore {
+    async fn report_probe(&self, report: &EnrolledProbeReport) -> Result<()> {
+        self.inner
+            .call_unit(WorkerRpc::ReportProbe {
+                report: report.clone(),
+            })
+            .await
     }
 }
 
@@ -546,6 +557,12 @@ impl WorkerHost for RemoteWorkerStore {
 
     fn writer(&self) -> Option<Self::Store> {
         Some(self.clone())
+    }
+
+    fn collect_bundles(&self) -> Option<Arc<dyn CollectBundleAccess>> {
+        Some(Arc::new(collect_bundle::RemoteCollectBundles::new(
+            Arc::clone(&self.inner),
+        )))
     }
 
     async fn box_info(&self) -> Result<Option<BoxInfo>> {

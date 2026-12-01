@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
+use crate::ws_server::WS_MAX_MESSAGE_BYTES;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::Request;
 use htui_core::model::{
@@ -25,6 +26,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
@@ -887,7 +889,10 @@ async fn establish_connection(
             .map_err(|err| RemoteConnectError::Transport(format!("max header: {err}")))?,
     );
 
-    let connect_fut = connect_async_tls_with_config(req, None, false, Some(connector));
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(WS_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(WS_MAX_MESSAGE_BYTES));
+    let connect_fut = connect_async_tls_with_config(req, Some(ws_config), false, Some(connector));
     let (mut ws, _) = tokio::time::timeout(config.request_timeout, connect_fut)
         .await
         .map_err(|_| RemoteConnectError::Transport("WebSocket connect timed out".to_owned()))?

@@ -7,15 +7,15 @@ use htui_core::model::relay::RelayView;
 use htui_core::model::{
     AcceptDraft, AcceptRequirementDraft, AgentId, BatchId, BoxId, CollectConsent, CollectSettle,
     CommandId, CommandLog, CommandRunId, CommandRunStatus, ComponentId, CoordinatorRunSpec,
-    DocumentId, DraftId, Executor, FollowUpSettle, ItemFilter, ItemId, LandOutcome, MemoryEntryId,
-    MemoryEvidence, MemoryKind, MemoryState, NewCommand, NewCommandRun, NewComponent, NewDocument,
-    NewDraft, NewEnvPreset, NewMcpServer, NewMemoryPin, NewNote, NewRequirementDraft, NewRun,
-    NewRunCollect, NewRunPlan, NewRunStep, NewSkill, NewStatusRequest, OpenPermission,
-    PermissionId, PermissionStatus, PhaseId, PlanAdmission, ProjectId, ProjectUse, PromptScope,
-    ProposeDocumentLink, RepoBoxPath, RepoId, RequirementFilter, RequirementId, ResolveScope,
-    RunCommandId, RunCommandStatus, RunId, RunStatus, Scope, SessionEvent, Status, StatusRequestId,
-    StepGraphId, StepId, StepOutcome, StepStatus, SuspectReason, TargetId, TurnLease, UserId,
-    WithdrawDocumentLink, WorkspaceId,
+    DocumentId, DraftId, EnrolledProbeReport, Executor, FollowUpSettle, ItemFilter, ItemId,
+    LandOutcome, MemoryEntryId, MemoryEvidence, MemoryKind, MemoryState, NewCollectBundle,
+    NewCommand, NewCommandRun, NewComponent, NewDocument, NewDraft, NewEnvPreset, NewMcpServer,
+    NewMemoryPin, NewNote, NewRequirementDraft, NewRun, NewRunCollect, NewRunPlan, NewRunStep,
+    NewSkill, NewStatusRequest, OpenPermission, PermissionId, PermissionStatus, PhaseId,
+    PlanAdmission, ProjectId, ProjectUse, PromptScope, ProposeDocumentLink, RepoBoxPath, RepoId,
+    RequirementFilter, RequirementId, ResolveScope, RunCommandId, RunCommandStatus, RunId,
+    RunStatus, Scope, SessionEvent, Status, StatusRequestId, StepGraphId, StepId, StepOutcome,
+    StepStatus, SuspectReason, TargetId, TurnLease, UserId, WithdrawDocumentLink, WorkspaceId,
 };
 use htui_core::store::StepFence;
 use serde::{Deserialize, Serialize};
@@ -1486,6 +1486,42 @@ pub enum WorkerRpc {
         projects: Vec<ProjectId>,
         /// Needle string.
         needle: String,
+    },
+
+    // -- Enrolled worker (MOD-47 M3)
+    /// `EnrolledProbeSink::report_probe`: the worker's own probe, applied to its own box only.
+    ReportProbe {
+        /// The box probe, agent rows and platform of the reporting box.
+        report: EnrolledProbeReport,
+    },
+    /// `CollectBundleAccess::begin`
+    BundleBegin {
+        /// The run's lease.
+        fence: StepFence,
+        /// The announced bundle.
+        new: NewCollectBundle,
+    },
+    /// `CollectBundleAccess::put_chunk`, one frame per chunk.
+    BundleChunk {
+        /// The run's lease.
+        fence: StepFence,
+        /// Run the bundle belongs to.
+        run: RunId,
+        /// Repo the bundle belongs to.
+        repo: RepoId,
+        /// Chunk number, contiguous from 0.
+        seq: u32,
+        /// The chunk, base64 (std alphabet), at most `COLLECT_BUNDLE_CHUNK` bytes decoded.
+        data_b64: String,
+    },
+    /// `CollectBundleAccess::finish`
+    BundleFinish {
+        /// The run's lease.
+        fence: StepFence,
+        /// Run the bundle belongs to.
+        run: RunId,
+        /// Repo the bundle belongs to.
+        repo: RepoId,
     },
 }
 

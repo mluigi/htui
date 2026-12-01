@@ -24,6 +24,10 @@ use crate::ws_protocol::{
     WireStoreError, negotiate_ws_headers,
 };
 
+/// The largest WebSocket message or frame either end accepts: 1 MiB. A 256 KiB bundle chunk is
+/// about 350 KB of JSON, one frame under this cap (MOD-47 M3 T3).
+pub const WS_MAX_MESSAGE_BYTES: usize = 1 << 20;
+
 const MAX_IN_FLIGHT_RPCS: usize = 64;
 const OUTBOUND_PUSH_CAP: usize = 64;
 const WS_CLOSE_INVALID_PAYLOAD: u16 = 1007;
@@ -237,7 +241,9 @@ where
         }
     };
 
-    ws.on_upgrade(move |socket| handle_ws_session(socket, state, authed, protocol_version))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_ws_session(socket, state, authed, protocol_version))
 }
 
 async fn handle_ws_session<S>(
