@@ -17,7 +17,8 @@ use htui_agent::target_channel::{ChannelError, STAND_IN_MARKER};
 use htui_core::fixtures::{demo_data, ids};
 use htui_core::model::{
     BoxId, COLLECT_BUNDLE_CHUNK, CollectBundleMeta, EMPTY_SHA256, GraphSnapshot, NewCollectBundle,
-    NewRepo, NewRun, RepoId, RunId, RunMode, Target, TargetBinding, TargetId, TargetKind, Vcs,
+    NewRepo, NewRun, NewRunCollect, RepoId, RunId, RunMode, Target, TargetBinding, TargetId,
+    TargetKind, Vcs,
 };
 use htui_core::prompt::digest::sha256_hex_bytes;
 use htui_core::store::{
@@ -34,7 +35,7 @@ use htui_orch::target::collect::{
 use htui_orch::target::enrolled_collect::collect_uploaded;
 use htui_orch::target::kinds::KindTargets;
 use htui_orch::target::ops::{
-    CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, StagedCollect, TargetOps,
+    CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, StagedCollect, TargetOps, target_dir,
 };
 use htui_orch::target::seed::{PrepareRefusal, Seeded};
 
@@ -81,6 +82,21 @@ async fn world() -> Option<(Cli, World)> {
         .expect("a repo")
         .id;
     let (run, fence) = claimed_run(&store).await;
+    // A bundle is keyed to the repo's `run_collect` row, which prepare writes (F1).
+    store
+        .record_prepared(
+            fence,
+            &NewRunCollect {
+                run_id: run,
+                repo_id: repo,
+                target_dir: target_dir(run, repo),
+                run_branch: RUN_BRANCH.to_owned(),
+                base: base.clone(),
+                local_branch: RUN_BRANCH.to_owned(),
+            },
+        )
+        .await
+        .expect("the run's collect row");
     let world = World {
         _root: root,
         host,
