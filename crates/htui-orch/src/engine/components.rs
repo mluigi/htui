@@ -64,7 +64,8 @@ where
             // Bound already: a bind for the same project is ignored, another project's refused.
             return self.bind_layer(row.project_id, empty_layer()).map(Ok);
         }
-        if row.is_driven() {
+        // MOD-47 M3 D2: staged, not only driven: components start on this box only.
+        if self.staged(row).await? {
             return Ok(Ok(()));
         }
         let Some(read) = self.run_instances(row).await? else {

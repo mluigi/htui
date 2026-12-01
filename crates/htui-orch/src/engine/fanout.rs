@@ -361,10 +361,12 @@ where
     /// creates or moves it: the steps start from `HEAD` and reconcile into the checkout, as a
     /// `push` run's do. Landing still reads the snapshot's branch, which collect made.
     pub(super) fn walk_run_branches(
-        run: &Run,
+        staged: bool,
         snapshot: &GraphSnapshot,
     ) -> BTreeMap<RepoId, String> {
-        if run.is_driven() {
+        // MOD-47 M3 D2: staged (an enrolled worker's run too), or the walk would create
+        // `htui/item/*` branches in the clone.
+        if staged {
             return BTreeMap::new();
         }
         land::run_branches(snapshot)
@@ -389,7 +391,7 @@ where
         run: &Run,
         snapshot: &GraphSnapshot,
     ) -> Result<Option<BTreeMap<RepoId, String>>, EngineError> {
-        let branches = Self::walk_run_branches(run, snapshot);
+        let branches = Self::walk_run_branches(self.staged(run).await?, snapshot);
         if branches.is_empty() {
             return Ok(None);
         }

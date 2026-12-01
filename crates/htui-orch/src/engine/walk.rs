@@ -43,7 +43,8 @@ where
         {
             let row = self.run(run).await?;
             if row.status == RunStatus::Running {
-                if row.is_driven() {
+                // MOD-47 M3 D2: staged, not only driven: an enrolled run's worker starts no components either.
+                if self.staged(&row).await? {
                     Box::pin(self.warn_driven_components(&row)).await;
                 }
                 match Box::pin(self.components_ready(&row)).await? {
@@ -91,7 +92,8 @@ where
                         Ok(Pass::Finished) => {
                             // MOD-132 M2 P8: a driven run waits at its collect stage instead.
                             let row = self.run(run).await?;
-                            if row.is_driven() {
+                            // MOD-47 M3 D2: a staged run, an enrolled one included, parks at collect.
+                            if self.staged(&row).await? {
                                 return Box::pin(self.arrive_at_collect(&row)).await;
                             }
                             let now = self.now();

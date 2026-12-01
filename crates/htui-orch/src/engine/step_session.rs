@@ -51,7 +51,7 @@ where
     ) -> Result<Option<Rest>, EngineError> {
         let trees = self.parts.store.step_trees(step.id).await?;
         let branches = match Self::snapshot_of(run) {
-            Ok(snapshot) => Self::walk_run_branches(run, &snapshot),
+            Ok(snapshot) => Self::walk_run_branches(self.staged(run).await?, &snapshot),
             Err(err) => return Ok(Some(self.park_run(run, step, &err.to_string()).await?)),
         };
         let onto = (!branches.is_empty()).then_some(RunBranches {
@@ -236,7 +236,8 @@ where
         // path of the engine reaches here; only an engine with target operations pays the read.
         if self.parts.targets.is_some() {
             let row = self.run(run).await?;
-            if row.is_driven() && row.status.is_terminal() {
+            // MOD-47 M3 D2: staged, so an enrolled worker's ended run gives its place back too.
+            if row.status.is_terminal() && self.staged(&row).await? {
                 self.release_run_host(run).await;
             }
         }

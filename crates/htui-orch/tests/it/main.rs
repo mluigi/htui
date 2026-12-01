@@ -19,6 +19,7 @@ mod target_collect;
 mod target_docker;
 mod target_enrolled;
 mod target_enrolled_collect;
+mod target_enrolled_run;
 mod target_isolate;
 mod target_kinds;
 mod target_ops;

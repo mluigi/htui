@@ -652,6 +652,10 @@ where
     /// this box; dropped when the run's place is released. A `std` lock, never held across an
     /// `.await`.
     places: std::sync::Mutex<BTreeMap<RunId, Option<crate::target::ops::RunPlace>>>,
+    /// MOD-47 M3 D2: whether each run's target is `enrolled`, read once per run
+    /// ([`Engine::staged`]); dropped with the run's place. A `std` lock, never held across an
+    /// `.await`.
+    enrolled: std::sync::Mutex<BTreeMap<RunId, bool>>,
 }
 
 /// MOD-138 M3 D3 (blueprint §3.1, A4, A5): the state of every walk [`Engine::run_to_rest`] has
@@ -1191,6 +1195,7 @@ where
             walks: WalkScopes::new(),
             runnable: htui_core::model::RUNNABLE_KINDS,
             places: std::sync::Mutex::new(BTreeMap::new()),
+            enrolled: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 

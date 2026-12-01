@@ -1413,7 +1413,13 @@ pub fn promote_enabled(
     }
     // MOD-44 R1 O-H2: a chat opens on this box, and a driven run's trees and tools are in its
     // place on the target; carrying the place into the chat is MOD-186's.
-    if run.is_driven() {
+    // MOD-47 M3 D2: an enrolled worker's run is not driven by another box but works in a clone
+    // too, and its stage rows say so.
+    if run.is_driven()
+        || steps
+            .iter()
+            .any(|row| row.is_stage(htui_core::model::PREPARE_KEY))
+    {
         return Err(EngineError::PromoteDriven { step: step.id });
     }
     if !matches!(
@@ -1620,7 +1626,10 @@ pub fn cleanup_enabled(run: &Run) -> Result<(), EngineError> {
 /// `awaiting_approval` with its `collect` stage row `awaiting_approval`
 /// ([`not_waiting_to_collect`]).
 pub fn collect_enabled(run: &Run, steps: &[RunStep]) -> Result<(), EngineError> {
-    if !run.is_driven() {
+    // MOD-47 M3 D2: a run with a `collect` stage row is collectable even when no other box drives
+    // it (an enrolled worker's parked run): the rows, not the box ids, say it is staged.
+    let staged = steps.iter().any(|step| step.is_stage(COLLECT_KEY));
+    if !run.is_driven() && !staged {
         return Err(EngineError::NotCollecting {
             run: run.id,
             why: not_driven(),

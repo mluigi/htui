@@ -1054,6 +1054,8 @@ async fn a_target_refusal_comes_before_the_tags_and_rung_four() {
         .expect("MemStore never fails a read")
         .len();
     harness_engine!(harness.orch, engine);
+    // MOD-47 M3 D6: `enrolled` is runnable now; these cases pin the refusal of a kind the build cannot run.
+    let engine = engine.with_runnable_kinds(&[htui_core::model::TargetKind::Local]);
 
     let refused = engine
         .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
@@ -1064,7 +1066,7 @@ async fn a_target_refusal_comes_before_the_tags_and_rung_four() {
             &refused,
             EngineError::TargetRefused {
                 item,
-                refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-47", .. },
+                refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "a later item", .. },
                 ..
             } if *item == ids::HTUI_FEAT_3
         ),
@@ -1083,7 +1085,7 @@ async fn a_target_refusal_comes_before_the_tags_and_rung_four() {
     assert_eq!(
         added,
         vec![
-            "target dev enrolled is enrolled, which this build cannot run yet; MOD-47 \
+            "target dev enrolled is enrolled, which this build cannot run yet; a later item \
                  brings it; chosen by its project"
         ]
     );
@@ -1122,6 +1124,8 @@ async fn enqueue_refuses_a_target_this_build_cannot_run() {
         .expect("MemStore never fails a read")
         .len();
     harness_engine!(harness.orch, engine);
+    // MOD-47 M3 D6: `enrolled` is runnable now; these cases pin the refusal of a kind the build cannot run.
+    let engine = engine.with_runnable_kinds(&[htui_core::model::TargetKind::Local]);
 
     let refused = engine
         .enqueue(ids::HTUI_FEAT_3, RunMode::Manual, None, None)
@@ -1129,13 +1133,13 @@ async fn enqueue_refuses_a_target_this_build_cannot_run() {
         .expect_err("this build does not run enrolled");
     // R1 F1: the note names the level that chose the target.
     let sentence = "target dev enrolled is enrolled, which this build cannot run yet; \
-                        MOD-47 brings it; chosen by its project";
+                        a later item brings it; chosen by its project";
     assert!(
         matches!(
             &refused,
             EngineError::TargetRefused {
                 item,
-                refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "MOD-47", .. },
+                refusal: htui_core::model::TargetRefusal::NotRunnable { owner: "a later item", .. },
                 level: htui_core::model::TargetSource::Project,
             } if *item == ids::HTUI_FEAT_3
         ),

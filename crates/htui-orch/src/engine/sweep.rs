@@ -1057,6 +1057,8 @@ where
         for step in &steps {
             commits.push((step.id, self.parts.store.step_commits(step.id).await?));
         }
+        // MOD-47 M3 D2: `is_driven`, not `staged`: landing runs after the collecting box took the
+        // run over, when another box drives it.
         let collected = if row.is_driven() {
             let tips: BTreeMap<RepoId, String> = steps
                 .iter()

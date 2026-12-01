@@ -22,8 +22,8 @@ use htui_core::model::{
     COLLECT_KEY, COLLECT_POSITION, CollectConsent, CollectSettle, CollectState, Isolation,
     LandOutcome, NewRunCollect, NewRunStep, PREPARE_KEY, PREPARE_POSITION, PremergeReport, Repo,
     RepoBoxPath, RepoId, RequestCollect, Run, RunCollect, RunId, RunStatus, RunStep, RunStepCommit,
-    RunStepTree, StepId, StepRole, StepStatus, TargetBinding, UserId, collect_confirm_paths,
-    run_branch_name,
+    RunStepTree, StepId, StepRole, StepStatus, TargetBinding, TargetKind, UserId,
+    collect_confirm_paths, run_branch_name,
 };
 use htui_core::prompt::DiffBlock;
 use htui_core::prompt::excerpt::{RepoRoot, RootSource};
@@ -114,6 +114,13 @@ pub fn waiting_to_collect(repos: &[String], target: &str) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     )
+}
+
+/// MOD-47 M3 T6: the run's failure when the enrolled worker could not stage `repo`'s run branch
+/// for the person's collect. The work stays on the worker's disk for diagnosis.
+#[must_use]
+pub fn collect_staging_failed(repo: &str, reason: &str) -> String {
+    format!("could not stage repo `{repo}` for collect: {reason}")
 }
 
 /// The item note of a collected repo whose integration is `local` (P8): the branch moved, and
@@ -241,7 +248,8 @@ where
     /// The store's own; [`EngineError::Cancelled`] when the run's control asks it to stop.
     pub(super) async fn prepare_stage(&self, run: RunId) -> Result<Option<Rest>, EngineError> {
         let row = self.run(run).await?;
-        if !row.is_driven() || row.status != RunStatus::Running {
+        // MOD-47 M3 D2: an enrolled run its worker holds is staged too, though no other box drives it.
+        if row.status != RunStatus::Running || !self.staged(&row).await? {
             return Ok(None);
         }
         let steps = self.parts.store.run_steps(run).await?;
@@ -433,6 +441,11 @@ where
         repo: RepoId,
         dir: &str,
     ) -> Result<(), EngineError> {
+        // MOD-47 M3 D4: an enrolled worker's own checkout of the repo is where its clones come
+        // from (`repo_box_path` of its box); the run's clone is found through `run_collect`.
+        if binding.target.kind == TargetKind::Enrolled {
+            return Ok(());
+        }
         htui_core::store::WorkerStore::upsert_repo_box_path(
             self.parts.store,
             &RepoBoxPath {
@@ -561,6 +574,40 @@ where
             .await?)
     }
 
+    /// MOD-47 M3 D3: [`TargetOps::stage_collect`] for every `prepared` repo of `row`. Any answer
+    /// leaves the row `prepared` (the person's collect settles it); `Some` is the failure sentence
+    /// of the first refusal.
+    ///
+    /// # Errors
+    /// The store's own.
+    async fn stage_collects(&self, row: &Run) -> Result<Option<String>, EngineError> {
+        let (Some(targets), Some(binding)) = (self.parts.targets, self.binding_of(row).await?)
+        else {
+            return Ok(None);
+        };
+        let repos = self.parts.store.repos(row.project_id).await?;
+        for collect in self.parts.store.run_collects(row.id).await? {
+            if collect.state != CollectState::Prepared {
+                continue;
+            }
+            let request = CollectRepo {
+                run: row.id,
+                repo: collect.repo_id,
+                target_dir: collect.target_dir.clone(),
+                run_branch: collect.run_branch.clone(),
+                base: collect.base.clone(),
+                local_branch: collect.local_branch.clone(),
+                extra_confirm_paths: Vec::new(),
+                consent: None,
+            };
+            if let Err(refusal) = Box::pin(targets.stage_collect(&binding, &request)).await {
+                let name = repo_name(&repos, collect.repo_id);
+                return Ok(Some(collect_staging_failed(&name, &refusal.to_string())));
+            }
+        }
+        Ok(None)
+    }
+
     /// MOD-132 M2 P8: a driven run past its last node parks at its `collect` stage instead of
     /// ending `done`. A leftover row (a stop or a crash) is re-parked; its `run_collect` rows
     /// become `waiting`, and the item is noted. The walk's trees stay until the run ends.
@@ -612,6 +659,19 @@ where
                 stage.id
             }
         };
+        // MOD-47 M3 D3: before the run parks, each repo's run branch is staged where the person's
+        // box can fetch it (the default, `NotNeeded`, is every other target's). A refusal fails the
+        // run; the work stays on the worker's disk and the run-host sweep gives it back later.
+        if let Some(failure) = self.stage_collects(row).await? {
+            let now = self.now();
+            self.parts
+                .store
+                .interrupt_step(stage, &failure, now)
+                .await?;
+            self.end_run(run, RunStatus::Failed, Some(&failure), now)
+                .await?;
+            return self.resting(&self.run(run).await?).await;
+        }
         let fence = StepFence::Lease(self.parts.owner);
         self.parts.store.await_collect(fence, run).await?;
         match self.parts.store.park_step(fence, stage).await? {
@@ -1193,6 +1253,48 @@ where
         }
     }
 
+    /// MOD-47 M3 D2: whether `row` is a **staged** run: it writes the `prepare` and `collect`
+    /// stage rows and the `run_collect` rows, and works in clones. A driven run is
+    /// ([`Run::is_driven`]); so is a run of an `enrolled` target while its worker holds it
+    /// (`executing_box_id` is the target box), which `is_driven` does not say. The target's kind is
+    /// read once per run.
+    ///
+    /// # Errors
+    /// The store's own.
+    pub(super) async fn staged(&self, row: &Run) -> Result<bool, EngineError> {
+        if row.is_driven() {
+            return Ok(true);
+        }
+        if row.executing_box_id != Some(row.target_box_id) {
+            return Ok(false);
+        }
+        self.on_enrolled(row).await
+    }
+
+    /// Whether `row`'s target is `enrolled`, cached per run.
+    async fn on_enrolled(&self, row: &Run) -> Result<bool, EngineError> {
+        if row.target_id.is_none() {
+            return Ok(false);
+        }
+        let cached = self.enrolled_kinds().get(&row.id).copied();
+        if let Some(enrolled) = cached {
+            return Ok(enrolled);
+        }
+        let enrolled = self
+            .binding_of(row)
+            .await?
+            .is_some_and(|binding| binding.target.kind == TargetKind::Enrolled);
+        self.enrolled_kinds().insert(row.id, enrolled);
+        Ok(enrolled)
+    }
+
+    /// The kinds this engine has read, poison or not.
+    fn enrolled_kinds(&self) -> std::sync::MutexGuard<'_, BTreeMap<RunId, bool>> {
+        self.enrolled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The place this engine already read for `run`, if any.
     fn place_cached(&self, run: RunId) -> Option<Place<'a, I, V>> {
         let cached = self.places_held().get(&run).cloned()?;
@@ -1227,7 +1329,9 @@ where
 
     /// [`Self::place_of`] past its cache.
     async fn place_read(&self, run: &Run) -> Result<Place<'a, I, V>, EngineError> {
-        let Some(targets) = self.parts.targets.filter(|_| run.is_driven()) else {
+        // MOD-47 M3 D2: a staged run's place is its target's, an enrolled run's the worker's own box.
+        let staged = self.staged(run).await?;
+        let Some(targets) = self.parts.targets.filter(|_| staged) else {
             self.places_held().insert(run.id, None);
             return Ok(self.place_from(None));
         };
@@ -1298,7 +1402,8 @@ where
         };
         let read = async {
             let row = self.run(run).await?;
-            if !row.is_driven() {
+            // MOD-47 M3 D2: staged, not only driven: an enrolled run has its place too.
+            if !self.staged(&row).await? {
                 return Ok(None);
             }
             let (Some(repos), Some(binding)) =
@@ -1355,6 +1460,7 @@ where
     /// The engine forgets `run`'s place, as its targets do at release.
     pub(super) fn forget_place(&self, run: RunId) {
         self.places_held().remove(&run);
+        self.enrolled_kinds().remove(&run);
     }
 
     /// MOD-44 P31: a driven run's place opened before each of its sessions. Nothing for a run
@@ -1452,6 +1558,31 @@ where
                 excerpt_roots(scope, trees, paths, self.parts.box_id),
                 Vec::new(),
             ));
+        };
+        // MOD-47 M3 D4: an enrolled worker's `repo_box_path` is its own checkout, not the run's
+        // clone, so its roots come from the run's `run_collect` rows.
+        let clones;
+        let paths = if self.on_enrolled(run).await? {
+            let binding = self.binding_of(run).await?;
+            let collects = self.parts.store.run_collects(run.id).await?;
+            clones = match (binding, self.parts.targets) {
+                (Some(binding), Some(targets)) => collects
+                    .iter()
+                    .map(|collect| RepoBoxPath {
+                        repo_id: collect.repo_id,
+                        box_id: run.target_box_id,
+                        local_path: targets
+                            .clone_path(&binding, &collect.target_dir)
+                            .to_string_lossy()
+                            .into_owned(),
+                        updated_at: self.now(),
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            clones.as_slice()
+        } else {
+            paths
         };
         let mut roots = excerpt_roots(scope, trees, paths, run.target_box_id);
         let mut snapshots = Vec::new();

@@ -80,7 +80,9 @@ use crate::isolate::{
 };
 use crate::secrets::ComponentLayer;
 use crate::target::collect::{CollectOutcome, CollectRefusal};
-use crate::target::ops::{CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, TargetOps};
+use crate::target::ops::{
+    CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, StagedCollect, TargetOps,
+};
 use crate::target::seed::{PrepareRefusal, Seeded};
 use crate::tools::{ToolHost, ToolHostError, ToolLease, ToolScope};
 use crate::verify::{Verifier, VerifierFuture, VerifyReport, VerifyRequest};
@@ -1659,6 +1661,11 @@ pub struct FakeTargets {
     place: Option<RunPlace>,
     /// One-shot refusals of the next `place`s, FIFO (MOD-44 P28).
     place_refusals: Mutex<VecDeque<String>>,
+    /// MOD-47 M3 T6: what the next `stage_collect`s answer, FIFO; empty is `NotNeeded`.
+    staged: Mutex<VecDeque<std::result::Result<StagedCollect, CollectRefusal>>>,
+    /// MOD-47 M3 T6: every `stage_collect`, kept apart from [`TargetCall`] so every exact
+    /// [`calls`](Self::calls) assertion (and every exhaustive match on it) holds.
+    stage_calls: Mutex<Vec<(TargetId, CollectRepo)>>,
 }
 
 impl TargetOps for FakeTargets {
@@ -1705,6 +1712,14 @@ impl TargetOps for FakeTargets {
         _repos: &'a [PlaceRepo],
     ) -> OpsFuture<'a, std::result::Result<Option<RunPlace>, String>> {
         self.place_impl(_binding, _run, _repos)
+    }
+
+    fn stage_collect<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        req: &'a CollectRepo,
+    ) -> OpsFuture<'a, std::result::Result<StagedCollect, CollectRefusal>> {
+        Box::pin(std::future::ready(self.answer_stage(binding, req)))
     }
 }
 

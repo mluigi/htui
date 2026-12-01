@@ -57,6 +57,8 @@ impl FakeTargets {
             lifecycle: Mutex::default(),
             place: self.place.clone(),
             place_refusals: Mutex::default(),
+            staged: Mutex::default(),
+            stage_calls: Mutex::default(),
         }
     }
 
@@ -65,6 +67,59 @@ impl FakeTargets {
     pub fn with_place(mut self, place: RunPlace) -> Self {
         self.place = Some(place);
         self
+    }
+
+    /// MOD-47 M3 T6: this fake's `stage_collect`s answer `answers` in order, then
+    /// [`StagedCollect::NotNeeded`] (the fake has no kind routing: it answers every kind).
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn with_staged(
+        self,
+        answers: impl IntoIterator<Item = std::result::Result<StagedCollect, CollectRefusal>>,
+    ) -> Self {
+        self.staged
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .extend(answers);
+        self
+    }
+
+    /// Queues the answer of the next unanswered `stage_collect`.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn script_staged(&self, answer: StagedCollect) {
+        self.staged
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push_back(Ok(answer));
+    }
+
+    /// Queues a refusal, with `reason` as its sentence, for the next unanswered `stage_collect`.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    pub fn refuse_staging(&self, reason: &str) {
+        self.staged
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push_back(Err(CollectRefusal::Channel(
+                htui_agent::target_channel::ChannelError::Unreachable(reason.to_owned()),
+            )));
+    }
+
+    /// Every `stage_collect` so far, in order, with the target it was asked of.
+    ///
+    /// # Panics
+    /// When a lock is poisoned, which no case does.
+    #[must_use]
+    pub fn stage_calls(&self) -> Vec<(TargetId, CollectRepo)> {
+        self.stage_calls
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .clone()
     }
 
     /// The base an unscripted `prepare` of `repo` seeds at: 40 hex, fixed per repo.
@@ -304,6 +359,22 @@ impl FakeTargets {
                 reused: false,
             }),
         }
+    }
+
+    pub(super) fn answer_stage(
+        &self,
+        binding: &TargetBinding,
+        req: &CollectRepo,
+    ) -> std::result::Result<StagedCollect, CollectRefusal> {
+        self.stage_calls
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .push((binding.target.id, req.clone()));
+        self.staged
+            .lock()
+            .expect("no panic holds the fake targets' lock")
+            .pop_front()
+            .unwrap_or(Ok(StagedCollect::NotNeeded))
     }
 
     pub(super) fn answer_collect(
