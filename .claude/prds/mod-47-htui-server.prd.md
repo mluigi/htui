@@ -129,7 +129,7 @@ credentials**.
 | 1 | Server core, enrolment & box-scoped auth | Operators can run `htui server`, mint/revoke single-use tokens, enrol boxes without sharing a Postgres DSN, verify box-scoped auth over TLS, and revoke worker credentials | complete | `.claude/plans/mod-47-m1-server-enrolment-auth.plan.md` |
 | 2 | Versioned WebSocket protocol & worker client | Enrolled workers connect outbound over WebSocket (`N-1` capable), claim runs for their `box_id`, stream events/leases/permissions, and self-fence on expired disconnects | complete | `.claude/plans/mod-47-m2-ws-protocol-remote-worker.plan.md` |
 | 3 | `enrolled` target runnable in engine & TUI | Items targeting an `enrolled` box can be queued, picked, monitored, and completed from the TUI | complete | `.claude/plans/mod-47-m3-enrolled-target-runnable.plan.md` |
-| 4 | Optional TUI live-relay subscription | Configured TUIs optionally receive live sub-flush deltas from `htui server`, failing open to Postgres `NOTIFY` | in-progress | `.claude/plans/mod-47-m4-tui-live-relay.plan.md` |
+| 4 | Optional TUI live-relay subscription | Configured TUIs optionally receive live sub-flush deltas from `htui server`, failing open to Postgres `NOTIFY` | complete | `.claude/plans/mod-47-m4-tui-live-relay.plan.md` |
 
 ## Open Questions
 
@@ -153,4 +153,4 @@ credentials**.
 | Server outage exceeds 120 s lease TTL mid-step | Medium | Medium | Worker buffers in memory during TTL, self-fences on expiry, and crash-recovery adopts on reconnect (D3) |
 
 ---
-*Status: DRAFT — requirements only. Implementation planning proceeds milestone-by-milestone via `/plan`.*
+*Status: COMPLETE (2026-12-01) — all four milestones landed; write-up `docs/decisions/mod/mod-47.md`.*

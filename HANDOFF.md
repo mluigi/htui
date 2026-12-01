@@ -15,6 +15,8 @@
   Also refresh "Parallel runs" below: drop the closed ID and promote what it unblocked.
 - Every item cites the requirement IDs it addresses (`R-NF-4`).
 
+**Current status (2026-12-01):** **MOD-47 is done** (`docs/decisions/mod/mod-47.md`; four milestones, migrations 0066-0068): `htui server` is a stateless, self-hosted control plane next to Postgres. Single-use enrolment gives a box a server-minted `box_id`, an `enrolled` target and a revocable box-scoped key (no DSN on the box). Workers dial an `N-1` versioned `/v1/ws` and buffer, then self-fence, through an outage. Enrolled runs are queued, probed, run and collected from the TUI (branch returned as a git bundle through Postgres). An optional, fail-open TUI live relay (Settings › Live relay, DB-issued 60 s tickets) streams enrolled boxes' sub-flush text. Owed on the host: the full gate on the merged tree; a dev database reset for the in-place-edited `0067`, and renumbering 0066-0068 if another branch lands a migration first; the `R-TUI-8` wording for Settings › Live relay (maintainer's call).
+
 **Current status (2026-11-29):** **MOD-162 is done** (`docs/decisions/mod/mod-162.md`; three milestones): `crates/htui-bench` holds the reproducible `d15e9fea` retrieval benchmark (M1), read-only multi-project Postgres workspace corpus builder with slug-qualified `HitResolver` (M2), and the workspace-scale MCP agent A/B trial harness (`htui-bench trial`, host-side `htui-mcp` `CallObserver`, 136-item >1-read fixture, 18 frozen tasks, deterministic grader + overrides, `--runs 3`, M3). Owed on the host: `bash scripts/gate.sh` on the merged tree, and the manual host benchmark/workspace/LLM trial runs (`docs/htui-bench.md`).
 
 **Current status (2026-11-28):** **CLEAN-15 is done** (`docs/decisions/clean/clean-15.md`; five milestones, 57 files): no Rust file under
@@ -26,18 +28,7 @@ twins (`gate.ps1 -SelfTest`, `validate-workflow-docs.ps1`, `install-workflow-hoo
 (no `pwsh` here); a re-sync of the generated `.agents/rules/`. Postgres and Qdrant suites skip silently without
 `HTUI_TEST_DATABASE_URL` and `HTUI_TEST_QDRANT_URL`: the run's final checks used 5440 and 6336.
 
-**Current status (2026-11-28):** **MOD-136 is done** (`docs/decisions/mod/mod-136.md`; four milestones, migrations
-0062-0065): coordinators are item-less turns (run kind `coordinator`), hosted by the TUI (Chat `c`) or, for a settled graph
-run's checklist, by the executor under a lease, seeded from the store and resumed or reseeded; six coordinator tools plus
-`requirement_propose` and `coordinator_relay` only read and propose, and a workspace coordinator follows its member projects
-and relays a marked, consent-free message (one hop, behind a permission card) to a project coordinator. The link-request
-tool moved to MOD-155 (D3). Owed on the host: the full gate on the merged tree; `cargo sqlx prepare --check` for 0063-0065
-(no `cargo-sqlx` here); one live agent smoke (turn resume, a checklist turn across a TUI exit, a scrubbed enqueue card, a
-relay from the TUI and from `htui worker`); the executor host's secret resolution and `plan_opening` still run before the
-turn's heartbeat; a release note that a user key file binding `[choice] toggle = "t"` collides with the Runs checklist's
-re-ask; a renumber of 0062-0065 if another branch lands a migration first.
-
-## Parallel runs (2026-11-29)
+## Parallel runs (2026-12-01)
 
 The next ten items by `next-item.sh` ranking, then what each wave unlocks, by dependencies only (file and
 migration overlap is not checked; trigger-gated and "wanted later" items are left out). One item per line:
@@ -48,7 +39,6 @@ items it follows are done.
 
 **Wave 1 (together)**
 
-- MOD-47: sonnet
 - MOD-108: sonnet
 - MOD-129: sonnet
 - MOD-177: sonnet
@@ -58,6 +48,7 @@ items it follows are done.
 - MOD-148: sonnet
 - MOD-151: sonnet
 - MOD-153: sonnet
+- MOD-48: sonnet
 
 **Wave 2**
 
@@ -270,36 +261,16 @@ items it follows are done.
 
 - [ ] **MOD-46 - Live streaming via `NOTIFY` (optional)** (from ANA-16, §8 item 7). `R-HIS-1`,
   `R-NF-3`. Transient `NOTIFY` deltas under 8000 bytes between recorder flushes, droppable, superseded
-  by durable `session_event` rows. Start only if 16 KiB flush bursts prove unusable; replaced by
-  MOD-47's relay if phase 2 is already open. MOD-43 is done (`docs/decisions/mod/mod-43.md`): `0047_run_hints` sends
+  by durable `session_event` rows. Start only if 16 KiB flush bursts prove unusable; MOD-47 is done
+  (`docs/decisions/mod/mod-47.md`): its optional live relay streams deltas from enrolled boxes only, so this item
+  still covers runs on DSN workers. MOD-43 is done (`docs/decisions/mod/mod-43.md`): `0047_run_hints` sends
   id-only hints on channel `htui_hint` and each TUI holds one listener; deltas would ride beside them.
-- [ ] **MOD-47 - `htui server` control plane (phase 2)** (from ANA-16, §7, §8 item 8). `R-NF-2`,
-  `R-ID-2`, `R-ORCH-12`, `R-STO-1`, `R-STO-5`, `R-USR-3`, `R-SEC-1..4`, `R-ID-7`. **Trigger-gated:**
-  start only when a worker runs outside the trusted network or behind NAT, team use (`R-USR-3`)
-  starts, worker count exceeds the Postgres connection budget, or MOD-46 proves inadequate. The only
-  worker-facing DSN holder, no durable state (`R-ID-3` stands); enrolment with server-minted box ids
-  (replacing MOD-7's `box.toml`-keyed registration for such workers; MOD-7 done,
-  `docs/decisions/mod/mod-7.md`),
-  box-scoped auth (ANA-42, `docs/ANA-42.md` §7.2, §7.4: an enrolled box is the one target kind whose own
-  worker drives the run; secrets for it are this item's and MOD-48's), versioned worker protocol accepting N-1, worker-initiated WebSocket for dispatch,
-  event ingest, live and permission relay; a decision on server-down behaviour. The TUI keeps
-  talking to Postgres. **Open questions for the maintainer (requirement amendments):** `R-NF-2`
-  (optional self-hosted server), `R-ID-2` (self-hosted control plane is not a cloud service),
-  `R-ORCH-12` ("polling Postgres or the control plane"), `R-STO-1` (worker holds a box-scoped
-  revocable key), `R-STO-5` (server owns migrations for workers), `R-USR-3` (roles enforced in the
-  server). Not blocked: MOD-40, MOD-41 and MOD-42 are done (`docs/decisions/mod/mod-40.md`,
-  `docs/decisions/mod/mod-41.md`, `docs/decisions/mod/mod-42.md`); the worker reaches the store only
-  through `WorkerStore`/`WorkerHost`/`RelayStore`, which a control-plane client would implement, and
-  MOD-42's `step_permission`/`run_command` rows are the payload the server relays.
-  **Phase 1 landed (346f7d85d/2026-11-29):** M1 (`ServerStore`, `0066_server_enrolment.sql`, `htui-server` HTTP/TLS core & worker key store, `htui server` & `htui worker enroll` CLIs, `docs/htui-server.md`) landed across `adc447c78`–`346f7d85d` (`.claude/prds/mod-47-htui-server.prd.md`, `.claude/plans/mod-47-m1-server-enrolment-auth.plan.md`); M2–M4 remain open.
-  **Phase 2 landed (f77183683/2026-11-29):** M2 (`ServerStore::{is_credential_active, touch_enrolled_box, step_run}`, `BoxHeartbeat` + generic `worker::run_with`, versioned `/v1/ws` protocol with `N-1` negotiation and box-scoped RPC dispatch, `SessionRegistry` active-session revocation closing `4401`, `RemoteWorkerStore` WebSocket client with bounded in-memory disconnect buffering and unbuffered `refresh_lease` self-fencing, `htui worker --enrolled` CLI mode, `htui_hint` wake bridge, live Postgres E2E tests, and `docs/htui-server.md`) landed across `37d57bba1`–`f77183683` (`.claude/prds/mod-47-htui-server.prd.md`, `.claude/plans/mod-47-m2-ws-protocol-remote-worker.plan.md`); M3–M4 remain open.
-  **Phase 3 landed (770235271/2026-12-01):** M3 (`enrolled` runnable: `RUNNABLE_KINDS`/refusal order, enrolled `box_target`/`local_target`, `CollectBundleAccess` + migration `0067_run_collect_bundle.sql` (bundle keyed to `run_collect`, 512 MiB cap), `apply_enrolled_probe` and revoke marking the target `unreachable`, probe/bundle RPCs under a 1 MiB WS frame cap, production `LocalChannel`, `EnrolledTargets` (prepare from the box's own checkout or `remote_url`, `stage_collect`, collect-from-uploaded-bundle under the ANA-42 §7.5 discipline), staged runs in the engine, the collect hand-over in `RunRuntime`, the worker self-probe loop, Settings › Targets/picker visibility, live Postgres E2E and `docs/htui-server.md`) landed across `faa292af4`–`770235271` (`.claude/prds/mod-47-htui-server.prd.md`, `.claude/plans/mod-47-m3-enrolled-target-runnable.plan.md`); M4 remains open. Owed on the host: the full gate on the merged tree; `0067` was edited in place before release, so a dev database that applied an earlier `0067` needs a reset, and it renumbers if another branch lands a migration first; `htui-store` `cache::refresh::the_spawned_refresher_passes_and_follows_the_scope` fails on the base commit too (not M3); deferred Lows: pg `put_chunk` recomputes `sum(octet_length)` per chunk and `finish` holds the run-row lock while hashing, quarantine files left by a SIGKILL and orphaned bundle rows (MOD-100).
 - [ ] **MOD-48 - Config manager and secret distribution (phase 2)** (from ANA-16, §6.2, §8 item 9).
   `R-ID-3`, `R-AGT-9`, `R-AGT-10`, `R-SEC-1`, `R-SEC-2`. `GetManifest`/`WatchManifest` over agent
   registry, box profiles, settings, images, target build and digest; full resync on a stale cursor;
   worker-side cache; worker self-update. Targeted per-run secrets, never agent credentials
   (`R-AGT-9` unchanged). **Open question for the maintainer:** `R-SEC-2` amendment only if the server,
-  not the worker, resolves project secrets. Blocked on MOD-47. MOD-10 is done (`docs/decisions/mod/mod-10.md`):
+  not the worker, resolves project secrets. MOD-47 is done (`docs/decisions/mod/mod-47.md`): `htui server`, enrolment, box-scoped keys and the `/v1/ws` protocol this item extends exist. MOD-10 is done (`docs/decisions/mod/mod-10.md`):
   the executing box resolves a project's secrets with the machine identity in its own keyring; a headless worker
   without one refuses, and delivering it is this item's.
 - [ ] **MOD-134 - Forge adapter and push/forge credentials** (from ANA-34, `docs/ANA-34.md` §7.4,
@@ -1090,6 +1061,6 @@ items it follows are done.
 | Area    | Open                                                                                     |
 |---------|-------------------------------------------------------------------------------------------|
 | ANA-N   | 4 (ANA-25 learned weights, ANA-31 agy isolation, ANA-32 warm-start measurement, ANA-41 project workflows) |
-| MOD-N   | 65 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-47 control plane, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
+| MOD-N   | 64 (MOD-16 Windows verification, MOD-27 consult-mode spawn_subagent, MOD-75 agent question tool, MOD-134 forge adapter and credentials, MOD-148 per-type seeds, MOD-151 tool guidance, MOD-153 test results and presets, MOD-155 pending links and citations, MOD-156 document_patch, MOD-157 attachment tools, MOD-161 related items at draft time, MOD-165 lesson detector, MOD-168 global memory scope, MOD-169 memory measurement, MOD-46 NOTIFY streaming, MOD-48 config manager, MOD-88 item-graph flow mode, MOD-94 permission answers outside the TUI, MOD-98 summary phase, MOD-99 error-reporting endpoint, MOD-100 retention sweep, MOD-101 step exit code, MOD-102 workspace prompt scope, MOD-103 chat per session, MOD-104 identity bootstrap, MOD-105 claude login and install, MOD-107 priority and labels, MOD-108 boxes and repos, MOD-109 settings surfaces, MOD-110 agents and quota, MOD-111 run control, MOD-113 prompt library, MOD-114 TUI notifications/coverage/attachments/editor, MOD-119 Backlog redesign, MOD-120 graphs redesign, MOD-121 Chat groups and htui agent, MOD-123 Settings redesign, MOD-124 Toolbox and workflow editor, MOD-126 light model, MOD-129 hooks/sub-agents/mods run resources, MOD-140 planner tools and run-time changes, MOD-142 runs pane for divided runs, MOD-171 per-graph run bounds, MOD-172 part keys with / or @, MOD-173 new key defaults give way, MOD-174 graph editor polish, MOD-175 Qdrant admin deadline, MOD-176 worktree resume without reflogs, MOD-177 coding-session admission, MOD-178 agent-row deny set, MOD-180 command-backed excerpt provider, MOD-183 subgraph node form, MOD-184 Windows container targets, MOD-185 agent install in a container, MOD-186 chat with a container run's step, MOD-187 components from a driven run's container, MOD-188 ssh targets off Linux/cross-arch, MOD-189 exec-stream relay, MOD-190 folder copy-back follow-ups, MOD-8 import; deferred MOD-36 weighted assignment, MOD-3 diff, MOD-5 tracker, MOD-182 worker-box checkouts) |
 | CLEAN-N | 2 (CLEAN-14 shared add_repo test helper, CLEAN-16 decompose WriteStore) |
 | TOOL-N  | 4 (TOOL-12 sandbox settings hardening, TOOL-13 requirement-citation check, TOOL-18 dev Postgres crash, TOOL-19 hr on two engines) |
