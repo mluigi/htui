@@ -748,6 +748,9 @@ impl htui_agent::driver::AgentDriver for SpecSpy {
 /// row every `RELAY_POLL` (B-18), and the second client polls `relay_view` every 100 ms.
 mod relay;
 
+/// MOD-47 M4 T5a (D1, D8): the engine taps every recorder it opens into the store's live sink.
+mod live;
+
 /// MOD-11 T6 (D4, D10, D19, B-9, B-17, B-18): the engine's tool seam over a
 /// [`FakeToolHost`](crate::fake::FakeToolHost). The host records every scope it opened and
 /// lends a spec with a fake token; a session scripted with

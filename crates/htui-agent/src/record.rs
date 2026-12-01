@@ -99,12 +99,14 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SubsecRound, Utc};
 use htui_core::model::{
-    AgentId, BatchId, Billing, BoxId, EventKind, EventRole, PER_TOKEN_CAP_BATCH, PER_TOKEN_CAP_RUN,
-    QuotaSource, SessionEvent, StepId, UsageTotals, quota::normalize,
+    AgentId, BatchId, Billing, BoxId, EventKind, EventRole, LIVE_SCAN_STEP, LiveDelta, LiveSink,
+    PER_TOKEN_CAP_BATCH, PER_TOKEN_CAP_RUN, QuotaSource, RunId, SessionEvent, StepId, UsageTotals,
+    quota::normalize,
 };
 use htui_core::scrub::{Scrubber, Unmasked};
 use htui_core::store::{StepFence, StoreError};
@@ -419,6 +421,19 @@ enum RawTarget {
 // The recorder
 // ---------------------------------------------------------------------------------------------
 
+/// The state of a recorder's live tap (MOD-47 M4 D2, D3): where its deltas go, and how much of the
+/// open row's stable prefix they have covered.
+struct LiveTap {
+    sink: Arc<dyn LiveSink>,
+    run: RunId,
+    /// The `next_seq` of the last offer: the seq the open row gets when it is flushed.
+    base_seq: i32,
+    /// The scrubbed stable prefix offered so far, from offset 0.
+    emitted: String,
+    /// The open row's length at the last look, so the tap works once per [`LIVE_SCAN_STEP`].
+    scanned: usize,
+}
+
 /// The one writer of a step's `session_event` log (`docs/ANA-4.md` §4.1, plan D6).
 ///
 /// Borrows its store and its scrubber: one recorder lives for one `run_step`, inside the task that
@@ -498,6 +513,8 @@ pub struct Recorder<'a, S: htui_core::store::RecorderStore> {
     /// Set by the first breach and never cleared: a later `usage` row reports no second verdict,
     /// because the session it would cancel is already being closed.
     cap_breached: Option<CapBreach>,
+    /// MOD-47 M4 D1-D3: the live tap, or `None` (every recorder but an enrolled worker's).
+    live: Option<LiveTap>,
     residue: Option<Unmasked>,
     dropped: usize,
     /// MOD-10 D8: rows stored with `raw = NULL` by [`Recorder::withhold_split_raw`]. A count only.
@@ -572,6 +589,7 @@ impl<'a, S: htui_core::store::RecorderStore> Recorder<'a, S> {
             run_cap: None,
             fence: StepFence::Unleased,
             cap_breached: None,
+            live: None,
             residue: None,
             dropped: 0,
             raw_withheld: 0,
@@ -626,6 +644,26 @@ impl<'a, S: htui_core::store::RecorderStore> Recorder<'a, S> {
     #[must_use]
     pub fn with_quota_latch(mut self, latch: QuotaLatch) -> Self {
         self.quota_latch = Some(latch);
+        self
+    }
+
+    /// Taps the open text row into `sink` (MOD-47 M4 D2, D3): while a row of assistant or thought
+    /// text is open, the recorder offers the **stable prefix** of its scrubbed text, at most once
+    /// per [`LIVE_SCAN_STEP`] new bytes, as [`LiveDelta`]s of `run`'s step.
+    ///
+    /// The prefix is the durable seams' cut (the whole text when the scrubber's `hold_back()` is
+    /// 0), scrubbed again, so a delta has the seams' guarantee with their documented residuals
+    /// (`record/seam.rs`) and no stronger one. Nothing is written for it and nothing awaits: a
+    /// delta is superseded by the flushed rows, and `sink.offer` never blocks.
+    #[must_use]
+    pub fn with_live(mut self, sink: Arc<dyn LiveSink>, run: RunId) -> Self {
+        self.live = Some(LiveTap {
+            sink,
+            run,
+            base_seq: 0,
+            emitted: String::new(),
+            scanned: 0,
+        });
         self
     }
 
@@ -1172,6 +1210,10 @@ impl<'a, S: htui_core::store::RecorderStore> Recorder<'a, S> {
             // still flush everything (a new message, a new kind, `done`, `finish`).
             self.flush_at_seam().await?;
             self.sync_step().await?;
+            // The carry is a new open row: the tap restarts on it (D3).
+            self.offer_live(true);
+        } else if is_chunk {
+            self.offer_live(false);
         }
 
         self.send_ui(scrubbed);
@@ -1219,6 +1261,73 @@ impl<'a, S: htui_core::store::RecorderStore> Recorder<'a, S> {
     fn push(&mut self, row: PendingRow) {
         self.buffer_kind = Some(row.kind);
         self.buffer.push(row);
+    }
+
+    /// MOD-47 M4 D2, D3: offers what the open text row has gained to the live sink.
+    ///
+    /// Works only when `reset` or [`LIVE_SCAN_STEP`] new bytes arrived since the last look.
+    /// `reset` (after a seam flush) re-bases the tap on the row that is open now: nothing was
+    /// emitted of it, so its prefix goes out from offset 0. Otherwise the new stable prefix is
+    /// compared with what was emitted: it extends it (an append at `emitted.len()`) or does not (a
+    /// reset of the whole prefix at offset 0). No await, and no work at all without a tap.
+    fn offer_live(&mut self, reset: bool) {
+        let Some(tap) = self.live.as_mut() else {
+            return;
+        };
+        if reset {
+            tap.emitted.clear();
+            tap.scanned = 0;
+        }
+        let Some(kind) = self.buffer_kind else {
+            return;
+        };
+        let Some(text) = self
+            .buffer
+            .last()
+            .and_then(|open| open.payload.get("text"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        if !reset && text.len().saturating_sub(tap.scanned) < LIVE_SCAN_STEP {
+            return;
+        }
+        tap.scanned = text.len();
+        let hold_back = self.scrubber.hold_back();
+        let cut = if hold_back == 0 {
+            text.len()
+        } else {
+            match seam_cut(self.scrubber, text, hold_back) {
+                Some(cut) if cut > 0 => cut,
+                _ => return,
+            }
+        };
+        let Some(prefix) = scrubbed_text(self.scrubber, &text[..cut]) else {
+            return;
+        };
+        let offset = if prefix.starts_with(tap.emitted.as_str()) {
+            tap.emitted.len()
+        } else {
+            0
+        };
+        let Ok(offset_u32) = u32::try_from(offset) else {
+            return;
+        };
+        let new = &prefix[offset..];
+        if new.is_empty() {
+            return;
+        }
+        tap.base_seq = self.next_seq;
+        tap.sink.offer(LiveDelta {
+            run_id: tap.run,
+            step_id: self.step,
+            base_seq: tap.base_seq,
+            message_id: self.open_message_id.clone(),
+            thought: kind == EventKind::Thought,
+            offset: offset_u32,
+            text: new.to_owned(),
+        });
+        tap.emitted = prefix;
     }
 
     /// The open text run's text: the last buffered row's `text`, which is the run while
@@ -1365,6 +1474,10 @@ impl<'a, S: htui_core::store::RecorderStore> Recorder<'a, S> {
         self.buffer_kind = None;
         self.open_message_id = None;
         self.open_chunks.clear();
+        if let Some(tap) = self.live.as_mut() {
+            tap.emitted.clear();
+            tap.scanned = 0;
+        }
         // Only the open run sets it, and the run is the buffer's one row (a chunk only `push`es
         // onto an empty buffer).
         let seam_withheld = core::mem::take(&mut self.open_raw_withheld);

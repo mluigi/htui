@@ -32,6 +32,7 @@ mod placement;
 mod probe;
 mod probe_live;
 mod recorder;
+mod recorder_live;
 mod relay;
 mod replay;
 mod shell_quote;

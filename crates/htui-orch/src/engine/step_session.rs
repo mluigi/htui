@@ -1082,6 +1082,11 @@ where
         // MOD-40 plan D2: the walk's lease rides every row, usage and digest write, so a walk
         // that sleeps through its lease writes nothing once another process has adopted it.
         recorder = recorder.with_fence(StepFence::Lease(self.parts.owner));
+        // MOD-47 M4 D1, D8: an enrolled worker's store hands out a sink (a DSN worker's and the
+        // TUI's own never do), and the recorder offers its open row's text to it.
+        if let Some(sink) = self.parts.store.live_sink() {
+            recorder = recorder.with_live(sink, run.id);
+        }
         // MOD-12 M2 D6: the run's remainder and, for a batch run, the batch's, whichever is less.
         let allowance = self.allowance(run).await?;
         if let Some(allowance) = allowance {
