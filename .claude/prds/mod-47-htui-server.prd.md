@@ -68,6 +68,12 @@ Facts observed in the repository on 2026-11-29 (`main`):
 - **D5 — TUI live streaming:** Keep the TUI Postgres-only in M1–M3 (using MOD-43 `NOTIFY` hints and
   MOD-42 relay rows). Add an optional, fail-open TUI live-relay WebSocket subscription in M4 for
   sub-flush deltas and instant permission push, falling back silently to Postgres `NOTIFY`.
+- **D7 — TUI live-relay config & auth (M4, 2026-12-01):** The relay server URL is a database-wide
+  Settings value (`R-TUI-8`), empty meaning off. The TUI proves its authority by its database access:
+  it inserts a short-lived (~60 s), single-use ticket (SHA-256 hash at rest) through its own DSN and
+  presents the raw ticket on the WebSocket upgrade; the server redeems it atomically against Postgres.
+  The relay carries only what the server already sees (enrolled workers' frames), so it speeds up
+  enrolled-box runs only; everything else stays on Postgres `NOTIFY` (MOD-46 owns NOTIFY deltas).
 - **D6 — Pacing:** Write the full PRD (M1–M4); plan and implement M1 only in this session.
 
 ## Hypothesis
@@ -123,7 +129,7 @@ credentials**.
 | 1 | Server core, enrolment & box-scoped auth | Operators can run `htui server`, mint/revoke single-use tokens, enrol boxes without sharing a Postgres DSN, verify box-scoped auth over TLS, and revoke worker credentials | complete | `.claude/plans/mod-47-m1-server-enrolment-auth.plan.md` |
 | 2 | Versioned WebSocket protocol & worker client | Enrolled workers connect outbound over WebSocket (`N-1` capable), claim runs for their `box_id`, stream events/leases/permissions, and self-fence on expired disconnects | complete | `.claude/plans/mod-47-m2-ws-protocol-remote-worker.plan.md` |
 | 3 | `enrolled` target runnable in engine & TUI | Items targeting an `enrolled` box can be queued, picked, monitored, and completed from the TUI | complete | `.claude/plans/mod-47-m3-enrolled-target-runnable.plan.md` |
-| 4 | Optional TUI live-relay subscription | Configured TUIs optionally receive live sub-flush deltas from `htui server`, failing open to Postgres `NOTIFY` | pending | — |
+| 4 | Optional TUI live-relay subscription | Configured TUIs optionally receive live sub-flush deltas from `htui server`, failing open to Postgres `NOTIFY` | in-progress | `.claude/plans/mod-47-m4-tui-live-relay.plan.md` |
 
 ## Open Questions
 
@@ -131,8 +137,10 @@ credentials**.
   bundle uploaded by the worker through the server channel and collected under the ANA-42 §7.5
   discipline (verify, temp ref, `transfer.fsckObjects`, compare-and-swap). Nothing is pushed from the
   enrolled box (ANA-42 invariant 6); `TargetKind::Local`'s push/PR flow is not reused.
-- [ ] **TUI live-relay configuration (M4):** Confirm how the TUI configures and authenticates to the
-  optional server URL in Settings (`R-TUI-8`) without interfering with direct Postgres mode.
+- [x] **TUI live-relay configuration (M4):** Resolved 2026-12-01 (maintainer), D7: the server URL is one
+  database-wide setting stored in Postgres (as the Qdrant URL is; empty = off, TUI stays Postgres-only),
+  and the TUI authenticates with a short-lived single-use ticket it writes to Postgres (hash only) and
+  presents on connect; the server redeems it against Postgres. No new secret on the workstation.
 
 ## Risks
 
