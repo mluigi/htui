@@ -34,6 +34,7 @@
 pub mod bundle;
 pub mod collect;
 pub mod docker;
+pub mod enrolled_collect;
 pub mod isolate;
 pub mod kinds;
 pub mod ops;

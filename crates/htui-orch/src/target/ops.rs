@@ -180,6 +180,22 @@ pub struct RunPlace {
     pub session: Option<TargetSession>,
 }
 
+/// What [`TargetOps::stage_collect`] did (MOD-47 M3 D3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedCollect {
+    /// This target is collected by reaching into its clone: nothing was staged.
+    NotNeeded,
+    /// The run branch is still at the base: the size-0 marker was uploaded.
+    Nothing,
+    /// The branch's bundle was uploaded.
+    Staged {
+        /// The run branch's tip.
+        tip: String,
+        /// The bundle's length in bytes.
+        size: u64,
+    },
+}
+
 /// How the engine reaches a driven run's target (MOD-132 M2 P3).
 pub trait TargetOps: Send + Sync + fmt::Debug {
     /// Where `dir` (relative to the target's run root) is, as the target box's checkout path
@@ -199,6 +215,21 @@ pub trait TargetOps: Send + Sync + fmt::Debug {
         binding: &'a TargetBinding,
         req: &'a CollectRepo,
     ) -> OpsFuture<'a, Result<CollectOutcome, CollectRefusal>>;
+
+    /// MOD-47 M3 D3: on the **driving** box, before the run parks at `collect`, stages
+    /// `req.run_branch` of the clone where the person's box can fetch it (a bundle through the
+    /// store). [`StagedCollect::Nothing`] means tip == base: the worker still uploads the size-0
+    /// marker, so the person's collect settles `nothing` through the same path. The default is
+    /// [`StagedCollect::NotNeeded`]: every other target is collected by [`collect`](Self::collect)
+    /// reaching into the clone.
+    fn stage_collect<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        req: &'a CollectRepo,
+    ) -> OpsFuture<'a, Result<StagedCollect, CollectRefusal>> {
+        let _ = (binding, req);
+        Box::pin(std::future::ready(Ok(StagedCollect::NotNeeded)))
+    }
 
     /// MOD-44 P10: makes `run`'s place on the target exist and run; idempotent. `Err` is the
     /// sentence.

@@ -21,24 +21,28 @@ use htui_agent::placement::TargetSession;
 use htui_core::model::{RunId, TargetBinding, TargetKind};
 
 use super::collect::{CollectOutcome, CollectRefusal};
-use super::ops::{CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, TargetOps};
+use super::ops::{
+    CollectRepo, OpsFuture, PlaceRepo, PrepareRepo, RunPlace, StagedCollect, TargetOps,
+};
 use super::seed::{PrepareRefusal, Seeded};
 
 /// The side of a [`KindTargets`] a run's target is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Side {
-    /// Every kind but `ssh` and `ssh_docker`, and `ssh_docker` with no side of its own: the
-    /// docker side.
+    /// Every kind but `ssh`, `ssh_docker` and `enrolled`, and those with no side of their own:
+    /// the docker side.
     Docker,
     /// `ssh` targets.
     Ssh,
     /// `ssh_docker` targets (MOD-131 M3).
     SshDocker,
+    /// `enrolled` targets (MOD-47 M3): a worker on the person's own box.
+    Enrolled,
 }
 
 impl Side {
     /// Every side, in the order `held` asks them and a release reaches them.
-    const ALL: [Self; 3] = [Self::Docker, Self::Ssh, Self::SshDocker];
+    const ALL: [Self; 4] = [Self::Docker, Self::Ssh, Self::SshDocker, Self::Enrolled];
 
     /// The side `kind`'s targets are on. Every kind is named, so a new one is placed here before
     /// it builds (review O-L3).
@@ -46,7 +50,8 @@ impl Side {
         match kind {
             TargetKind::Ssh => Self::Ssh,
             TargetKind::SshDocker => Self::SshDocker,
-            TargetKind::Local | TargetKind::Docker | TargetKind::Enrolled => Self::Docker,
+            TargetKind::Enrolled => Self::Enrolled,
+            TargetKind::Local | TargetKind::Docker => Self::Docker,
         }
     }
 
@@ -56,6 +61,7 @@ impl Side {
             Self::Docker => 0,
             Self::Ssh => 1,
             Self::SshDocker => 2,
+            Self::Enrolled => 3,
         }
     }
 
@@ -65,6 +71,7 @@ impl Side {
             Self::Docker => "docker",
             Self::Ssh => "ssh",
             Self::SshDocker => "ssh_docker",
+            Self::Enrolled => "enrolled",
         }
     }
 }
@@ -87,12 +94,15 @@ impl Record {
     }
 }
 
-/// MOD-131 P29, P44: the docker, ssh and ssh_docker targets of one worker as one [`TargetOps`].
+/// MOD-131 P29, P44: the docker, ssh and ssh_docker targets of one worker as one [`TargetOps`],
+/// and from MOD-47 M3 its enrolled target.
 ///
 /// - A verb with a binding goes to the ssh side for an `ssh` target, to the ssh_docker side for
-///   an `ssh_docker` one when there is one ([`with_ssh_docker`](Self::with_ssh_docker)), else to
-///   the docker side; one that names a run (`prepare`, `collect`, `open`, `place`,
-///   `place_held`) records its side as the run's routed side.
+///   an `ssh_docker` one when there is one ([`with_ssh_docker`](Self::with_ssh_docker)), to the
+///   enrolled side for an `enrolled` one when there is one
+///   ([`with_enrolled`](Self::with_enrolled)), else to the docker side; one that names a run
+///   (`prepare`, `collect`, `stage_collect`, `open`, `place`, `place_held`) records its side as
+///   the run's routed side.
 /// - [`held`](TargetOps::held) is every side's runs, deduplicated, each recorded on the sides
 ///   that hold it, apart from its routed side: run markers carry no kind, so a run on a remote
 ///   login shared by an ssh and an ssh_docker target is held on both (MOD-131 M3 review B-M1).
@@ -109,11 +119,13 @@ pub struct KindTargets {
     ssh: Arc<dyn TargetOps>,
     /// The ssh_docker side; `None` sends `ssh_docker` targets to the docker side.
     ssh_docker: Option<Arc<dyn TargetOps>>,
+    /// The enrolled side; `None` sends `enrolled` targets to the docker side.
+    enrolled: Option<Arc<dyn TargetOps>>,
     /// Each run's sides: the one the last verb with a binding routed it to, and those the last
     /// `held` found holding it.
     runs: Mutex<BTreeMap<RunId, Record>>,
     /// Whether each side's `held` failed last time, by [`Side::index`].
-    failing: [AtomicBool; 3],
+    failing: [AtomicBool; 4],
 }
 
 impl fmt::Debug for KindTargets {
@@ -122,6 +134,7 @@ impl fmt::Debug for KindTargets {
             .field("docker", &self.docker)
             .field("ssh", &self.ssh)
             .field("ssh_docker", &self.ssh_docker)
+            .field("enrolled", &self.enrolled)
             .finish_non_exhaustive()
     }
 }
@@ -134,8 +147,9 @@ impl KindTargets {
             docker,
             ssh,
             ssh_docker: None,
+            enrolled: None,
             runs: Mutex::default(),
-            failing: [const { AtomicBool::new(false) }; 3],
+            failing: [const { AtomicBool::new(false) }; 4],
         }
     }
 
@@ -147,12 +161,21 @@ impl KindTargets {
         self
     }
 
+    /// These targets with `enrolled` as the side of every `enrolled` target (MOD-47 M3); without
+    /// it they go to the docker side.
+    #[must_use]
+    pub fn with_enrolled(mut self, enrolled: Arc<dyn TargetOps>) -> Self {
+        self.enrolled = Some(enrolled);
+        self
+    }
+
     /// `side`'s targets, when this has the side.
     fn ops(&self, side: Side) -> Option<&dyn TargetOps> {
         match side {
             Side::Docker => Some(self.docker.as_ref()),
             Side::Ssh => Some(self.ssh.as_ref()),
             Side::SshDocker => self.ssh_docker.as_deref(),
+            Side::Enrolled => self.enrolled.as_deref(),
         }
     }
 
@@ -288,6 +311,14 @@ impl TargetOps for KindTargets {
         req: &'a CollectRepo,
     ) -> OpsFuture<'a, Result<CollectOutcome, CollectRefusal>> {
         self.route(binding, req.run).collect(binding, req)
+    }
+
+    fn stage_collect<'a>(
+        &'a self,
+        binding: &'a TargetBinding,
+        req: &'a CollectRepo,
+    ) -> OpsFuture<'a, Result<StagedCollect, CollectRefusal>> {
+        self.route(binding, req.run).stage_collect(binding, req)
     }
 
     fn open<'a>(

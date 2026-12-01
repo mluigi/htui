@@ -40,6 +40,7 @@ use crate::target::util::{Quarantine, ScratchDir, escape_controls, git_in, last_
 use htui_agent::target_channel::{
     ChannelError, ExecOutput, ExecSpec, StdinFrom, StdoutTo, TargetChannel,
 };
+use htui_core::model::RepoId;
 
 /// The default most bytes a collected bundle may hold: 2 GiB.
 pub const COLLECT_CAP: u64 = 2 << 30;
@@ -396,6 +397,27 @@ pub enum CollectRefusal {
         /// The local branch.
         branch: String,
     },
+    /// An enrolled run's bundle is not in the store, or its upload is not finished (MOD-47 M3).
+    #[error("{}", no_bundle(*.repo))]
+    NoBundle {
+        /// The repo.
+        repo: RepoId,
+    },
+    /// An enrolled run's bundle is over the cap.
+    #[error("{}", bundle_too_large(*.size, *.cap))]
+    BundleTooLarge {
+        /// The announced length in bytes.
+        size: u64,
+        /// The cap it passes.
+        cap: u64,
+    },
+    /// What the store held does not make the bundle it announced: a hash or size mismatch, a
+    /// missing chunk.
+    #[error("{}", bundle_corrupt(.why))]
+    BundleCorrupt {
+        /// What did not match.
+        why: String,
+    },
     /// A `git` verb on the target exited non-zero.
     #[error("{}", target_git_failed(.verb, .dir, .stderr))]
     TargetGit {
@@ -414,6 +436,28 @@ pub enum CollectRefusal {
 #[must_use]
 pub fn no_branch(dir: &str, branch: &str) -> String {
     format!("the target clone {dir} has no branch {branch} to collect")
+}
+
+/// [`CollectRefusal::NoBundle`].
+#[must_use]
+pub fn no_bundle(repo: RepoId) -> String {
+    format!(
+        "the worker has not uploaded {repo}'s branch; it may still be running or the upload failed"
+    )
+}
+
+/// [`CollectRefusal::BundleTooLarge`].
+#[must_use]
+pub fn bundle_too_large(size: u64, cap: u64) -> String {
+    format!(
+        "the worker's bundle is {size} bytes, over the {cap}-byte cap for a bundle sent through the store"
+    )
+}
+
+/// [`CollectRefusal::BundleCorrupt`].
+#[must_use]
+pub fn bundle_corrupt(why: &str) -> String {
+    format!("the bundle the worker uploaded is damaged ({why}); nothing was taken from it")
 }
 
 /// [`CollectRefusal::NotAHash`].
@@ -527,16 +571,61 @@ async fn collect_with(
         req.scratch.join(format!("collect-{id}-objects")),
     );
     Collect {
-        cli,
         channel,
         req,
-        bundle: scratch.path(),
+        file: FromFile {
+            cli,
+            req,
+            bundle: scratch.path(),
+            objects: scratch.dir().expect("a collect scratch has a directory"),
+            hold: scratch
+                .dir_hold()
+                .expect("a collect scratch has a directory"),
+        },
+    }
+    .run(before_cas)
+    .await
+}
+
+/// Settles the bundle file at `bundle`, whose one ref must be `req.run_branch` at `tip`, into
+/// `req.local_branch` of `req.repo` (MOD-47 M3 T5a): everything [`collect`] does from
+/// [`read_header`] on, over a file this box already holds: one ref at the tip, prerequisites
+/// held, `bundle verify`, quarantined `index-pack --strict --fix-thin`, connectivity, the
+/// local-branch decision, consent and the compare-and-swap. The file is the caller's and is not
+/// removed; the object quarantine, made under `req.scratch`, is, on every exit.
+/// `req.target_dir` only names the clone in a sentence.
+///
+/// # Errors
+/// As [`collect`], without the channel's and the target verbs'.
+pub async fn collect_file(
+    cli: &Cli,
+    req: &CollectRequest,
+    bundle: &Path,
+    tip: &str,
+) -> Result<CollectOutcome, CollectRefusal> {
+    validate_local(req)?;
+    if !is_full_hash(tip) {
+        return Err(CollectRefusal::NotAHash {
+            got: tip.chars().take(80).collect(),
+        });
+    }
+    let id = uuid::Uuid::now_v7();
+    // Held across every await. The file half is the directory's: the placeholder file is never
+    // made, and the caller's bundle is not this guard's to remove.
+    let scratch = Quarantine::with_dir(
+        req.scratch.join(format!("collect-{id}.checked")),
+        req.scratch.join(format!("collect-{id}-objects")),
+    );
+    FromFile {
+        cli,
+        req,
+        bundle,
         objects: scratch.dir().expect("a collect scratch has a directory"),
         hold: scratch
             .dir_hold()
             .expect("a collect scratch has a directory"),
     }
-    .run(before_cas)
+    .settle(tip, &|| {})
     .await
 }
 
@@ -546,6 +635,13 @@ fn validate(req: &CollectRequest) -> Result<(), IsolateError> {
     if dir.is_empty() || dir.starts_with('-') {
         return Err(IsolateError::Refused(bad_target_dir(dir)));
     }
+    validate_local(req)
+}
+
+/// [`validate`] for what a collect from a file on this box reads: the branches, the base and the
+/// scratch.
+fn validate_local(req: &CollectRequest) -> Result<(), IsolateError> {
+    let dir = req.target_dir.as_str();
     if !valid_branch(&req.run_branch) {
         return Err(IsolateError::Refused(bad_run_branch(dir, &req.run_branch)));
     }
@@ -574,12 +670,21 @@ fn valid_branch(name: &str) -> bool {
 
 /// One collect in flight.
 struct Collect<'a> {
-    cli: &'a Cli,
     channel: &'a dyn TargetChannel,
     req: &'a CollectRequest,
-    /// The bundle file in the scratch.
+    /// The bundle file made on this box, settled once it is there.
+    file: FromFile<'a>,
+}
+
+/// A bundle file on this box, settled into the local branch (MOD-47 M3 T5a): every check on this
+/// box and the decision, the same for a bundle made through a channel and one downloaded from
+/// the store.
+struct FromFile<'a> {
+    cli: &'a Cli,
+    req: &'a CollectRequest,
+    /// The bundle file.
     bundle: &'a Path,
-    /// The object quarantine directory in the scratch, made by [`Collect::check`].
+    /// The object quarantine directory in the scratch, made by [`FromFile::check`].
     objects: &'a Path,
     /// A holder of [`objects`](Self::objects), moved into the pack migration's blocking task so
     /// a dropped collect cannot remove the directory mid-migration.
@@ -599,8 +704,7 @@ impl Collect<'_> {
             return Ok(CollectOutcome::Nothing);
         }
         self.make_bundle(&full_run).await?;
-        let quarantine = self.check(&full_run, &tip).await?;
-        self.decide_and_move(tip, &quarantine, before_cas).await
+        self.file.settle(&tip, before_cas).await
     }
 
     /// Step 1: the run branch's tip on the target.
@@ -657,7 +761,7 @@ impl Collect<'_> {
                     ],
                 ),
                 StdoutTo::File {
-                    path: self.bundle.to_path_buf(),
+                    path: self.file.bundle.to_path_buf(),
                     cap: self.req.cap,
                 },
                 TRANSFER_TIMEOUT,
@@ -668,6 +772,47 @@ impl Collect<'_> {
         } else {
             Err(self.target_git("bundle create", &out))
         }
+    }
+
+    /// Runs `argv` on the target with a null stdin.
+    async fn exec(
+        &self,
+        verb: &'static str,
+        argv: Vec<String>,
+        stdout: StdoutTo,
+        timeout: Duration,
+    ) -> Result<ExecOutput, ChannelError> {
+        let spec = ExecSpec {
+            verb,
+            argv,
+            stdin: StdinFrom::Null,
+            stdout,
+            timeout,
+        };
+        self.channel.exec(&spec).await
+    }
+
+    /// [`CollectRefusal::TargetGit`] over `out`'s last stderr line.
+    fn target_git(&self, verb: &'static str, out: &ExecOutput) -> CollectRefusal {
+        CollectRefusal::TargetGit {
+            verb,
+            dir: self.req.target_dir.clone(),
+            stderr: last_stderr_line(out),
+        }
+    }
+}
+
+impl FromFile<'_> {
+    /// Steps 4 and 6: every check, then the decision and the move, for the bundle of `tip`.
+    async fn settle(
+        &self,
+        tip: &str,
+        before_cas: &(dyn Fn() + Send + Sync),
+    ) -> Result<CollectOutcome, CollectRefusal> {
+        let full_run = format!("refs/heads/{}", self.req.run_branch);
+        let quarantine = self.check(&full_run, tip).await?;
+        self.decide_and_move(tip.to_owned(), &quarantine, before_cas)
+            .await
     }
 
     /// Step 4: every check on this box, before any object reaches the repository. The pack is
@@ -854,33 +999,6 @@ impl Collect<'_> {
             Some(from) if rewritten => CollectOutcome::Forced { from, tip },
             Some(from) => CollectOutcome::Moved { from, tip },
         })
-    }
-
-    /// Runs `argv` on the target with a null stdin.
-    async fn exec(
-        &self,
-        verb: &'static str,
-        argv: Vec<String>,
-        stdout: StdoutTo,
-        timeout: Duration,
-    ) -> Result<ExecOutput, ChannelError> {
-        let spec = ExecSpec {
-            verb,
-            argv,
-            stdin: StdinFrom::Null,
-            stdout,
-            timeout,
-        };
-        self.channel.exec(&spec).await
-    }
-
-    /// [`CollectRefusal::TargetGit`] over `out`'s last stderr line.
-    fn target_git(&self, verb: &'static str, out: &ExecOutput) -> CollectRefusal {
-        CollectRefusal::TargetGit {
-            verb,
-            dir: self.req.target_dir.clone(),
-            stderr: last_stderr_line(out),
-        }
     }
 }
 
