@@ -224,6 +224,8 @@ impl MemClock {
 /// MOD-128 M1: `impl BundleStore for MemStore`, a child module so it reaches `State`.
 mod bundle;
 mod catalogue;
+/// MOD-47 M3: `impl CollectBundleAccess for MemStore`, a child module so it reaches `State`.
+mod collect_bundle;
 /// MOD-117 M2: `impl ComponentStore for MemStore`, a child module so it reaches `State`.
 mod component;
 /// MOD-117 M1: `impl ComponentKindStore for MemStore`, a child module so it reaches `State`.
@@ -497,6 +499,9 @@ struct State {
     /// `run_collect` (MOD-132 M2 P5), keyed as its primary key is, so a run's rows come out in
     /// `repo_id` order. Goes with its run (`ON DELETE CASCADE`).
     run_collects: BTreeMap<(RunId, RepoId), RunCollect>,
+    /// `run_collect_bundle` and its chunks (MOD-47 M3 D3), keyed by `(run, repo)`. Goes with its
+    /// run (`ON DELETE CASCADE`).
+    collect_bundles: BTreeMap<(RunId, RepoId), collect_bundle::StoredCollectBundle>,
     /// `command_run` (`0001_init.sql:537`), keyed by its own id so a duplicate write is a lookup
     /// rather than a scan, and read back sorted by `(queued_at, id)`.
     ///

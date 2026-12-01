@@ -7,13 +7,27 @@
 use std::future::Future;
 
 use crate::model::{
-    AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId,
-    EnrolmentTokenRecord, Executor, NewEnrolmentToken, RunId, StepId, WorkerCredentialId,
+    AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledProbeReport, EnrolledWorker,
+    EnrolmentTokenId, EnrolmentTokenRecord, Executor, NewEnrolmentToken, RunId, StepId, Target,
+    WorkerCredentialId,
 };
 use crate::store::error::Result;
 
 #[cfg(feature = "test-support")]
 pub mod conformance;
+
+/// The `target.probe_error` a revoked worker credential leaves on the box's enrolled target
+/// (MOD-47 M3, D5): the target reads `unreachable` and new runs are refused `NotReady`.
+#[must_use]
+pub fn worker_revoked_probe_error() -> String {
+    "worker credential revoked".to_owned()
+}
+
+/// The sentence for a probe report that names a box other than the reporting worker's.
+#[must_use]
+pub fn box_scope_mismatch(what: &str, named: BoxId, own: BoxId) -> String {
+    format!("box scope mismatch: {what} names box {named}, but the worker is box {own}")
+}
 
 /// Postgres-backed enrolment token and worker credential operations for `htui server` (MOD-47 M1).
 pub trait ServerStore: Send + Sync {
@@ -84,7 +98,8 @@ pub trait ServerStore: Send + Sync {
     /// Whatever the backend reports.
     fn list_enrolled_workers(&self) -> impl Future<Output = Result<Vec<EnrolledWorker>>> + Send;
 
-    /// Revokes one `worker_credential` by its id.
+    /// Revokes one `worker_credential` by its id. A newly revoked credential also sets its
+    /// enrolled target's `probe_error` to [`worker_revoked_probe_error`] (MOD-47 M3, D5).
     ///
     /// Returns `Ok(true)` if newly revoked, `Ok(false)` if already revoked, and
     /// `Err(StoreError::NotFound { entity: "worker_credential", .. })` if unknown.
@@ -98,7 +113,9 @@ pub trait ServerStore: Send + Sync {
         id: WorkerCredentialId,
     ) -> impl Future<Output = Result<bool>> + Send;
 
-    /// Revokes all active credentials belonging to `box_id`, returning how many were revoked.
+    /// Revokes all active credentials belonging to `box_id`, returning how many were revoked; when
+    /// any was, the box's enrolled target takes [`worker_revoked_probe_error`] as its
+    /// `probe_error` (MOD-47 M3, D5).
     ///
     /// # Errors
     ///
@@ -133,4 +150,20 @@ pub trait ServerStore: Send + Sync {
     ///
     /// Whatever the backend reports.
     fn step_run(&self, step: StepId) -> impl Future<Output = Result<Option<RunId>>> + Send;
+
+    /// Applies what an enrolled worker's own probe found (MOD-47 M3, D5): the box probe
+    /// (`record_box_probe`), the `agent_box` rows, and the box's enrolled target's probe
+    /// (`record_target_probe(Probed)`, `by = box_id`), as one write or none. Answers the target.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) `box scope mismatch: ..`
+    /// when `report.probe.box_id` or an agent row names a box other than `box_id`, or whatever
+    /// the probe writes refuse; [`StoreError::NotFound`](crate::store::StoreError::NotFound) when
+    /// the box has no non-retired enrolled target.
+    fn apply_enrolled_probe(
+        &self,
+        box_id: BoxId,
+        report: &EnrolledProbeReport,
+    ) -> impl Future<Output = Result<Target>> + Send;
 }

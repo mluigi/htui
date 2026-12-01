@@ -143,6 +143,7 @@ impl MemStore {
             memory_neighbour_checks: BTreeMap::new(),
             integrations: BTreeMap::new(),
             run_collects: BTreeMap::new(),
+            collect_bundles: BTreeMap::new(),
             drafts: Vec::new(),
             draft_numbers: 0,
             requirement_drafts: BTreeMap::new(),

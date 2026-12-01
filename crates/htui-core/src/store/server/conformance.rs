@@ -5,13 +5,16 @@ use std::future::Future;
 use chrono::{Duration, Utc};
 use serde_json::json;
 
+use crate::fixtures::ids;
 use crate::model::{
-    BoxId, EnrolWorkerRequest, EnrolmentTokenId, Executor, NewEnrolmentToken, OsFamily, StepId,
-    TargetKind, UserId, WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty,
+    AgentBox, BoxId, BoxProbe, BoxRow, EnrolWorkerRequest, EnrolledProbeReport, EnrolmentTokenId,
+    Executor, NewEnrolmentToken, OsFamily, ProbedTool, StepId, Target, TargetId, TargetKind,
+    TargetStatus, UserId, WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty,
     enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
     enrolment_token_revoked, invalid_sha256_hash,
 };
-use crate::store::{ServerStore, StoreError, WriteStore};
+use crate::store::server::worker_revoked_probe_error;
+use crate::store::{ReadStore, ServerStore, StoreError, WorkerHost, WriteStore};
 
 /// Every [`ServerStore`] conformance case name.
 pub const SERVER_CASES: &[&str] = &[
@@ -29,6 +32,8 @@ pub const SERVER_CASES: &[&str] = &[
     "authenticate_rejects_unknown_and_malformed_hash",
     "revoke_credential_and_revoke_box_credentials_block_auth",
     "is_credential_active_and_touch_enrolled_box",
+    "apply_enrolled_probe_records_box_agents_and_target_atomically",
+    "revoking_a_box_makes_its_target_unreachable",
 ];
 
 /// Runs a single named [`ServerStore`] conformance case.
@@ -38,7 +43,7 @@ pub const SERVER_CASES: &[&str] = &[
 /// Panics on the first failed assertion or an unknown `name`.
 pub async fn run_server_case<S>(name: &str, store: &S)
 where
-    S: ServerStore + WriteStore,
+    S: ServerStore + WriteStore + WorkerHost,
 {
     match name {
         "create_and_list_enrolment_tokens" => create_and_list_enrolment_tokens(store).await,
@@ -75,6 +80,12 @@ where
         "is_credential_active_and_touch_enrolled_box" => {
             is_credential_active_and_touch_enrolled_box(store).await;
         }
+        "apply_enrolled_probe_records_box_agents_and_target_atomically" => {
+            apply_enrolled_probe_records_box_agents_and_target_atomically(store).await;
+        }
+        "revoking_a_box_makes_its_target_unreachable" => {
+            revoking_a_box_makes_its_target_unreachable(store).await;
+        }
         other => panic!("unknown server case `{other}`; SERVER_CASES and run_server_case disagree"),
     }
 }
@@ -86,7 +97,7 @@ where
 /// Panics on the first failed assertion.
 pub async fn run_all_server<S, F, Fut>(make: F)
 where
-    S: ServerStore + WriteStore,
+    S: ServerStore + WriteStore + WorkerHost,
     F: Fn() -> Fut,
     Fut: Future<Output = S>,
 {
@@ -717,5 +728,211 @@ async fn is_credential_active_and_touch_enrolled_box<S: ServerStore + WriteStore
             .await
             .expect("step_run unknown"),
         None
+    );
+}
+
+/// Redeems a fresh token for a worker named `hostname`.
+async fn enrolled_worker<S: ServerStore + WriteStore>(
+    store: &S,
+    seed: u8,
+    hostname: &str,
+) -> crate::model::EnrolledWorker {
+    let actor = actor_of(store).await;
+    let th = hex_digest(seed);
+    let kh = hex_digest(seed.wrapping_add(1));
+    store
+        .create_enrolment_token(NewEnrolmentToken {
+            id: EnrolmentTokenId::new(),
+            token_hash: th.clone(),
+            label: hostname.to_owned(),
+            expires_at: Utc::now() + Duration::hours(1),
+            created_by: actor,
+        })
+        .await
+        .expect("create token");
+    store
+        .redeem_enrolment_token(enrol_req(th, kh, hostname))
+        .await
+        .expect("redeem")
+}
+
+async fn box_row_of<S: WriteStore>(store: &S, id: BoxId) -> BoxRow {
+    store
+        .boxes()
+        .await
+        .expect("list boxes")
+        .into_iter()
+        .find(|record| record.row.id == id)
+        .expect("the box is listed")
+        .row
+}
+
+async fn target_status<S: WriteStore>(store: &S, target: TargetId, bound: BoxId) -> TargetStatus {
+    let target: Target = ReadStore::target(store, target).await.expect("read target");
+    let row = box_row_of(store, bound).await;
+    target.status(Some(&row), None)
+}
+
+fn probe_report(box_id: BoxId, tags: &[&str], agent_box: BoxId) -> EnrolledProbeReport {
+    EnrolledProbeReport {
+        probe: BoxProbe {
+            box_id,
+            os_version: "24.04".to_owned(),
+            cpu: "test cpu".to_owned(),
+            ram_mb: Some(8192),
+            gpu_present: false,
+            gpu_vendor: None,
+            tools: vec![ProbedTool {
+                name: "git".to_owned(),
+                version: "2.50".to_owned(),
+                path: "/usr/bin/git".to_owned(),
+            }],
+            probed_tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            htui_version: "0.2.1".to_owned(),
+            spec_digest: hex_digest(0x77),
+            probed_at: Utc::now(),
+        },
+        agents: vec![AgentBox {
+            agent_id: ids::AGENT_CLAUDE,
+            box_id: agent_box,
+            enabled: true,
+            version: Some("1.2.3".to_owned()),
+            path: Some("/usr/bin/claude".to_owned()),
+            probed_at: Some(Utc::now()),
+            quota: None,
+            quota_at: None,
+            updated_at: Utc::now(),
+            probe: Some(json!({ "status": "ready", "source": "probe" })),
+        }],
+        os_family: OsFamily::Linux,
+        arch: "aarch64".to_owned(),
+    }
+}
+
+/// MOD-47 M3 D5: one report writes the box probe, the agent rows and the enrolled target's probe
+/// together; a report naming another box writes nothing.
+async fn apply_enrolled_probe_records_box_agents_and_target_atomically<
+    S: ServerStore + WriteStore + WorkerHost,
+>(
+    store: &S,
+) {
+    let worker = enrolled_worker(store, 0x31, "probe-box").await;
+    assert_eq!(
+        target_status(store, worker.target_id, worker.box_id).await,
+        TargetStatus::Unprepared,
+        "an enrolled target is unprepared until its worker probes"
+    );
+
+    let report = probe_report(worker.box_id, &["git", "rust"], worker.box_id);
+    let target = store
+        .apply_enrolled_probe(worker.box_id, &report)
+        .await
+        .expect("apply the probe");
+    assert_eq!(target.id, worker.target_id);
+    assert_eq!(target.kind, TargetKind::Enrolled);
+    assert!(target.probed_at.is_some());
+    assert_eq!(target.probed_by, Some(worker.box_id));
+    assert_eq!(target.probe_error, None);
+
+    let row = box_row_of(store, worker.box_id).await;
+    assert_eq!(row.probed_tags, ["git", "rust"]);
+    assert_eq!(row.arch, "aarch64");
+    assert_eq!(row.os_family, Some(OsFamily::Linux));
+    assert!(row.last_probed_at.is_some());
+    assert_eq!(
+        target_status(store, worker.target_id, worker.box_id).await,
+        TargetStatus::Ready
+    );
+    let agents = WorkerHost::agent_boxes(store, worker.box_id)
+        .await
+        .expect("read agent rows");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].agent_id, ids::AGENT_CLAUDE);
+    assert_eq!(agents[0].version.as_deref(), Some("1.2.3"));
+
+    // A probe of another box, and an agent row of another box, each write nothing.
+    let other_probe = probe_report(ids::BOX, &["zzz"], worker.box_id);
+    let other_agent = probe_report(worker.box_id, &["zzz"], ids::BOX);
+    for bad in [other_probe, other_agent] {
+        let err = store
+            .apply_enrolled_probe(worker.box_id, &bad)
+            .await
+            .expect_err("a report naming another box is refused");
+        match err {
+            StoreError::Constraint(message) => assert!(
+                message.starts_with("box scope mismatch"),
+                "the sentence names the scope: {message}"
+            ),
+            other => panic!("expected a scope Constraint, got {other:?}"),
+        }
+        assert_eq!(
+            box_row_of(store, worker.box_id).await.probed_tags,
+            ["git", "rust"],
+            "the refused report wrote nothing"
+        );
+    }
+
+    // A box with no enrolled target has nothing to record against.
+    let machine = probe_report(ids::BOX, &["git"], ids::BOX);
+    let err = store
+        .apply_enrolled_probe(ids::BOX, &machine)
+        .await
+        .expect_err("the fixture machine is not enrolled");
+    assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+}
+
+/// MOD-47 M3 D5: revoking a worker's credentials leaves its enrolled target unreachable.
+async fn revoking_a_box_makes_its_target_unreachable<S: ServerStore + WriteStore + WorkerHost>(
+    store: &S,
+) {
+    let by_credential = enrolled_worker(store, 0x41, "revoke-credential").await;
+    let by_box = enrolled_worker(store, 0x43, "revoke-box").await;
+    for worker in [&by_credential, &by_box] {
+        store
+            .apply_enrolled_probe(
+                worker.box_id,
+                &probe_report(worker.box_id, &["git"], worker.box_id),
+            )
+            .await
+            .expect("probe");
+        assert_eq!(
+            target_status(store, worker.target_id, worker.box_id).await,
+            TargetStatus::Ready
+        );
+    }
+
+    assert!(
+        store
+            .revoke_worker_credential(by_credential.credential_id)
+            .await
+            .expect("revoke credential")
+    );
+    assert_eq!(
+        ReadStore::target(store, by_credential.target_id)
+            .await
+            .expect("read target")
+            .probe_error,
+        Some(worker_revoked_probe_error())
+    );
+    assert_eq!(
+        target_status(store, by_credential.target_id, by_credential.box_id).await,
+        TargetStatus::Unreachable
+    );
+    assert_eq!(
+        target_status(store, by_box.target_id, by_box.box_id).await,
+        TargetStatus::Ready,
+        "the other worker's target is untouched"
+    );
+
+    assert_eq!(
+        store
+            .revoke_box_credentials(by_box.box_id)
+            .await
+            .expect("revoke box"),
+        1
+    );
+    assert_eq!(
+        target_status(store, by_box.target_id, by_box.box_id).await,
+        TargetStatus::Unreachable
     );
 }

@@ -4,13 +4,15 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::model::{
-    AuthenticatedWorker, BoxId, BoxKind, BoxRow, EnrolWorkerRequest, EnrolledWorker,
-    EnrolmentTokenId, EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily, RunId, StepId,
-    Target, TargetId, TargetKind, WorkerCredentialId, box_target_names, enrolment_token_consumed,
-    enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
-    is_sha256_hex, validate_enrol_request,
+    AuthenticatedWorker, BoxId, BoxKind, BoxRow, EnrolWorkerRequest, EnrolledProbeReport,
+    EnrolledWorker, EnrolmentTokenId, EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily,
+    RunId, StepId, Target, TargetId, TargetKind, TargetProbe, TargetProbeOutcome,
+    WorkerCredentialId, box_target_names, enrolment_token_consumed, enrolment_token_expired,
+    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
+    validate_enrol_request,
 };
 use crate::store::error::{Result, StoreError};
+use crate::store::server::{box_scope_mismatch, worker_revoked_probe_error};
 use crate::store::traits::references_no_row;
 use crate::store::{MemStore, ServerStore};
 
@@ -91,6 +93,15 @@ impl ServerStore for MemStore {
 
     async fn step_run(&self, step: StepId) -> Result<Option<RunId>> {
         Ok(self.read(|state| state.steps.get(&step).map(|row| row.run_id)))
+    }
+
+    async fn apply_enrolled_probe(
+        &self,
+        box_id: BoxId,
+        report: &EnrolledProbeReport,
+    ) -> Result<Target> {
+        let now = self.now();
+        self.write(|state| state.apply_enrolled_probe(box_id, report, now))
     }
 }
 
@@ -363,17 +374,94 @@ impl State {
             return Ok(false);
         }
         cred.revoked_at = Some(now);
+        let target = cred.target_id;
+        self.mark_worker_revoked(target, now);
         Ok(true)
     }
 
+    /// MOD-47 M3 (D5): a revoked worker leaves its enrolled target unreachable.
+    fn mark_worker_revoked(&mut self, target: TargetId, now: DateTime<Utc>) {
+        if let Some(row) = self.targets.get_mut(&target) {
+            row.probe_error = Some(worker_revoked_probe_error());
+            row.updated_at = now;
+        }
+    }
+
+    /// [`ServerStore::apply_enrolled_probe`]: every refusal is decided before the first write.
+    fn apply_enrolled_probe(
+        &mut self,
+        box_id: BoxId,
+        report: &EnrolledProbeReport,
+        now: DateTime<Utc>,
+    ) -> Result<Target> {
+        if report.probe.box_id != box_id {
+            return Err(StoreError::Constraint(box_scope_mismatch(
+                "the probe",
+                report.probe.box_id,
+                box_id,
+            )));
+        }
+        if let Some(row) = report.agents.iter().find(|row| row.box_id != box_id) {
+            return Err(StoreError::Constraint(box_scope_mismatch(
+                "an agent row",
+                row.box_id,
+                box_id,
+            )));
+        }
+        let Some(target) = self
+            .targets
+            .values()
+            .find(|row| {
+                row.kind == TargetKind::Enrolled
+                    && row.box_id == Some(box_id)
+                    && row.retired_at.is_none()
+            })
+            .map(|row| row.id)
+        else {
+            return Err(StoreError::NotFound {
+                entity: "target",
+                id: format!("enrolled target of box {box_id}"),
+            });
+        };
+        if let Some(row) = report
+            .agents
+            .iter()
+            .find(|row| !self.agents.contains_key(&row.agent_id))
+        {
+            return Err(StoreError::Constraint(format!(
+                "agent_box.agent_id `{}` references no agent",
+                row.agent_id
+            )));
+        }
+        let probe = TargetProbe {
+            target,
+            at: report.probe.probed_at,
+            by: box_id,
+            outcome: TargetProbeOutcome::Probed {
+                child: report.probe.clone(),
+                os_family: report.os_family,
+                arch: report.arch.clone(),
+                image_digest: None,
+            },
+        };
+        let written = self.record_target_probe(&probe, now)?;
+        for row in &report.agents {
+            self.upsert_agent_box(row, now)?;
+        }
+        Ok(written)
+    }
+
     fn revoke_box_credentials(&mut self, box_id: BoxId, now: DateTime<Utc>) -> u64 {
-        let mut count = 0_u64;
+        let mut revoked = Vec::new();
         for cred in self.worker_credentials.values_mut() {
             if cred.box_id == box_id && cred.revoked_at.is_none() {
                 cred.revoked_at = Some(now);
-                count += 1;
+                revoked.push(cred.target_id);
             }
         }
-        count
+        for target in &revoked {
+            self.mark_worker_revoked(*target, now);
+        }
+        revoked.len() as u64
     }
 }

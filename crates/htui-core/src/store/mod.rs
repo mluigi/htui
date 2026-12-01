@@ -8,6 +8,7 @@ pub mod bundle;
 pub mod component;
 pub mod component_kind;
 pub mod draft;
+pub mod enrolled;
 pub mod error;
 pub mod graph_rules;
 mod index_changes;
@@ -45,6 +46,7 @@ pub use draft::{
     requirement_draft_text_refusal, requirement_draft_texts, requirement_draft_title,
     requirement_draft_why_refusal,
 };
+pub use enrolled::{CollectBundleAccess, CollectBundleFuture, EnrolledProbeSink};
 pub use error::{Result, StoreError};
 pub use graph_rules::{
     WalkEdge, WalkNode, body_agent_refs, body_persona_refs, default_edges_follow, edge_predicate,
@@ -56,7 +58,7 @@ pub use index_changes::IndexChangesStore;
 pub use indexer_lease::{IndexerLeaseStore, PASS_REQUEST_ATTEMPTS, take_or_request_pass};
 pub use mem::MemStore;
 pub use memory_neighbours::MemoryNeighbourStore;
-pub use server::ServerStore;
+pub use server::{ServerStore, worker_revoked_probe_error};
 pub use traits::{
     BLANK_PERSONA_BODY, BLANK_SKILL_BODY, BindingFacts, BindingHome, CasOutcome, DeleteReach,
     DeleteTarget, GLOB_NEEDS_GLOBS, MAX_LEASE_TTL, MAX_PARENT_DEPTH, MAX_UPSTREAM_HOPS,

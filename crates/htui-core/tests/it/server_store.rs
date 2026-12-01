@@ -13,7 +13,7 @@ async fn server_cases_pass_on_mem_store() {
 
 #[test]
 fn server_case_list_has_unique_names() {
-    assert_eq!(SERVER_CASES.len(), 14);
+    assert_eq!(SERVER_CASES.len(), 16);
     assert_eq!(
         SERVER_CASES.iter().collect::<BTreeSet<_>>().len(),
         SERVER_CASES.len()

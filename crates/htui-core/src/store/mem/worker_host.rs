@@ -1,10 +1,12 @@
 //! `impl WorkerHost for MemStore` and `impl BoxHeartbeat for MemStore` (MOD-47 M2).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::model::EnrolledProbeReport;
 use crate::model::{
     AgentBox, AgentSummary, BatchId, BoundCommand, BoundEnvPreset, BoundMcp, BoundSkill, BoxId,
     BoxInfo, BoxProfile, BoxRow, DocumentHead, Executor, Item, ItemId, ItemSummary, PhaseAgent,
@@ -12,7 +14,10 @@ use crate::model::{
     ResolvedGraph, Run, RunId, RunStep, RunSummary, Scope, StepGraphId, UserId, WorkspaceSummary,
 };
 use crate::store::error::{Result, StoreError};
-use crate::store::{BoxHeartbeat, MemStore, ReadStore, WorkerHost};
+use crate::store::{
+    BoxHeartbeat, CollectBundleAccess, EnrolledProbeSink, MemStore, ReadStore, ServerStore,
+    WorkerHost,
+};
 
 impl WorkerHost for MemStore {
     type Store = Self;
@@ -169,6 +174,19 @@ impl WorkerHost for MemStore {
     async fn project_settings(&self, project: ProjectId) -> Result<Option<Value>> {
         Self::project_settings(self, project).await
     }
+
+    fn collect_bundles(&self) -> Option<Arc<dyn CollectBundleAccess>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl EnrolledProbeSink for MemStore {
+    async fn report_probe(&self, report: &EnrolledProbeReport) -> Result<()> {
+        let own = BoxHeartbeat::box_id(self);
+        ServerStore::apply_enrolled_probe(self, own, report)
+            .await
+            .map(|_| ())
+    }
 }
 
 impl BoxHeartbeat for MemStore {
@@ -181,5 +199,54 @@ impl BoxHeartbeat for MemStore {
             return Ok(false);
         };
         Ok(Self::touch_box(self, id, role))
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use chrono::Utc;
+
+    use crate::model::{BoxId, BoxProbe, EnrolledProbeReport, OsFamily};
+    use crate::store::{EnrolledProbeSink, MemStore, StoreError, WorkerHost};
+
+    fn report(box_id: BoxId) -> EnrolledProbeReport {
+        EnrolledProbeReport {
+            probe: BoxProbe {
+                box_id,
+                os_version: "24.04".to_owned(),
+                cpu: "cpu".to_owned(),
+                ram_mb: None,
+                gpu_present: false,
+                gpu_vendor: None,
+                tools: Vec::new(),
+                probed_tags: Vec::new(),
+                htui_version: "0.2.0".to_owned(),
+                spec_digest: "ab".repeat(32),
+                probed_at: Utc::now(),
+            },
+            agents: Vec::new(),
+            os_family: OsFamily::Linux,
+            arch: "x86_64".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_sink_reports_for_its_own_box_only() {
+        let store = MemStore::demo();
+        let err = store
+            .report_probe(&report(BoxId::new()))
+            .await
+            .expect_err("a report of another box is refused");
+        assert!(matches!(err, StoreError::Constraint(_)), "{err:?}");
+        let own = WorkerHost::box_info(&store)
+            .await
+            .expect("box info")
+            .expect("the demo has a box")
+            .box_id;
+        let err = store
+            .report_probe(&report(own))
+            .await
+            .expect_err("the fixture machine has no enrolled target");
+        assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
     }
 }

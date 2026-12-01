@@ -48,6 +48,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
@@ -91,6 +92,7 @@ use crate::model::{Integration, LandOutcome, TargetBinding, TargetId};
 use crate::model::{ItemFilter, ReadReach};
 use crate::store::component::ComponentStore;
 use crate::store::draft::DraftStore;
+use crate::store::enrolled::CollectBundleAccess;
 use crate::store::error::{Result, StoreError};
 use crate::store::mem::MemStore;
 use crate::store::traits::{ParkOutcome, ReadStore, StepFence, WriteStore};
@@ -405,8 +407,9 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
         at: DateTime<Utc>,
         ttl: TimeDelta,
     ) -> impl Future<Output = Result<Claim>> + Send;
-    /// [`WriteStore::box_target`] (MOD-43 M1, P2): the `local` target bound to machine
-    /// `box_id`, created on first ask.
+    /// [`WriteStore::box_target`] (MOD-43 M1, P2): the target a pick of machine `box_id` runs on:
+    /// its `enrolled` target when it has one (MOD-47 M3, D6; never a `local` one beside it), else
+    /// the `local` target bound to it, created on first ask.
     fn box_target(
         &self,
         box_id: BoxId,
@@ -915,7 +918,8 @@ pub trait WorkerStore: RecorderStore + RelayStore + DraftStore + ComponentStore 
     /// `Backend::box_row` (MOD-43 M1 R1b): a picked start reads its machine without creating
     /// that machine's `local` target, so a refused start writes nothing (P8).
     fn box_row(&self, id: BoxId) -> impl Future<Output = Result<Option<BoxRow>>> + Send;
-    /// The `local` target bound to box `box_id`, `None` when none is: the read half of
+    /// The target a pick of box `box_id` runs on, `None` when it has none: its `enrolled` target
+    /// if it has one (MOD-47 M3, D6), else its `local` one. The read half of
     /// [`Self::box_target`], which creates nothing (MOD-43 M1 R1b, P8).
     fn local_target(
         &self,
@@ -1118,6 +1122,14 @@ pub trait WorkerHost: Clone + Send + Sync + 'static {
         &self,
         project: ProjectId,
     ) -> impl Future<Output = Result<Option<Value>>> + Send;
+
+    // -- MOD-47 M3 (D7)
+    /// The seam an enrolled run returns its branch through: `Some` on the stores that hold the
+    /// bundle tables (`MemStore`, `PgStore`, `Backend`, and the remote worker's upload-only
+    /// adapter), `None` by default.
+    fn collect_bundles(&self) -> Option<Arc<dyn CollectBundleAccess>> {
+        None
+    }
 }
 
 /// Box liveness heartbeat for headless workers (MOD-47 M2).

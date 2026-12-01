@@ -616,6 +616,9 @@ impl State {
         // MOD-132 M2 P5: a `run_collect` row goes with its run (`ON DELETE CASCADE`).
         self.run_collects
             .retain(|(run, _), _| !gone.runs.contains(run));
+        // MOD-47 M3 D3: a collect bundle goes with its run (`ON DELETE CASCADE`).
+        self.collect_bundles
+            .retain(|(run, _), _| !gone.runs.contains(run));
         // MOD-112 M5 D1: a draft goes with its target project and with its run (both
         // `ON DELETE CASCADE`); one that survives loses a minted item or a kind that did not
         // (`SET NULL`).

@@ -84,6 +84,7 @@ pub mod bundle;
 pub mod citation_proposal;
 pub mod closeout;
 pub mod collect;
+pub mod collect_bundle;
 pub mod command;
 pub mod component;
 pub mod component_kind;
@@ -163,6 +164,12 @@ pub use collect::{
     COLLECT_CONFIRM_PATHS, CollectConsent, CollectSettle, CollectState, NewRunCollect,
     RequestCollect, RunCollect, collect_column_is_blank, collect_confirm_paths,
     collect_hash_refused,
+};
+pub use collect_bundle::{
+    COLLECT_BUNDLE_CHUNK, CollectBundleMeta, EMPTY_SHA256, ENROLLED_BUNDLE_CAP,
+    EnrolledProbeReport, NewCollectBundle, collect_bundle_bad_chunk, collect_bundle_bad_hash,
+    collect_bundle_hash_mismatch, collect_bundle_incomplete, collect_bundle_marker_mismatch,
+    collect_bundle_not_begun, collect_bundle_too_large,
 };
 pub use command::{
     BLANK_COMMAND_BODY, BoundCommand, COMMAND_BODY_MAX, Command, CommandCandidate, CommandPatch,
