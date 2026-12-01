@@ -259,7 +259,9 @@ async fn serve_enrolled(
     )
     .await;
     probe_stop.cancel();
-    let _ = probe_task.await;
+    if let Err(err) = probe_task.await {
+        tracing::warn!(%err, "the enrolled probe task ended abnormally");
+    }
     remote.close();
     if revoked.is_cancelled() {
         return Err(WorkerExit::Failed(

@@ -28,7 +28,8 @@ use tokio_util::sync::CancellationToken;
 /// How often a healthy worker probes its box again.
 pub const ENROLLED_PROBE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// How often the loop looks at the link: a probe follows a reconnect within this long.
+/// How often the loop looks at the link: a probe follows a reconnect within this long, however
+/// short the drop was.
 pub const CONNECT_POLL: Duration = Duration::from_secs(5);
 
 /// The wait after a first failed probe; it doubles per failure up to [`RETRY_MAX`].
@@ -126,29 +127,39 @@ pub async fn probe_once<H: WorkerHost>(
 /// The probe loop, apart from what it probes and what it reports through (so a test runs it on
 /// paused time).
 ///
-/// A probe runs when the link is up and either it is due or the link just came up (the first look
-/// counts as that edge, so the first probe is right after connect). `probe` succeeding schedules
+/// `link` answers whether the link is up and how many times it has been reopened. A probe runs
+/// when the link is up and either it is due or the link just came up, or was reopened since the
+/// last look (a drop and reconnect between two looks shows in the count, not in `up`; the first
+/// look counts as that edge, so the first probe is right after connect). `probe` succeeding schedules
 /// the next one `every` later; failing schedules a retry after [`RETRY_FIRST`], doubling to
 /// [`RETRY_MAX`]. Nothing is reported for a failed probe, so the target stays unprepared until one
-/// succeeds. Ends when `stop` is cancelled.
+/// succeeds. Ends when `stop` is cancelled, also while a probe runs (a probe of a slow box does not
+/// hold the worker's stop).
 pub async fn probe_loop<P, Fut>(
     every: Duration,
     stop: CancellationToken,
-    is_connected: impl Fn() -> bool + Send,
+    link: impl Fn() -> (bool, u64) + Send,
     mut probe: P,
 ) where
     P: FnMut() -> Fut + Send,
     Fut: Future<Output = Result<(), ProbeFailure>> + Send,
 {
     let mut was_up = false;
+    let mut seen_reconnects = 0_u64;
     let mut due = Instant::now();
     let mut backoff = RETRY_FIRST;
     loop {
-        let up = is_connected();
-        let edge = up && !was_up;
+        let (up, reconnects) = link();
+        let edge = up && (!was_up || reconnects != seen_reconnects);
         was_up = up;
+        seen_reconnects = reconnects;
         if up && (edge || Instant::now() >= due) {
-            match probe().await {
+            let answer = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                answer = probe() => answer,
+            };
+            match answer {
                 Ok(()) => {
                     tracing::info!("this box's probe was reported to the server");
                     due = Instant::now() + every;
@@ -172,8 +183,8 @@ pub async fn probe_loop<P, Fut>(
 /// Probes this box now and every `every` after, and after each reconnect of `remote`, reporting
 /// to the server through it. Stops with `stop`.
 ///
-/// `RemoteWorkerStore` has no reconnect signal, so the link is polled and a false to true edge
-/// is the reconnect.
+/// The link is polled: a false to true edge, or a changed
+/// [`RemoteWorkerStore::reconnect_count`], is the reconnect.
 #[must_use]
 pub fn spawn_probe_loop(
     remote: RemoteWorkerStore,
@@ -185,7 +196,7 @@ pub fn spawn_probe_loop(
         probe_loop(
             every,
             stop,
-            move || link.is_connected(),
+            move || (link.is_connected(), link.reconnect_count()),
             move || {
                 let remote = remote.clone();
                 async move {

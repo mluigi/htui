@@ -1683,10 +1683,26 @@ async fn the_add_form_never_offers_enrolled() {
     .await;
     bench.key(&mut section, "n");
     assert!(section.captures_input());
+    // The form opens on its name field, where the arrows move a text cursor: `up` focuses the kind.
+    bench.key(&mut section, "up");
+    let mut offered = Vec::new();
     for _ in 0..4 {
         let shown = frame(&bench, &section);
         assert!(!shown.contains("enrolled"), "{shown}");
+        for kind in ["docker", "ssh", "ssh_docker"] {
+            // The chooser draws the current kind as `‹ kind ›`: `ssh` is no substring match of
+            // `ssh_docker` here.
+            if shown.contains(&format!("\u{2039} {kind} \u{203a}")) {
+                offered.push(kind);
+            }
+        }
         bench.key(&mut section, "right");
+    }
+    for kind in ["docker", "ssh", "ssh_docker"] {
+        assert!(
+            offered.contains(&kind),
+            "the form never offered {kind}: {offered:?}"
+        );
     }
 }
 

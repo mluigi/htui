@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -217,11 +217,12 @@ async fn a_probe_report_makes_the_enrolled_target_ready_with_the_tags() {
     assert_eq!(tags, vec!["vulkan"]);
 }
 
-/// A loop over a fake probe: the number of probes made, a switch for the link, and one for the
-/// probe's outcome.
+/// A loop over a fake probe: the number of probes made, a switch for the link, the link's
+/// reconnect count, and a switch for the probe's outcome.
 struct Rig {
     probes: Arc<AtomicUsize>,
     up: Arc<AtomicBool>,
+    reconnects: Arc<AtomicU64>,
     fail: Arc<AtomicBool>,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -230,6 +231,7 @@ struct Rig {
 fn rig(up: bool) -> Rig {
     let probes = Arc::new(AtomicUsize::new(0));
     let up = Arc::new(AtomicBool::new(up));
+    let reconnects = Arc::new(AtomicU64::new(0));
     let fail = Arc::new(AtomicBool::new(false));
     let stop = CancellationToken::new();
     let task = tokio::spawn(probe_loop(
@@ -237,7 +239,8 @@ fn rig(up: bool) -> Rig {
         stop.clone(),
         {
             let up = Arc::clone(&up);
-            move || up.load(Ordering::SeqCst)
+            let reconnects = Arc::clone(&reconnects);
+            move || (up.load(Ordering::SeqCst), reconnects.load(Ordering::SeqCst))
         },
         {
             let probes = Arc::clone(&probes);
@@ -258,6 +261,7 @@ fn rig(up: bool) -> Rig {
     Rig {
         probes,
         up,
+        reconnects,
         fail,
         stop,
         task,
@@ -308,6 +312,48 @@ async fn the_loop_probes_again_on_a_reconnect_edge_only() {
     tokio::time::sleep(CONNECT_POLL * 2).await;
     assert_eq!(rig.count(), 2, "the reconnect probes again");
     rig.stopped().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_shorter_than_the_poll_still_probes_again() {
+    let rig = rig(true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.count(), 1);
+
+    // The link dropped and came back between two looks: `up` never read false, the count moved.
+    rig.reconnects.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(CONNECT_POLL * 2).await;
+    assert_eq!(rig.count(), 2, "the reconnect probes again");
+
+    // The same count on the next looks is no new reconnect.
+    tokio::time::sleep(CONNECT_POLL * 4).await;
+    assert_eq!(rig.count(), 2);
+    rig.stopped().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stop_interrupts_a_probe_that_is_running() {
+    let started = Arc::new(AtomicBool::new(false));
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(probe_loop(
+        ENROLLED_PROBE_EVERY,
+        stop.clone(),
+        || (true, 0),
+        {
+            let started = Arc::clone(&started);
+            move || {
+                started.store(true, Ordering::SeqCst);
+                std::future::pending::<Result<(), ProbeFailure>>()
+            }
+        },
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(started.load(Ordering::SeqCst), "the probe is under way");
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the loop does not wait for the probe")
+        .expect("the loop ends");
 }
 
 #[tokio::test(start_paused = true)]

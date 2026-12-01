@@ -258,17 +258,6 @@ impl TargetOps for Committing {
     }
 }
 
-/// The lease owner a runtime's engine claims under. The runtime keeps it private; its `Debug`
-/// names it, and the enrolled targets that upload under its fence need the same one.
-fn owner_of(runtime: &impl std::fmt::Debug) -> Uuid {
-    let text = format!("{runtime:?}");
-    let at = text
-        .find("owner: ")
-        .expect("the runtime's Debug names its owner")
-        + "owner: ".len();
-    Uuid::parse_str(&text[at..at + 36]).expect("the owner is a uuid")
-}
-
 /// What a case varies.
 struct Opts {
     /// Files the agent commits in the clone.
@@ -489,7 +478,7 @@ impl World {
                 tools: None,
                 bundles: remote_store.collect_bundles(),
                 bundle_cap: opts.bundle_cap,
-                owner: owner_of(&runtime),
+                owner: htui_worker::testing::probe(&runtime).owner(),
             }),
             root: a_root.clone(),
             files: opts.files,
