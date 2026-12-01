@@ -12,7 +12,7 @@ use htui_core::model::{
 use htui_core::scrub::MinimalScrubber;
 use htui_core::store::{
     CollectBundleAccess, ComponentStore, DraftStore, RecorderStore, RelayStore, ServerStore,
-    StoreError, WorkerHost, WorkerStore,
+    StepFence, StoreError, WorkerHost, WorkerStore,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -223,13 +223,25 @@ where
     }
 }
 
-/// The collect-bundle seam of `store`, for a run this session's box owns or targets.
+/// The one sentence for a bundle verb on a run this session's box is not executing: the same for
+/// another box's run and for a run that does not exist, so it names neither (no oracle for ids).
+fn not_this_boxs_run(run_id: RunId) -> StoreError {
+    StoreError::Constraint(format!(
+        "box scope mismatch: run {run_id} is not one this box is executing"
+    ))
+}
+
+/// The collect-bundle seam of `store`, for a run this session's box is executing.
 ///
-/// `verify_run_owner` passes for a run that does not exist, so the run is read here: no row is
-/// `NotFound`, another box's run a scope `Constraint`.
+/// A bundle write needs the walk's own lease (`StepFence::Lease`: an unleased write is refused, so
+/// a worker cannot replace a bundle the person's box is reading, or plant one on a finished run),
+/// the run's `executing_box_id` to be this box (the claim sets it and the hand-over moves it to the
+/// collecting box; the target box is no fallback) and the run to be live. The store's own fence
+/// then checks that the lease is the run's current one.
 async fn bundle_access<S>(
     store: &S,
     authed: &AuthenticatedWorker,
+    fence: StepFence,
     run_id: RunId,
 ) -> Result<std::sync::Arc<dyn CollectBundleAccess>, StoreError>
 where
@@ -238,15 +250,17 @@ where
     let run = store
         .run(run_id)
         .await?
-        .ok_or_else(|| StoreError::NotFound {
-            entity: "run",
-            id: run_id.to_string(),
-        })?;
-    if run.executing_box_id != Some(authed.box_id) && run.target_box_id != authed.box_id {
+        .filter(|run| run.executing_box_id == Some(authed.box_id))
+        .ok_or_else(|| not_this_boxs_run(run_id))?;
+    if !matches!(fence, StepFence::Lease(_)) {
         return Err(StoreError::Constraint(format!(
-            "box scope mismatch: run {run_id} belongs to box {}, not {}",
-            run.executing_box_id.unwrap_or(run.target_box_id),
-            authed.box_id
+            "a bundle write for run {run_id} needs the run's lease"
+        )));
+    }
+    if !run.status.is_active() {
+        return Err(StoreError::Constraint(format!(
+            "run {run_id} is {}: it takes no bundle any more",
+            run.status
         )));
     }
     store
@@ -281,7 +295,7 @@ where
             encode(())
         }
         WorkerRpc::BundleBegin { fence, new } => {
-            let access = bundle_access(store, authed, new.run).await?;
+            let access = bundle_access(store, authed, fence, new.run).await?;
             encode(access.begin(fence, &new).await?)
         }
         WorkerRpc::BundleChunk {
@@ -291,15 +305,18 @@ where
             seq,
             data_b64,
         } => {
-            let access = bundle_access(store, authed, run).await?;
+            // The text is checked before the run is read: a refused frame costs no query.
             let data = decode_chunk(&data_b64)?;
+            let access = bundle_access(store, authed, fence, run).await?;
             encode(access.put_chunk(fence, run, repo, seq, data).await?)
         }
         WorkerRpc::BundleFinish { fence, run, repo } => {
-            let access = bundle_access(store, authed, run).await?;
+            let access = bundle_access(store, authed, fence, run).await?;
             encode(access.finish(fence, run, repo).await?)
         }
-        _ => unreachable!("only the enrolled verbs are routed here"),
+        _ => Err(StoreError::Backend(
+            "rpc routing error: not an enrolled verb".to_owned(),
+        )),
     }
 }
 

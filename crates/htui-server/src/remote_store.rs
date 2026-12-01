@@ -128,6 +128,14 @@ impl RemoteWorkerStore {
         self.inner.is_connected()
     }
 
+    /// How many times the link was reopened after a drop. A caller that wants to act once per
+    /// reconnect compares it with the value it saw last: unlike [`Self::is_connected`], a drop
+    /// and a reconnect between two looks still show.
+    #[must_use]
+    pub fn reconnect_count(&self) -> u64 {
+        self.inner.reconnect_count()
+    }
+
     /// Number of `SessionEvent` rows currently held in the in-memory disconnect buffer.
     #[must_use]
     pub fn buffered_event_count(&self) -> usize {

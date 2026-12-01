@@ -19,6 +19,7 @@ use htui_core::store::{StepFence, StoreError};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -140,6 +141,59 @@ impl From<TlsError> for RemoteConnectError {
     }
 }
 
+/// What the envelope of an `AppendEvents` request (id, fence, tags) may take of a frame: a batch's
+/// events are packed up to the cap less this.
+const FRAME_ENVELOPE_ROOM: usize = 8 * 1024;
+
+/// The serialized size of `value` in bytes, counted without keeping the text.
+fn json_len<T: Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    if serde_json::to_writer(&mut count, value).is_err() {
+        return usize::MAX;
+    }
+    count.0
+}
+
+/// `events` cut, in order, into batches whose frames stay under [`WS_MAX_MESSAGE_BYTES`].
+///
+/// # Errors
+///
+/// [`StoreError::Constraint`] when one event alone is over the room a frame has for events.
+fn split_events(events: Vec<SessionEvent>) -> Result<Vec<Vec<SessionEvent>>, StoreError> {
+    const ROOM: usize = WS_MAX_MESSAGE_BYTES - FRAME_ENVELOPE_ROOM;
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0_usize;
+    for event in events {
+        let bytes = json_len(&event).saturating_add(1);
+        if bytes > ROOM {
+            return Err(StoreError::Constraint(format!(
+                "an event of {bytes} bytes does not fit a {WS_MAX_MESSAGE_BYTES}-byte WebSocket frame"
+            )));
+        }
+        if current_bytes + bytes > ROOM && !current.is_empty() {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current_bytes += bytes;
+        current.push(event);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    Ok(batches)
+}
+
 #[derive(Debug)]
 struct BufferedBatch {
     fence: StepFence,
@@ -254,6 +308,8 @@ pub(crate) struct RemoteClientInner {
     connector: Connector,
     config: RemoteWorkerConfig,
     connected: AtomicBool,
+    /// How many times the supervisor has reopened the link after a drop (not the first connect).
+    reconnects: AtomicU64,
     buffered_events: AtomicUsize,
     next_id: AtomicU64,
     revoked_token: CancellationToken,
@@ -303,6 +359,7 @@ impl RemoteClientInner {
             connector,
             config,
             connected: AtomicBool::new(true),
+            reconnects: AtomicU64::new(0),
             buffered_events: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             revoked_token: CancellationToken::new(),
@@ -352,6 +409,10 @@ impl RemoteClientInner {
 
     pub(crate) fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reconnect_count(&self) -> u64 {
+        self.reconnects.load(Ordering::Acquire)
     }
 
     pub(crate) fn buffered_event_count(&self) -> usize {
@@ -405,6 +466,18 @@ impl RemoteClientInner {
             .ok_or_else(|| StoreError::Unreachable("websocket disconnected".to_owned()))?;
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = ClientFrame::Request {
+            id,
+            op: Box::new(op),
+        };
+        // A frame over the cap would close the connection at the server's reader: refuse it here,
+        // as a `Constraint` (an event buffer drops such a batch rather than send it again).
+        let len = json_len(&frame);
+        if len > WS_MAX_MESSAGE_BYTES {
+            return Err(StoreError::Constraint(format!(
+                "worker RPC frame is {len} bytes, over the {WS_MAX_MESSAGE_BYTES}-byte WebSocket cap"
+            )));
+        }
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
@@ -416,14 +489,7 @@ impl RemoteClientInner {
             armed: true,
         };
 
-        if sender
-            .send(ClientFrame::Request {
-                id,
-                op: Box::new(op),
-            })
-            .await
-            .is_err()
-        {
+        if sender.send(frame).await.is_err() {
             return Err(StoreError::Unreachable("websocket disconnected".to_owned()));
         }
 
@@ -540,6 +606,14 @@ impl RemoteClientInner {
         self.drain_buf_locked(&mut buf, None).await
     }
 
+    /// Appends `events` in order, in batches that each fit one WebSocket frame (see
+    /// [`split_events`]): a batch over the frame cap would be refused by the server's reader, which
+    /// closes the connection, and a buffered one would be sent again after every reconnect.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`] for one event that alone does not fit a frame (nothing is sent or
+    /// buffered), then whatever the first failing batch answers.
     pub(crate) async fn append_events_buffered(
         &self,
         fence: StepFence,
@@ -548,8 +622,22 @@ impl RemoteClientInner {
         if events.is_empty() {
             return Ok(0);
         }
-
+        let batches = split_events(events)?;
         let mut buf = self.buffer.lock().await;
+        let mut appended = 0;
+        for batch in batches {
+            appended += self.append_batch_locked(&mut buf, fence, batch).await?;
+        }
+        Ok(appended)
+    }
+
+    /// One frame-sized batch of [`Self::append_events_buffered`], with `buf` locked.
+    async fn append_batch_locked(
+        &self,
+        buf: &mut EventBuffer,
+        fence: StepFence,
+        events: Vec<SessionEvent>,
+    ) -> Result<usize, StoreError> {
         if self.revoked_token.is_cancelled() {
             buf.clear_all();
             self.buffered_events.store(0, Ordering::Release);
@@ -568,7 +656,7 @@ impl RemoteClientInner {
 
         if self.is_connected() {
             // Drain earlier buffered batches FIFO first so `seq` order stays intact.
-            match self.drain_buf_locked(&mut buf, Some(&events)).await {
+            match self.drain_buf_locked(buf, Some(&events)).await {
                 Ok(()) => {}
                 Err(err @ StoreError::Unreachable(_)) => {
                     if self.revoked_token.is_cancelled() {
@@ -717,6 +805,7 @@ async fn run_supervisor(
                     .outbound_tx
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+                inner.reconnects.fetch_add(1, Ordering::AcqRel);
                 inner.connected.store(true, Ordering::Release);
 
                 // Drain buffered events FIFO right after reconnect while driving the connection

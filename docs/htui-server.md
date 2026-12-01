@@ -182,6 +182,16 @@ step below goes through Postgres and `htui server`.
 - **512 MiB.** A branch whose bundle is over 512 MiB is refused at the upload: the run fails with
   `could not stage repo \`<name>\` for collect: ...` and the cap named. The work stays in the box's
   clone until its sweep removes it.
+- **1 MiB per frame.** Every WebSocket message, in both directions, is at most 1 MiB; the
+  server closes a session that sends more. The worker never sends one: an `AppendEvents` batch
+  is split into frames under the cap, an event that alone does not fit is refused as a
+  `Constraint` (and never buffered, so it cannot cut the session again after every reconnect),
+  and a bundle goes up in 256 KiB chunks (about 350 KB of text each). A reply of more than 1 MiB
+  from the server would close the session the same way.
+- **Bundle writes are the walk's.** The server takes a bundle write only for a run that this
+  worker's box is executing (the claim sets that; the hand-over to the collecting box moves it
+  away), that is still live, and under the run's lease. An unleased write, another box's run, a
+  run that does not exist (one sentence for the last two) and a finished run are refused.
 - **Nothing is pushed from the box.** The clone's `remote.origin.pushurl` is set to a value that
   cannot be pushed to (`no-push-from-htui-target`); the only way the branch leaves the box is the
   bundle the person collects.
@@ -195,11 +205,14 @@ step below goes through Postgres and `htui server`.
 
 ### Troubleshooting
 
-- `no source` (`NoSource`) at the first step of a run: the box has neither a registered checkout of
-  the repo nor a `remote_url` it can use. Register a checkout for the box, or set the repo's
-  `remote_url` (without credentials) and make sure the box's git can reach it.
-- A collect refused with "prerequisite is not a commit this box holds": the base the worker cloned
-  is not in the collecting checkout. Fetch the remote there first, then collect again.
+- A run that fails at its first step with "repo <id> has no checkout on this box and no remote URL,
+  so there is nothing to clone it from: add the checkout to this box or give the repo a remote URL":
+  the box has neither a registered checkout of the repo nor a `remote_url`. Register a checkout
+  for the box, or set the repo's `remote_url` (without credentials) and make sure the box's git can
+  reach it.
+- A collect refused with "the collected bundle needs the commit <hash>, which this box does not
+  hold": the base the worker cloned is not in the collecting checkout. Fetch the remote there
+  first, then collect again.
 - `no worker` beside a queued run: no worker of that box is connected. Start
   `htui worker --enrolled` on it; the queued run is claimed when it connects.
 - The target reads `unprepared`: the worker has not yet reported its first probe. Check that it is

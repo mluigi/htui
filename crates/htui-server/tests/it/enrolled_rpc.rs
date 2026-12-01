@@ -8,19 +8,20 @@ use std::time::Duration;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt as _, StreamExt as _};
 use htui_core::model::{
-    AgentBox, BoxId, BoxProbe, COLLECT_BUNDLE_CHUNK, EnrolWorkerRequest, EnrolledProbeReport,
-    EnrolledWorker, EnrolmentTokenId, GraphSnapshot, ItemFilter, NewCollectBundle,
-    NewEnrolmentToken, NewRepo, NewRun, OsFamily, ProbedTool, RepoId, RunId, RunMode, Scope,
-    TargetStatus, Vcs, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN,
+    AgentBox, BoxId, BoxProbe, COLLECT_BUNDLE_CHUNK, Claim, EnrolWorkerRequest,
+    EnrolledProbeReport, EnrolledWorker, EnrolmentTokenId, EventKind, EventRole, GraphSnapshot,
+    ItemFilter, ItemId, NewCollectBundle, NewEnrolmentToken, NewItem, NewRepo, NewRun,
+    NewRunCollect, NewRunStep, OsFamily, ProbedTool, RepoId, RunId, RunMode, Scope, SessionEvent,
+    StepId, StepRole, TargetStatus, Vcs, WORKER_PROTOCOL_MAX, WORKER_PROTOCOL_MIN,
 };
 use htui_core::store::{
-    CollectBundleAccess, EnrolledProbeSink, MemStore, ReadStore, ServerStore, StepFence,
-    StoreError, WorkerHost, WorkerStore, WriteStore,
+    CollectBundleAccess, EnrolledProbeSink, MemStore, ReadStore, RecorderStore, ServerStore,
+    StepFence, StoreError, WorkerHost, WorkerStore, WriteStore,
 };
 use htui_server::{
     ClientFrame, PROTOCOL_MAX_HEADER, PROTOCOL_MIN_HEADER, RemoteWorkerConfig, RemoteWorkerStore,
-    ServerFrame, ServerState, generate_enrolment_token, generate_worker_key, router, serve,
-    sha256_hex,
+    RpcResult, ServerFrame, ServerState, WorkerRpc, generate_enrolment_token, generate_worker_key,
+    router, serve, sha256_hex,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
@@ -28,6 +29,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use uuid::Uuid;
 
 const TIP: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "1111111111111111111111111111111111111111";
@@ -110,8 +112,14 @@ fn config(addr: SocketAddr, key: &str) -> RemoteWorkerConfig {
 
 /// A run queued for `box_id` and a run of the fixture machine, each with a repo to upload against.
 struct Runs {
+    /// Claimed by the box, so it runs there under `owner`, with a `run_collect` row for `repo`.
     own: RunId,
+    owner: Uuid,
+    /// A run of the fixture machine.
     foreign: RunId,
+    /// The box's own target, but claimed and driven by another box (a hand-over's shape).
+    handed: RunId,
+    handed_owner: Uuid,
     repo: RepoId,
 }
 
@@ -138,7 +146,7 @@ async fn runs_for(store: &MemStore, box_id: BoxId) -> Runs {
         .expect("items");
     let mut snapshot = None;
     let mut foreign = None;
-    let mut free_item = None;
+    let mut free_items = Vec::new();
     for candidate in &items {
         let runs = WorkerStore::runs(store, candidate.id).await.expect("runs");
         if snapshot.is_none()
@@ -149,39 +157,72 @@ async fn runs_for(store: &MemStore, box_id: BoxId) -> Runs {
             snapshot = Some(serde_json::from_value::<GraphSnapshot>(raw).expect("snapshot"));
             foreign = Some(full.id);
         }
-        if free_item.is_none() && runs.iter().all(|r| r.finished_at.is_some()) {
-            free_item = Some(candidate.id);
+        if free_items.is_empty() && runs.iter().all(|r| r.finished_at.is_some()) {
+            free_items.push((candidate.id, candidate.kind_id));
         }
     }
-    let own = RunId::new();
-    WorkerStore::create_run(
-        store,
-        NewRun {
-            id: own,
-            project_id,
-            item_id: free_item.expect("a free demo item"),
-            mode: RunMode::Manual,
-            target_box_id: box_id,
-            executing_box_id: None,
-            started_by: user_id,
-            graph_snapshot: snapshot.expect("a demo snapshot"),
-            repo_scope: vec![],
-            queued_at: Utc::now(),
-            batch_id: None,
-            workspace_id: None,
-            target: None,
-            parent_run_id: None,
-            parent_step_id: None,
-        },
-    )
-    .await
-    .expect("create run");
+    let snapshot = snapshot.expect("a demo snapshot");
+    // One live run per item: the handed run needs an item of its own.
+    // Items of their own with no tag a fresh box lacks: the demo's free item needs `cmake`.
+    let (_, kind_id) = free_items[0];
+    let mut minted = Vec::new();
+    for title in ["an upload", "a hand-over"] {
+        minted.push(
+            WriteStore::mint_item(
+                store,
+                NewItem {
+                    id: ItemId::new(),
+                    project_id,
+                    kind_id,
+                    title: title.to_owned(),
+                    body: String::new(),
+                    required_tags: vec![],
+                    touched_paths: vec![],
+                    priority: 0,
+                    step_graph_id: None,
+                    target_id: None,
+                    created_by: user_id,
+                    box_id: None,
+                },
+            )
+            .await
+            .expect("mint an item")
+            .id,
+        );
+    }
+    let (own_item, handed_item) = (minted[0], minted[1]);
+    let new_run = |id: RunId, item_id: ItemId, executing: Option<BoxId>| NewRun {
+        id,
+        project_id,
+        item_id,
+        mode: RunMode::Manual,
+        target_box_id: box_id,
+        executing_box_id: executing,
+        started_by: user_id,
+        graph_snapshot: snapshot.clone(),
+        repo_scope: vec![],
+        queued_at: Utc::now(),
+        batch_id: None,
+        workspace_id: None,
+        target: None,
+        parent_run_id: None,
+        parent_step_id: None,
+    };
     let foreign = foreign.expect("a demo run");
     let row = WorkerStore::run(store, foreign)
         .await
         .expect("run")
         .expect("row");
     assert_ne!(row.target_box_id, box_id, "the demo run is another box's");
+    let collector = row.target_box_id;
+    let own = RunId::new();
+    let handed = RunId::new();
+    WorkerStore::create_run(store, new_run(own, own_item, None))
+        .await
+        .expect("create run");
+    WorkerStore::create_run(store, new_run(handed, handed_item, Some(collector)))
+        .await
+        .expect("create the handed run");
     let repo = store
         .create_repo(NewRepo {
             id: RepoId::new(),
@@ -195,7 +236,43 @@ async fn runs_for(store: &MemStore, box_id: BoxId) -> Runs {
         .await
         .expect("create repo")
         .id;
-    Runs { own, foreign, repo }
+    // The claim makes the box the run's executor and gives it the lease the walk uploads under.
+    let ttl = ChronoDuration::seconds(600);
+    let owner = Uuid::now_v7();
+    let handed_owner = Uuid::now_v7();
+    for (run, by, lease) in [(own, box_id, owner), (handed, collector, handed_owner)] {
+        assert_eq!(
+            WriteStore::claim_run(store, run, by, lease, Utc::now(), ttl)
+                .await
+                .expect("claim"),
+            Claim::Admitted
+        );
+    }
+    for run in [own, handed] {
+        let prepared = NewRunCollect {
+            run_id: run,
+            repo_id: repo,
+            target_dir: format!("htui-runs/{run}/{repo}"),
+            run_branch: format!("htui/run/{run}"),
+            base: BASE.to_owned(),
+            local_branch: format!("htui/run/{run}"),
+        };
+        let lease = if run == own { owner } else { handed_owner };
+        assert!(
+            WriteStore::record_prepared(store, StepFence::Lease(lease), &prepared)
+                .await
+                .expect("prepared"),
+            "a run_collect row for the bundle's foreign key"
+        );
+    }
+    Runs {
+        own,
+        owner,
+        foreign,
+        handed,
+        handed_owner,
+        repo,
+    }
 }
 
 fn payload(len: usize) -> Vec<u8> {
@@ -284,19 +361,16 @@ fn upload_seam(remote: &RemoteWorkerStore) -> std::sync::Arc<dyn CollectBundleAc
 
 async fn upload_all(
     access: &dyn CollectBundleAccess,
+    fence: StepFence,
     run: RunId,
     repo: RepoId,
     bytes: &[u8],
 ) -> Result<bool, StoreError> {
-    assert!(
-        access
-            .begin(StepFence::Unleased, &announce(run, repo, bytes))
-            .await?
-    );
+    assert!(access.begin(fence, &announce(run, repo, bytes)).await?);
     for (seq, part) in bytes.chunks(COLLECT_BUNDLE_CHUNK).enumerate() {
         access
             .put_chunk(
-                StepFence::Unleased,
+                fence,
                 run,
                 repo,
                 u32::try_from(seq).expect("seq"),
@@ -304,7 +378,7 @@ async fn upload_all(
             )
             .await?;
     }
-    access.finish(StepFence::Unleased, run, repo).await
+    access.finish(fence, run, repo).await
 }
 
 #[tokio::test]
@@ -397,9 +471,15 @@ async fn a_600_kib_bundle_uploads_in_three_chunks_and_the_servers_store_holds_it
 
     let bytes = payload(600 * 1024);
     assert!(
-        upload_all(&*access, runs.own, runs.repo, &bytes)
-            .await
-            .expect("upload"),
+        upload_all(
+            &*access,
+            StepFence::Lease(runs.owner),
+            runs.own,
+            runs.repo,
+            &bytes
+        )
+        .await
+        .expect("upload"),
         "finish answers true"
     );
 
@@ -463,12 +543,12 @@ async fn every_bundle_verb_refuses_another_boxs_run_and_an_unknown_run() {
     let announced = announce(runs.foreign, runs.repo, &bytes);
     for result in [
         access
-            .begin(StepFence::Unleased, &announced)
+            .begin(StepFence::Lease(runs.owner), &announced)
             .await
             .map(|_| ()),
         access
             .put_chunk(
-                StepFence::Unleased,
+                StepFence::Lease(runs.owner),
                 runs.foreign,
                 runs.repo,
                 0,
@@ -476,7 +556,7 @@ async fn every_bundle_verb_refuses_another_boxs_run_and_an_unknown_run() {
             )
             .await,
         access
-            .finish(StepFence::Unleased, runs.foreign, runs.repo)
+            .finish(StepFence::Lease(runs.owner), runs.foreign, runs.repo)
             .await
             .map(|_| ()),
     ] {
@@ -499,18 +579,22 @@ async fn every_bundle_verb_refuses_another_boxs_run_and_an_unknown_run() {
         "the refused verbs wrote nothing"
     );
 
-    // A run that does not exist is NotFound, not a pass.
+    // A run that does not exist reads as another box's: one sentence, naming no box.
     let ghost = RunId::new();
+    let sentence = format!("box scope mismatch: run {ghost} is not one this box is executing");
     let err = access
-        .begin(StepFence::Unleased, &announce(ghost, runs.repo, &bytes))
+        .begin(
+            StepFence::Lease(runs.owner),
+            &announce(ghost, runs.repo, &bytes),
+        )
         .await
         .expect_err("an unknown run");
-    assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    assert_eq!(err, StoreError::Constraint(sentence.clone()), "{err:?}");
     let err = access
-        .finish(StepFence::Unleased, ghost, runs.repo)
+        .finish(StepFence::Lease(runs.owner), ghost, runs.repo)
         .await
         .expect_err("an unknown run");
-    assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    assert_eq!(err, StoreError::Constraint(sentence), "{err:?}");
 
     remote.close();
     shutdown.cancel();
@@ -531,13 +615,16 @@ async fn revoking_while_uploading_closes_the_session_and_the_client_stops() {
     let bytes = payload(600 * 1024);
     assert!(
         access
-            .begin(StepFence::Unleased, &announce(runs.own, runs.repo, &bytes))
+            .begin(
+                StepFence::Lease(runs.owner),
+                &announce(runs.own, runs.repo, &bytes)
+            )
             .await
             .expect("begin")
     );
     access
         .put_chunk(
-            StepFence::Unleased,
+            StepFence::Lease(runs.owner),
             runs.own,
             runs.repo,
             0,
@@ -558,7 +645,7 @@ async fn revoking_while_uploading_closes_the_session_and_the_client_stops() {
     assert!(!remote.is_connected());
     let err = access
         .put_chunk(
-            StepFence::Unleased,
+            StepFence::Lease(runs.owner),
             runs.own,
             runs.repo,
             1,
@@ -598,13 +685,16 @@ async fn a_server_restart_mid_upload_ends_it_and_a_second_begin_finishes_correct
     let bytes = payload(600 * 1024);
     assert!(
         access
-            .begin(StepFence::Unleased, &announce(runs.own, runs.repo, &bytes))
+            .begin(
+                StepFence::Lease(runs.owner),
+                &announce(runs.own, runs.repo, &bytes)
+            )
             .await
             .expect("begin")
     );
     access
         .put_chunk(
-            StepFence::Unleased,
+            StepFence::Lease(runs.owner),
             runs.own,
             runs.repo,
             0,
@@ -624,7 +714,7 @@ async fn a_server_restart_mid_upload_ends_it_and_a_second_begin_finishes_correct
     .expect("the client notices the restart");
     let err = access
         .put_chunk(
-            StepFence::Unleased,
+            StepFence::Lease(runs.owner),
             runs.own,
             runs.repo,
             1,
@@ -643,9 +733,15 @@ async fn a_server_restart_mid_upload_ends_it_and_a_second_begin_finishes_correct
         .expect("reconnect wake");
 
     assert!(
-        upload_all(&*access, runs.own, runs.repo, &bytes)
-            .await
-            .expect("the restarted upload finishes")
+        upload_all(
+            &*access,
+            StepFence::Lease(runs.owner),
+            runs.own,
+            runs.repo,
+            &bytes
+        )
+        .await
+        .expect("the restarted upload finishes")
     );
     let meta = store
         .collect_bundles()
@@ -675,9 +771,15 @@ async fn a_frame_over_one_mib_closes_the_session_while_a_full_chunk_fits() {
     let access = upload_seam(&remote);
     let bytes = payload(COLLECT_BUNDLE_CHUNK);
     assert!(
-        upload_all(&*access, runs.own, runs.repo, &bytes)
-            .await
-            .expect("a full chunk goes through")
+        upload_all(
+            &*access,
+            StepFence::Lease(runs.owner),
+            runs.own,
+            runs.repo,
+            &bytes
+        )
+        .await
+        .expect("a full chunk goes through")
     );
     remote.close();
 
@@ -733,6 +835,299 @@ async fn a_frame_over_one_mib_closes_the_session_while_a_full_chunk_fits() {
         "the server drops an oversize frame unanswered"
     );
 
+    shutdown.cancel();
+    task.await.expect("server task");
+}
+
+/// A raw client past the `Hello`, for the frames the typed client never sends.
+async fn raw_session(
+    addr: SocketAddr,
+    key: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut req = format!("ws://{addr}/v1/ws")
+        .into_client_request()
+        .expect("req");
+    req.headers_mut().insert(
+        http::header::AUTHORIZATION,
+        format!("Bearer {key}").parse().expect("header"),
+    );
+    req.headers_mut().insert(
+        PROTOCOL_MIN_HEADER,
+        WORKER_PROTOCOL_MIN.to_string().parse().expect("header"),
+    );
+    req.headers_mut().insert(
+        PROTOCOL_MAX_HEADER,
+        WORKER_PROTOCOL_MAX.to_string().parse().expect("header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect");
+    let hello = ws.next().await.expect("a frame").expect("ok");
+    assert!(matches!(hello, Message::Text(_)), "the Hello frame");
+    ws
+}
+
+/// One request on a raw session and the store error it answers (the call must fail).
+async fn raw_refusal(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: u64,
+    op: WorkerRpc,
+) -> StoreError {
+    let text = serde_json::to_string(&ClientFrame::Request {
+        id,
+        op: Box::new(op),
+    })
+    .expect("request json");
+    ws.send(Message::Text(text.into())).await.expect("send");
+    loop {
+        let Message::Text(text) = ws.next().await.expect("a frame").expect("ok") else {
+            continue;
+        };
+        match serde_json::from_str::<ServerFrame>(text.as_str()).expect("server frame") {
+            ServerFrame::Response {
+                id: answered,
+                result: RpcResult::Err(err),
+            } if answered == id => return err.into_store_error(),
+            ServerFrame::Response {
+                id: answered,
+                result,
+            } if answered == id => {
+                panic!("expected a refusal, got {result:?}")
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_write_needs_the_lease_a_live_run_and_the_box_that_executes_it() {
+    let store = MemStore::demo();
+    let (worker, key) = enrol(&store, "bundle-guard").await;
+    let runs = runs_for(&store, worker.box_id).await;
+    let (addr, shutdown, task) = start(&store).await;
+    let remote = RemoteWorkerStore::connect(config(addr, &key))
+        .await
+        .expect("connect");
+    let access = upload_seam(&remote);
+    let bytes = payload(10);
+    let server_side = store.collect_bundles().expect("the server's own seam");
+
+    // No lease: the run is the box's and live, but an unleased write is refused.
+    let err = access
+        .begin(StepFence::Unleased, &announce(runs.own, runs.repo, &bytes))
+        .await
+        .expect_err("an unleased begin");
+    match err {
+        StoreError::Constraint(message) => {
+            assert!(message.contains("needs the run's lease"), "{message}");
+        }
+        other => panic!("expected a Constraint, got {other:?}"),
+    }
+    let err = access
+        .put_chunk(StepFence::Unleased, runs.own, runs.repo, 0, bytes.clone())
+        .await
+        .expect_err("an unleased chunk");
+    assert!(matches!(err, StoreError::Constraint(_)), "{err:?}");
+    let err = access
+        .finish(StepFence::Unleased, runs.own, runs.repo)
+        .await
+        .expect_err("an unleased finish");
+    assert!(matches!(err, StoreError::Constraint(_)), "{err:?}");
+    assert_eq!(
+        server_side.meta(runs.own, runs.repo).await.expect("meta"),
+        None,
+        "no unleased verb wrote anything"
+    );
+
+    // A run another box executes (the shape after a hand-over to the collector): refused even
+    // with the lease it was claimed under, and with the worker's own.
+    for lease in [runs.handed_owner, runs.owner] {
+        let err = access
+            .begin(
+                StepFence::Lease(lease),
+                &announce(runs.handed, runs.repo, &bytes),
+            )
+            .await
+            .expect_err("a run another box executes");
+        assert_eq!(
+            err,
+            StoreError::Constraint(format!(
+                "box scope mismatch: run {} is not one this box is executing",
+                runs.handed
+            ))
+        );
+    }
+    assert_eq!(
+        server_side
+            .meta(runs.handed, runs.repo)
+            .await
+            .expect("meta"),
+        None
+    );
+
+    // The lease, the box and a live run: the upload begins.
+    assert!(
+        access
+            .begin(
+                StepFence::Lease(runs.owner),
+                &announce(runs.own, runs.repo, &bytes)
+            )
+            .await
+            .expect("begin")
+    );
+    // Once the run is no longer live it takes no more.
+    WriteStore::fail_run(&store, runs.own, "ended elsewhere", Utc::now())
+        .await
+        .expect("fail the run");
+    let err = access
+        .put_chunk(
+            StepFence::Lease(runs.owner),
+            runs.own,
+            runs.repo,
+            0,
+            bytes.clone(),
+        )
+        .await
+        .expect_err("a finished run");
+    match err {
+        StoreError::Constraint(message) => {
+            assert!(message.contains("takes no bundle"), "{message}")
+        }
+        other => panic!("expected a Constraint, got {other:?}"),
+    }
+    let meta = server_side
+        .meta(runs.own, runs.repo)
+        .await
+        .expect("meta")
+        .expect("the begun row");
+    assert_eq!(meta.chunks, 0, "the refused chunk was not kept");
+
+    remote.close();
+    shutdown.cancel();
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn a_chunk_that_is_not_base64_or_over_the_chunk_size_is_refused_on_the_text() {
+    let store = MemStore::demo();
+    let (worker, key) = enrol(&store, "chunk-text").await;
+    let runs = runs_for(&store, worker.box_id).await;
+    let (addr, shutdown, task) = start(&store).await;
+    let mut ws = raw_session(addr, &key).await;
+    let chunk = |run: RunId, data_b64: String| WorkerRpc::BundleChunk {
+        fence: StepFence::Lease(runs.owner),
+        run,
+        repo: runs.repo,
+        seq: 0,
+        data_b64,
+    };
+
+    // Not base64: refused, and before the run is read (an unknown run reads the same).
+    for (id, run) in [(1_u64, runs.own), (2, RunId::new())] {
+        match raw_refusal(&mut ws, id, chunk(run, "!!! not base64 !!!".to_owned())).await {
+            StoreError::Constraint(message) => {
+                assert!(message.contains("not base64"), "{message}");
+            }
+            other => panic!("expected a Constraint, got {other:?}"),
+        }
+    }
+
+    // 400 KiB of text is under the 1 MiB frame cap but could not hold a 256 KiB chunk.
+    match raw_refusal(&mut ws, 3, chunk(runs.own, "A".repeat(400 * 1024))).await {
+        StoreError::Constraint(message) => {
+            assert!(
+                message.contains(&format!("at most {COLLECT_BUNDLE_CHUNK} bytes")),
+                "{message}"
+            );
+        }
+        other => panic!("expected a Constraint, got {other:?}"),
+    }
+
+    // The session is still open: a refusal is an answer, not a cut. A well-formed chunk gets
+    // as far as the store, which has no upload open for it.
+    let err = raw_refusal(&mut ws, 4, chunk(runs.own, "AAAA".to_owned())).await;
+    assert!(
+        err.to_string().contains("no branch bundle upload is open"),
+        "{err}"
+    );
+
+    shutdown.cancel();
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn an_event_batch_over_the_frame_cap_is_split_and_one_oversized_event_is_refused() {
+    let store = MemStore::demo();
+    let (worker, key) = enrol(&store, "event-cap").await;
+    let runs = runs_for(&store, worker.box_id).await;
+    let step = StepId::new();
+    WriteStore::create_step(
+        &store,
+        NewRunStep {
+            id: step,
+            run_id: runs.own,
+            position: 0,
+            attempt: 1,
+            fanout_index: 0,
+            phase_name: "execute".to_owned(),
+            agent_id: None,
+            model: None,
+            role: StepRole::Step,
+            parent_step_id: None,
+            node_key: None,
+        },
+    )
+    .await
+    .expect("create step");
+    let (addr, shutdown, task) = start(&store).await;
+    let remote = RemoteWorkerStore::connect(config(addr, &key))
+        .await
+        .expect("connect");
+    let fence = StepFence::Lease(runs.owner);
+    let event = |seq: i32, kib: usize| SessionEvent {
+        run_step_id: step,
+        seq,
+        turn: 1,
+        kind: EventKind::AssistantText,
+        role: EventRole::Agent,
+        tool_call_id: None,
+        payload: serde_json::json!({ "text": "x".repeat(kib * 1024) }),
+        raw: None,
+        at: Utc::now(),
+    };
+
+    // Four 400 KiB events are 1.6 MiB: more than one frame, so they go as several, in order.
+    let batch: Vec<SessionEvent> = (0..4).map(|seq| event(seq, 400)).collect();
+    assert_eq!(
+        RecorderStore::append_events(&remote, fence, &batch)
+            .await
+            .expect("a batch over the cap goes as several frames"),
+        4
+    );
+    assert!(remote.is_connected());
+    assert_eq!(remote.reconnect_count(), 0, "no frame cut the session");
+
+    // One event that cannot fit a frame at all is refused, not buffered and not sent: it would
+    // cut the session on every reconnect.
+    let err = RecorderStore::append_events(&remote, fence, &[event(4, 2048)])
+        .await
+        .expect_err("an event over the cap");
+    assert!(matches!(err, StoreError::Constraint(_)), "{err:?}");
+    assert_eq!(remote.buffered_event_count(), 0);
+    assert!(remote.is_connected());
+    assert_eq!(remote.reconnect_count(), 0);
+
+    // The session still works.
+    assert_eq!(
+        RecorderStore::append_events(&remote, fence, &[event(4, 1)])
+            .await
+            .expect("a small batch"),
+        1
+    );
+
+    remote.close();
     shutdown.cancel();
     task.await.expect("server task");
 }

@@ -367,7 +367,7 @@ async fn wss_direct_tls_upgrade_and_box_scoped_rpc_dispatch() {
             id: 3,
             result: RpcResult::Ok(val),
         } => {
-            assert_eq!(serde_json::from_value::<bool>(val).unwrap(), true);
+            assert!(serde_json::from_value::<bool>(val).unwrap());
         }
         other => panic!("expected TouchBox Ok, got {other:?}"),
     }
