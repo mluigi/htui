@@ -122,13 +122,15 @@ credentials**.
 |---|---|---|---|---|
 | 1 | Server core, enrolment & box-scoped auth | Operators can run `htui server`, mint/revoke single-use tokens, enrol boxes without sharing a Postgres DSN, verify box-scoped auth over TLS, and revoke worker credentials | complete | `.claude/plans/mod-47-m1-server-enrolment-auth.plan.md` |
 | 2 | Versioned WebSocket protocol & worker client | Enrolled workers connect outbound over WebSocket (`N-1` capable), claim runs for their `box_id`, stream events/leases/permissions, and self-fence on expired disconnects | complete | `.claude/plans/mod-47-m2-ws-protocol-remote-worker.plan.md` |
-| 3 | `enrolled` target runnable in engine & TUI | Items targeting an `enrolled` box can be queued, picked, monitored, and completed from the TUI | pending | — |
+| 3 | `enrolled` target runnable in engine & TUI | Items targeting an `enrolled` box can be queued, picked, monitored, and completed from the TUI | complete | `.claude/plans/mod-47-m3-enrolled-target-runnable.plan.md` |
 | 4 | Optional TUI live-relay subscription | Configured TUIs optionally receive live sub-flush deltas from `htui server`, failing open to Postgres `NOTIFY` | pending | — |
 
 ## Open Questions
 
-- [ ] **Enrolled branch return (M3):** Confirm whether `enrolled` targets reuse `TargetKind::Local`'s
-  worktree/push/PR integration flow on the enrolled box or bundle-return over the server channel.
+- [x] **Enrolled branch return (M3):** Resolved 2026-12-01 (maintainer): the branch returns as a git
+  bundle uploaded by the worker through the server channel and collected under the ANA-42 §7.5
+  discipline (verify, temp ref, `transfer.fsckObjects`, compare-and-swap). Nothing is pushed from the
+  enrolled box (ANA-42 invariant 6); `TargetKind::Local`'s push/PR flow is not reused.
 - [ ] **TUI live-relay configuration (M4):** Confirm how the TUI configures and authenticates to the
   optional server URL in Settings (`R-TUI-8`) without interfering with direct Postgres mode.
 
