@@ -1171,6 +1171,74 @@ where
     }
 }
 
+/// The enrolled target half of the suite (MOD-47 M3 plan T1a), in run order. A name never changes.
+///
+/// A ninth list beside [`CASES`], [`READ_CASES`], [`WORKER_LOG_CASES`], [`ACTIVITY_CASES`],
+/// [`INDEXER_LEASE_CASES`] and the rest, for the reason the indexer lease list is one: these cases
+/// need a bound `enrolled` target, which no [`WriteStore`] verb creates (only
+/// [`ServerStore::redeem_enrolment_token`] does), and `local_target` is a [`WorkerStore`] read.
+/// Each case writes, so [`run_all_enrolled_targets`] builds a fresh store per case.
+pub const ENROLLED_TARGET_CASES: &[&str] = &[
+    "box_target_of_an_enrolled_box_is_its_enrolled_target",
+    "box_choices_does_not_ask_an_enrolled_box_for_checkouts",
+    "record_target_probe_on_an_enrolled_target_makes_it_ready",
+    "local_target_answers_an_enrolled_boxs_enrolled_target",
+];
+
+/// Runs one [`ENROLLED_TARGET_CASES`] case by name against an already-loaded store. Every arm is
+/// boxed, as [`run_case`]'s are (MOD-137).
+///
+/// # Panics
+///
+/// On the first failed assertion, naming the case, and on an unknown `name`.
+pub async fn run_enrolled_target_case<
+    S: WriteStore + crate::store::WorkerStore + crate::store::ServerStore,
+>(
+    name: &str,
+    store: &S,
+) {
+    match name {
+        "box_target_of_an_enrolled_box_is_its_enrolled_target" => {
+            Box::pin(box_target_of_an_enrolled_box_is_its_enrolled_target(store)).await;
+        }
+        "box_choices_does_not_ask_an_enrolled_box_for_checkouts" => {
+            Box::pin(box_choices_does_not_ask_an_enrolled_box_for_checkouts(
+                store,
+            ))
+            .await;
+        }
+        "record_target_probe_on_an_enrolled_target_makes_it_ready" => {
+            Box::pin(record_target_probe_on_an_enrolled_target_makes_it_ready(
+                store,
+            ))
+            .await;
+        }
+        "local_target_answers_an_enrolled_boxs_enrolled_target" => {
+            Box::pin(local_target_answers_an_enrolled_boxs_enrolled_target(store)).await;
+        }
+        other => panic!(
+            "unknown enrolled target case `{other}`; ENROLLED_TARGET_CASES and \
+             run_enrolled_target_case disagree"
+        ),
+    }
+}
+
+/// Runs every case in [`ENROLLED_TARGET_CASES`], each against a store `make` produced fresh.
+///
+/// # Panics
+///
+/// On the first failed assertion, naming the case.
+pub async fn run_all_enrolled_targets<S, F, Fut>(make: F)
+where
+    S: WriteStore + crate::store::WorkerStore + crate::store::ServerStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    for name in ENROLLED_TARGET_CASES {
+        run_enrolled_target_case(name, &make().await).await;
+    }
+}
+
 /// The index change read half of the suite (MOD-159 M2 plan D3), in run order. A name never
 /// changes.
 ///
@@ -1472,10 +1540,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVITY_CASES, CASES, INDEX_CHANGES_CASES, INDEXER_LEASE_CASES, MEMORY_NEIGHBOUR_CASES,
-        READ_CASES, WORKER_LOG_CASES, WORKSPACE_READ_CASES, run_activity_case, run_case,
-        run_index_changes_case, run_indexer_lease_case, run_memory_neighbour_case, run_read_case,
-        run_worker_log_case, run_workspace_read_case,
+        ACTIVITY_CASES, CASES, ENROLLED_TARGET_CASES, INDEX_CHANGES_CASES, INDEXER_LEASE_CASES,
+        MEMORY_NEIGHBOUR_CASES, READ_CASES, WORKER_LOG_CASES, WORKSPACE_READ_CASES,
+        run_activity_case, run_case, run_enrolled_target_case, run_index_changes_case,
+        run_indexer_lease_case, run_memory_neighbour_case, run_read_case, run_worker_log_case,
+        run_workspace_read_case,
     };
     use crate::store::MemStore;
 
@@ -1486,7 +1555,7 @@ mod tests {
         sorted.dedup();
         assert_eq!(sorted.len(), CASES.len(), "case names are the suite's API");
 
-        // The eight lists are reported separately by MOD-6's binding, so a name may not be in two
+        // The nine lists are reported separately by MOD-6's binding, so a name may not be in two
         // either: a duplicate across them would be run twice and reported once.
         let mut all: Vec<&str> = CASES
             .iter()
@@ -1497,6 +1566,7 @@ mod tests {
             .chain(INDEX_CHANGES_CASES)
             .chain(MEMORY_NEIGHBOUR_CASES)
             .chain(WORKSPACE_READ_CASES)
+            .chain(ENROLLED_TARGET_CASES)
             .copied()
             .collect();
         all.sort_unstable();
@@ -1510,8 +1580,9 @@ mod tests {
                 + INDEXER_LEASE_CASES.len()
                 + INDEX_CHANGES_CASES.len()
                 + MEMORY_NEIGHBOUR_CASES.len()
-                + WORKSPACE_READ_CASES.len(),
-            "a case name is unique across the eight lists"
+                + WORKSPACE_READ_CASES.len()
+                + ENROLLED_TARGET_CASES.len(),
+            "a case name is unique across the nine lists"
         );
     }
 
@@ -1732,6 +1803,15 @@ mod tests {
     async fn run_indexer_lease_case_accepts_every_name() {
         for name in INDEXER_LEASE_CASES {
             run_indexer_lease_case(name, &MemStore::demo()).await;
+        }
+    }
+
+    /// The same guard for the enrolled target half (MOD-47 M3 plan T1a): each case writes, so each
+    /// gets a fresh store.
+    #[tokio::test]
+    async fn run_enrolled_target_case_accepts_every_name() {
+        for name in ENROLLED_TARGET_CASES {
+            run_enrolled_target_case(name, &MemStore::demo()).await;
         }
     }
 

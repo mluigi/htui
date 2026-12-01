@@ -1850,9 +1850,20 @@ impl WorkerStore for MemStore {
         MemStore::box_row(self, id).await
     }
     async fn local_target(&self, box_id: BoxId) -> Result<Option<crate::model::Target>> {
-        Ok(ReadStore::targets(self).await?.into_iter().find(|target| {
-            target.kind == crate::model::TargetKind::Local && target.box_id == Some(box_id)
-        }))
+        let targets = ReadStore::targets(self).await?;
+        // MOD-47 M3 (D6): an enrolled box's pick runs on its enrolled target, found first.
+        let enrolled = targets.iter().find(|target| {
+            target.kind == crate::model::TargetKind::Enrolled
+                && target.box_id == Some(box_id)
+                && target.retired_at.is_none()
+        });
+        Ok(enrolled
+            .or_else(|| {
+                targets.iter().find(|target| {
+                    target.kind == crate::model::TargetKind::Local && target.box_id == Some(box_id)
+                })
+            })
+            .cloned())
     }
     async fn repo_paths(&self, box_id: BoxId) -> Result<Vec<RepoBoxPath>> {
         MemStore::repo_paths(self, box_id).await

@@ -412,6 +412,19 @@ impl State {
         })
     }
 
+    /// The live `enrolled` target bound to `box_id` (MOD-47 M3, D6): the target a worker box's
+    /// pick runs on. Of several, the first by name bytes, as `PgStore` orders them.
+    pub(super) fn enrolled_target_of(&self, box_id: BoxId) -> Option<&Target> {
+        self.targets
+            .values()
+            .filter(|target| {
+                target.kind == TargetKind::Enrolled
+                    && target.box_id == Some(box_id)
+                    && target.retired_at.is_none()
+            })
+            .min_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()))
+    }
+
     /// The target that makes `box_id` a remote box, when one does: an `ssh` target bound to it
     /// (MOD-131 M1, P9) or an `ssh_docker` target bound to one of its containers (M3, P37). Of
     /// several, the first by name bytes, as `PgStore` orders them.
@@ -749,7 +762,8 @@ impl State {
     }
 
     /// [`WriteStore::box_target`] (MOD-43 M1, P2): another user's or an unknown box, then a
-    /// container, then the stored row, else a new one under the first free
+    /// container, then the box's live `enrolled` target (MOD-47 M3, D6; nothing is created for a
+    /// worker box), then the stored row, else a new one under the first free
     /// [`box_target_names`] name. The write lock serialises two first asks.
     pub(super) fn box_target(
         &mut self,
@@ -775,6 +789,9 @@ impl State {
                 &row.hostname,
                 &ssh.name,
             )));
+        }
+        if let Some(enrolled) = self.enrolled_target_of(box_id) {
+            return Ok(enrolled.clone());
         }
         if let Some(bound) = self
             .targets
@@ -812,7 +829,8 @@ impl State {
 
     /// [`WriteStore::box_choices`] (MOD-43 M1, P4): the item first, then this user's machines by
     /// hostname bytes and id, each with [`State::missing_for`]'s set and the repos of the item's
-    /// default scope it has no checkout of ([`no_checkout_of`]; none for this box, P7).
+    /// default scope it has no checkout of ([`no_checkout_of`]; none for this box, P7, nor for an
+    /// enrolled box, whose worker clones the repo itself, MOD-47 M3 D4).
     pub(super) fn box_choices(
         &self,
         user: Option<UserId>,
@@ -828,7 +846,7 @@ impl State {
             .map(|repo| (repo.id, repo.name.as_str(), repo.is_primary))
             .collect();
         let no_checkout = |box_id: BoxId| {
-            if self.this_box == Some(box_id) {
+            if self.this_box == Some(box_id) || self.enrolled_target_of(box_id).is_some() {
                 return Vec::new();
             }
             no_checkout_of(&head.touched_paths, &repos, |repo| {

@@ -45,6 +45,14 @@ async fn mem_store_indexer_lease_conformance() {
     conformance::run_all_indexer_leases(|| async { MemStore::demo() }).await;
 }
 
+/// The enrolled target half of the suite (MOD-47 M3 plan T1a), bound to the same fixture: a ninth
+/// binding, because `run_all_enrolled_targets` is generic over
+/// `WriteStore + WorkerStore + ServerStore`.
+#[tokio::test]
+async fn mem_store_enrolled_target_conformance() {
+    conformance::run_all_enrolled_targets(|| async { MemStore::demo() }).await;
+}
+
 /// The index change read half of the suite (MOD-159 M2 plan D3), bound to the same fixture: a
 /// sixth binding, because `run_all_index_changes` is generic over `WriteStore + IndexChangesStore`.
 #[tokio::test]
@@ -281,5 +289,11 @@ async fn demo_store_loads_the_fixture() {
         conformance::MEMORY_NEIGHBOUR_CASES.len(),
         8,
         "MOD-167 M2's eight neighbour-check cases (plan S1-S9)"
+    );
+    assert_eq!(
+        conformance::ENROLLED_TARGET_CASES.len(),
+        4,
+        "MOD-47 M3 T1a's four enrolled target cases (they need a bound enrolled target, which only \
+         a redeem creates, so none is in CASES)"
     );
 }

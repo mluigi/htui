@@ -1,6 +1,8 @@
 //! MOD-130 M1: targets, probes, remote boxes and containers, create and edit, child boxes.
 
 use super::*;
+use crate::model::{EnrolWorkerRequest, EnrolledWorker, EnrolmentTokenId, NewEnrolmentToken};
+use crate::store::{ServerStore, WorkerStore};
 
 // ---- MOD-130 M1: execution targets ---------------------------------------------------------------
 
@@ -1655,7 +1657,8 @@ pub(super) fn new_target(name: &str, kind: TargetKind, locator: Value) -> NewTar
 /// unbound, with both stamps equal, and reads back as written; `targets()` lists it among the
 /// rest in name byte order (an upper-case name first), and every one of them is `planned` in this
 /// build but the unbound `docker`, `ssh` and `ssh_docker` ones, which are `unprepared` on Linux
-/// (MOD-44 P34, MOD-131 M2 P30 and M3 P45). A taken id, the local target's included, is
+/// (MOD-44 P34, MOD-131 M2 P30 and M3 P45), and the `enrolled` one, `unprepared` everywhere
+/// (MOD-47 M3). A taken id, the local target's included, is
 /// `already_exists` and writes nothing.
 pub(super) async fn create_target_round_trips_every_kind_but_local<S: WriteStore>(store: &S) {
     const CASE: &str = "create_target_round_trips_every_kind_but_local";
@@ -1701,11 +1704,12 @@ pub(super) async fn create_target_round_trips_every_kind_but_local<S: WriteStore
             "{CASE}: target() reads the row create_target answered"
         );
         // MOD-44 P34, MOD-131 M2 P30 and M3 P45: docker, ssh and ssh_docker run on Linux, and
-        // an unbound target is unprepared there.
-        let want = if matches!(
-            row.kind,
-            TargetKind::Docker | TargetKind::Ssh | TargetKind::SshDocker
-        ) && cfg!(target_os = "linux")
+        // MOD-47 M3's enrolled everywhere; an unbound target is unprepared there.
+        let want = if row.kind == TargetKind::Enrolled
+            || (matches!(
+                row.kind,
+                TargetKind::Docker | TargetKind::Ssh | TargetKind::SshDocker
+            ) && cfg!(target_os = "linux"))
         {
             TargetStatus::Unprepared
         } else {
@@ -2483,4 +2487,258 @@ pub(super) async fn attach_child_box_creates_reuses_and_refuses<S: WriteStore>(s
             row.name
         );
     }
+}
+
+// ---- MOD-47 M3: the enrolled target is runnable ---------------------------------------------------
+
+/// An enrolled worker minted as the fixture box's user through
+/// [`ServerStore::redeem_enrolment_token`] (MOD-47 M1): a `machine` box with its own bound
+/// `enrolled` target, which no `WriteStore` verb can bind. `hostname` names the box and its target.
+async fn enrol_worker<S: WriteStore + ServerStore>(
+    store: &S,
+    case: &str,
+    hostname: &str,
+) -> EnrolledWorker {
+    let actor = box_record(store, case, ids::BOX).await.row.user_id;
+    let token_hash = crate::prompt::digest::sha256_hex(&format!("token of {hostname}"));
+    store
+        .create_enrolment_token(NewEnrolmentToken {
+            id: EnrolmentTokenId::new(),
+            token_hash: token_hash.clone(),
+            label: hostname.to_owned(),
+            expires_at: Utc::now() + TimeDelta::hours(1),
+            created_by: actor,
+        })
+        .await
+        .expect(case);
+    store
+        .redeem_enrolment_token(EnrolWorkerRequest {
+            token_hash,
+            worker_key_hash: crate::prompt::digest::sha256_hex(&format!("key of {hostname}")),
+            hostname: hostname.to_owned(),
+            os_family: OsFamily::Linux,
+            os_version: "24.04".to_owned(),
+            arch: "x86_64".to_owned(),
+            cpu: "x86_64".to_owned(),
+            ram_mb: Some(16_384),
+            gpu_present: false,
+            gpu_vendor: None,
+            htui_version: "0.2.0".to_owned(),
+            target_name: None,
+            machine_fingerprint: None,
+        })
+        .await
+        .expect(case)
+}
+
+/// MOD-47 M3 (D6): `box_target` of an enrolled box answers that box's `enrolled` target, bound to
+/// it, and creates nothing (no `local` target on a worker box), however often it is asked. A
+/// retired enrolled target is no answer: the box then gets a `local` target as any machine does.
+pub(super) async fn box_target_of_an_enrolled_box_is_its_enrolled_target<
+    S: WriteStore + ServerStore,
+>(
+    store: &S,
+) {
+    const CASE: &str = "box_target_of_an_enrolled_box_is_its_enrolled_target";
+    let worker = enrol_worker(store, CASE, "m47-pick").await;
+    let before = store.targets().await.expect(CASE);
+    let enrolled = WriteStore::box_target(store, worker.box_id)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (enrolled.id, enrolled.kind, enrolled.box_id),
+        (worker.target_id, TargetKind::Enrolled, Some(worker.box_id)),
+        "{CASE}: the enrolled target the redeem minted"
+    );
+    assert_eq!(
+        WriteStore::box_target(store, worker.box_id)
+            .await
+            .expect(CASE),
+        enrolled,
+        "{CASE}: asked again, the same row"
+    );
+    assert_eq!(
+        store.targets().await.expect(CASE),
+        before,
+        "{CASE}: nothing is created for an enrolled box"
+    );
+
+    let retired = store
+        .retire_target(enrolled.id, enrolled.updated_at)
+        .await
+        .expect(CASE);
+    assert!(
+        matches!(retired, CasOutcome::Applied(_)),
+        "{CASE}: the retire applies, got {retired:?}"
+    );
+    let local = WriteStore::box_target(store, worker.box_id)
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (local.kind, local.box_id),
+        (TargetKind::Local, Some(worker.box_id)),
+        "{CASE}: a retired enrolled target falls back to a local one"
+    );
+    assert_ne!(local.id, enrolled.id, "{CASE}: a new row");
+    assert_eq!(
+        WriteStore::box_target(store, worker.box_id)
+            .await
+            .expect(CASE),
+        local,
+        "{CASE}: and that one is then the answer"
+    );
+}
+
+/// MOD-47 M3 (D4, D6): `box_choices` lists an enrolled box (a `machine`) but never asks it for a
+/// checkout, though the item's primary repo has none there: its worker clones the repo itself.
+pub(super) async fn box_choices_does_not_ask_an_enrolled_box_for_checkouts<
+    S: WriteStore + ServerStore,
+>(
+    store: &S,
+) {
+    const CASE: &str = "box_choices_does_not_ask_an_enrolled_box_for_checkouts";
+    let worker = enrol_worker(store, CASE, "m47-choices").await;
+    store
+        .create_repo(new_repo(ids::PROJECT_HTUI, "m47-choices-core", true))
+        .await
+        .expect(CASE);
+    let item = mint_tagged(CASE, store, "needs a checkout somewhere", &[]).await;
+    let choices = store.box_choices(item).await.expect(CASE);
+    let enrolled = choices
+        .boxes
+        .iter()
+        .find(|choice| choice.box_id == worker.box_id)
+        .unwrap_or_else(|| panic!("{CASE}: the enrolled box is a choice"));
+    assert_eq!(
+        enrolled.no_checkout,
+        Vec::<String>::new(),
+        "{CASE}: an enrolled box is not asked for a checkout"
+    );
+    assert_eq!(enrolled.hostname, "m47-choices", "{CASE}: its hostname");
+}
+
+/// MOD-47 M3 (D5): a `Probed` outcome on an enrolled target makes it `Ready` (no docker tag is
+/// asked), a second one replaces `probed_at`, and a `Failed` one makes it `Unreachable` (the
+/// shape a revoke leaves it in).
+pub(super) async fn record_target_probe_on_an_enrolled_target_makes_it_ready<
+    S: WriteStore + ServerStore,
+>(
+    store: &S,
+) {
+    const CASE: &str = "record_target_probe_on_an_enrolled_target_makes_it_ready";
+    let worker = enrol_worker(store, CASE, "m47-probe").await;
+    let status_of = async |target: &Target| {
+        let row = box_record(store, CASE, worker.box_id).await.row;
+        target.status(Some(&row), None)
+    };
+    let target = store.target(worker.target_id).await.expect(CASE);
+    assert_eq!(
+        status_of(&target).await,
+        TargetStatus::Unprepared,
+        "{CASE}: never probed"
+    );
+
+    let (at1, at2, at3) = (probe_clock(10), probe_clock(20), probe_clock(30));
+    let by_worker = |mut probe: TargetProbe| {
+        probe.by = worker.box_id;
+        probe
+    };
+    let first = store
+        .record_target_probe(&by_worker(probed(
+            target.id,
+            worker.box_id,
+            at1,
+            vec![probed_tool("git", "2.50")],
+            "one",
+        )))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (
+            first.probed_at,
+            first.probed_by,
+            first.probe_error.as_deref()
+        ),
+        (Some(at1), Some(worker.box_id), None),
+        "{CASE}: the first probe's instant, by the worker"
+    );
+    assert_eq!(
+        status_of(&first).await,
+        TargetStatus::Ready,
+        "{CASE}: probed is ready"
+    );
+
+    let second = store
+        .record_target_probe(&by_worker(probed(
+            target.id,
+            worker.box_id,
+            at2,
+            vec![probed_tool("git", "2.51")],
+            "two",
+        )))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        second.probed_at,
+        Some(at2),
+        "{CASE}: a second probe replaces probed_at"
+    );
+    assert_eq!(status_of(&second).await, TargetStatus::Ready, "{CASE}");
+
+    let down = store
+        .record_target_probe(&by_worker(failed(
+            target.id,
+            at3,
+            "worker credential revoked",
+        )))
+        .await
+        .expect(CASE);
+    assert_eq!(
+        (down.probed_at, down.probe_error.as_deref()),
+        (Some(at3), Some("worker credential revoked")),
+        "{CASE}: a failure is stored"
+    );
+    assert_eq!(
+        status_of(&down).await,
+        TargetStatus::Unreachable,
+        "{CASE}: a probe error reads unreachable"
+    );
+    assert_eq!(
+        store.target(target.id).await.expect(CASE),
+        down,
+        "{CASE}: the answer is the target as stored"
+    );
+}
+
+/// MOD-47 M3 (D6): `local_target` of an enrolled box answers its `enrolled` target, never a
+/// `local` one, and a box with neither answers `None` without creating one (this fixture box).
+pub(super) async fn local_target_answers_an_enrolled_boxs_enrolled_target<
+    S: WriteStore + WorkerStore + ServerStore,
+>(
+    store: &S,
+) {
+    const CASE: &str = "local_target_answers_an_enrolled_boxs_enrolled_target";
+    let worker = enrol_worker(store, CASE, "m47-local").await;
+    let before = store.targets().await.expect(CASE);
+    let answered = WorkerStore::local_target(store, worker.box_id)
+        .await
+        .expect(CASE)
+        .unwrap_or_else(|| panic!("{CASE}: an enrolled box has a target"));
+    assert_eq!(
+        (answered.id, answered.kind),
+        (worker.target_id, TargetKind::Enrolled),
+        "{CASE}: its enrolled target"
+    );
+    assert_eq!(
+        store.targets().await.expect(CASE),
+        before,
+        "{CASE}: a read creates nothing"
+    );
+    assert_eq!(
+        WorkerStore::local_target(store, BoxId::new())
+            .await
+            .expect(CASE),
+        None,
+        "{CASE}: an unknown box has no target"
+    );
 }

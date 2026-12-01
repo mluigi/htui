@@ -53,16 +53,18 @@ str_enum!(
 /// whose containers are Linux ones run through a Unix-socket relay), `ssh` (MOD-131 M2 P30,
 /// whose sessions reach this box's relay through a Unix-socket forward) and `ssh_docker`
 /// (MOD-131 M3 P45, a per-run container on a remote machine's docker, reached by `ssh` with the
-/// same forward). MOD-47 extends it.
+/// same forward). `enrolled` runs on every OS (MOD-47 M3): the TUI side only enqueues the run and
+/// the enrolled worker on that box drives it.
 pub const RUNNABLE_KINDS: &[TargetKind] = if cfg!(target_os = "linux") {
     &[
         TargetKind::Local,
         TargetKind::Docker,
         TargetKind::Ssh,
         TargetKind::SshDocker,
+        TargetKind::Enrolled,
     ]
 } else {
-    &[TargetKind::Local]
+    &[TargetKind::Local, TargetKind::Enrolled]
 };
 
 /// The `app_setting` key of the Settings default target (MOD-130 M1, D3): its value is a target
@@ -235,7 +237,8 @@ pub enum TargetRefusal {
     },
     /// The target runs on a box that is neither this box nor a child of it (D10). A `local`
     /// target bound to another machine is not this case: that machine runs it (MOD-43 M1, P5);
-    /// nor is an `ssh` or `ssh_docker` one, which any box drives (MOD-131 D1).
+    /// nor is an `ssh`, `ssh_docker` or `enrolled` one, which any box drives (MOD-131 D1, MOD-47
+    /// M3 D1).
     #[error("target {name} belongs to box {owner}; start the run there or choose another target")]
     BoundElsewhere {
         /// `target.name`.
@@ -286,7 +289,8 @@ pub enum TargetRefusal {
 /// Why a run on `binding` cannot start on box `here`, or `None` (MOD-130 M2, D1, D10). First
 /// match wins: retired; kind not in `runnable` (owner from [`TargetKind::owner`]); `host` (or
 /// `bound` when it is a machine) is not `here`, except for a `local` target, which that machine
-/// runs (MOD-43 M1, P5), and an `ssh` or `ssh_docker` one, which any box drives (MOD-131 D1); a
+/// runs (MOD-43 M1, P5), and an `ssh`, `ssh_docker` or `enrolled` one, which any box drives
+/// (MOD-131 D1, MOD-47 M3 D1); a
 /// `local` target on another machine whose [`Executor::of`] is [`Executor::Other`];
 /// [`Target::status_with`] is not `Ready`.
 #[must_use]
@@ -307,7 +311,10 @@ pub fn run_start_refusal(
             owner: target.kind.owner().unwrap_or("a later item"),
         });
     }
-    if matches!(target.kind, TargetKind::Ssh | TargetKind::SshDocker) {
+    if matches!(
+        target.kind,
+        TargetKind::Ssh | TargetKind::SshDocker | TargetKind::Enrolled
+    ) {
         return status_refusal(target, runnable, binding);
     }
     let machine = binding.host.as_ref().or_else(|| {
@@ -402,7 +409,8 @@ impl TargetKind {
         RUNNABLE_KINDS.contains(&self)
     }
 
-    /// The handoff item that makes the kind runnable (MOD-130 M1, D1); `None` for `local`.
+    /// The handoff item that makes the kind runnable (MOD-130 M1, D1); `None` for `local` and for
+    /// `enrolled`, which runs on every OS (MOD-47 M3).
     ///
     /// `docker` runs on Linux (MOD-44), so its owner is read only where it does not: MOD-184, the
     /// Windows follow-up (MOD-44 M3 P45). macOS shares it until an item of its own is filed.
@@ -414,7 +422,7 @@ impl TargetKind {
             Self::Local => None,
             Self::Docker => Some("MOD-184"),
             Self::Ssh | Self::SshDocker => Some("MOD-188"),
-            Self::Enrolled => Some("MOD-47"),
+            Self::Enrolled => None,
         }
     }
 }
@@ -512,6 +520,15 @@ pub fn image_digest_well_formed(digest: &str) -> bool {
 #[must_use]
 pub fn target_takes_no_probe(name: &str) -> String {
     format!("target {name} is local; only a target bound to its own box is probed")
+}
+
+/// MOD-47 M3 (D5): an `enrolled` target is probed by its own worker, never through the TUI.
+#[must_use]
+pub fn enrolled_probes_itself(name: &str) -> String {
+    format!(
+        "target {name} is enrolled: its own worker probes it; start `htui worker --enrolled` on \
+         that box"
+    )
 }
 
 /// MOD-44 M1 P12: a target with no bound box has nothing to probe.
@@ -872,12 +889,14 @@ mod tests {
         }
     }
 
-    /// D1, MOD-44 P34, MOD-131 M2 P30 and M3 P45: in this build `local` runs, and `docker`, `ssh`
-    /// and `ssh_docker` on Linux; every other kind reads `planned` whatever its box. A runnable
-    /// non-local kind reads by D4: `unprepared` with no bound box, `ready` once bound and probed
-    /// (a `docker` or `ssh_docker` on a host with docker).
+    /// D1, MOD-44 P34, MOD-131 M2 P30 and M3 P45, MOD-47 M3: in this build `local` and `enrolled`
+    /// run everywhere, and `docker`, `ssh` and `ssh_docker` on Linux; every other kind reads
+    /// `planned` whatever its box (none on Linux). A runnable non-local kind reads by D4:
+    /// `unprepared` with no bound box, `ready` once bound and probed (a `docker` or `ssh_docker` on
+    /// a host with docker).
     #[test]
-    fn every_kind_but_local_and_linux_docker_ssh_and_ssh_docker_is_planned_in_this_build() {
+    fn every_kind_but_local_enrolled_and_linux_docker_ssh_and_ssh_docker_is_planned_in_this_build()
+    {
         let linux = cfg!(target_os = "linux");
         if linux {
             assert_eq!(
@@ -886,17 +905,18 @@ mod tests {
                     TargetKind::Local,
                     TargetKind::Docker,
                     TargetKind::Ssh,
-                    TargetKind::SshDocker
+                    TargetKind::SshDocker,
+                    TargetKind::Enrolled
                 ]
             );
         } else {
-            assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local]);
+            assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local, TargetKind::Enrolled]);
         }
         let host = a_box(&["docker"], &[]);
         for &kind in TargetKind::ALL {
             let mut row = target(kind);
             row.probed_at = Some(at());
-            let runs = kind == TargetKind::Local
+            let runs = matches!(kind, TargetKind::Local | TargetKind::Enrolled)
                 || (matches!(
                     kind,
                     TargetKind::Docker | TargetKind::Ssh | TargetKind::SshDocker
@@ -916,7 +936,91 @@ mod tests {
         // MOD-131 M2 P30, M3 P45: read only off Linux, so its D3 follow-up, MOD-188.
         assert_eq!(TargetKind::Ssh.owner(), Some("MOD-188"));
         assert_eq!(TargetKind::SshDocker.owner(), Some("MOD-188"));
-        assert_eq!(TargetKind::Enrolled.owner(), Some("MOD-47"));
+        // Planned is what a smaller runnable set makes of a kind (D4 rule 1).
+        for &kind in TargetKind::ALL {
+            let mut row = target(kind);
+            row.probed_at = Some(at());
+            assert_eq!(
+                row.status_with(&[TargetKind::Local], Some(&host), Some(&host)),
+                if kind == TargetKind::Local {
+                    TargetStatus::Ready
+                } else {
+                    TargetStatus::Planned
+                },
+                "{kind}"
+            );
+        }
+    }
+
+    /// MOD-47 M3 (D6): the TUI only enqueues an enrolled run and its own worker runs it, so the
+    /// kind is runnable on every OS this build runs on.
+    #[test]
+    fn enrolled_is_runnable_on_every_os() {
+        assert!(RUNNABLE_KINDS.contains(&TargetKind::Enrolled));
+        assert!(TargetKind::Enrolled.runnable());
+        if cfg!(target_os = "linux") {
+            assert_eq!(RUNNABLE_KINDS.len(), 5);
+        } else {
+            assert_eq!(RUNNABLE_KINDS, &[TargetKind::Local, TargetKind::Enrolled]);
+        }
+    }
+
+    /// MOD-47 M3: nothing is left to bring for `enrolled`, so it names no owner.
+    #[test]
+    fn enrolled_owner_is_none() {
+        assert_eq!(TargetKind::Enrolled.owner(), None);
+    }
+
+    /// MOD-47 M3 (D1): any box may enqueue an enrolled run, so the target is never
+    /// `BoundElsewhere`; its status decides: `unprepared` until the worker's first probe, then
+    /// ready, `unreachable` once a probe error (a revoke) is stored.
+    #[test]
+    fn an_enrolled_target_bound_elsewhere_is_never_bound_elsewhere() {
+        let here = a_box(&[], &[]).id;
+        let worker = a_box(&[], &[]);
+        let mut enrolled = target(TargetKind::Enrolled);
+        enrolled.box_id = Some(worker.id);
+        let bind =
+            |target: &Target| binding(target.clone(), Some(worker.clone()), Some(worker.clone()));
+        assert_eq!(
+            run_start_refusal(&bind(&enrolled), here, RUNNABLE_KINDS),
+            Some(TargetRefusal::NotReady {
+                name: enrolled.name.clone(),
+                status: TargetStatus::Unprepared
+            }),
+            "never probed"
+        );
+        enrolled.probed_at = Some(at());
+        assert_eq!(
+            run_start_refusal(&bind(&enrolled), here, RUNNABLE_KINDS),
+            None,
+            "probed"
+        );
+        enrolled.probe_error = Some("worker credential revoked".to_owned());
+        assert_eq!(
+            run_start_refusal(&bind(&enrolled), here, RUNNABLE_KINDS),
+            Some(TargetRefusal::NotReady {
+                name: enrolled.name.clone(),
+                status: TargetStatus::Unreachable
+            }),
+            "probe error"
+        );
+        // Without a host row read it is the same: no `BoundElsewhere`.
+        enrolled.probe_error = None;
+        assert_eq!(
+            run_start_refusal(&binding(enrolled, Some(worker), None), here, RUNNABLE_KINDS),
+            None
+        );
+    }
+
+    /// MOD-47 M3 (D5): the TUI cannot probe an enrolled target; the sentence says who does.
+    #[test]
+    fn enrolled_probe_sentence_names_the_worker() {
+        assert_eq!(
+            enrolled_probes_itself("nat-alpha"),
+            "target nat-alpha is enrolled: its own worker probes it; start `htui worker --enrolled` \
+             on that box"
+        );
     }
 
     /// D4's rules 1-7 in order, each one shadowing the rules below it.
@@ -1299,17 +1403,31 @@ mod tests {
         );
 
         // Not runnable names the item that brings the kind; `docker` (MOD-44 P34), `ssh`
-        // (MOD-131 M2 P30) and `ssh_docker` (MOD-131 M3 P45) run on Linux.
+        // (MOD-131 M2 P30), `ssh_docker` (MOD-131 M3 P45) run on Linux and `enrolled` (MOD-47 M3)
+        // everywhere.
         let planned: &[(TargetKind, &str)] = if cfg!(target_os = "linux") {
-            &[(TargetKind::Enrolled, "MOD-47")]
+            &[]
         } else {
             &[
                 (TargetKind::Docker, "MOD-184"),
                 (TargetKind::Ssh, "MOD-188"),
                 (TargetKind::SshDocker, "MOD-188"),
-                (TargetKind::Enrolled, "MOD-47"),
             ]
         };
+        // `enrolled` has no owner left: outside a runnable set it reads like `local`.
+        let enrolled = target(TargetKind::Enrolled);
+        assert_eq!(
+            run_start_refusal(
+                &binding(enrolled.clone(), None, None),
+                here,
+                &[TargetKind::Local]
+            ),
+            Some(TargetRefusal::NotRunnable {
+                name: enrolled.name.clone(),
+                kind: TargetKind::Enrolled,
+                owner: "a later item"
+            })
+        );
         for &(kind, owner) in planned {
             let row = target(kind);
             assert_eq!(
