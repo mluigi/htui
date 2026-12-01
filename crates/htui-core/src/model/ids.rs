@@ -159,4 +159,6 @@ id_newtype!(
     EnrolmentTokenId,
     /// `worker_credential.id` (MOD-47 M1): one revocable box-scoped worker bearer credential.
     WorkerCredentialId,
+    /// `live_relay_ticket.id` (MOD-47 M4 D7): one short-lived single-use live relay ticket.
+    LiveTicketId,
 );

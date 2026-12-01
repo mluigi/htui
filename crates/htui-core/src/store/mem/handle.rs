@@ -159,6 +159,7 @@ impl MemStore {
             bundle_switches: BTreeMap::new(),
             enrolment_tokens: BTreeMap::new(),
             worker_credentials: BTreeMap::new(),
+            live_tickets: BTreeMap::new(),
         };
         let store = Self {
             state: Arc::new(RwLock::new(state)),
@@ -166,6 +167,7 @@ impl MemStore {
             faults: Arc::default(),
             clock: MemClock::default(),
             server_id: MemServerId::default(),
+            live_sink: Arc::default(),
         };
         store.apply_bundled_component_catalogue();
         // MOD-128 M1 plan D5: seeded as `PgStore::bootstrap` seeds a database, so the demo, the
@@ -1333,6 +1335,24 @@ impl MemStore {
         let r = f(&mut guard);
         guard.record_activity(&before, now);
         r
+    }
+
+    /// MOD-47 M4 D8: the sink [`RecorderStore::live_sink`] answers on this store and every clone,
+    /// or none. A test seam: the engine test that checks what the recorder offers uses it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_live_sink(&self, sink: Option<Arc<dyn crate::model::LiveSink>>) {
+        *self
+            .live_sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = sink;
+    }
+
+    /// The sink [`MemStore::set_live_sink`] set.
+    pub(crate) fn live_sink_handle(&self) -> Option<Arc<dyn crate::model::LiveSink>> {
+        self.live_sink
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// MOD-4 plan D152: `on` makes the write `fault` names answer [`StoreError::Unreachable`]

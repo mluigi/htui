@@ -54,6 +54,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::model::LiveSink;
 use crate::model::RequirementRevision;
 use crate::model::StoredCommandLog;
 use crate::model::SuspectReason;
@@ -121,6 +122,11 @@ pub trait RecorderStore: Send + Sync {
         quota: Value,
         quota_at: DateTime<Utc>,
     ) -> impl Future<Output = Result<bool>> + Send;
+    /// Where the recorder offers the live deltas of its open row (MOD-47 M4 D8); `None` (the
+    /// default) is no relay, which every store but an enrolled worker's keeps.
+    fn live_sink(&self) -> Option<Arc<dyn LiveSink>> {
+        None
+    }
 }
 
 /// What `htui_agent::record::drive` writes and reads while a request is parked (MOD-42 plan D2,
@@ -1162,6 +1168,9 @@ impl RecorderStore for MemStore {
         quota_at: DateTime<Utc>,
     ) -> Result<bool> {
         WriteStore::set_agent_box_quota(self, agent_id, box_id, quota, quota_at).await
+    }
+    fn live_sink(&self) -> Option<Arc<dyn LiveSink>> {
+        self.live_sink_handle()
     }
 }
 

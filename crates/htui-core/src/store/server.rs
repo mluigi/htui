@@ -8,8 +8,8 @@ use std::future::Future;
 
 use crate::model::{
     AuthenticatedWorker, BoxId, EnrolWorkerRequest, EnrolledProbeReport, EnrolledWorker,
-    EnrolmentTokenId, EnrolmentTokenRecord, Executor, NewEnrolmentToken, RunId, StepId, Target,
-    WorkerCredentialId,
+    EnrolmentTokenId, EnrolmentTokenRecord, Executor, LiveTicketRedeemed, NewEnrolmentToken, RunId,
+    StepId, Target, WorkerCredentialId,
 };
 use crate::store::error::Result;
 
@@ -173,4 +173,19 @@ pub trait ServerStore: Send + Sync {
         box_id: BoxId,
         report: &EnrolledProbeReport,
     ) -> impl Future<Output = Result<Target>> + Send;
+
+    /// Redeems a live relay ticket (MOD-47 M4 D7) by its SHA-256 hex digest: one atomic step marks
+    /// it consumed and answers it, so two concurrent redeems give one `Some`.
+    ///
+    /// An unknown, already consumed or expired ticket answers `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Constraint`](crate::store::StoreError::Constraint) with
+    /// [`invalid_sha256_hash`](crate::model::invalid_sha256_hash) when `ticket_hash` is not a
+    /// 64-char lowercase hex digest, as [`Self::authenticate_worker`] does.
+    fn redeem_live_ticket(
+        &self,
+        ticket_hash: &str,
+    ) -> impl Future<Output = Result<Option<LiveTicketRedeemed>>> + Send;
 }

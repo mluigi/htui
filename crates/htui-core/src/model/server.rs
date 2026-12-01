@@ -12,7 +12,11 @@ use super::{BoxId, EnrolmentTokenId, OsFamily, TargetId, UserId, WorkerCredentia
 pub const WORKER_PROTOCOL_MIN: u16 = 1;
 
 /// Maximum worker control-plane protocol version supported by this build (`R-STO-5`).
-pub const WORKER_PROTOCOL_MAX: u16 = 1;
+///
+/// - 1: MOD-47 M2/M3, the request/reply frames.
+/// - 2: MOD-47 M4, the server also accepts `ClientFrame::Live`; a worker sends one only on a
+///   connection negotiated at 2 (N-1: against a version 1 server it sends none).
+pub const WORKER_PROTOCOL_MAX: u16 = 2;
 
 /// Negotiates the highest mutually supported protocol version between a worker and the server.
 ///

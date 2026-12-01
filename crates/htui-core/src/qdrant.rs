@@ -92,7 +92,7 @@ impl core::fmt::Display for QdrantUrl {
 }
 
 /// The host and the optional port: a bracketed IPv6 literal, or a name up to the last `:`.
-fn check_authority(authority: &str) -> core::result::Result<(), QdrantUrlError> {
+pub(crate) fn check_authority(authority: &str) -> core::result::Result<(), QdrantUrlError> {
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((literal, after)) = bracketed.split_once(']') else {
             return Err(QdrantUrlError::NoHost);

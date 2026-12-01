@@ -104,6 +104,7 @@ pub mod item_spec;
 pub mod key;
 pub mod kind;
 pub mod link;
+pub mod live_relay;
 pub mod liveness;
 pub mod mcp;
 pub mod memory;
@@ -213,8 +214,8 @@ pub use hierarchy::{
 pub use ids::{
     AgentId, ArtifactLinkId, BatchId, BoxId, CitationProposalId, CommandId, CommandRunId,
     ComponentId, ComponentKindId, DocumentId, DraftId, EdgeId, EnrolmentTokenId, EnvPresetId,
-    ItemId, ItemKindId, McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId, PhaseId,
-    ProjectId, PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId,
+    ItemId, ItemKindId, LiveTicketId, McpServerId, MemoryEntryId, NoteId, PermissionId, PersonaId,
+    PhaseId, ProjectId, PromptTemplateId, RelaySessionId, RepoId, RequirementAreaId, RequirementId,
     RunCommandId, RunId, RunPlanId, SkillBindingId, SkillId, StatusRequestId, StepGraphId, StepId,
     TargetId, UserId, WorkerCredentialId, WorkspaceId,
 };
@@ -239,6 +240,12 @@ pub use kind::{
 pub use link::{
     ArtifactLinkKind, DocumentLink, DocumentRef, ItemArtifactLink, ItemLink, LinkEdge, LinkGraph,
     LinkKind, LinkNode, LinkedDocument, ProposeDocumentLink, UpstreamEntry, WithdrawDocumentLink,
+};
+pub use live_relay::{
+    LIVE_DELTA_MAX_TEXT, LIVE_RELAY_URL_KEY, LIVE_SCAN_STEP, LIVE_TICKET_MAX_TTL_SECONDS,
+    LIVE_TICKET_TTL_SECONDS, LiveDelta, LiveRelayUrl, LiveRelayUrlError, LiveSink,
+    LiveTicketRecord, LiveTicketRedeemed, NewLiveTicket, StoredLiveRelayUrl, live_relay_url_of,
+    live_ticket_ttl_out_of_range, unknown_ticket_box,
 };
 pub use liveness::{
     DEFAULT_NO_WORKER_SECONDS, DEFAULT_QUIET_SECONDS, Labels, LiveView, Liveness, LivenessRead,
@@ -908,6 +915,7 @@ mod tests {
         check_id(StatusRequestId::from_uuid(u), u);
         check_id(EnrolmentTokenId::from_uuid(u), u);
         check_id(WorkerCredentialId::from_uuid(u), u);
+        check_id(LiveTicketId::from_uuid(u), u);
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod error;
 pub mod graph_rules;
 mod index_changes;
 mod indexer_lease;
+pub mod live_ticket;
 pub mod mem;
 mod memory_neighbours;
 pub mod server;
@@ -56,6 +57,7 @@ pub use graph_rules::{
 };
 pub use index_changes::IndexChangesStore;
 pub use indexer_lease::{IndexerLeaseStore, PASS_REQUEST_ATTEMPTS, take_or_request_pass};
+pub use live_ticket::LiveTicketStore;
 pub use mem::MemStore;
 pub use memory_neighbours::MemoryNeighbourStore;
 pub use server::{ServerStore, worker_revoked_probe_error};

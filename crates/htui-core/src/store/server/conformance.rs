@@ -8,13 +8,14 @@ use serde_json::json;
 use crate::fixtures::ids;
 use crate::model::{
     AgentBox, AgentId, BoxId, BoxProbe, BoxRow, EnrolWorkerRequest, EnrolledProbeReport,
-    EnrolmentTokenId, Executor, NewEnrolmentToken, OsFamily, ProbedTool, StepId, Target, TargetId,
-    TargetKind, TargetStatus, UserId, WorkerCredentialId, enrolment_field_nul,
-    enrolment_hostname_empty, enrolment_token_consumed, enrolment_token_expired,
-    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
+    EnrolmentTokenId, Executor, LIVE_TICKET_MAX_TTL_SECONDS, LiveTicketId, NewEnrolmentToken,
+    NewLiveTicket, OsFamily, ProbedTool, StepId, Target, TargetId, TargetKind, TargetStatus,
+    UserId, WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty,
+    enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
+    enrolment_token_revoked, invalid_sha256_hash, live_ticket_ttl_out_of_range, unknown_ticket_box,
 };
 use crate::store::server::worker_revoked_probe_error;
-use crate::store::{ReadStore, ServerStore, StoreError, WorkerHost, WriteStore};
+use crate::store::{LiveTicketStore, ReadStore, ServerStore, StoreError, WorkerHost, WriteStore};
 
 /// Every [`ServerStore`] conformance case name.
 pub const SERVER_CASES: &[&str] = &[
@@ -1026,5 +1027,199 @@ async fn revoking_a_box_makes_its_target_unreachable<S: ServerStore + WriteStore
     assert_eq!(
         target_status(store, by_box.target_id, by_box.box_id).await,
         TargetStatus::Unreachable
+    );
+}
+
+/// Every live relay ticket conformance case name (MOD-47 M4 D7), for a store that is both a
+/// [`ServerStore`] and a [`LiveTicketStore`].
+pub const LIVE_TICKET_CASES: &[&str] = &[
+    "a_minted_ticket_redeems_once",
+    "redeem_refuses_a_malformed_hash_and_answers_none_for_an_unknown_one",
+    "an_expired_ticket_is_refused",
+    "mint_refuses_a_malformed_hash_a_long_ttl_and_a_duplicate",
+    "mint_refuses_an_unknown_box",
+];
+
+/// Runs a single named live relay ticket case.
+///
+/// # Panics
+///
+/// Panics on the first failed assertion or an unknown `name`.
+pub async fn run_live_ticket_case<S>(name: &str, store: &S)
+where
+    S: ServerStore + LiveTicketStore + WriteStore,
+{
+    match name {
+        "a_minted_ticket_redeems_once" => a_minted_ticket_redeems_once(store).await,
+        "redeem_refuses_a_malformed_hash_and_answers_none_for_an_unknown_one" => {
+            redeem_refuses_a_malformed_hash_and_answers_none_for_an_unknown_one(store).await;
+        }
+        "an_expired_ticket_is_refused" => an_expired_ticket_is_refused(store).await,
+        "mint_refuses_a_malformed_hash_a_long_ttl_and_a_duplicate" => {
+            mint_refuses_a_malformed_hash_a_long_ttl_and_a_duplicate(store).await;
+        }
+        "mint_refuses_an_unknown_box" => mint_refuses_an_unknown_box(store).await,
+        other => panic!(
+            "unknown live ticket case `{other}`; LIVE_TICKET_CASES and run_live_ticket_case disagree"
+        ),
+    }
+}
+
+/// Runs every case in [`LIVE_TICKET_CASES`], each against a fresh store from `make`.
+///
+/// # Panics
+///
+/// Panics on the first failed assertion.
+pub async fn run_all_live_tickets<S, F, Fut>(make: F)
+where
+    S: ServerStore + LiveTicketStore + WriteStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    for name in LIVE_TICKET_CASES {
+        run_live_ticket_case(name, &make().await).await;
+    }
+}
+
+/// Enrols one box through a fresh single-use token and answers its id.
+async fn enrolled_box<S: ServerStore + WriteStore>(store: &S, seed: u8) -> BoxId {
+    let actor = actor_of(store).await;
+    let token_hash = hex_digest(seed);
+    store
+        .create_enrolment_token(NewEnrolmentToken {
+            id: EnrolmentTokenId::new(),
+            token_hash: token_hash.clone(),
+            label: "live-ticket-box".to_owned(),
+            expires_at: Utc::now() + Duration::hours(1),
+            created_by: actor,
+        })
+        .await
+        .expect("create token");
+    store
+        .redeem_enrolment_token(enrol_req(
+            token_hash,
+            hex_digest(seed.wrapping_add(1)),
+            "ticket-host",
+        ))
+        .await
+        .expect("redeem token")
+        .box_id
+}
+
+fn new_ticket(hash: String, box_id: BoxId, ttl_seconds: u32) -> NewLiveTicket {
+    NewLiveTicket {
+        id: LiveTicketId::new(),
+        ticket_hash: hash,
+        box_id,
+        ttl_seconds,
+    }
+}
+
+async fn a_minted_ticket_redeems_once<S>(store: &S)
+where
+    S: ServerStore + LiveTicketStore + WriteStore,
+{
+    let box_id = enrolled_box(store, 0x81).await;
+    let hash = hex_digest(0x83);
+    let new = new_ticket(hash.clone(), box_id, 60);
+    let id = new.id;
+    let record = store.mint_live_ticket(new).await.expect("mint");
+    assert_eq!(record.id, id);
+    assert_eq!(record.box_id, box_id);
+    assert_eq!(record.expires_at - record.created_at, Duration::seconds(60));
+
+    let redeemed = store
+        .redeem_live_ticket(&hash)
+        .await
+        .expect("redeem")
+        .expect("a fresh ticket redeems");
+    assert_eq!(redeemed.id, id);
+    assert_eq!(redeemed.box_id, box_id);
+    assert_eq!(
+        store
+            .redeem_live_ticket(&hash)
+            .await
+            .expect("second redeem"),
+        None
+    );
+}
+
+async fn redeem_refuses_a_malformed_hash_and_answers_none_for_an_unknown_one<S>(store: &S)
+where
+    S: ServerStore + LiveTicketStore + WriteStore,
+{
+    for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64), &"a".repeat(65)] {
+        assert_eq!(
+            store.redeem_live_ticket(bad).await,
+            Err(StoreError::Constraint(invalid_sha256_hash().to_owned())),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        store
+            .redeem_live_ticket(&hex_digest(0x84))
+            .await
+            .expect("an unknown ticket is no error"),
+        None
+    );
+}
+
+async fn an_expired_ticket_is_refused<S>(store: &S)
+where
+    S: ServerStore + LiveTicketStore + WriteStore,
+{
+    let box_id = enrolled_box(store, 0x85).await;
+    let hash = hex_digest(0x87);
+    store
+        .mint_live_ticket(new_ticket(hash.clone(), box_id, 0))
+        .await
+        .expect("mint with ttl 0");
+    assert_eq!(store.redeem_live_ticket(&hash).await.expect("redeem"), None);
+}
+
+async fn mint_refuses_a_malformed_hash_a_long_ttl_and_a_duplicate<S>(store: &S)
+where
+    S: ServerStore + LiveTicketStore + WriteStore,
+{
+    let box_id = enrolled_box(store, 0x88).await;
+    assert_eq!(
+        store
+            .mint_live_ticket(new_ticket("not-a-hash".to_owned(), box_id, 60))
+            .await,
+        Err(StoreError::Constraint(invalid_sha256_hash().to_owned()))
+    );
+    let long = LIVE_TICKET_MAX_TTL_SECONDS + 1;
+    assert_eq!(
+        store
+            .mint_live_ticket(new_ticket(hex_digest(0x8a), box_id, long))
+            .await,
+        Err(StoreError::Constraint(live_ticket_ttl_out_of_range(long)))
+    );
+    store
+        .mint_live_ticket(new_ticket(
+            hex_digest(0x8a),
+            box_id,
+            LIVE_TICKET_MAX_TTL_SECONDS,
+        ))
+        .await
+        .expect("the longest ttl is allowed");
+    assert!(matches!(
+        store
+            .mint_live_ticket(new_ticket(hex_digest(0x8a), box_id, 60))
+            .await,
+        Err(StoreError::Constraint(_))
+    ));
+}
+
+async fn mint_refuses_an_unknown_box<S>(store: &S)
+where
+    S: ServerStore + LiveTicketStore + WriteStore,
+{
+    let stranger = BoxId::new();
+    assert_eq!(
+        store
+            .mint_live_ticket(new_ticket(hex_digest(0x8b), stranger, 60))
+            .await,
+        Err(StoreError::Constraint(unknown_ticket_box(stranger)))
     );
 }

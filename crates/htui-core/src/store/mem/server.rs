@@ -5,11 +5,11 @@ use serde_json::json;
 
 use crate::model::{
     AuthenticatedWorker, BoxId, BoxKind, BoxRow, EnrolWorkerRequest, EnrolledProbeReport,
-    EnrolledWorker, EnrolmentTokenId, EnrolmentTokenRecord, Executor, NewEnrolmentToken, OsFamily,
-    RunId, StepId, Target, TargetId, TargetKind, TargetProbe, TargetProbeOutcome,
-    WorkerCredentialId, box_target_names, enrolment_token_consumed, enrolment_token_expired,
-    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash, is_sha256_hex,
-    validate_enrol_request,
+    EnrolledWorker, EnrolmentTokenId, EnrolmentTokenRecord, Executor, LiveTicketRedeemed,
+    NewEnrolmentToken, OsFamily, RunId, StepId, Target, TargetId, TargetKind, TargetProbe,
+    TargetProbeOutcome, WorkerCredentialId, box_target_names, enrolment_token_consumed,
+    enrolment_token_expired, enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
+    is_sha256_hex, validate_enrol_request,
 };
 use crate::store::error::{Result, StoreError};
 use crate::store::server::{
@@ -64,6 +64,14 @@ impl ServerStore for MemStore {
         }
         let now = self.now();
         Ok(self.write(|state| state.authenticate_worker(worker_key_hash, now)))
+    }
+
+    async fn redeem_live_ticket(&self, ticket_hash: &str) -> Result<Option<LiveTicketRedeemed>> {
+        if !is_sha256_hex(ticket_hash) {
+            return Err(StoreError::Constraint(invalid_sha256_hash().to_owned()));
+        }
+        let now = self.now();
+        Ok(self.write(|state| state.redeem_live_ticket(ticket_hash, now)))
     }
 
     async fn list_enrolled_workers(&self) -> Result<Vec<EnrolledWorker>> {

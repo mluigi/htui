@@ -238,6 +238,7 @@ mod hierarchy;
 mod index_activity;
 mod items;
 mod landing;
+mod live_ticket;
 #[path = "mem/server.rs"]
 mod mem_server;
 mod memory;
@@ -274,6 +275,9 @@ pub struct MemStore {
     clock: MemClock,
     /// Random per-instance server identifier shared across clones of this store.
     server_id: MemServerId,
+    /// MOD-47 M4: where [`RecorderStore::live_sink`] offers live deltas, shared through clones;
+    /// `None` (the default) is no relay. Only [`MemStore::set_live_sink`] sets it.
+    live_sink: Arc<RwLock<Option<Arc<dyn crate::model::LiveSink>>>>,
 }
 
 /// MOD-4 plan D152: a call [`MemStore::set_fault`] can make fail, so a test can tell "the store
@@ -646,6 +650,8 @@ struct State {
         BTreeMap<crate::model::EnrolmentTokenId, (String, crate::model::EnrolmentTokenRecord)>,
     /// MOD-47 M1: `worker_credential` rows keyed by id (`key_hash`, `box_id`, `target_id`, timestamps).
     worker_credentials: BTreeMap<crate::model::WorkerCredentialId, mem_server::StoredCredential>,
+    /// MOD-47 M4: `live_relay_ticket` rows keyed by the ticket hash.
+    live_tickets: BTreeMap<String, live_ticket::StoredLiveTicket>,
 }
 
 /// One `activity_event` row: the event the panel reads, and the user it belongs to (plan D5:
