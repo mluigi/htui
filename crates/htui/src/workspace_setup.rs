@@ -2481,11 +2481,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn target_choices_list_live_targets_and_mark_planned_kinds() {
+    async fn target_choices_list_live_targets_with_their_status_and_why() {
         let backend = demo();
         let writer = backend.writer().expect("a memory backend writes");
-        // An enrolled target: a planned kind in every build (`docker` and `ssh` run on Linux,
-        // MOD-44 P34 and MOD-131 M2 P30).
+        // An enrolled target nothing has probed: runnable in every build (MOD-47 M3 D6), so
+        // never planned, and not ready until its worker's first probe.
         let builder = writer
             .create_target(NewTarget {
                 id: TargetId::new(),
@@ -2535,9 +2535,9 @@ mod tests {
                 (
                     "builder",
                     TargetKind::Enrolled,
-                    Some("MOD-47"),
-                    TargetStatus::Planned,
-                    Some("planned \u{b7} runs once MOD-47 lands")
+                    None,
+                    TargetStatus::Unprepared,
+                    Some("waiting for its worker's first probe")
                 ),
                 (
                     seed::LOCAL_TARGET_NAME,
@@ -2557,7 +2557,7 @@ mod tests {
     #[tokio::test]
     async fn target_choices_carry_the_status_and_its_why() {
         if !cfg!(target_os = "linux") {
-            // `docker` is planned off Linux; the planned case is the test above.
+            // `docker` is planned off Linux.
             return;
         }
         let mut data = htui_core::fixtures::demo_data();

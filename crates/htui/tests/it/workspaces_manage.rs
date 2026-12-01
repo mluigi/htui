@@ -624,13 +624,15 @@ async fn t_lists_the_targets_and_sets_the_workspace_default() {
     assert_eq!(harness.app().status, None);
 }
 
-/// D9: a kind this build does not run (`enrolled`; `docker` and `ssh` run on Linux since MOD-44
-/// P34 and MOD-131 M2 P30) is listed dim, and choosing it is told, not written.
+/// MOD-47 M3 D6: an `enrolled` target runs on every OS, so it is never `planned`. One no worker
+/// has probed yet is offered with its why (the TUI cannot probe it) and, like any target not
+/// ready, saves with the told box warning that runs there are refused until it is; a retired one
+/// is not offered at all.
 #[tokio::test]
-async fn a_planned_target_cannot_be_chosen() {
+async fn an_enrolled_target_waiting_for_its_worker_is_offered_and_warned_after_the_save() {
     let (_dir, home) = temp_home();
     let store = demo(&home).await;
-    store
+    let builder = store
         .create_target(NewTarget {
             id: TargetId::new(),
             name: "builder".to_owned(),
@@ -639,24 +641,47 @@ async fn a_planned_target_cannot_be_chosen() {
         })
         .await
         .expect("an enrolled target");
+    let gone = store
+        .create_target(NewTarget {
+            id: TargetId::new(),
+            name: "gone".to_owned(),
+            kind: TargetKind::Enrolled,
+            locator: serde_json::json!({}),
+        })
+        .await
+        .expect("a second enrolled target");
+    let retired = store
+        .retire_target(gone.id, gone.updated_at)
+        .await
+        .expect("the target retires");
+    assert!(matches!(retired, CasOutcome::Applied(_)), "{retired:?}");
     let mut harness = open_over(store.clone(), &home).await;
     harness.key("T");
     harness.settle().await;
     let frame = harness.render();
     assert!(
-        row_with(&frame, "builder  enrolled").contains("planned \u{b7} MOD-47"),
+        row_with(&frame, "builder  enrolled").contains("waiting for its worker's first probe"),
         "{frame}"
+    );
+    assert!(!frame.contains("planned"), "{frame}");
+    assert!(
+        !frame.contains("gone"),
+        "a retired target is not offered: {frame}"
     );
     harness.key("j");
     harness.key("enter");
     harness.settle().await;
     let frame = harness.render();
-    assert!(frame.contains("builder runs once MOD-47 lands"), "{frame}");
-    assert_eq!(scope_target(&store, ids::WORKSPACE_GRAPHICS).await.0, None);
-    // The told box closes onto the picker, which still offers the rest.
-    harness.key("esc");
-    let frame = harness.render();
-    assert!(frame.contains("Default target of Graphics"), "{frame}");
+    assert_eq!(
+        told_text(&frame, "Default target"),
+        "default target of Graphics is builder, which is unprepared: runs there are refused \
+         until it is ready (waiting for its worker's first probe)",
+        "{frame}"
+    );
+    assert_eq!(
+        scope_target(&store, ids::WORKSPACE_GRAPHICS).await.0,
+        Some(builder.id)
+    );
 }
 
 /// The words of the told box titled `title`, one space between each (its text wraps there).
@@ -691,7 +716,7 @@ fn told_text(frame: &str, title: &str) -> String {
 
 /// MOD-44 M3 P45: a docker target that is not ready yet is offered with its why as the row's
 /// note; choosing it saves, and the told box warns that runs there are refused until it is.
-/// `docker` runs on Linux only; off Linux it is planned, the case above.
+/// `docker` runs on Linux only; off Linux it is planned.
 #[tokio::test]
 async fn an_unprepared_target_is_offered_with_its_why_and_warned_after_the_save() {
     if !cfg!(target_os = "linux") {

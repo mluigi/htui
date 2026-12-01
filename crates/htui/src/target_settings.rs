@@ -137,6 +137,18 @@ impl TargetRow {
             .map(|host| host.hostname.as_str())
     }
 
+    /// The sentence that says this row is managed on another machine ([`Self::elsewhere`]):
+    /// [`enrolled_elsewhere`] for an enrolled target, else [`target_elsewhere`].
+    #[must_use]
+    pub fn elsewhere_sentence(&self, here: Option<BoxId>) -> Option<String> {
+        let host = self.elsewhere(here)?;
+        Some(if self.target.kind == TargetKind::Enrolled {
+            enrolled_elsewhere(&self.target.name, host)
+        } else {
+            target_elsewhere(&self.target.name, host)
+        })
+    }
+
     /// Whether the section only shows this row (P37): the local target, and a target another
     /// machine manages.
     #[must_use]
@@ -176,6 +188,12 @@ pub fn target_elsewhere(name: &str, host: &str) -> String {
     format!("target {name} belongs to box {host}; manage it there")
 }
 
+/// MOD-47 M3 D5: an enrolled target is managed by its own worker, on `host`.
+#[must_use]
+pub fn enrolled_elsewhere(name: &str, host: &str) -> String {
+    format!("target {name} is managed by its worker on {host}")
+}
+
 /// The status's why (P42), first match first, over [`Target::status`]:
 ///
 /// - `Planned`: `planned · runs once <owner> lands`;
@@ -186,7 +204,10 @@ pub fn target_elsewhere(name: &str, host: &str) -> String {
 /// - `Unreachable` with a probe error: the error's first non-blank line;
 /// - `Unreachable` otherwise: [`REMOTE_NO_DOCKER_TAG`]` · <p> probes it` for an `ssh_docker`
 ///   target, whose remote machine lacks the `docker` tag, else [`NO_DOCKER_TAG`];
-/// - `Ready`: `ready · probed <age>`, or `ready` when never probed (the local target).
+/// - `Unprepared`, an `enrolled` target: `waiting for its worker's first probe` (no probe key: only
+///   its worker probes it, MOD-47 M3 D5);
+/// - `Ready`: `ready · probed <age>`, or `ready` when never probed (the local target); an
+///   `enrolled` target adds ` · worker seen <age>`, the bound box's last beat.
 ///
 /// `<p>` is `probe_key`, the chord that probes; ` · <p> probes it` is dropped when it is `None`.
 /// Pure: the age is `now - probed_at`.
@@ -207,6 +228,10 @@ pub fn why(
             Some(owner) => format!("planned \u{b7} runs once {owner} lands"),
             None => "planned".to_owned(),
         },
+        // MOD-47 M3 D5: the TUI cannot probe an enrolled target, so no key is named.
+        TargetStatus::Unprepared if target.kind == TargetKind::Enrolled => {
+            "waiting for its worker's first probe".to_owned()
+        }
         TargetStatus::Unprepared if bound.is_none() => match target.kind {
             TargetKind::Ssh | TargetKind::SshDocker => probes("no box yet"),
             _ => probes("no container box yet"),
@@ -223,6 +248,18 @@ pub fn why(
             None => NO_DOCKER_TAG.to_owned(),
         },
         TargetStatus::Ready => match target.probed_at {
+            Some(at) if target.kind == TargetKind::Enrolled => {
+                let probed = format!("ready \u{b7} probed {}", age(now, at));
+                match bound {
+                    Some(worker) => {
+                        format!(
+                            "{probed} \u{b7} worker seen {}",
+                            age(now, worker.last_seen_at)
+                        )
+                    }
+                    None => probed,
+                }
+            }
             Some(at) => format!("ready \u{b7} probed {}", age(now, at)),
             None => "ready".to_owned(),
         },
@@ -345,7 +382,10 @@ pub async fn snapshot(backend: &Backend, added: Option<TargetId>) -> Result<Targ
             Some(child)
                 if matches!(
                     target.kind,
-                    TargetKind::Docker | TargetKind::Ssh | TargetKind::SshDocker
+                    TargetKind::Docker
+                        | TargetKind::Ssh
+                        | TargetKind::SshDocker
+                        | TargetKind::Enrolled
                 ) =>
             {
                 backend.agent_boxes(child.id).await?

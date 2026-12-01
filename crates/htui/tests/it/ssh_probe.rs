@@ -14,9 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use htui::agent_worker::{
-    AgentRuntime, ProbedTarget, Served, TargetProbeReport, probe_kind_refused,
-};
+use htui::agent_worker::{AgentRuntime, ProbedTarget, Served, TargetProbeReport};
 use htui::store_worker::{Origin, ReplyEnvelope, RequestEnvelope, StoreReply, StoreRequest, serve};
 use htui::target_settings::TargetsSnapshot;
 use htui::testkit::SectionBench;
@@ -492,8 +490,8 @@ async fn a_refused_platform_is_recorded_on_a_bound_target() {
     assert_eq!(after.probed_by, Some(ids::BOX));
 }
 
-/// P12: an `enrolled` target is still refused before anything is spawned, and ssh is never
-/// called (an `ssh_docker` one is probed since MOD-131 M3: `ssh_docker_probe`).
+/// P12, MOD-47 M3 D5: an `enrolled` target is still refused before anything is spawned, with the
+/// sentence that says its own worker probes it, and ssh is never called (an `ssh_docker` one is probed since MOD-131 M3: `ssh_docker_probe`).
 #[tokio::test]
 async fn enrolled_probes_are_still_refused() {
     let rig = Rig::new();
@@ -511,7 +509,9 @@ async fn enrolled_probes_are_still_refused() {
         .expect("a target of a kind no probe takes");
     let message = refused(&mut runtime, &backend, target.id).await;
     assert!(
-        message.contains(&probe_kind_refused("enrolled")),
+        message.contains(&htui_core::model::target::enrolled_probes_itself(
+            "enrolled"
+        )),
         "{message}"
     );
     assert!(rig.fake.calls().is_empty(), "{:?}", rig.fake.calls());

@@ -1622,6 +1622,74 @@ async fn another_boxs_target_is_read_only() {
     assert!(section.captures_input());
 }
 
+/// MOD-47 M3 D5: an enrolled target is read only here (its worker is another box): the row
+/// reads `waiting for its worker's first probe` with no probe key, `p` is refused with the sentence
+/// that says the worker probes it, `d` with the managed-by-its-worker one, and nothing is sent.
+#[tokio::test]
+async fn an_enrolled_row_is_read_only_and_never_probed_from_here() {
+    let store = docker_box();
+    let backend = Backend::memory(store.clone());
+    let worker = enrol(&store, "builder").await;
+    let mut snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+    snapshot.added = Some(worker.target_id);
+    let (bench, mut section) = bench_with(&snapshot).await;
+
+    let shown = flat(&frame(&bench, &section));
+    assert!(shown.contains("enrolled"), "{shown}");
+    assert!(
+        shown.contains("waiting for its worker's first probe"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("probes it"),
+        "no probe key on this row: {shown}"
+    );
+    assert!(
+        shown.contains(&target_settings::enrolled_elsewhere(
+            &worker.target_name,
+            "builder"
+        )),
+        "{shown}"
+    );
+
+    bench.key(&mut section, "p");
+    assert!(requests(&bench).is_empty());
+    assert!(
+        flat(&frame(&bench, &section)).contains(&flat(
+            &htui_core::model::target::enrolled_probes_itself(&worker.target_name)
+        )),
+        "{}",
+        frame(&bench, &section)
+    );
+    bench.key(&mut section, "d");
+    assert!(requests(&bench).is_empty());
+    assert!(
+        flat(&frame(&bench, &section)).contains(&flat(&target_settings::enrolled_elsewhere(
+            &worker.target_name,
+            "builder"
+        ))),
+        "{}",
+        frame(&bench, &section)
+    );
+}
+
+/// MOD-47 M3: the add form offers docker, ssh and ssh_docker, never `enrolled` (a worker enrols
+/// itself): no choice of the kind row shows the word.
+#[tokio::test]
+async fn the_add_form_never_offers_enrolled() {
+    let (bench, mut section) = bench_with(&targets(
+        serve(&Backend::memory(docker_box()), &StoreRequest::Targets).await,
+    ))
+    .await;
+    bench.key(&mut section, "n");
+    assert!(section.captures_input());
+    for _ in 0..4 {
+        let shown = frame(&bench, &section);
+        assert!(!shown.contains("enrolled"), "{shown}");
+        bench.key(&mut section, "right");
+    }
+}
+
 /// P37: offline the list is the mirror's; `n`, `p` and `d` refuse with the house offline
 /// sentence.
 #[tokio::test]

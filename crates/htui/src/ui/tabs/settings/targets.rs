@@ -1165,7 +1165,12 @@ impl TargetsSection {
         let Some(row) = self.selected_row() else {
             return;
         };
-        let refusal = if !matches!(
+        let refusal = if row.target.kind == TargetKind::Enrolled {
+            // MOD-47 M3 D5: its own worker probes it, from its own box.
+            Some(htui_core::model::target::enrolled_probes_itself(
+                &row.target.name,
+            ))
+        } else if !matches!(
             row.target.kind,
             TargetKind::Docker | TargetKind::Ssh | TargetKind::SshDocker
         ) {
@@ -1212,8 +1217,7 @@ impl TargetsSection {
                 |host| local_elsewhere_not_retired(&row.target.name, &host),
             ))
         } else {
-            row.elsewhere(here)
-                .map(|host| target_elsewhere(&row.target.name, host))
+            row.elsewhere_sentence(here)
                 .or_else(|| self.busy.map(in_flight))
         };
         if let Some(refusal) = refusal {
@@ -2037,8 +2041,8 @@ fn detail_rows(
                 .map_or_else(|| "\u{2014}".to_owned(), parent),
         ));
     }
-    if let Some(host) = row.elsewhere(here) {
-        rows.push(("", target_elsewhere(&target.name, host)));
+    if let Some(sentence) = row.elsewhere_sentence(here) {
+        rows.push(("", sentence));
     }
     rows.push((
         "last probe",

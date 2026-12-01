@@ -219,7 +219,8 @@ impl AgentRuntime {
     /// Every refusal is here, **before anything is spawned**, in this order: no writer (offline,
     /// `REGISTRY_ON_SERVER_ONLY`), an unregistered box, another target probe running
     /// ([`TARGET_PROBE_RUNNING`]), an unknown or retired target (the store's sentence), a kind
-    /// other than docker, ssh or ssh_docker ([`probe_kind_refused`]), a docker target whose
+    /// other than docker, ssh or ssh_docker ([`probe_kind_refused`], or for `enrolled` the sentence that its own
+    /// worker probes it), a docker target whose
     /// machine is another box ([`target_elsewhere`](crate::target_settings::target_elsewhere)).
     /// An ssh or ssh_docker target is probed from any box (MOD-131 D1). From the spawn on, the
     /// task answers once with [`StoreReply::TargetProbed`].
@@ -269,8 +270,14 @@ impl AgentRuntime {
             // MOD-131 D1: any box drives an ssh or ssh_docker target, so its binding is not
             // asked.
             TargetKind::Ssh | TargetKind::SshDocker => self.ssh_target_program(target.kind)?,
-            TargetKind::Local | TargetKind::Enrolled => {
+            TargetKind::Local => {
                 return Err(StoreError::Constraint(probe_kind_refused(&target.name)));
+            }
+            // MOD-47 M3 D5: the TUI cannot reach the box; its own worker probes it.
+            TargetKind::Enrolled => {
+                return Err(StoreError::Constraint(
+                    htui_core::model::target::enrolled_probes_itself(&target.name),
+                ));
             }
         };
 

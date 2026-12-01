@@ -351,11 +351,37 @@ fn why_covers_each_branch() {
     let bare = host_with(&["rust"]);
     let child = child_of(&host);
 
-    let mut planned = docker_target(Some(&child), Some(now));
-    planned.kind = TargetKind::Enrolled;
+    // MOD-47 M3 D6: an enrolled target runs on every OS, so it is never `planned`; the TUI
+    // cannot probe it, so its why names no probe key, and the worker's last beat is the age.
+    let worker = {
+        let mut worker = child_of(&host);
+        worker.hostname = "builder".to_owned();
+        worker.last_seen_at = now - Duration::minutes(2);
+        worker
+    };
+    let mut enrolled = docker_target(None, None);
+    enrolled.kind = TargetKind::Enrolled;
     assert_eq!(
-        why(&planned, Some(&child), Some(&host), Some("p"), now),
-        "planned \u{b7} runs once MOD-47 lands"
+        why(&enrolled, None, None, Some("p"), now),
+        "waiting for its worker's first probe",
+        "no worker box yet"
+    );
+    enrolled.box_id = Some(worker.id);
+    assert_eq!(
+        why(&enrolled, Some(&worker), None, Some("p"), now),
+        "waiting for its worker's first probe",
+        "bound, never probed"
+    );
+    enrolled.probed_at = Some(now - Duration::minutes(5));
+    assert_eq!(
+        why(&enrolled, Some(&worker), None, Some("p"), now),
+        "ready \u{b7} probed 5m \u{b7} worker seen 2m"
+    );
+    enrolled.probe_error = Some("worker credential revoked".to_owned());
+    assert_eq!(
+        why(&enrolled, Some(&worker), None, Some("p"), now),
+        "worker credential revoked",
+        "a revoked worker keeps its probe error"
     );
 
     let unbound = docker_target(None, None);
@@ -1066,6 +1092,183 @@ fn the_requests_are_named_as_listed() {
         REQUEST_NAMES
     );
     assert_eq!(target_settings::READ_NAME, REQUEST_NAMES[0]);
+}
+
+/// An enrolled worker named `hostname`, redeemed through `ServerStore` as this box's user: a
+/// machine box with its own bound `enrolled` target (only a redeem binds one).
+async fn enrol(store: &MemStore, hostname: &str) -> htui_core::model::EnrolledWorker {
+    use htui_core::model::{EnrolWorkerRequest, EnrolmentTokenId, NewEnrolmentToken};
+    use htui_core::store::ServerStore;
+    let token_hash = "11".repeat(32);
+    store
+        .create_enrolment_token(NewEnrolmentToken {
+            id: EnrolmentTokenId::new(),
+            token_hash: token_hash.clone(),
+            label: hostname.to_owned(),
+            expires_at: Utc::now() + Duration::hours(1),
+            created_by: host_with(&[]).user_id,
+        })
+        .await
+        .expect("a token");
+    store
+        .redeem_enrolment_token(EnrolWorkerRequest {
+            token_hash,
+            worker_key_hash: "22".repeat(32),
+            hostname: hostname.to_owned(),
+            os_family: OsFamily::Linux,
+            os_version: "24.04".to_owned(),
+            arch: "x86_64".to_owned(),
+            cpu: "x86_64".to_owned(),
+            ram_mb: Some(16_384),
+            gpu_present: false,
+            gpu_vendor: None,
+            htui_version: "0.2.0".to_owned(),
+            target_name: None,
+            machine_fingerprint: None,
+        })
+        .await
+        .expect("the worker enrols")
+}
+
+/// What an enrolled worker's own probe reports (D5): tags, one agent row.
+fn worker_report(box_id: BoxId) -> htui_core::model::EnrolledProbeReport {
+    use htui_core::model::{AgentBox, BoxProbe, EnrolledProbeReport, ProbedTool};
+    EnrolledProbeReport {
+        probe: BoxProbe {
+            box_id,
+            os_version: "24.04".to_owned(),
+            cpu: "test cpu".to_owned(),
+            ram_mb: Some(8192),
+            gpu_present: false,
+            gpu_vendor: None,
+            tools: vec![ProbedTool {
+                name: "git".to_owned(),
+                version: "2.50".to_owned(),
+                path: "/usr/bin/git".to_owned(),
+            }],
+            probed_tags: vec!["git".to_owned(), "rust".to_owned()],
+            htui_version: "0.2.1".to_owned(),
+            spec_digest: "77".repeat(32),
+            probed_at: Utc::now(),
+        },
+        agents: vec![AgentBox {
+            agent_id: ids::AGENT_CLAUDE,
+            box_id,
+            enabled: true,
+            version: Some("1.2.3".to_owned()),
+            path: Some("/usr/bin/claude".to_owned()),
+            probed_at: Some(Utc::now()),
+            quota: None,
+            quota_at: None,
+            updated_at: Utc::now(),
+            probe: Some(json!({ "status": "ready", "source": "probe" })),
+        }],
+        os_family: OsFamily::Linux,
+        arch: "x86_64".to_owned(),
+    }
+}
+
+/// MOD-47 M3 D5, D6: an enrolled target is listed read only (its worker is another box), reads
+/// `unprepared` until its worker's first probe and `ready` after it, and then lists the agents
+/// the worker reported (the read asks an enrolled box's agent rows as it does a docker box's).
+#[tokio::test]
+async fn an_enrolled_row_reads_waiting_then_ready_with_its_agents() {
+    use htui_core::store::ServerStore;
+    let store = docker_box();
+    let backend = Backend::memory(store.clone());
+    let worker = enrol(&store, "builder").await;
+
+    let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+    let waiting = row(&snapshot, &worker.target_name);
+    assert_eq!(waiting.target.kind, TargetKind::Enrolled);
+    assert_eq!(waiting.status, TargetStatus::Unprepared);
+    assert_eq!(waiting.why, "waiting for its worker's first probe");
+    assert_eq!(waiting.elsewhere(snapshot.here), Some("builder"));
+    assert!(waiting.read_only(snapshot.here));
+    assert!(
+        waiting.agents.iter().all(|agent| agent.status.is_none()),
+        "no probe recorded a status yet: {:?}",
+        waiting.agents
+    );
+
+    store
+        .apply_enrolled_probe(worker.box_id, &worker_report(worker.box_id))
+        .await
+        .expect("the worker's probe applies");
+    let snapshot = targets(serve(&backend, &StoreRequest::Targets).await);
+    let ready = row(&snapshot, &worker.target_name);
+    assert_eq!(ready.status, TargetStatus::Ready);
+    assert!(
+        ready.why.starts_with("ready \u{b7} probed ") && ready.why.contains(" \u{b7} worker seen "),
+        "{}",
+        ready.why
+    );
+    assert!(
+        ready
+            .agents
+            .iter()
+            .any(|agent| agent.id == ids::AGENT_CLAUDE && agent.status.is_some()),
+        "{:?}",
+        ready.agents
+    );
+    assert!(ready.read_only(snapshot.here));
+}
+
+/// MOD-47 M3 D6: the `O` box picker lists an enrolled box (executor `worker`, never `no checkout`),
+/// and the target a pick on it enqueues on is its enrolled target, which any box may enqueue
+/// once ready and which its own worker drives (no `executing_box_id`).
+#[tokio::test]
+async fn the_box_picker_picks_the_enrolled_target() {
+    use htui_core::model::{Executor, RUNNABLE_KINDS, TargetBinding, driver_of, run_start_refusal};
+    let store = docker_box();
+    let backend = Backend::memory(store.clone());
+    let worker = enrol(&store, "builder").await;
+    let reply = serve(
+        &backend,
+        &StoreRequest::RunOnChoices {
+            item: ids::HTUI_ANA_1,
+        },
+    )
+    .await;
+    let StoreReply::RunOnChoices { choices, .. } = reply else {
+        panic!("the choices answer: {reply:?}");
+    };
+    let choice = choices
+        .boxes
+        .iter()
+        .find(|choice| choice.box_id == worker.box_id)
+        .unwrap_or_else(|| panic!("the enrolled box is offered: {choices:?}"));
+    assert_eq!(choice.hostname, "builder");
+    assert_eq!(choice.executor, Executor::Worker);
+    assert!(choice.no_checkout.is_empty(), "{choice:?}");
+
+    let target = WriteStore::box_target(&store, worker.box_id)
+        .await
+        .expect("the enrolled box's target");
+    assert_eq!(
+        (target.id, target.kind),
+        (worker.target_id, TargetKind::Enrolled)
+    );
+    let bound = WriteStore::boxes(&store)
+        .await
+        .expect("the boxes")
+        .into_iter()
+        .map(|record| record.row)
+        .find(|row| row.id == worker.box_id)
+        .expect("the worker's box");
+    let binding = TargetBinding {
+        target,
+        bound: Some(bound),
+        host: None,
+    };
+    assert_eq!(driver_of(&binding, ids::BOX), None);
+    // Unprepared until the worker's first probe: refused as not ready, not as elsewhere.
+    assert!(
+        run_start_refusal(&binding, ids::BOX, RUNNABLE_KINDS).is_some_and(|refusal| matches!(
+            refusal,
+            htui_core::model::TargetRefusal::NotReady { .. }
+        ))
+    );
 }
 
 /// P39: the probe of a target from the TUI, through the agent runtime over the fake docker CLI
