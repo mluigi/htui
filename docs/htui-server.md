@@ -5,7 +5,8 @@ Postgres directly (for example workers behind NAT or outside a trusted LAN). Pos
 single source of truth (`R-ID-3`); the server process stores no local database state.
 
 This document covers Milestones 1 and 2 (server core, single-use enrolment, revocable box-scoped
-credentials, and the versioned WebSocket worker protocol).
+credentials, and the versioned WebSocket worker protocol) and Milestone 3 (an enrolled box as a
+runnable target; see [Enrolled targets](#enrolled-targets-milestone-3)).
 
 ## Running `htui server`
 
@@ -130,6 +131,81 @@ Available flags (all mutually exclusive with `--dsn-stdin` and `--qdrant-key-std
   pushes `ServerPush::Revoked` and closes the WebSocket with code `4401`; the worker stops
   reconnecting, drops any unacknowledged buffered events, and exits with code `1`.
 
+## Enrolled targets (Milestone 3)
+
+An enrolled box is a run target of kind `enrolled`: the TUI queues a run for it and the worker on
+the box runs it. The worker holds no Postgres credential and the TUI cannot reach the box, so every
+step below goes through Postgres and `htui server`.
+
+### Lifecycle
+
+1. **Enrol.** `htui server token create`, then `htui worker enroll` on the box (above). This creates
+   the box and its `enrolled` target, unprepared.
+2. **The worker probes itself.** `htui worker --enrolled` probes its own box and every enabled agent
+   at start, again after each reconnect and every 6 hours, and reports the result in one call. The
+   server records the box's tags, the agent rows and the target's last probe together.
+3. **Settings shows it ready.** Once the first report lands, the target reads `ready` and its
+   agents and tags count when a run is resolved. The TUI never probes an enrolled target (its probe
+   says the worker does); Settings shows the worker's last-seen age instead.
+4. **Queue or pick.** Start a run as for any target: the project or item cascade names the enrolled
+   target, or pick the box with the "run on box" picker. The run is queued for the enrolled box; no
+   other box holds it. If no worker is up it waits and shows `no worker`; it is not refused. The
+   server's `LISTEN htui_hint` bridge wakes a connected worker at once, so a claim follows within a
+   second or so, not at the worker's next poll.
+5. **The worker prepares.** The worker clones the repo into its own run directory
+   (`<run root>/htui-runs/<run>/<repo>`) from the box's own checkout of the repo (a checkout
+   registered for that box), else from the repo's `remote_url` fetched with the box's own git
+   credentials. Nothing is sent from the workstation. The run branch starts at the clone's
+   default-branch tip.
+6. **The agent works.** Steps run in that clone, on the box itself. Like any run, the run parks at
+   `collect` when its last step is done.
+7. **The branch is uploaded.** At the park the worker packs the run branch as a git bundle
+   (against the base) and uploads it in chunks through the server into Postgres. The bundle is
+   never pushed anywhere.
+8. **The person collects.** `Collect` from the TUI on the box that holds the repo takes the run
+   over, downloads the bundle into a quarantine directory and runs the same checks as any collect
+   (verification, a quarantined `index-pack --strict`, connectivity, compare-and-swap of the local
+   branch). A rewrite of the local branch and a path that executes on the host (such as
+   `.claude/settings.json`) still need the person's consent. When the branch has landed, the run ends
+   `done`, the bundle rows are dropped and the worker's next sweep removes its clone.
+
+### What the box needs
+
+- Git, and access to the repo's remote with the box's own credentials, **or** a checkout of the repo
+  registered for that box. `remote_url` must carry no credential.
+- Each agent the runs use installed and logged in on that box. The worker's probe is what makes an
+  agent a candidate there.
+- A reachable `htui server` (`wss://`, or `ws://` on loopback). No Postgres access.
+
+### Limits and safety
+
+- **512 MiB.** A branch whose bundle is over 512 MiB is refused at the upload: the run fails with
+  `could not stage repo \`<name>\` for collect: ...` and the cap named. The work stays in the box's
+  clone until its sweep removes it.
+- **Nothing is pushed from the box.** The clone's `remote.origin.pushurl` is set to a value that
+  cannot be pushed to (`no-push-from-htui-target`); the only way the branch leaves the box is the
+  bundle the person collects.
+- **Revoke.** `htui server worker revoke` closes the worker's link (close code `4401`) and marks the
+  box's target `unreachable` (`worker credential revoked`), so new runs on it are refused with
+  `target <name> is unreachable; probe it before starting a run on it`. Runs already queued wait.
+  A running step self-fences when its lease cannot be renewed (see disconnect behaviour above). A run
+  already parked at `collect` keeps its bundle in Postgres and can still be collected.
+- **Retention.** Bundle rows of a run that is cancelled and never deleted stay until the run is
+  deleted (`ON DELETE CASCADE`); a sweep for them is not part of this milestone.
+
+### Troubleshooting
+
+- `no source` (`NoSource`) at the first step of a run: the box has neither a registered checkout of
+  the repo nor a `remote_url` it can use. Register a checkout for the box, or set the repo's
+  `remote_url` (without credentials) and make sure the box's git can reach it.
+- A collect refused with "prerequisite is not a commit this box holds": the base the worker cloned
+  is not in the collecting checkout. Fetch the remote there first, then collect again.
+- `no worker` beside a queued run: no worker of that box is connected. Start
+  `htui worker --enrolled` on it; the queued run is claimed when it connects.
+- The target reads `unprepared`: the worker has not yet reported its first probe. Check that it is
+  running and connected.
+- The target reads `unreachable` after a revoke: enrol the box again with a new token.
+
 ## Exit codes
 
 - `0`: clean shutdown (`SIGINT`/`SIGTERM`) or management command succeeded.
@@ -141,9 +217,11 @@ Available flags (all mutually exclusive with `--dsn-stdin` and `--qdrant-key-std
 
 ## Milestones
 
-- **M1–M2 (current):** `htui server` HTTP/TLS core, health check (`/healthz`), single-use enrolment
+- **M1–M2:** `htui server` HTTP/TLS core, health check (`/healthz`), single-use enrolment
   (`/v1/enroll`), bearer verification (`/v1/whoami`), CLI management verbs, key storage, versioned
   WebSocket worker RPC protocol (`/v1/ws` + `N-1` negotiation), `RemoteWorkerStore` + disconnect
   buffering/self-fencing, active-session revocation, `htui_hint` wake bridge, and `--enrolled` mode.
-- **M3–M4 (follow-on):** `TargetKind::Enrolled` orchestration routing, and optional fail-open TUI
-  live-relay WebSocket.
+- **M3 (current):** `TargetKind::Enrolled` orchestration routing: the worker's self-probe, queued runs
+  claimed by the enrolled worker on the hint, the clone from the box's checkout or `remote_url`, the
+  branch returned as a bundle through Postgres and collected on the person's box.
+- **M4 (follow-on):** optional fail-open TUI live-relay WebSocket.
