@@ -12,7 +12,9 @@ use crate::model::{
     validate_enrol_request,
 };
 use crate::store::error::{Result, StoreError};
-use crate::store::server::{box_scope_mismatch, worker_revoked_probe_error};
+use crate::store::server::{
+    box_scope_mismatch, no_active_worker_credential, worker_revoked_probe_error,
+};
 use crate::store::traits::references_no_row;
 use crate::store::{MemStore, ServerStore};
 
@@ -423,6 +425,13 @@ impl State {
                 id: format!("enrolled target of box {box_id}"),
             });
         };
+        if !self
+            .worker_credentials
+            .values()
+            .any(|cred| cred.box_id == box_id && cred.revoked_at.is_none())
+        {
+            return Err(StoreError::Constraint(no_active_worker_credential(box_id)));
+        }
         if let Some(row) = report
             .agents
             .iter()

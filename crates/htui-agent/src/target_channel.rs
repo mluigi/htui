@@ -10,7 +10,7 @@
 //! tail; a deadline kills the command.
 //!
 //! Four implementations: [`LocalChannel`], which runs the argv on this box under its real `HOME`
-//! (an enrolled worker's own target); [`StandInChannel`] (feature `test-support`), which runs the argv on
+//! (an enrolled worker's own target); `StandInChannel` (feature `test-support`), which runs the argv on
 //! this box under a throwaway `home`; [`DockerChannel`](crate::docker::channel::DockerChannel)
 //! (MOD-44), which runs it in a container through `docker exec`; and
 //! [`SshChannel`](crate::ssh::channel::SshChannel) (MOD-131), which runs it on another machine

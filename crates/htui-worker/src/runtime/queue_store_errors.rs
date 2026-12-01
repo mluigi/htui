@@ -15,7 +15,7 @@ use htui_core::model::{
     ProjectId, PromptTemplate, QueueBatch, QueueEntry, RepoBoxPath, ResolveScope, ResolvedGraph,
     Run, RunId, RunStep, RunSummary, Scope, Status, UserId, WorkspaceSummary,
 };
-use htui_core::store::{MemStore, ReadStore as _, Result, StoreError, WorkerHost};
+use htui_core::store::{MemStore, Result, StoreError, WorkerHost};
 use htui_store::Backend;
 use serde_json::{Value, json};
 

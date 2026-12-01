@@ -7,11 +7,11 @@ use serde_json::json;
 
 use crate::fixtures::ids;
 use crate::model::{
-    AgentBox, BoxId, BoxProbe, BoxRow, EnrolWorkerRequest, EnrolledProbeReport, EnrolmentTokenId,
-    Executor, NewEnrolmentToken, OsFamily, ProbedTool, StepId, Target, TargetId, TargetKind,
-    TargetStatus, UserId, WorkerCredentialId, enrolment_field_nul, enrolment_hostname_empty,
-    enrolment_token_consumed, enrolment_token_expired, enrolment_token_invalid,
-    enrolment_token_revoked, invalid_sha256_hash,
+    AgentBox, AgentId, BoxId, BoxProbe, BoxRow, EnrolWorkerRequest, EnrolledProbeReport,
+    EnrolmentTokenId, Executor, NewEnrolmentToken, OsFamily, ProbedTool, StepId, Target, TargetId,
+    TargetKind, TargetStatus, UserId, WorkerCredentialId, enrolment_field_nul,
+    enrolment_hostname_empty, enrolment_token_consumed, enrolment_token_expired,
+    enrolment_token_invalid, enrolment_token_revoked, invalid_sha256_hash,
 };
 use crate::store::server::worker_revoked_probe_error;
 use crate::store::{ReadStore, ServerStore, StoreError, WorkerHost, WriteStore};
@@ -33,6 +33,7 @@ pub const SERVER_CASES: &[&str] = &[
     "revoke_credential_and_revoke_box_credentials_block_auth",
     "is_credential_active_and_touch_enrolled_box",
     "apply_enrolled_probe_records_box_agents_and_target_atomically",
+    "apply_enrolled_probe_refuses_a_revoked_worker",
     "revoking_a_box_makes_its_target_unreachable",
 ];
 
@@ -82,6 +83,9 @@ where
         }
         "apply_enrolled_probe_records_box_agents_and_target_atomically" => {
             apply_enrolled_probe_records_box_agents_and_target_atomically(store).await;
+        }
+        "apply_enrolled_probe_refuses_a_revoked_worker" => {
+            apply_enrolled_probe_refuses_a_revoked_worker(store).await;
         }
         "revoking_a_box_makes_its_target_unreachable" => {
             revoking_a_box_makes_its_target_unreachable(store).await;
@@ -872,6 +876,47 @@ async fn apply_enrolled_probe_records_box_agents_and_target_atomically<
         );
     }
 
+    // An agent the store does not know, in a LATER row: the rows before it and the box and target
+    // probes are not kept. Postgres proves the transaction (the foreign key fails after the
+    // earlier writes); MemStore decides every refusal before its first write, so it passes
+    // trivially and only pins the outcome.
+    let probed_before = ReadStore::target(store, worker.target_id)
+        .await
+        .expect("read target")
+        .probed_at;
+    let mut doomed = probe_report(worker.box_id, &["zzz"], worker.box_id);
+    doomed.arch = "riscv64".to_owned();
+    let mut first = doomed.agents[0].clone();
+    first.version = Some("9.9.9".to_owned());
+    let mut unknown = first.clone();
+    unknown.agent_id = AgentId::new();
+    doomed.agents = vec![first, unknown];
+    let err = store
+        .apply_enrolled_probe(worker.box_id, &doomed)
+        .await
+        .expect_err("an unknown agent refuses the whole report");
+    assert!(matches!(err, StoreError::Constraint(_)), "{err:?}");
+    let row = box_row_of(store, worker.box_id).await;
+    assert_eq!(row.probed_tags, ["git", "rust"], "the box probe is kept");
+    assert_eq!(row.arch, "aarch64", "the OS columns are kept");
+    assert_eq!(
+        ReadStore::target(store, worker.target_id)
+            .await
+            .expect("read target")
+            .probed_at,
+        probed_before,
+        "the target probe is kept"
+    );
+    let agents = WorkerHost::agent_boxes(store, worker.box_id)
+        .await
+        .expect("read agent rows");
+    assert_eq!(agents.len(), 1);
+    assert_eq!(
+        agents[0].version.as_deref(),
+        Some("1.2.3"),
+        "the agent row before the unknown one is kept"
+    );
+
     // A box with no enrolled target has nothing to record against.
     let machine = probe_report(ids::BOX, &["git"], ids::BOX);
     let err = store
@@ -879,6 +924,53 @@ async fn apply_enrolled_probe_records_box_agents_and_target_atomically<
         .await
         .expect_err("the fixture machine is not enrolled");
     assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+}
+
+/// A worker whose credential was revoked cannot probe: the probe would clear the revoked marker
+/// the revoke left on its target.
+async fn apply_enrolled_probe_refuses_a_revoked_worker<S: ServerStore + WriteStore + WorkerHost>(
+    store: &S,
+) {
+    let worker = enrolled_worker(store, 0x51, "probe-after-revoke").await;
+    store
+        .apply_enrolled_probe(
+            worker.box_id,
+            &probe_report(worker.box_id, &["git"], worker.box_id),
+        )
+        .await
+        .expect("probe while the credential is live");
+    assert!(
+        store
+            .revoke_worker_credential(worker.credential_id)
+            .await
+            .expect("revoke")
+    );
+
+    let err = store
+        .apply_enrolled_probe(
+            worker.box_id,
+            &probe_report(worker.box_id, &["zzz"], worker.box_id),
+        )
+        .await
+        .expect_err("a revoked worker's probe is refused");
+    assert!(matches!(err, StoreError::Constraint(_)), "{err:?}");
+    assert_eq!(
+        ReadStore::target(store, worker.target_id)
+            .await
+            .expect("read target")
+            .probe_error,
+        Some(worker_revoked_probe_error()),
+        "the revoked marker stands"
+    );
+    assert_eq!(
+        target_status(store, worker.target_id, worker.box_id).await,
+        TargetStatus::Unreachable
+    );
+    assert_eq!(
+        box_row_of(store, worker.box_id).await.probed_tags,
+        ["git"],
+        "the refused probe wrote nothing"
+    );
 }
 
 /// MOD-47 M3 D5: revoking a worker's credentials leaves its enrolled target unreachable.

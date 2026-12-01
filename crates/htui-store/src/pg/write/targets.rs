@@ -2,7 +2,7 @@
 //! M3).
 
 use htui_core::model::EnrolledProbeReport;
-use htui_core::store::server::box_scope_mismatch;
+use htui_core::store::server::{box_scope_mismatch, no_active_worker_credential};
 
 use super::*;
 
@@ -1289,6 +1289,19 @@ impl PgStore {
                 id: format!("enrolled target of box {box_id}"),
             });
         };
+        // A probe that lands after the worker's revoke would clear the revoked marker on the
+        // target. The share lock on the live credential makes a concurrent revoke wait for this
+        // transaction (its UPDATE conflicts), and one that already committed shows no row.
+        let active = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM worker_credential WHERE box_id = $1 AND revoked_at IS NULL FOR SHARE",
+        )
+        .bind(box_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if active.is_none() {
+            return Err(StoreError::Constraint(no_active_worker_credential(box_id)));
+        }
         let probe = TargetProbe {
             target,
             at: report.probe.probed_at,

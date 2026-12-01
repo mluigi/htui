@@ -29,6 +29,13 @@ pub fn box_scope_mismatch(what: &str, named: BoxId, own: BoxId) -> String {
     format!("box scope mismatch: {what} names box {named}, but the worker is box {own}")
 }
 
+/// The sentence for a probe report from a box that holds no live worker credential: a probe that
+/// lands after a revoke would clear the revoked marker the revoke left on the target.
+#[must_use]
+pub fn no_active_worker_credential(box_id: BoxId) -> String {
+    format!("box {box_id} holds no active worker credential: its probe is refused")
+}
+
 /// Postgres-backed enrolment token and worker credential operations for `htui server` (MOD-47 M1).
 pub trait ServerStore: Send + Sync {
     /// Persists a newly minted single-use enrolment token (hash only).
