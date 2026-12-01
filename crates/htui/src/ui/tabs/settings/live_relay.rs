@@ -74,6 +74,7 @@ const HINT_EDITING: HintSpec = &[
 pub fn status_line(link: &LiveLink, now: Instant, wall: DateTime<Local>) -> String {
     match link {
         LiveLink::Off => "off \u{2014} no URL set".to_owned(),
+        LiveLink::Stopped => "stopped \u{2014} the store is offline".to_owned(),
         LiveLink::Unusable(why) => format!("unusable: {why}"),
         LiveLink::Connecting => "connecting".to_owned(),
         LiveLink::Up { since } => {
@@ -509,6 +510,12 @@ impl SettingsSection for LiveRelaySection {
         match reply {
             StoreReply::LiveRelay(snapshot) => self.on_snapshot(snapshot),
             StoreReply::LiveRelayStale(snapshot) => self.on_stale(snapshot),
+            // F2 M2: the relay's state moved on its own; nothing else about the section does.
+            StoreReply::LiveLink(link) => {
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    snapshot.link = link.clone();
+                }
+            }
             StoreReply::Failed { request, message } => self.on_failed(request, message, ctx),
             _ => {}
         }

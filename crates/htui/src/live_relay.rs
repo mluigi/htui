@@ -67,8 +67,11 @@ pub enum LiveHeard {
 /// Where the relay stands, for Settings > Live relay's status row (D10). Never shown elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveLink {
-    /// No URL is set (or the slot is not running): the relay is off.
+    /// No URL is set: the relay is off.
     Off,
+    /// The slot is not running (the store is offline, or the worker keeps no listener), so no
+    /// relay was asked for or refused: not the same as [`LiveLink::Off`].
+    Stopped,
     /// The relay cannot run here; the sentence says why (a bad URL, no registered box).
     Unusable(String),
     /// Reading the setting, minting a ticket or connecting.
@@ -275,13 +278,18 @@ impl LiveRelayIo for PgLiveIo {
     }
 }
 
+/// How many relay messages may wait for the loop. A full queue drops deltas and remembers a lag.
+pub const LIVE_QUEUE: usize = 256;
+
 /// How one pass of [`run_live`] ended.
 enum Pass {
-    /// The loop's receiver is gone: end the task.
+    /// The loop's receiver is gone, or this task is no longer the slot's: end the task.
     Quit,
     /// Nothing to connect to (off, unusable, no box): read the setting again after
     /// [`OFF_RECHECK`].
     Park,
+    /// The URL moved under an open session: connect again at once, with no backoff.
+    Restart,
     /// A failure before a session opened.
     Failed(String),
     /// A session opened and ended.
@@ -291,6 +299,78 @@ enum Pass {
         /// How long it was open.
         lasted: Duration,
     },
+}
+
+/// Where one task generation publishes [`LiveLink`]. Every start of the slot is a new generation:
+/// an older task, aborted but still running to its next await, publishes nothing (the check and
+/// the write are one step under the watch's lock, and [`LiveSlot::stop`] raises the generation
+/// before it writes).
+#[derive(Debug, Clone)]
+pub struct Publisher {
+    link: Arc<watch::Sender<LiveLink>>,
+    generation: Arc<AtomicU64>,
+    mine: u64,
+}
+
+impl Publisher {
+    /// A publisher that is always current, over a fresh link channel: for a task run by hand.
+    #[must_use]
+    pub fn standalone(initial: LiveLink) -> (Self, watch::Receiver<LiveLink>) {
+        let (link, rx) = watch::channel(initial);
+        let publisher = Self {
+            link: Arc::new(link),
+            generation: Arc::new(AtomicU64::new(0)),
+            mine: 0,
+        };
+        (publisher, rx)
+    }
+
+    /// Whether no later start or stop has superseded this generation.
+    fn current(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) == self.mine
+    }
+
+    /// Publishes `link`, unless this generation is stale.
+    pub fn publish(&self, link: LiveLink) {
+        self.link.send_if_modified(|slot| {
+            if self.current() {
+                *slot = link;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// The task's way to the loop: a bounded queue it never waits on. A delta that finds the queue
+/// full is dropped and a lag is remembered; the session loop turns the lag into one
+/// [`LiveHeard::Lagged`] as soon as the queue has room, which makes the loop catch up from
+/// Postgres. Nothing here blocks the relay on the loop.
+struct Sink {
+    tx: mpsc::Sender<LiveHeard>,
+    publisher: Publisher,
+    lagged: bool,
+}
+
+impl Sink {
+    /// Queues `heard`; `false` when the task must end (the loop is gone, or a newer task owns
+    /// the slot). A message that does not fit is dropped: a `Down` is only logged, and anything
+    /// else is covered by a catch-up.
+    fn send(&mut self, heard: LiveHeard) -> bool {
+        if !self.publisher.current() {
+            return false;
+        }
+        let droppable = !matches!(heard, LiveHeard::Down(_));
+        match self.tx.try_send(heard) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.lagged |= droppable;
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
 }
 
 /// Waits `wait`, or less when `nudge` fires.
@@ -304,23 +384,32 @@ async fn pause(wait: Duration, nudge: &Notify) {
 /// The relay task: reads the URL, mints a ticket, connects, forwards what it hears, and starts
 /// again after a wait, for as long as `tx`'s receiver lives (D10).
 ///
-/// `link` publishes where it stands; `nudge` cuts the current wait short.
+/// `link` publishes where it stands; `nudge` cuts the current wait short and makes an open
+/// session read the URL again.
 pub async fn run_live(
     io: Arc<dyn LiveRelayIo>,
-    tx: mpsc::UnboundedSender<LiveHeard>,
-    link: Arc<watch::Sender<LiveLink>>,
+    tx: mpsc::Sender<LiveHeard>,
+    link: Publisher,
     nudge: Arc<Notify>,
 ) {
+    let mut sink = Sink {
+        tx,
+        publisher: link,
+        lagged: false,
+    };
     let mut attempt: u32 = 0;
     loop {
-        let wait = match pass(io.as_ref(), &tx, &link).await {
+        let wait = match pass(io.as_ref(), &mut sink, &nudge).await {
             Pass::Quit => return,
             Pass::Park => {
+                // A relay that is switched on again starts from the first, short wait.
+                attempt = 0;
                 pause(OFF_RECHECK, &nudge).await;
                 continue;
             }
+            Pass::Restart => continue,
             Pass::Failed(reason) => {
-                if tx.send(LiveHeard::Down(reason.clone())).is_err() {
+                if !sink.send(LiveHeard::Down(reason.clone())) {
                     return;
                 }
                 (reason, backoff(attempt, io.jitter(attempt)))
@@ -329,7 +418,7 @@ pub async fn run_live(
                 if lasted >= SESSION_RESETS_BACKOFF {
                     attempt = 0;
                 }
-                if tx.send(LiveHeard::Down(reason.clone())).is_err() {
+                if !sink.send(LiveHeard::Down(reason.clone())) {
                     return;
                 }
                 (reason, backoff(attempt, io.jitter(attempt)))
@@ -337,30 +426,26 @@ pub async fn run_live(
         };
         attempt = attempt.saturating_add(1);
         let (reason, retry_in) = wait;
-        link.send_replace(LiveLink::Down { reason, retry_in });
+        sink.publisher.publish(LiveLink::Down { reason, retry_in });
         pause(retry_in, &nudge).await;
     }
 }
 
 /// One attempt: setting, ticket, connect, then the session until it ends.
-async fn pass(
-    io: &dyn LiveRelayIo,
-    tx: &mpsc::UnboundedSender<LiveHeard>,
-    link: &watch::Sender<LiveLink>,
-) -> Pass {
+async fn pass(io: &dyn LiveRelayIo, sink: &mut Sink, nudge: &Notify) -> Pass {
     let url = match io.relay_url().await {
         UrlRead::Off => {
-            link.send_replace(LiveLink::Off);
+            sink.publisher.publish(LiveLink::Off);
             return Pass::Park;
         }
         UrlRead::Unusable(why) => {
-            link.send_replace(LiveLink::Unusable(why));
+            sink.publisher.publish(LiveLink::Unusable(why));
             return Pass::Park;
         }
         UrlRead::Failed(why) => return Pass::Failed(why),
         UrlRead::Url(url) => url,
     };
-    link.send_replace(LiveLink::Connecting);
+    sink.publisher.publish(LiveLink::Connecting);
     let ticket = match io.new_ticket() {
         Ok(ticket) => ticket,
         Err(why) => return Pass::Failed(why),
@@ -368,7 +453,7 @@ async fn pass(
     match io.mint(ticket.hash()).await {
         Ok(Minted::Done) => {}
         Ok(Minted::NotABox) => {
-            link.send_replace(LiveLink::Unusable(
+            sink.publisher.publish(LiveLink::Unusable(
                 "this machine is not a registered box".to_owned(),
             ));
             return Pass::Park;
@@ -381,12 +466,40 @@ async fn pass(
     };
     drop(ticket);
     let since = Instant::now();
-    link.send_replace(LiveLink::Up { since });
-    if tx.send(LiveHeard::Up).is_err() {
+    sink.publisher.publish(LiveLink::Up { since });
+    if !sink.send(LiveHeard::Up) {
         return Pass::Quit;
     }
     let reason = loop {
-        let heard = match stream.next_frame().await {
+        let frame = tokio::select! {
+            frame = stream.next_frame() => frame,
+            // The setting was written (or the slot nudged): a session to a URL that is off,
+            // unusable or no longer the one set ends now, with no backoff.
+            () = nudge.notified() => {
+                match io.relay_url().await {
+                    UrlRead::Url(now) if now == url => continue,
+                    UrlRead::Off => {
+                        sink.publisher.publish(LiveLink::Off);
+                        return Pass::Park;
+                    }
+                    UrlRead::Unusable(why) => {
+                        sink.publisher.publish(LiveLink::Unusable(why));
+                        return Pass::Park;
+                    }
+                    UrlRead::Url(_) => return Pass::Restart,
+                    // The setting could not be read: the session is not the reason to end it.
+                    UrlRead::Failed(_) => continue,
+                }
+            }
+            // A lag remembered while the queue was full: say so once there is room.
+            permit = sink.tx.reserve(), if sink.lagged => {
+                let Ok(permit) = permit else { return Pass::Quit };
+                permit.send(LiveHeard::Lagged(0));
+                sink.lagged = false;
+                continue;
+            }
+        };
+        let heard = match frame {
             None => break "the live relay closed the connection".to_owned(),
             Some(Err(err)) => break err.to_string(),
             Some(Ok(LiveServerFrame::Event(LiveEvent::Delta(delta)))) => LiveHeard::Delta(delta),
@@ -394,7 +507,7 @@ async fn pass(
             Some(Ok(LiveServerFrame::Lagged { missed })) => LiveHeard::Lagged(missed),
             Some(Ok(LiveServerFrame::Hello { .. } | LiveServerFrame::Pong { .. })) => continue,
         };
-        if tx.send(heard).is_err() {
+        if !sink.send(heard) {
             return Pass::Quit;
         }
     };
@@ -412,44 +525,60 @@ pub struct LiveSlot {
     link_tx: Arc<watch::Sender<LiveLink>>,
     link: watch::Receiver<LiveLink>,
     nudge: Arc<Notify>,
+    /// Raised by every start and stop; a task publishes only while its own is the current one.
+    generation: Arc<AtomicU64>,
 }
 
 impl LiveSlot {
-    /// An idle slot: [`LiveLink::Off`].
+    /// An idle slot: [`LiveLink::Stopped`].
     #[must_use]
     pub fn new() -> Self {
-        let (link_tx, link) = watch::channel(LiveLink::Off);
+        let (link_tx, link) = watch::channel(LiveLink::Stopped);
         Self {
             task: None,
             link_tx: Arc::new(link_tx),
             link,
             nudge: Arc::new(Notify::new()),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// (Re)starts the task over `pg`, forwarding on `tx`; stops the previous one.
-    pub fn start(&mut self, pg: PgStore, tx: mpsc::UnboundedSender<LiveHeard>) {
+    pub fn start(&mut self, pg: PgStore, tx: mpsc::Sender<LiveHeard>) {
         self.start_with(Arc::new(PgLiveIo::new(pg)), tx);
     }
 
     /// [`Self::start`] over any [`LiveRelayIo`].
-    pub fn start_with(&mut self, io: Arc<dyn LiveRelayIo>, tx: mpsc::UnboundedSender<LiveHeard>) {
+    pub fn start_with(&mut self, io: Arc<dyn LiveRelayIo>, tx: mpsc::Sender<LiveHeard>) {
+        // `stop` raises the generation: whatever an older task still publishes is refused.
         self.stop();
-        self.link_tx.send_replace(LiveLink::Connecting);
+        let publisher = self.publisher();
+        publisher.publish(LiveLink::Connecting);
         self.task = Some(tokio::spawn(run_live(
             io,
             tx,
-            Arc::clone(&self.link_tx),
+            publisher,
             Arc::clone(&self.nudge),
         )));
     }
 
-    /// Aborts the task, if one runs, and reads [`LiveLink::Off`] again.
+    /// Aborts the task, if one runs, and reads [`LiveLink::Stopped`].
     pub fn stop(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        self.link_tx.send_replace(LiveLink::Off);
+        self.link_tx.send_replace(LiveLink::Stopped);
+    }
+
+    /// The publisher of the current generation.
+    #[must_use]
+    pub fn publisher(&self) -> Publisher {
+        Publisher {
+            link: Arc::clone(&self.link_tx),
+            generation: Arc::clone(&self.generation),
+            mine: self.generation.load(Ordering::SeqCst),
+        }
     }
 
     /// Whether a task runs.
@@ -464,7 +593,8 @@ impl LiveSlot {
         self.link.clone()
     }
 
-    /// Cuts the task's current wait short (the setting was just written).
+    /// Cuts the task's current wait short, and has an open session read the URL again (the
+    /// setting was just written).
     #[must_use]
     pub fn nudge(&self) -> Arc<Notify> {
         Arc::clone(&self.nudge)

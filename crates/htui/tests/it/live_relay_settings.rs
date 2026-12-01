@@ -303,6 +303,7 @@ fn every_link_state_has_a_status_line() {
     let (now, wall) = moment();
     let cases = [
         (LiveLink::Off, "off \u{2014} no URL set"),
+        (LiveLink::Stopped, "stopped \u{2014} the store is offline"),
         (
             LiveLink::Unusable("this machine is not a registered box".to_owned()),
             "unusable: this machine is not a registered box",
@@ -320,6 +321,32 @@ fn every_link_state_has_a_status_line() {
     for (link, want) in cases {
         assert_eq!(status_line(&link, now, wall), want);
     }
+}
+
+/// F2 M2: the relay's link moving on its own reaches an open section: the status row follows, and
+/// the URL row, the token and a half-typed edit stay as they were.
+#[tokio::test]
+async fn an_unasked_link_update_moves_only_the_status() {
+    let (bench, mut section) = bench_with(snapshot(Some(URL), LiveLink::Connecting)).await;
+    let frame = flattened(&bench.render_section(&section, 100));
+    assert!(frame.contains("connecting"), "{frame}");
+    bench.reply(&mut section, &StoreReply::LiveLink(LiveLink::Stopped));
+    let frame = flattened(&bench.render_section(&section, 100));
+    assert!(frame.contains("stopped"), "{frame}");
+    assert!(!frame.contains("connecting"), "{frame}");
+    assert!(frame.contains(URL), "the URL row is kept: {frame}");
+    assert!(sent_by(&bench).is_empty(), "a push is not asked back");
+
+    // A write in flight keeps its attribution: the push is not its answer.
+    bench.key(&mut section, "c");
+    let _ = sent_by(&bench);
+    bench.reply(&mut section, &StoreReply::LiveLink(LiveLink::Connecting));
+    bench.reply(
+        &mut section,
+        &StoreReply::LiveRelay(snapshot(None, LiveLink::Off)),
+    );
+    let frame = flattened(&bench.render_section(&section, 100));
+    assert!(frame.contains("cleared"), "{frame}");
 }
 
 /// A failed read is the outage, a failed write reads the row again, and `r` re-reads.

@@ -387,7 +387,7 @@ impl Stack {
 
 /// The TUI's relay task over `store`'s DSN, with the URL row written.
 struct Tui {
-    heard: mpsc::UnboundedReceiver<LiveHeard>,
+    heard: mpsc::Receiver<LiveHeard>,
     link: watch::Receiver<LiveLink>,
     task: JoinHandle<()>,
 }
@@ -400,12 +400,12 @@ impl Tui {
             .await
             .expect("the URL row is written");
         assert!(matches!(written, CasOutcome::Applied(_)), "{written:?}");
-        let (tx, heard) = mpsc::unbounded_channel();
-        let (link_tx, link) = watch::channel(LiveLink::Off);
+        let (tx, heard) = mpsc::channel(htui::live_relay::LIVE_QUEUE);
+        let (publisher, link) = htui::live_relay::Publisher::standalone(LiveLink::Off);
         let task = tokio::spawn(run_live(
             Arc::new(PgLiveIo::new(store.clone())),
             tx,
-            Arc::new(link_tx),
+            publisher,
             Arc::new(Notify::new()),
         ));
         Self { heard, link, task }
@@ -603,8 +603,23 @@ async fn a_permission_request_is_pushed() {
 
 /// An unknown ticket, a redeemed one used twice and one minted with a zero TTL are all refused,
 /// and no error says the ticket.
-#[tokio::test(flavor = "multi_thread")]
+///
+/// Everything logged at `trace` while it runs is captured by a subscriber scoped to this thread,
+/// and no ticket is in it: the runtime is the current-thread one, so the server's tasks and this
+/// test share that thread.
+#[tokio::test]
 async fn bad_replayed_and_expired_tickets_are_refused() {
+    let logged = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let _capture = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer({
+                let logged = Arc::clone(&logged);
+                move || CaptureWriter(Arc::clone(&logged))
+            })
+            .finish(),
+    );
     let Some(stack) = Stack::new(None).await else {
         return;
     };
@@ -617,7 +632,6 @@ async fn bad_replayed_and_expired_tickets_are_refused() {
     let first = connect_live(&stack.base, &reused, CONNECT).await;
     assert!(first.is_ok(), "a fresh ticket redeems once: {first:?}");
     drop(first);
-    drop(good);
 
     for (name, ticket) in [
         ("unknown", &unknown),
@@ -635,6 +649,26 @@ async fn bad_replayed_and_expired_tickets_are_refused() {
     }
 
     stack.finish().await;
+    let logs = String::from_utf8_lossy(&logged.lock().expect("the capture")).into_owned();
+    assert!(!logs.is_empty(), "the capture saw the run's own logs");
+    for ticket in [&unknown, &reused, &expired, &good] {
+        assert!(!logs.contains(ticket.as_str()), "a ticket was logged");
+    }
+    assert!(!logs.contains("htui_lt_"), "a ticket was logged");
+}
+
+/// A log writer into a shared buffer, for a test's scoped subscriber.
+struct CaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the capture").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A ticket minted in another database is not known to this server.

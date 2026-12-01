@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// The least time between two pushes of the relay's link to Settings (MOD-47 M4 F2 M2): a link
+/// that flaps cannot flood the UI, and the push after the pause carries the latest state.
+pub const LIVE_LINK_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Spawns the worker. The `Backend` moves in and no other task can reach it afterwards (plan D4).
 ///
 /// The loop is a `select!` over three sources — the UI's requests, the connect task's
@@ -291,12 +295,28 @@ pub fn spawn_with_runtimes(
 /// needs the loop over a fake index (MOD-64 review 5).
 pub(crate) fn spawn_with_concepts(
     started: Started,
+    rx: mpsc::UnboundedReceiver<RequestEnvelope>,
+    tx: mpsc::UnboundedSender<ReplyEnvelope>,
+    runtime: AgentRuntime,
+    runs: RunRuntime,
+    concepts: ConceptsRuntime,
+    tools: Option<Arc<htui_mcp::McpHost<Backend>>>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_with_live(started, rx, tx, runtime, runs, concepts, tools, None)
+}
+
+/// [`spawn_with_concepts`] with the live relay's collaborators chosen too (MOD-47 M4 F2): a test
+/// runs the loop's relay arm over a fake [`LiveRelayIo`]; `None` is the server's database.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_with_live(
+    started: Started,
     mut rx: mpsc::UnboundedReceiver<RequestEnvelope>,
     tx: mpsc::UnboundedSender<ReplyEnvelope>,
     mut runtime: AgentRuntime,
     mut runs: RunRuntime,
     mut concepts: ConceptsRuntime,
     tools: Option<Arc<htui_mcp::McpHost<Backend>>>,
+    live_io: Option<Arc<dyn LiveRelayIo>>,
 ) -> tokio::task::JoinHandle<()> {
     let Started {
         mut backend,
@@ -322,8 +342,17 @@ pub(crate) fn spawn_with_concepts(
         // steps. The slot keeps the sender, so `hints_rx` never closes while the loop lives.
         let (hints_tx, mut hints_rx) = mpsc::unbounded_channel();
         // MOD-47 M4 D10: the live relay's channel, held by the same slot.
-        let (live_tx, mut live_rx) = mpsc::unbounded_channel();
-        let mut listener = HintSlot::new(hints, hints_tx, live_tx);
+        // Bounded, and the relay never waits on it: a delta that finds it full is dropped and
+        // the loop catches up from Postgres instead (F2 L3).
+        let (live_tx, mut live_rx) = mpsc::channel(crate::live_relay::LIVE_QUEUE);
+        let mut listener = HintSlot::new(hints, hints_tx, live_tx).with_live_io(live_io);
+        // MOD-47 M4 F2 M2: the relay's link, pushed to whoever last asked Settings > Live relay
+        // (origin and seq of that request), at most once per `LIVE_LINK_EVERY`.
+        let mut live_link = listener.live_link();
+        live_link.borrow_and_update();
+        let mut live_watch: Option<(Origin, Seq)> = None;
+        let mut live_link_due: Option<tokio::time::Instant> = None;
+        let mut live_link_sent = tokio::time::Instant::now() - LIVE_LINK_EVERY;
         let mut gate = HintGate::default();
         let mut followers = Followers::default();
         // The last `Heard::Lost` sentence, so a listener that keeps failing the same way warns
@@ -772,6 +801,10 @@ pub(crate) fn spawn_with_concepts(
                             if other.changes_qdrant_url() {
                                 concepts.url_changed();
                             }
+                            // F2 M2: this origin is the one the relay's link is pushed to.
+                            if other.is_live_relay() {
+                                live_watch = Some((envelope.origin.clone(), envelope.seq));
+                            }
                             match served {
                                 Ok(reply) => stamp_live_link(&listener, other, reply),
                                 Err(err) => failed_for(other, &err),
@@ -852,6 +885,28 @@ pub(crate) fn spawn_with_concepts(
                         &tx,
                     )
                     .await;
+                }
+
+                // F2 M2: the relay's link moved; the push waits out the throttle, and carries
+                // the link as it stands when it goes.
+                Ok(()) = live_link.changed(), if live_watch.is_some() => {
+                    live_link.borrow_and_update();
+                    if live_link_due.is_none() {
+                        live_link_due = Some(
+                            (live_link_sent + LIVE_LINK_EVERY).max(tokio::time::Instant::now()),
+                        );
+                    }
+                }
+                () = hint_deadline(live_link_due) => {
+                    live_link_due = None;
+                    live_link_sent = tokio::time::Instant::now();
+                    if let Some((origin, seq)) = &live_watch {
+                        let _ = tx.send(ReplyEnvelope {
+                            seq: *seq,
+                            origin: origin.clone(),
+                            reply: StoreReply::LiveLink(live_link.borrow().clone()),
+                        });
+                    }
                 }
 
                 // MOD-43 M2 P7: the throttle's trailing edge.

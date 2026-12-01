@@ -879,11 +879,10 @@ mod tests {
         use tracing_subscriber::Layer as _;
         use tracing_subscriber::layer::SubscriberExt as _;
         let buffer = LogBuffer::new();
-        let subscriber = tracing_subscriber::registry().with(
-            MemoryLayer::new(buffer.clone()).with_filter(super::without_handshake_records(
-                tracing_subscriber::EnvFilter::new("trace"),
-            )),
-        );
+        let subscriber =
+            tracing_subscriber::registry().with(MemoryLayer::new(buffer.clone()).with_filter(
+                super::without_handshake_records(tracing_subscriber::EnvFilter::new("trace")),
+            ));
         tracing::subscriber::with_default(subscriber, || {
             tracing::trace!(target: "tungstenite::handshake::client", "Request: secret");
             tracing::trace!(target: "tungstenite::protocol", "frame");

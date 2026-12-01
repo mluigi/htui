@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use htui_core::model::{LiveDelta, LiveRelayUrl, PermissionId, RunId};
@@ -16,7 +16,8 @@ use tokio::time::Instant;
 use super::*;
 use crate::follow::{Follower, Followers, HintGate};
 use crate::live_relay::{
-    IoFuture, LiveHeard, LiveLink, LiveRelayIo, LiveSlot, LiveStream, Minted, UrlRead, run_live,
+    IoFuture, LIVE_QUEUE, LiveHeard, LiveLink, LiveRelayIo, LiveSlot, LiveStream, Minted,
+    Publisher, UrlRead, run_live,
 };
 
 /// One scripted connect: a refusal, or a session that serves `frames` and then stays open for
@@ -26,6 +27,14 @@ type Script = Result<(Vec<LiveServerFrame>, Duration), LiveConnectError>;
 struct FakeStream {
     frames: VecDeque<LiveServerFrame>,
     hold: Duration,
+    /// The fake's count of streams not yet dropped.
+    open: Arc<AtomicUsize>,
+}
+
+impl Drop for FakeStream {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl LiveStream for FakeStream {
@@ -48,6 +57,10 @@ struct Fake {
     script: Mutex<VecDeque<Script>>,
     /// The hash of every ticket it was asked to store, in order.
     minted: Mutex<Vec<String>>,
+    /// Every raw ticket it handed out: none may be in anything printed.
+    raw: Mutex<Vec<String>>,
+    /// Streams it opened that are still alive.
+    open: Arc<AtomicUsize>,
     /// When, and with which ticket's hash, every connect was made.
     connects: Mutex<Vec<(Instant, String)>>,
     jitter: f64,
@@ -61,6 +74,8 @@ impl Fake {
             mint: Mutex::new(Ok(Minted::Done)),
             script: Mutex::new(VecDeque::new()),
             minted: Mutex::new(Vec::new()),
+            raw: Mutex::new(Vec::new()),
+            open: Arc::new(AtomicUsize::new(0)),
             connects: Mutex::new(Vec::new()),
             jitter: 0.0,
         })
@@ -117,7 +132,12 @@ impl LiveRelayIo for Fake {
         if self.ticket_fails.load(Ordering::SeqCst) {
             return Err("the OS random bytes could not be read".to_owned());
         }
-        htui_server::crypto::generate_live_ticket().map_err(|err| err.to_string())
+        let ticket = htui_server::crypto::generate_live_ticket().map_err(|err| err.to_string())?;
+        self.raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ticket.as_str().to_owned());
+        Ok(ticket)
     }
 
     fn mint(&self, ticket_hash: String) -> IoFuture<'_, Result<Minted, String>> {
@@ -149,14 +169,19 @@ impl LiveRelayIo for Fake {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front();
+        let open = Arc::clone(&self.open);
         Box::pin(async move {
             match step {
                 None => Err(LiveConnectError::Transport("connection refused".to_owned())),
                 Some(Err(err)) => Err(err),
-                Some(Ok((frames, hold))) => Ok(Box::new(FakeStream {
-                    frames: frames.into(),
-                    hold,
-                }) as Box<dyn LiveStream>),
+                Some(Ok((frames, hold))) => {
+                    open.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(FakeStream {
+                        frames: frames.into(),
+                        hold,
+                        open,
+                    }) as Box<dyn LiveStream>)
+                }
             }
         })
     }
@@ -167,22 +192,22 @@ impl LiveRelayIo for Fake {
 }
 
 struct Running {
-    rx: mpsc::UnboundedReceiver<LiveHeard>,
+    rx: mpsc::Receiver<LiveHeard>,
     link: watch::Receiver<LiveLink>,
     nudge: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 
 fn launch(io: &Arc<Fake>) -> Running {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let (link_tx, link) = watch::channel(LiveLink::Off);
+    launch_with(io, LIVE_QUEUE)
+}
+
+/// [`launch`] over a queue of `room` messages.
+fn launch_with(io: &Arc<Fake>, room: usize) -> Running {
+    let (tx, rx) = mpsc::channel(room);
+    let (publisher, link) = Publisher::standalone(LiveLink::Off);
     let nudge = Arc::new(Notify::new());
-    let task = tokio::spawn(run_live(
-        io.clone(),
-        tx,
-        Arc::new(link_tx),
-        Arc::clone(&nudge),
-    ));
+    let task = tokio::spawn(run_live(io.clone(), tx, publisher, Arc::clone(&nudge)));
     Running {
         rx,
         link,
@@ -359,7 +384,7 @@ async fn a_nudge_cuts_the_wait() {
 #[tokio::test(start_paused = true)]
 async fn stop_ends_the_task() {
     let io = Fake::usable();
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = mpsc::channel(LIVE_QUEUE);
     let mut slot = LiveSlot::new();
     let link = slot.link();
     slot.start_with(io.clone(), tx);
@@ -375,7 +400,7 @@ async fn stop_ends_the_task() {
         seen,
         "nothing connects after a stop"
     );
-    assert_eq!(*link.borrow(), LiveLink::Off);
+    assert_eq!(*link.borrow(), LiveLink::Stopped);
 }
 
 #[tokio::test(start_paused = true)]
@@ -419,14 +444,13 @@ async fn the_task_ends_when_the_loop_is_gone() {
 async fn debug_of_every_relay_type_holds_no_ticket() {
     let io = Fake::usable();
     let ticket = htui_server::crypto::generate_live_ticket().expect("a ticket");
-    let raw = ticket.as_str().to_owned();
     let mut shown = format!("{ticket:?}");
     let step = ids::STEP_R2_PRD;
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = mpsc::channel(LIVE_QUEUE);
     let mut slot = LiveSlot::new();
     slot.start_with(io.clone(), tx);
     settle(5).await;
-    shown += &format!("{slot:?} {:?}", slot.link().borrow());
+    shown += &format!("{slot:?} {:?} {:?}", slot.link().borrow(), slot.publisher());
     shown += &format!(
         "{:?}",
         LiveHeard::Down(LiveConnectError::Unauthorized.to_string())
@@ -434,10 +458,13 @@ async fn debug_of_every_relay_type_holds_no_ticket() {
     shown += &format!("{:?}", LiveHeard::Delta(delta(step, "x")));
     shown += &format!("{:?}", LiveHeard::Permission(permission(step)));
     shown += &format!("{:?}", LiveConnectError::Transport("boom".to_owned()));
-    for hash in io.minted() {
-        assert!(!shown.contains(&hash));
+    // The tickets the relay really minted, raw: none is in any relay type's Debug.
+    let raw = io.raw.lock().expect("lock").clone();
+    assert!(raw.len() >= 2, "the relay minted tickets: {}", raw.len());
+    shown += &format!("{:?}", ticket.as_str().len());
+    for raw in &raw {
+        assert!(!shown.contains(raw.as_str()), "a raw ticket is printed");
     }
-    assert!(!shown.contains(&raw), "{shown}");
     assert!(!shown.contains("htui_lt_"), "{shown}");
     slot.stop();
 }
@@ -692,4 +719,287 @@ async fn the_hint_listener_is_unaffected_by_a_dead_relay() {
         "{frame:?}"
     );
     relay.task.abort();
+}
+
+// ---- F2: an open session, a full queue, a stale task, and the loop's relay arm ----
+
+fn other_url() -> UrlRead {
+    UrlRead::Url(LiveRelayUrl::parse("https://other.example:7433").expect("a usable URL"))
+}
+
+/// M1: a session that is up ends when the URL is cleared and the slot is nudged: the stream is
+/// dropped, the link reads off, and nothing is said to the loop but the `Up` it already heard.
+#[tokio::test(start_paused = true)]
+async fn clearing_the_url_ends_an_open_session() {
+    let io = Fake::usable();
+    io.script([Ok((Vec::new(), Duration::from_secs(3600)))]);
+    let mut run = launch(&io);
+    settle(2).await;
+    assert!(matches!(*run.link.borrow(), LiveLink::Up { .. }));
+    assert_eq!(io.open.load(Ordering::SeqCst), 1);
+    *io.url.lock().expect("lock") = UrlRead::Off;
+    run.nudge.notify_one();
+    settle(1).await;
+    assert_eq!(*run.link.borrow(), LiveLink::Off);
+    assert_eq!(io.open.load(Ordering::SeqCst), 0, "the stream is dropped");
+    settle(30).await;
+    assert_eq!(io.connect_times().len(), 1, "nothing connects while off");
+    let mut heard = Vec::new();
+    while let Ok(item) = run.rx.try_recv() {
+        heard.push(item);
+    }
+    assert_eq!(heard, [LiveHeard::Up]);
+    run.task.abort();
+}
+
+/// M1: a nudge that finds the same URL leaves the session alone; another URL ends it and
+/// connects again at once, with no backoff and no `Down`.
+#[tokio::test(start_paused = true)]
+async fn a_nudge_keeps_the_same_url_and_follows_another() {
+    let io = Fake::usable();
+    io.script([
+        Ok((Vec::new(), Duration::from_secs(3600))),
+        Ok((Vec::new(), Duration::from_secs(3600))),
+    ]);
+    let mut run = launch(&io);
+    settle(2).await;
+    run.nudge.notify_one();
+    settle(1).await;
+    assert_eq!(io.connect_times().len(), 1, "the same URL is kept");
+    assert_eq!(io.open.load(Ordering::SeqCst), 1);
+
+    *io.url.lock().expect("lock") = other_url();
+    run.nudge.notify_one();
+    settle(1).await;
+    assert_eq!(io.connect_times().len(), 2, "another URL connects again");
+    assert_eq!(io.open.load(Ordering::SeqCst), 1, "the old stream is gone");
+    assert!(matches!(*run.link.borrow(), LiveLink::Up { .. }));
+    let mut heard = Vec::new();
+    while let Ok(item) = run.rx.try_recv() {
+        heard.push(item);
+    }
+    assert_eq!(heard, [LiveHeard::Up, LiveHeard::Up], "no Down in between");
+    run.task.abort();
+}
+
+fn burst(step: StepId, count: usize) -> Vec<LiveServerFrame> {
+    (0..count)
+        .map(|n| LiveServerFrame::Event(LiveEvent::Delta(delta(step, &n.to_string()))))
+        .collect()
+}
+
+/// L3: a queue nobody reads never blocks the relay: its session still answers a nudge.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_never_blocks_the_relay() {
+    let io = Fake::usable();
+    io.script([Ok((burst(ids::STEP_R2_PRD, 20), Duration::from_secs(3600)))]);
+    let run = launch_with(&io, 4);
+    settle(2).await;
+    assert!(matches!(*run.link.borrow(), LiveLink::Up { .. }));
+    *io.url.lock().expect("lock") = UrlRead::Off;
+    run.nudge.notify_one();
+    settle(1).await;
+    assert_eq!(*run.link.borrow(), LiveLink::Off);
+    assert_eq!(io.open.load(Ordering::SeqCst), 0);
+    run.task.abort();
+}
+
+/// L3: what does not fit is dropped, and once there is room one `Lagged` follows, so the loop
+/// reads Postgres instead of trusting a stream with holes.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_drops_deltas_and_one_lag_follows() {
+    let io = Fake::usable();
+    io.script([Ok((burst(ids::STEP_R2_PRD, 20), Duration::from_secs(3600)))]);
+    let mut run = launch_with(&io, 4);
+    settle(2).await;
+    let mut first = Vec::new();
+    while let Ok(item) = run.rx.try_recv() {
+        first.push(item);
+    }
+    assert_eq!(first.len(), 4, "the queue held four: {first:?}");
+    assert_eq!(first[0], LiveHeard::Up);
+    assert!(first[1..].iter().all(|h| matches!(h, LiveHeard::Delta(_))));
+    settle(1).await;
+    assert_eq!(run.rx.try_recv(), Ok(LiveHeard::Lagged(0)));
+    settle(5).await;
+    assert!(run.rx.try_recv().is_err(), "one lag, not one per drop");
+    run.task.abort();
+}
+
+/// L2: a task of an older generation publishes nothing once the slot was stopped or started again.
+#[tokio::test(start_paused = true)]
+async fn a_stale_task_cannot_publish_after_stop_or_restart() {
+    let io = Fake::usable();
+    let (tx, _rx) = mpsc::channel(LIVE_QUEUE);
+    let mut slot = LiveSlot::new();
+    let link = slot.link();
+    assert_eq!(*link.borrow(), LiveLink::Stopped);
+    slot.start_with(io.clone(), tx.clone());
+    let old = slot.publisher();
+    slot.stop();
+    old.publish(LiveLink::Up {
+        since: Instant::now(),
+    });
+    assert_eq!(*link.borrow(), LiveLink::Stopped, "after a stop");
+    slot.start_with(io.clone(), tx);
+    old.publish(LiveLink::Up {
+        since: Instant::now(),
+    });
+    assert_eq!(*link.borrow(), LiveLink::Connecting, "after a restart");
+    slot.publisher().publish(LiveLink::Up {
+        since: Instant::now(),
+    });
+    assert!(matches!(*link.borrow(), LiveLink::Up { .. }), "the new one");
+    slot.stop();
+}
+
+/// An open session's frames, from the test.
+struct ChanStream(mpsc::UnboundedReceiver<LiveServerFrame>);
+
+impl LiveStream for ChanStream {
+    fn next_frame(&mut self) -> IoFuture<'_, Option<Result<LiveServerFrame, LiveConnectError>>> {
+        Box::pin(async move { self.0.recv().await.map(Ok) })
+    }
+}
+
+/// A fake relay I/O with a usable URL whose one connect opens a `ChanStream`.
+struct ChanIo {
+    frames: Mutex<Option<mpsc::UnboundedReceiver<LiveServerFrame>>>,
+}
+
+impl LiveRelayIo for ChanIo {
+    fn relay_url(&self) -> IoFuture<'_, UrlRead> {
+        Box::pin(async {
+            UrlRead::Url(LiveRelayUrl::parse("https://relay.example:7433").expect("a URL"))
+        })
+    }
+
+    fn new_ticket(&self) -> Result<LiveTicket, String> {
+        htui_server::crypto::generate_live_ticket().map_err(|err| err.to_string())
+    }
+
+    fn mint(&self, _ticket_hash: String) -> IoFuture<'_, Result<Minted, String>> {
+        Box::pin(async { Ok(Minted::Done) })
+    }
+
+    fn connect<'a>(
+        &'a self,
+        _url: &'a LiveRelayUrl,
+        _ticket: &'a LiveTicket,
+    ) -> IoFuture<'a, Result<Box<dyn LiveStream>, LiveConnectError>> {
+        let frames = self
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        Box::pin(async move {
+            match frames {
+                Some(rx) => Ok(Box::new(ChanStream(rx)) as Box<dyn LiveStream>),
+                None => Err(LiveConnectError::Transport("connection refused".to_owned())),
+            }
+        })
+    }
+
+    fn jitter(&self, _attempt: u32) -> f64 {
+        0.0
+    }
+}
+
+/// The next reply `pick` takes, within ten seconds.
+async fn reply_where<T>(
+    rx: &mut mpsc::UnboundedReceiver<ReplyEnvelope>,
+    what: &str,
+    mut pick: impl FnMut(&ReplyEnvelope) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: nothing within ten seconds"))
+            .expect("the loop answers");
+        if let Some(found) = pick(&reply) {
+            return found;
+        }
+    }
+}
+
+/// L6 and M2 through the real loop: a delta the relay hears reaches the replay that follows its
+/// step, as `StepLive`; and the relay's link, up and then down, is pushed unasked to the origin
+/// of the last Settings > Live relay request, at that request's seq.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_loop_serves_the_relay_arm_and_pushes_its_link() {
+    let Some((_db, backend, _root)) = online().await else {
+        return;
+    };
+    let (frames_tx, frames_rx) = mpsc::unbounded_channel();
+    let io = Arc::new(ChanIo {
+        frames: Mutex::new(Some(frames_rx)),
+    });
+    let mut started = Started::detached(backend);
+    started.reconnect = None;
+    started.hints = true;
+    let (requests, requests_rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let worker = spawn_with_live(
+        started,
+        requests_rx,
+        tx,
+        AgentRuntime::new(htui_agent::registry::DriverFactory::new()),
+        runs(),
+        ConceptsRuntime::production(),
+        None,
+        Some(io),
+    );
+    let settings = Origin::Tab(crate::ui::tabs::settings::SettingsTab::ID);
+    let chat = Origin::Tab(crate::ui::tabs::chat::ChatTab::ID);
+    let step = ids::STEP_R2_PRD;
+
+    requests
+        .send(RequestEnvelope {
+            seq: 1,
+            origin: settings.clone(),
+            request: StoreRequest::LiveRelayInfo,
+        })
+        .expect("the loop is alive");
+    reply_where(&mut rx, "the relay's link comes up", |r| {
+        (r.seq == 1
+            && r.origin == settings
+            && matches!(&r.reply, StoreReply::LiveLink(LiveLink::Up { .. })))
+        .then_some(())
+    })
+    .await;
+
+    requests
+        .send(RequestEnvelope {
+            seq: 2,
+            origin: chat.clone(),
+            request: StoreRequest::StepEvents(step),
+        })
+        .expect("the loop is alive");
+    reply_where(&mut rx, "the replay is followed", |r| {
+        (r.seq == 2 && matches!(&r.reply, StoreReply::StepTail { live: true, .. })).then_some(())
+    })
+    .await;
+    frames_tx
+        .send(LiveServerFrame::Event(LiveEvent::Delta(delta(
+            step, "hello",
+        ))))
+        .expect("the session is open");
+    reply_where(&mut rx, "the delta reaches the replay", |r| {
+        (r.seq == 2
+            && r.origin == chat
+            && matches!(&r.reply, StoreReply::StepLive { delta, .. } if delta.text == "hello"))
+        .then_some(())
+    })
+    .await;
+
+    drop(frames_tx);
+    reply_where(&mut rx, "the link going down is pushed", |r| {
+        (r.seq == 1
+            && r.origin == settings
+            && matches!(&r.reply, StoreReply::LiveLink(LiveLink::Down { .. })))
+        .then_some(())
+    })
+    .await;
+    worker.abort();
 }

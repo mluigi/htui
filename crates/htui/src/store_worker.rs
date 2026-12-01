@@ -78,7 +78,7 @@ use crate::follow::{FOLLOW_POLL, Follower, Followers, HintBatch, HintGate};
 use crate::hand_written::{self, DocumentFormContext, HandText};
 use crate::hierarchy::{self, HierarchySnapshot, InferReport, MirrorAfterDelete, ScopeWrite};
 use crate::item_writes::{self, ItemDivergence, ItemFormContext, ItemWrite};
-use crate::live_relay::{LiveHeard, LiveLink, LiveSlot};
+use crate::live_relay::{LiveHeard, LiveLink, LiveRelayIo, LiveSlot, PgLiveIo};
 use crate::memory::{self, MemoryDetail, MemoryWrite};
 use crate::owner_documents::{self, DocumentOwner};
 use crate::persona_import::PersonaImports;
@@ -1399,7 +1399,6 @@ impl htui_orch::tools::ToolHost for SharedToolHost {
 
 /// The hint listener's slot (MOD-43 M2 P7): whether this worker keeps one (`Started::hints`), the
 /// sender it forwards on, and the task while one runs.
-#[derive(Debug)]
 struct HintSlot {
     /// `Started::hints`: `false` under `--demo` and the tests over a fixed backend.
     enabled: bool,
@@ -1410,14 +1409,27 @@ struct HintSlot {
     /// MOD-47 M4 D10: the live relay's task, started and stopped with the listener.
     live: LiveSlot,
     /// The loop's end of the relay's channel; held here so the loop's receiver never closes.
-    live_tx: mpsc::UnboundedSender<LiveHeard>,
+    live_tx: mpsc::Sender<LiveHeard>,
+    /// The relay's collaborators when a test brings its own; the production slot builds
+    /// [`PgLiveIo`] over the backend's server.
+    live_io: Option<Arc<dyn LiveRelayIo>>,
+}
+
+impl std::fmt::Debug for HintSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HintSlot")
+            .field("enabled", &self.enabled)
+            .field("listening", &self.task.is_some())
+            .field("live", &self.live)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HintSlot {
     fn new(
         enabled: bool,
         tx: mpsc::UnboundedSender<Heard>,
-        live_tx: mpsc::UnboundedSender<LiveHeard>,
+        live_tx: mpsc::Sender<LiveHeard>,
     ) -> Self {
         Self {
             enabled,
@@ -1425,7 +1437,14 @@ impl HintSlot {
             task: None,
             live: LiveSlot::new(),
             live_tx,
+            live_io: None,
         }
+    }
+
+    /// The relay task runs over `io` instead of the server's database (a test's seam).
+    fn with_live_io(mut self, io: Option<Arc<dyn LiveRelayIo>>) -> Self {
+        self.live_io = io;
+        self
     }
 
     /// Where the live relay stands, for Settings > Live relay (MOD-47 M4 D10).
@@ -1451,18 +1470,18 @@ impl HintSlot {
                 hints::HINT_PROBE,
             )));
             // MOD-47 M4 D10: the relay lives and dies with the listener.
-            self.live.start(pg.clone(), self.live_tx.clone());
+            let io = self
+                .live_io
+                .clone()
+                .unwrap_or_else(|| Arc::new(PgLiveIo::new(pg.clone())));
+            self.live.start_with(io, self.live_tx.clone());
         }
     }
 
     /// A slot that never starts a listener, for the tests that call `go_offline` directly.
     #[cfg(test)]
     fn off() -> Self {
-        Self::new(
-            false,
-            mpsc::unbounded_channel().0,
-            mpsc::unbounded_channel().0,
-        )
+        Self::new(false, mpsc::unbounded_channel().0, mpsc::channel(1).0)
     }
 
     /// Aborts the listener, if one runs. Its `LISTEN` connection closes with its pool.

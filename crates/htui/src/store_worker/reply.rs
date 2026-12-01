@@ -371,6 +371,9 @@ pub enum StoreReply {
     /// A relay URL compare-and-set found the row changed: the snapshot now, so the section takes
     /// the new token from it (MOD-47 M4 D9).
     LiveRelayStale(Box<crate::live_relay_settings::LiveRelaySnapshot>),
+    /// MOD-47 M4 F2 M2: where the relay stands now, unasked, at the `(origin, seq)` of the last
+    /// Settings > Live relay request. Only the link changes: the section keeps its URL and token.
+    LiveLink(LiveLink),
     /// The answer to [`StoreRequest::ProbeQdrant`] (MOD-160 D9): what a model-free look at this
     /// process's Qdrant says. `None` when nothing was probed: offline, no concepts runtime (the
     /// harness), or `--demo`. Carries no key: each sentence is a settings or a probe sentence.
