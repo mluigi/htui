@@ -228,6 +228,14 @@ async fn serve_enrolled(
     late.bind(runtime.run_starter(remote.clone()));
     relay.bind(runtime.turn_relayer(remote.clone()));
 
+    // The TUI cannot reach this box, so it probes itself (MOD-47 M3 D5).
+    let probe_stop = tokio_util::sync::CancellationToken::new();
+    let probe_task = crate::enrolled_probe::spawn_probe_loop(
+        remote.clone(),
+        crate::enrolled_probe::ENROLLED_PROBE_EVERY,
+        probe_stop.clone(),
+    );
+
     let revoked = remote.revoked_token();
     let revoked_check = revoked.clone();
     let stop_signal = async move {
@@ -250,6 +258,8 @@ async fn serve_enrolled(
         stop_signal,
     )
     .await;
+    probe_stop.cancel();
+    let _ = probe_task.await;
     remote.close();
     if revoked.is_cancelled() {
         return Err(WorkerExit::Failed(

@@ -25,6 +25,7 @@ mod connection;
 mod docker_live;
 mod docker_probe;
 mod editor_pane;
+mod enrolled_probe;
 mod follow_pg;
 mod graph_editor;
 mod hand_written_pg;
