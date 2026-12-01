@@ -362,6 +362,8 @@ pub(super) async fn polled_collect<H: htui_core::store::WorkerHost, P: ReplySink
 /// rows) and is answered at once, `CollectRequested`. When this process executes its box and the
 /// box drives the run, it then collects in this same task ([`collect_here`]), unless a task of
 /// this process already works on the run; otherwise the driving box's command poll collects.
+/// MOD-47 M3 T7a: a box that executes first takes a parked enrolled run over
+/// (`CollectBundleAccess::hand_over_collect`), which makes it the driving box.
 pub(super) async fn collect<H: htui_core::store::WorkerHost, P: ReplySink>(
     ctx: TaskCtx<H, P>,
     run: RunId,
@@ -372,6 +374,17 @@ pub(super) async fn collect<H: htui_core::store::WorkerHost, P: ReplySink>(
         Ok(kit) => kit,
         Err(message) => return ctx.refuse(message),
     };
+    // MOD-47 M3 T7a (D3): an enrolled run parked at `collect` is held by its worker's box; the box
+    // that executes the person's collect takes it over first, so that `drives_here` below reads
+    // the row after the hand-over and the driven pipeline applies unchanged. `false` is no
+    // refusal: a local, docker or ssh run answers it, and `Command::Collect` speaks for a run
+    // that cannot be collected.
+    if kit.role.executes(&kit.executor)
+        && let Some(bundles) = ctx.host.collect_bundles()
+        && let Err(err) = bundles.hand_over_collect(run, kit.box_id).await
+    {
+        return ctx.refuse(err.to_string());
+    }
     let row = ctx.tag_run(&kit.writer, run).await;
     if let Some(refusal) = stopped_workspace_refusal(&ctx.host, &kit.writer, row.as_ref()).await {
         return ctx.refuse(refusal);

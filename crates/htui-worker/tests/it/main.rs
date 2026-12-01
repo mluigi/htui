@@ -2,6 +2,7 @@ mod auto_queue;
 mod coordinator_relay;
 mod coordinator_turns;
 mod deps;
+mod enrolled_collect;
 mod landing;
 mod live_agy_run;
 mod memory_sweep;

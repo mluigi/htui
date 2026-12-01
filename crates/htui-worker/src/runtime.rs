@@ -22,9 +22,9 @@ use htui_agent::ssh::cli::SshCli;
 use htui_core::freshness::MEMORY_SWEEP_EVERY;
 use htui_core::model::{
     AgentId, AgentSummary, BatchId, BatchStop, BoxId, BoxInfo, BoxProfile, CancelRequest, CapError,
-    CollectConsent, Executor, ItemId, ProjectCaps, ProjectId, RepoId, Run, RunCommandId,
-    RunCommandStatus, RunId, RunKind, RunStatus, SnapshotCandidate, StopMode, UserId, WorkspaceId,
-    admission_limit, admission_order, batch_budget, free_slots, min_budget_micros,
+    CollectConsent, ENROLLED_BUNDLE_CAP, Executor, ItemId, ProjectCaps, ProjectId, RepoId, Run,
+    RunCommandId, RunCommandStatus, RunId, RunKind, RunStatus, SnapshotCandidate, StopMode, UserId,
+    WorkspaceId, admission_limit, admission_order, batch_budget, free_slots, min_budget_micros,
 };
 use htui_core::prompt::settings::resolve_memory_suspect_retire_days;
 use htui_core::scrub::MinimalScrubber;
@@ -37,6 +37,7 @@ use htui_orch::freshness::{
 use htui_orch::isolate::git::Cli;
 use htui_orch::kill_point::{KillPoint, Site};
 use htui_orch::target::docker::{DockerProgram, ProductionTargets, production_targets};
+use htui_orch::target::enrolled::{EnrolledParts, enrolled_targets};
 use htui_orch::target::kinds::KindTargets;
 use htui_orch::target::ops::TargetOps;
 use htui_orch::target::ssh::{SshProductionHost, SshProductionTargets, SshProgram};
@@ -740,6 +741,19 @@ impl<P: ReplySink> Shared<P> {
                         docker: self.docker.clone().unwrap_or_else(on_path),
                     })
                     .await;
+                    // MOD-47 M3 T7a: every box gets the same enrolled side; which half works is
+                    // decided by what the host's `collect_bundles` answers (a remote store: the
+                    // upload half only; `PgStore`/`Backend`: both).
+                    let enrolled = enrolled_targets(EnrolledParts {
+                        box_id,
+                        server_id: server_id.to_owned(),
+                        checkouts: checkouts.clone(),
+                        run_root: targets_scratch.join("enrolled"),
+                        tools: self.tools.clone(),
+                        bundles: host.collect_bundles(),
+                        bundle_cap: ENROLLED_BUNDLE_CAP,
+                        owner: self.owner,
+                    });
                     let side = match &built.ssh {
                         Some(side) => side.clone(),
                         None => {
@@ -758,8 +772,11 @@ impl<P: ReplySink> Shared<P> {
                     let ssh = side.targets(checkouts.clone());
                     let ssh_docker = side.docker_targets(checkouts);
                     Some((
-                        Arc::new(KindTargets::new(docker, ssh).with_ssh_docker(ssh_docker))
-                            as Arc<dyn TargetOps>,
+                        Arc::new(
+                            KindTargets::new(docker, ssh)
+                                .with_ssh_docker(ssh_docker)
+                                .with_enrolled(enrolled),
+                        ) as Arc<dyn TargetOps>,
                         side,
                     ))
                 }

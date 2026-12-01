@@ -22,7 +22,9 @@ use htui_core::model::{
     RunCollect, RunId, RunMode, RunStatus, Scope, Split, StepGraphId, StepGraphPhase, StepStatus,
     StopMode, WaitingCandidate, WaitingCollect,
 };
-use htui_core::store::{CasOutcome, MemStore, ReadStore as _, StepFence, WriteStore as _};
+use htui_core::store::{
+    CasOutcome, CollectBundleAccess as _, MemStore, ReadStore as _, StepFence, WriteStore as _,
+};
 use htui_orch::command::{not_waiting_to_collect, nothing_to_collect};
 use htui_orch::fake::{
     FakeIsolator, FakeOrchestrator, FakeTargets, FakeVerifier, ScriptedStep, TargetCall,
@@ -37,14 +39,14 @@ use htui_worker::{
 };
 
 /// How long a case waits for the runtime to settle.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The address a `Collect` request is answered at.
 const COLLECT_ADDR: u64 = 11;
 
 /// Every answer, by address.
 #[derive(Debug, Clone, Default)]
-struct TestSink(Arc<StdMutex<Vec<(u64, RunReply)>>>);
+pub(super) struct TestSink(pub(super) Arc<StdMutex<Vec<(u64, RunReply)>>>);
 
 impl ReplySink for TestSink {
     type Addr = u64;
@@ -372,7 +374,7 @@ fn project_scope() -> Scope {
 }
 
 /// `item`'s graph cloned with every phase ungated, and pointed at by the item.
-async fn ungate(store: &MemStore, item: ItemId) {
+pub(super) async fn ungate(store: &MemStore, item: ItemId) {
     let row = store
         .item(item)
         .await
@@ -452,6 +454,34 @@ async fn a_collect_on_the_driving_process_collects_at_once() {
 
     h.poll(&mut runtime).await;
     assert_eq!(h.collects(), 1, "nothing is left for the poll");
+}
+
+/// MOD-47 M3 T7a: the hand-over a `Collect` tries first answers `false` for a run that is not an
+/// enrolled one, so a driven run is collected exactly as before and its executing box is unchanged.
+#[tokio::test]
+async fn a_driven_run_is_not_handed_over_and_collects_as_before() {
+    let h = Harness::new().await;
+    let run = h.queued().await;
+    h.park(run).await;
+    let before = h.run(run).await.executing_box_id;
+    let handed = h
+        .orch
+        .store
+        .hand_over_collect(run, ids::BOX)
+        .await
+        .expect("the hand-over is answered");
+    assert!(!handed, "only a parked enrolled run is handed over");
+    assert_eq!(h.run(run).await.executing_box_id, before);
+
+    let mut runtime = h.runtime(Role::Tui);
+    let answer = h.collect(&mut runtime, run).await;
+
+    assert!(requested(&answer, run), "{answer:?}");
+    assert_eq!(h.collects(), 1);
+    assert_eq!(h.states(run).await, [CollectState::Collected]);
+    let after = h.run(run).await;
+    assert_eq!(after.status, RunStatus::Done);
+    assert_eq!(after.executing_box_id, before, "nothing took the run over");
 }
 
 /// P10, I-1: on a `worker` box the TUI's `Collect` only writes `requested`; the worker's next
