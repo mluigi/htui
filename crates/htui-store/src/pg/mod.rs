@@ -7,6 +7,7 @@
 mod activity;
 mod bundle;
 mod citation_proposal;
+mod collect_bundle;
 mod component;
 mod component_kind;
 #[cfg(feature = "demo")]

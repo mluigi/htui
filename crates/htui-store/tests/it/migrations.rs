@@ -156,6 +156,9 @@ const TABLES: &[&str] = &[
     // 0066_server_enrolment.sql (MOD-47 M1)
     "enrolment_token",
     "worker_credential",
+    // 0067_run_collect_bundle.sql (MOD-47 M3 T2)
+    "run_collect_bundle",
+    "run_collect_bundle_chunk",
 ];
 
 #[tokio::test]
@@ -179,7 +182,7 @@ async fn migrations_apply_on_a_clean_database() {
         vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46,
-            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66
+            47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67
         ],
         "0001_init.sql, MOD-2 milestone 5's 0002_agent_probe.sql, MOD-4 milestone 1's \
          0003_orchestration.sql, MOD-4 milestone 4's 0004_max_agents_per_run_default.sql, \
@@ -210,7 +213,7 @@ async fn migrations_apply_on_a_clean_database() {
          0057_target_probed_by.sql, MOD-118 M4's 0058_requirement_drafts.sql, MOD-154's 0059_status_requests.sql, \
          MOD-145's 0060_repo_kinds.sql, MOD-167 M2's 0061_memory_neighbours.sql, MOD-136 M1's \
          0062_coordinator_runs.sql, MOD-136 M2's 0063_coordinator_proposals.sql, MOD-136 M3's \
-         0064_coordinator_checklist_turns.sql, MOD-136 M4's 0065_coordinator_relays.sql and MOD-47 M1's 0066_server_enrolment.sql, in ordinal order"
+         0064_coordinator_checklist_turns.sql, MOD-136 M4's 0065_coordinator_relays.sql and MOD-47 M1's 0066_server_enrolment.sql and MOD-47 M3's 0067_run_collect_bundle.sql, in ordinal order"
     );
 
     let present: BTreeSet<String> = sqlx::query_scalar(
@@ -228,7 +231,7 @@ async fn migrations_apply_on_a_clean_database() {
     }
     assert_eq!(
         TABLES.len(),
-        79,
+        81,
         "blueprint B.1 lists 32 tables (ANA-9 §3's prose count of 30 is wrong, H.1), \
          0003_orchestration.sql adds run_step_tree, 0006_requirements.sql adds ANA-11 §5's six, \
          MOD-42's 0011_permission_relay.sql adds step_permission and run_command, MOD-26's \
@@ -255,13 +258,14 @@ async fn migrations_apply_on_a_clean_database() {
          and MOD-167 M2's 0061_memory_neighbours.sql adds memory_neighbour_check \
          and MOD-136 M2's 0063_coordinator_proposals.sql adds citation_proposal \
          and MOD-47 M1's 0066_server_enrolment.sql adds enrolment_token and worker_credential \
+         and MOD-47 M3's 0067_run_collect_bundle.sql adds run_collect_bundle and run_collect_bundle_chunk \
          (MOD-136 M1's 0062_coordinator_runs.sql, MOD-136 M3's 0064_coordinator_checklist_turns.sql and MOD-136 M4's 0065_coordinator_relays.sql add no table)"
     );
     // `_sqlx_migrations` is the only extra table sqlx adds.
     assert_eq!(
         present.len(),
         TABLES.len() + 1,
-        "the migrations create the 79 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
+        "the migrations create the 81 tables of B.1 as amended by ANA-2 §9, ANA-11 §5, \
          MOD-42's 0011_permission_relay.sql, MOD-26's 0012_persona.sql and MOD-12's 0016_auto_queue.sql (queue_batch, queue_entry) and MOD-70's \
          0017_follow_up.sql and MOD-125's 0019_stop_runs.sql and MOD-137's 0020_step_graph_v2.sql \
          and MOD-146's 0021_project_type.sql (project_type) and MOD-163's 0022_memory.sql \
@@ -282,10 +286,46 @@ async fn migrations_apply_on_a_clean_database() {
          0058_requirement_drafts.sql (requirement_draft, requirement_draft_part) and MOD-154's \
          0059_status_requests.sql (status_request) and MOD-167 M2's 0061_memory_neighbours.sql \
          (memory_neighbour_check), MOD-136 M2's 0063_coordinator_proposals.sql \
-         (citation_proposal), MOD-47 M1's 0066_server_enrolment.sql (enrolment_token, worker_credential) and nothing else (MOD-136 M1's 0062_coordinator_runs.sql, MOD-136 M3's \
+         (citation_proposal), MOD-47 M1's 0066_server_enrolment.sql (enrolment_token, worker_credential), MOD-47 M3's 0067_run_collect_bundle.sql (run_collect_bundle, run_collect_bundle_chunk) and nothing else (MOD-136 M1's 0062_coordinator_runs.sql, MOD-136 M3's \
          0064_coordinator_checklist_turns.sql and MOD-136 M4's 0065_coordinator_relays.sql add no table), got {present:?}"
     );
 
+    db.drop_db().await;
+}
+
+/// MOD-47 M3 T2: every column of the two collect-bundle tables, and the tables themselves, carry a
+/// comment (`0067_run_collect_bundle.sql`).
+#[tokio::test]
+async fn the_collect_bundle_tables_and_columns_are_commented() {
+    let Some(db) = common::fresh_db().await else {
+        return;
+    };
+    for table in ["run_collect_bundle", "run_collect_bundle_chunk"] {
+        let table_comment: Option<String> =
+            sqlx::query_scalar("SELECT obj_description(to_regclass($1), 'pg_class')")
+                .bind(table)
+                .fetch_one(&db.pool)
+                .await
+                .expect("read the table comment");
+        assert!(
+            table_comment.is_some_and(|comment| !comment.is_empty()),
+            "{table} has a table comment"
+        );
+        let uncommented: Vec<String> = sqlx::query_scalar(
+            "SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+              WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
+                AND COALESCE(pg_catalog.col_description(a.attrelid, a.attnum), '') = '' \
+              ORDER BY a.attnum",
+        )
+        .bind(table)
+        .fetch_all(&db.pool)
+        .await
+        .expect("read the column comments");
+        assert!(
+            uncommented.is_empty(),
+            "{table} has columns without a comment: {uncommented:?}"
+        );
+    }
     db.drop_db().await;
 }
 

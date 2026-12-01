@@ -10,10 +10,11 @@ use htui_store::testkit as common;
 #[tokio::test]
 async fn server_cases_pass_on_pg() {
     for name in SERVER_CASES {
-        let Some(db) = common::fresh_db().await else {
+        // `demo_db`: MOD-47 M3's probe case names the fixture's agent and box.
+        let Some(db) = Box::pin(common::demo_db()).await else {
             return;
         };
-        run_server_case(name, &db.store).await;
+        Box::pin(run_server_case(name, &db.store)).await;
         db.drop_db().await;
     }
 }

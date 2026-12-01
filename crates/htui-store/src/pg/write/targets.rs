@@ -1,6 +1,9 @@
 //! Targets and box bindings: `impl WriteStore for PgStore` bodies and the target helpers (CLEAN-13
 //! M3).
 
+use htui_core::model::EnrolledProbeReport;
+use htui_core::store::server::box_scope_mismatch;
+
 use super::*;
 
 impl PgStore {
@@ -604,6 +607,10 @@ impl PgStore {
                 &ssh,
             )));
         }
+        // MOD-47 M3 (D6): a worker box's pick runs on its enrolled target; nothing is created.
+        if let Some(enrolled) = Self::enrolled_target_id_of(&mut tx, box_id).await? {
+            return lock_target(&mut tx, enrolled).await;
+        }
         if let Some(bound) = bound_local_target(&mut tx, box_id).await? {
             return Ok(bound);
         }
@@ -692,6 +699,15 @@ impl PgStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        // MOD-47 M3 (D4, D6): an enrolled box's worker clones the repo itself, so it is never
+        // asked for a checkout.
+        let enrolled_boxes: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT box_id FROM target \
+              WHERE kind = 'enrolled' AND retired_at IS NULL AND box_id IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         let head = sqlx::query!(
             r#"
             SELECT clock_timestamp() AS "at!",
@@ -717,7 +733,7 @@ impl PgStore {
             .map(|repo| (repo.id, repo.name.as_str(), repo.is_primary))
             .collect();
         let no_checkout = |box_id: BoxId| {
-            if box_id == self.this_box {
+            if box_id == self.this_box || enrolled_boxes.contains(&box_id.as_uuid()) {
                 return Vec::new();
             }
             no_checkout_of(touched, &scope, |id| {
@@ -1237,7 +1253,84 @@ impl PgStore {
     /// (MOD-131 M1, P9). The target's `updated_at` moves through its `BEFORE UPDATE` trigger.
     pub(super) async fn record_target_probe_impl(&self, probe: &TargetProbe) -> Result<Target> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let target = lock_target(&mut tx, probe.target).await?;
+        let target = Self::record_target_probe_on(&mut tx, probe).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(target)
+    }
+
+    /// MOD-47 M3 (D5): one enrolled worker's probe report in **one** transaction: the enrolled
+    /// target's probe ([`Self::record_target_probe_on`], which writes the box probe and the OS
+    /// columns), then each agent row ([`PgStore::upsert_agent_box_on`]). Every scope refusal is
+    /// decided before the first write, as `MemStore` decides them; an unknown agent is the
+    /// `agent_box` foreign key's `23503`, which drops the transaction.
+    pub(in crate::pg) async fn apply_enrolled_probe_impl(
+        &self,
+        box_id: BoxId,
+        report: &EnrolledProbeReport,
+    ) -> Result<Target> {
+        if report.probe.box_id != box_id {
+            return Err(StoreError::Constraint(box_scope_mismatch(
+                "the probe",
+                report.probe.box_id,
+                box_id,
+            )));
+        }
+        if let Some(row) = report.agents.iter().find(|row| row.box_id != box_id) {
+            return Err(StoreError::Constraint(box_scope_mismatch(
+                "an agent row",
+                row.box_id,
+                box_id,
+            )));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let Some(target) = Self::enrolled_target_id_of(&mut tx, box_id).await? else {
+            return Err(StoreError::NotFound {
+                entity: "target",
+                id: format!("enrolled target of box {box_id}"),
+            });
+        };
+        let probe = TargetProbe {
+            target,
+            at: report.probe.probed_at,
+            by: box_id,
+            outcome: TargetProbeOutcome::Probed {
+                child: report.probe.clone(),
+                os_family: report.os_family,
+                arch: report.arch.clone(),
+                image_digest: None,
+            },
+        };
+        let written = Self::record_target_probe_on(&mut tx, &probe).await?;
+        for row in &report.agents {
+            Self::upsert_agent_box_on(&mut tx, row).await?;
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(written)
+    }
+
+    /// The live `enrolled` target bound to `box_id` (MOD-47 M3, D6): of several, the first by name
+    /// bytes, as `MemStore` picks it.
+    pub(in crate::pg) async fn enrolled_target_id_of(
+        conn: &mut PgConnection,
+        box_id: BoxId,
+    ) -> Result<Option<TargetId>> {
+        let id = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM target \
+              WHERE kind = 'enrolled' AND box_id = $1 AND retired_at IS NULL \
+              ORDER BY name COLLATE \"C\", id LIMIT 1",
+        )
+        .bind(box_id.as_uuid())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(id.map(TargetId::from_uuid))
+    }
+
+    pub(in crate::pg) async fn record_target_probe_on(
+        conn: &mut PgConnection,
+        probe: &TargetProbe,
+    ) -> Result<Target> {
+        let target = lock_target(&mut *conn, probe.target).await?;
         if target.kind == TargetKind::Local {
             return Err(StoreError::Constraint(target_takes_no_probe(&target.name)));
         }
@@ -1267,15 +1360,15 @@ impl PgStore {
                 if arch.contains('\0') {
                     return Err(StoreError::Constraint(has_nul("box.arch")));
                 }
-                write_box_probe(&mut tx, child).await?;
-                lock_prober(&mut tx, probe.by).await?;
+                write_box_probe(&mut *conn, child).await?;
+                lock_prober(&mut *conn, probe.by).await?;
                 sqlx::query!(
                     "UPDATE box SET os_family = $2, arch = $3 WHERE id = $1",
                     bound.as_uuid(),
                     os_family.as_str(),
                     arch,
                 )
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await
                 .map_err(map_sqlx)?;
                 (None, image_digest.as_deref())
@@ -1287,7 +1380,7 @@ impl PgStore {
                 if error.contains('\0') {
                     return Err(StoreError::Constraint(has_nul("target.probe_error")));
                 }
-                lock_prober(&mut tx, probe.by).await?;
+                lock_prober(&mut *conn, probe.by).await?;
                 (Some(error.as_str()), target.image_digest.as_deref())
             }
         };
@@ -1316,10 +1409,9 @@ impl PgStore {
             digest,
             probe.by.as_uuid(),
         )
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await
         .map_err(map_sqlx)?;
-        tx.commit().await.map_err(map_sqlx)?;
         Ok(target)
     }
 }

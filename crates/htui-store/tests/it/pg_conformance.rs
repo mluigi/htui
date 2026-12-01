@@ -373,6 +373,31 @@ async fn pg_store_indexer_lease_conformance() {
     }
 }
 
+/// MOD-47 M3 T1a's enrolled target suite (`ENROLLED_TARGET_CASES`) run against `PgStore`.
+///
+/// A loop of its own: `run_enrolled_target_case` is bound to `WriteStore + WorkerStore +
+/// ServerStore`, because only a redeem binds an enrolled target. Every case writes, so each gets
+/// its own database, boxed as `pg_store_conformance`'s are (MOD-137).
+#[cfg(feature = "demo")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_store_enrolled_target_conformance() {
+    use htui_core::store::conformance;
+
+    assert_eq!(
+        conformance::ENROLLED_TARGET_CASES.len(),
+        4,
+        "MOD-47 M3 T1a's four enrolled target cases, as `mem_store.rs` pins them"
+    );
+    for name in conformance::ENROLLED_TARGET_CASES {
+        let Some(db) = Box::pin(common::demo_db()).await else {
+            return; // `common` printed the skip line already (plan D13).
+        };
+        println!("enrolled target case {name}");
+        Box::pin(conformance::run_enrolled_target_case(name, &db.store)).await;
+        db.drop_db().await;
+    }
+}
+
 /// MOD-159 M2's change read suite (`INDEX_CHANGES_CASES`, plan D3, D4) run against `PgStore`.
 ///
 /// A fifth loop for `pg_store_indexer_lease_conformance`'s reason: `run_index_changes_case` is

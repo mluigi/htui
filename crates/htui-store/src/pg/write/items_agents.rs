@@ -583,6 +583,16 @@ impl PgStore {
     ///
     /// [`StoreError::Constraint`] when the agent or the box does not exist (`23503`).
     pub(super) async fn upsert_agent_box_impl(&self, row: &AgentBox) -> Result<()> {
+        Self::upsert_agent_box_on(&mut *self.pool.acquire().await.map_err(map_sqlx)?, row).await
+    }
+
+    /// [`PgStore::upsert_agent_box_impl`]'s statement on `conn`, so a caller's transaction can
+    /// carry it (MOD-47 M3 D5: an enrolled worker's probe report writes its agent rows beside the
+    /// box probe).
+    pub(in crate::pg) async fn upsert_agent_box_on(
+        conn: &mut PgConnection,
+        row: &AgentBox,
+    ) -> Result<()> {
         sqlx::query!(
             "INSERT INTO agent_box (agent_id, box_id, enabled, version, path, probed_at, \
                                     updated_at, probe) \
@@ -602,7 +612,7 @@ impl PgStore {
             row.updated_at,
             row.probe.as_ref(),
         )
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await
         .map_err(map_sqlx)?;
         Ok(())

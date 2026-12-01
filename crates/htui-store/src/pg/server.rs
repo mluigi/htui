@@ -21,6 +21,13 @@ use super::PgStore;
 use crate::error::map_sqlx;
 
 impl ServerStore for PgStore {
+    async fn apply_enrolled_probe(
+        &self,
+        box_id: BoxId,
+        report: &htui_core::model::EnrolledProbeReport,
+    ) -> Result<htui_core::model::Target> {
+        self.apply_enrolled_probe_impl(box_id, report).await
+    }
     async fn create_enrolment_token(&self, new: NewEnrolmentToken) -> Result<EnrolmentTokenRecord> {
         if !is_sha256_hex(&new.token_hash) {
             return Err(StoreError::Constraint(invalid_sha256_hash().to_owned()));
@@ -352,22 +359,27 @@ impl ServerStore for PgStore {
     }
 
     async fn revoke_worker_credential(&self, id: WorkerCredentialId) -> Result<bool> {
-        let updated = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let revoked = sqlx::query_scalar::<_, Uuid>(
             r#"
             UPDATE worker_credential
                SET revoked_at = clock_timestamp()
              WHERE id = $1
                AND revoked_at IS NULL
+            RETURNING target_id
             "#,
         )
         .bind(id.as_uuid())
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
 
-        if updated.rows_affected() > 0 {
+        if let Some(target) = revoked {
+            mark_worker_revoked(&mut tx, &[target]).await?;
+            tx.commit().await.map_err(map_sqlx)?;
             return Ok(true);
         }
+        drop(tx);
 
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM worker_credential WHERE id = $1)")
@@ -386,19 +398,23 @@ impl ServerStore for PgStore {
     }
 
     async fn revoke_box_credentials(&self, box_id: BoxId) -> Result<u64> {
-        let updated = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let targets = sqlx::query_scalar::<_, Uuid>(
             r#"
             UPDATE worker_credential
                SET revoked_at = clock_timestamp()
              WHERE box_id = $1
                AND revoked_at IS NULL
+            RETURNING target_id
             "#,
         )
         .bind(box_id.as_uuid())
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        Ok(updated.rows_affected())
+        mark_worker_revoked(&mut tx, &targets).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(targets.len() as u64)
     }
 
     async fn is_credential_active(&self, id: WorkerCredentialId) -> Result<bool> {
@@ -437,4 +453,20 @@ fn token_from_row(row: &sqlx::postgres::PgRow) -> EnrolmentTokenRecord {
         created_by: UserId::from_uuid(row.get("created_by")),
         created_at: row.get("created_at"),
     }
+}
+
+/// MOD-47 M3 (D5): a revoked worker leaves its enrolled target unreachable. Written in the revoke's
+/// own transaction, so a credential is never revoked with its target still reading `ready`; the
+/// target's `updated_at` moves through its `BEFORE UPDATE` trigger.
+async fn mark_worker_revoked(conn: &mut sqlx::PgConnection, targets: &[Uuid]) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE target SET probe_error = $2 WHERE id = ANY($1)")
+        .bind(targets)
+        .bind(htui_core::store::worker_revoked_probe_error())
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    Ok(())
 }

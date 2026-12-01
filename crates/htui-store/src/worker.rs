@@ -788,9 +788,21 @@ impl htui_core::store::WorkerStore for PgStore {
         PgStore::box_row(self, id).await
     }
     async fn local_target(&self, box_id: BoxId) -> Result<Option<htui_core::model::Target>> {
-        Ok(ReadStore::targets(self).await?.into_iter().find(|target| {
-            target.kind == htui_core::model::TargetKind::Local && target.box_id == Some(box_id)
-        }))
+        let targets = ReadStore::targets(self).await?;
+        // MOD-47 M3 (D6): an enrolled box's pick runs on its enrolled target, found first.
+        let enrolled = targets.iter().find(|target| {
+            target.kind == htui_core::model::TargetKind::Enrolled
+                && target.box_id == Some(box_id)
+                && target.retired_at.is_none()
+        });
+        Ok(enrolled
+            .or_else(|| {
+                targets.iter().find(|target| {
+                    target.kind == htui_core::model::TargetKind::Local
+                        && target.box_id == Some(box_id)
+                })
+            })
+            .cloned())
     }
     async fn repo_paths(&self, box_id: BoxId) -> Result<Vec<RepoBoxPath>> {
         PgStore::repo_paths(self, box_id).await
@@ -1711,6 +1723,9 @@ impl htui_core::store::WorkerHost for PgStore {
     fn writer(&self) -> Option<PgStore> {
         Some(self.clone())
     }
+    fn collect_bundles(&self) -> Option<std::sync::Arc<dyn htui_core::store::CollectBundleAccess>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
     async fn box_info(&self) -> Result<Option<BoxInfo>> {
         PgStore::box_info(self).await
     }
@@ -1842,6 +1857,12 @@ impl htui_core::store::WorkerHost for Backend {
 
     fn writer(&self) -> Option<Writer> {
         Backend::writer(self)
+    }
+    fn collect_bundles(&self) -> Option<std::sync::Arc<dyn htui_core::store::CollectBundleAccess>> {
+        match Backend::writer(self)? {
+            Writer::Memory(store) => Some(std::sync::Arc::new(store)),
+            Writer::Online(pg) => Some(std::sync::Arc::new(pg)),
+        }
     }
     async fn box_info(&self) -> Result<Option<BoxInfo>> {
         Backend::box_info(self).await
