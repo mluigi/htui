@@ -1797,3 +1797,224 @@ fn a_refused_follow_up_shows_on_the_hint_and_keeps_the_session_live() {
     assert_eq!(tab.transcript.len(), rows, "nothing joins the transcript");
     assert!(shell.emit.take().is_empty(), "nothing is sent again");
 }
+
+/// A live delta, as the store worker forwards it (MOD-47 M4 T6b).
+fn delta(
+    tab: &mut ChatTab,
+    shell: &Shell,
+    step_id: StepId,
+    base_seq: i32,
+    offset: u32,
+    text: &str,
+) {
+    tab.on_reply(
+        &StoreReply::StepLive {
+            step_id,
+            delta: htui_core::model::LiveDelta {
+                run_id: htui_core::model::RunId::new(),
+                step_id,
+                base_seq,
+                message_id: None,
+                thought: false,
+                offset,
+                text: text.to_owned(),
+            },
+        },
+        &mut shell.ctx(),
+    );
+}
+
+/// The replay's body as drawn, one string per row, borders trimmed away.
+fn body_of(tab: &ChatTab, shell: &Shell) -> Vec<String> {
+    rows_of(&draw(tab, shell, (60, 10), true))
+}
+
+fn shows(tab: &ChatTab, shell: &Shell, needle: &str) -> bool {
+    body_of(tab, shell).iter().any(|row| row.contains(needle))
+}
+
+/// A followed replay of two rows (seq 0 and 1), so the next row is 2.
+fn followed(shell: &Shell) -> ChatTab {
+    let mut tab = live(shell);
+    replay(&mut tab, shell, two_rows());
+    tail(&mut tab, shell, ids::STEP_PLAN, Vec::new(), true);
+    assert!(tab.replay().expect("open").following);
+    tab
+}
+
+/// MOD-47 M4 T6b: a delta is drawn after the rows, before the row it belongs to is flushed, and
+/// it never enters the log or the rows.
+#[test]
+fn a_delta_shows_as_a_tail_before_its_rows() {
+    let shell = Shell::new();
+    let mut tab = followed(&shell);
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "half a sent");
+    let rows = body_of(&tab, &shell);
+    let tail_at = rows
+        .iter()
+        .position(|row| row.contains("half a sent"))
+        .expect("the tail");
+    let last_at = rows
+        .iter()
+        .position(|row| row.contains("this did"))
+        .expect("the last row");
+    assert!(tail_at > last_at, "the tail follows the rows: {rows:#?}");
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 11, "ence");
+    assert!(shows(&tab, &shell, "half a sentence"));
+    let replay = tab.replay().expect("open");
+    assert_eq!(replay.transcript.len(), 2, "the rows are untouched");
+    assert_eq!(replay.log.len(), 2, "and so is the log");
+}
+
+/// MOD-47 M4 T6b: the flushed row supersedes the tail, with no double text.
+#[test]
+fn the_flushed_rows_replace_the_tail() {
+    let shell = Shell::new();
+    let mut tab = followed(&shell);
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "half a sentence");
+    tail(
+        &mut tab,
+        &shell,
+        ids::STEP_PLAN,
+        vec![text(2, "half a sentence, whole")],
+        true,
+    );
+    let rows = body_of(&tab, &shell);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains("half a sentence"))
+            .count(),
+        1,
+        "{rows:#?}"
+    );
+    assert!(shows(&tab, &shell, "half a sentence, whole"));
+    // The row that arrived is at or above the tail's `base_seq`: the tail is stale now.
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "ghost");
+    assert!(!shows(&tab, &shell, "ghost"));
+}
+
+/// MOD-47 M4 T6b: a delta whose `base_seq` is at or below a `seq` the log holds is ignored.
+#[test]
+fn a_stale_delta_is_ignored() {
+    let shell = Shell::new();
+    let mut tab = followed(&shell);
+    delta(&mut tab, &shell, ids::STEP_PLAN, 1, 0, "old news");
+    delta(&mut tab, &shell, ids::STEP_PLAN, 0, 0, "older news");
+    assert!(!shows(&tab, &shell, "old news"));
+    assert!(!shows(&tab, &shell, "older news"));
+    assert!(tab.replay().expect("open").live.is_none());
+}
+
+/// MOD-47 M4 T6b: `offset > len` drops the tail, and an offset-0 delta restores one; `offset <
+/// len` truncates before appending.
+#[test]
+fn a_gap_drops_the_tail_and_a_reset_restores_it() {
+    let shell = Shell::new();
+    let mut tab = followed(&shell);
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "abcdef");
+    assert!(shows(&tab, &shell, "abcdef"));
+    // A hole: bytes 6..20 never arrived.
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 20, "tail");
+    assert!(
+        !shows(&tab, &shell, "abcdef"),
+        "{:#?}",
+        body_of(&tab, &shell)
+    );
+    assert!(!shows(&tab, &shell, "tail"));
+    // Without a tail, a delta that does not start at 0 cannot start one.
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 6, "more");
+    assert!(tab.replay().expect("open").live.is_none());
+    // A reset restores it.
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "restored");
+    assert!(shows(&tab, &shell, "restored"));
+    // The scrubbed prefix changed under the tail: truncate, then append.
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 4, "XY");
+    assert!(
+        shows(&tab, &shell, "restXY"),
+        "{:#?}",
+        body_of(&tab, &shell)
+    );
+    assert!(!shows(&tab, &shell, "restored"));
+}
+
+/// MOD-47 M4 T6b: after a seam the open row is the next one: its tail starts again at offset 0
+/// and the old tail goes with the flushed row.
+#[test]
+fn a_seam_moves_the_tail_to_the_next_row() {
+    let shell = Shell::new();
+    let mut tab = followed(&shell);
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "first part");
+    // A higher `base_seq` at offset 0 replaces the tail without a merge in between.
+    delta(&mut tab, &shell, ids::STEP_PLAN, 3, 0, "second part");
+    assert!(shows(&tab, &shell, "second part"));
+    assert!(!shows(&tab, &shell, "first part"));
+    // The old row flushes (seq 2): the tail of seq 3 is still ahead of the log.
+    tail(
+        &mut tab,
+        &shell,
+        ids::STEP_PLAN,
+        vec![text(2, "first part, flushed")],
+        true,
+    );
+    assert!(shows(&tab, &shell, "first part, flushed"));
+    assert!(shows(&tab, &shell, "second part"));
+    // A delta for the old row is stale now.
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 19, "late");
+    assert!(!shows(&tab, &shell, "late"));
+}
+
+/// MOD-47 M4 T6b: a replay the store worker does not follow ignores deltas.
+#[test]
+fn a_replay_that_is_not_following_ignores_deltas() {
+    let shell = Shell::new();
+    let mut tab = live(&shell);
+    replay(&mut tab, &shell, two_rows());
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "nobody follows");
+    assert!(!shows(&tab, &shell, "nobody follows"));
+    assert!(tab.replay().expect("open").live.is_none());
+    // No replay at all: nothing opens.
+    let mut bare = live(&shell);
+    delta(&mut bare, &shell, ids::STEP_PLAN, 2, 0, "nobody follows");
+    assert!(bare.replay().is_none());
+}
+
+/// MOD-47 M4 T6b: the replay of another step is none of this delta's business.
+#[test]
+fn a_delta_for_another_step_is_ignored() {
+    let shell = Shell::new();
+    let mut tab = followed(&shell);
+    delta(&mut tab, &shell, StepId::new(), 2, 0, "elsewhere");
+    assert!(!shows(&tab, &shell, "elsewhere"));
+    assert!(tab.replay().expect("open").live.is_none());
+}
+
+/// MOD-47 M4 T6b: the follow's last frame drops what was pending: the step rested, and rows are
+/// the record.
+#[test]
+fn the_end_of_the_follow_drops_the_tail() {
+    let shell = Shell::new();
+    let mut tab = followed(&shell);
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "unfinished");
+    assert!(shows(&tab, &shell, "unfinished"));
+    tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), false);
+    assert!(
+        !shows(&tab, &shell, "unfinished"),
+        "{:#?}",
+        body_of(&tab, &shell)
+    );
+    assert!(tab.replay().expect("open").live.is_none());
+    delta(&mut tab, &shell, ids::STEP_PLAN, 2, 0, "after the end");
+    assert!(!shows(&tab, &shell, "after the end"));
+}
+
+/// MOD-47 M4 T6b: a followed step with no rows yet still shows its first tail.
+#[test]
+fn a_tail_alone_is_a_body() {
+    let shell = Shell::new();
+    let mut tab = live(&shell);
+    replay(&mut tab, &shell, Some(Vec::new()));
+    tail(&mut tab, &shell, ids::STEP_PLAN, Vec::new(), true);
+    delta(&mut tab, &shell, ids::STEP_PLAN, 0, 0, "first words");
+    assert!(shows(&tab, &shell, "first words"));
+    assert!(!shows(&tab, &shell, "recorded nothing"));
+}

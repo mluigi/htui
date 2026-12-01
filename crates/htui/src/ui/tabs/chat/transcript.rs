@@ -227,6 +227,9 @@ pub struct Transcript {
     renders: std::cell::Cell<usize>,
     /// The agent-side session id, taken from the banner rather than rendered as a row.
     session_ref: Option<AgentSessionRef>,
+    /// MOD-47 M4 T6b: text a followed replay heard but its rows do not hold yet, and whether it
+    /// is a thought. Drawn after the rows, counted by [`Transcript::lines`], and never a row.
+    live_tail: Option<(String, bool)>,
 }
 
 /// What [`Transcript::lines`] drew: the window's lines and the scrollbar's numbers (MOD-115 M3
@@ -339,6 +342,29 @@ impl Transcript {
     #[cfg(test)]
     pub(super) const fn thoughts_folded(&self) -> bool {
         self.fold_thoughts
+    }
+
+    /// Sets or clears the live tail (MOD-47 M4 T6b): one extra trailing text row, agent text or a
+    /// thought as [`Transcript::append_text`] would show it, drawn after the rows. It touches
+    /// neither the rows nor the line cache of the others, and the tail's lines count in
+    /// [`Transcript::lines`]' numbers, so paging and the follow-the-tail position see them.
+    pub fn set_live_tail(&mut self, tail: Option<(&str, bool)>) {
+        self.live_tail = tail.map(|(text, thought)| (text.to_owned(), thought));
+    }
+
+    /// The live tail's lines, rendered as the row it stands for.
+    fn live_tail_lines(&self, theme: &Theme, unfold: Option<&str>) -> Vec<Line<'static>> {
+        self.live_tail
+            .as_ref()
+            .map_or_else(Vec::new, |(text, thought)| {
+                let (text, message_id) = (text.clone(), None);
+                let row = if *thought {
+                    TranscriptRow::Thought { text, message_id }
+                } else {
+                    TranscriptRow::Assistant { text, message_id }
+                };
+                self.render_row(&row, theme, unfold)
+            })
     }
 
     /// Every row, for assertions.
@@ -670,7 +696,13 @@ impl Transcript {
             self.renders.set(self.renders.get() + 1);
             self.render_row(row, theme, unfold)
         });
-        let total = cache.rows.iter().map(|(_, lines)| lines.len()).sum();
+        let tail = self.live_tail_lines(theme, unfold);
+        let total = cache
+            .rows
+            .iter()
+            .map(|(_, lines)| lines.len())
+            .sum::<usize>()
+            + tail.len();
         self.rendered.set(total);
         self.height.set(height);
         // MOD-115 M3 RV3 (review L1): a view parked past the last page (thoughts folded again)
@@ -683,6 +715,7 @@ impl Transcript {
             .rows
             .iter()
             .flat_map(|(_, lines)| lines)
+            .chain(&tail)
             .skip(first)
             .take(height)
             .cloned()
@@ -1276,6 +1309,36 @@ mod tests {
             Scroll::At(0),
             "the view stays where `g` put it"
         );
+    }
+
+    /// MOD-47 M4 T6b: a live tail is lines the paging counts, and no row.
+    #[test]
+    fn a_live_tail_counts_in_the_lines_and_is_no_row() {
+        let mut transcript = Transcript::new();
+        transcript.apply(&envelope(DriverEvent::Done(DoneEvent {
+            stop_reason: StopReason::EndTurn,
+        })));
+        let theme = Theme::default();
+        let before = transcript.lines(10, &theme, Some("t"));
+        assert_eq!((before.total, before.first), (1, 0));
+        transcript.set_live_tail(Some(("one\ntwo\nthree", false)));
+        let shown = transcript.lines(2, &theme, Some("t"));
+        assert_eq!((shown.total, shown.first), (4, 2), "the tail's lines count");
+        assert_eq!(
+            shown.lines[1].to_string(),
+            "three",
+            "the view follows the tail"
+        );
+        assert_eq!(transcript.rows().len(), 1, "no row");
+        transcript.set_live_tail(Some(("a\nb", true)));
+        let folded = transcript.lines(10, &theme, Some("t"));
+        assert!(
+            folded.lines[1].to_string().starts_with("thought  a"),
+            "{:?}",
+            folded.lines
+        );
+        transcript.set_live_tail(None);
+        assert_eq!(transcript.lines(10, &theme, Some("t")).total, 1);
     }
 
     #[test]

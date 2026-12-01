@@ -223,6 +223,23 @@ pub struct ReplayState {
     /// Whether the store worker still follows the step: `false` at open and after the follow's
     /// last frame.
     pub following: bool,
+    /// MOD-47 M4 T6b: the open recorder row's text the live relay heard, ahead of its flush
+    /// (D3). At most one per replay; never in [`ReplayState::log`].
+    pub live: Option<LiveTail>,
+}
+
+/// The pending text of a followed step's open recorder row (MOD-47 M4 D3), as the live relay
+/// delivered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTail {
+    /// The recorder's `next_seq` while the row is open.
+    pub base_seq: i32,
+    /// The `message_id` of the chunks, when the agent gave one.
+    pub message_id: Option<String>,
+    /// Whether the text is a thought.
+    pub thought: bool,
+    /// The scrubbed stable prefix received so far.
+    pub text: String,
 }
 
 impl ReplayState {
@@ -241,7 +258,61 @@ impl ReplayState {
             missing: events.is_none(),
             log,
             following: false,
+            live: None,
         }
+    }
+
+    /// Puts the pending tail on the transcript.
+    fn sync_tail(&mut self) {
+        let tail = self
+            .live
+            .as_ref()
+            .map(|tail| (tail.text.as_str(), tail.thought));
+        self.transcript.set_live_tail(tail);
+    }
+
+    /// Applies one [`StoreReply::StepLive`] delta by D3's rules (MOD-47 M4 T6b): ignored unless
+    /// the step is followed, stale when its `base_seq` is at or below a `seq` the log holds.
+    /// Same `base_seq`: `offset == len` appends, `offset < len` truncates then appends,
+    /// `offset > len` drops the tail. A higher `base_seq` with `offset == 0` replaces it, a
+    /// lower one is old news. With no tail, only `offset == 0` starts one. Sends nothing, reads
+    /// nothing (D40).
+    pub fn apply_live(&mut self, delta: &htui_core::model::LiveDelta) {
+        if !self.following || delta.step_id != self.step_id {
+            return;
+        }
+        if self
+            .log
+            .keys()
+            .next_back()
+            .is_some_and(|held| delta.base_seq <= *held)
+        {
+            return;
+        }
+        let offset = delta.offset as usize;
+        let fresh = || LiveTail {
+            base_seq: delta.base_seq,
+            message_id: delta.message_id.clone(),
+            thought: delta.thought,
+            text: delta.text.clone(),
+        };
+        match self.live.as_mut() {
+            Some(tail) if tail.base_seq == delta.base_seq => {
+                if offset <= tail.text.len() && tail.text.is_char_boundary(offset) {
+                    tail.text.truncate(offset);
+                    tail.text.push_str(&delta.text);
+                    tail.message_id.clone_from(&delta.message_id);
+                    tail.thought = delta.thought;
+                } else {
+                    // A gap, or a cut inside a character: nothing to trust until a reset.
+                    self.live = None;
+                }
+            }
+            Some(tail) if delta.base_seq < tail.base_seq => return,
+            Some(_) | None if offset == 0 => self.live = Some(fresh()),
+            Some(_) | None => self.live = None,
+        }
+        self.sync_tail();
     }
 
     /// Merges one [`StoreReply::StepTail`] of this step (MOD-43 M2 P10).
@@ -281,6 +352,17 @@ impl ReplayState {
             }
         }
         self.following = live;
+        // The row the tail was the start of has flushed, or the follow ended: rows are the record.
+        let flushed = self.live.as_ref().is_some_and(|tail| {
+            self.log
+                .keys()
+                .next_back()
+                .is_some_and(|held| *held >= tail.base_seq)
+        });
+        if !live || flushed {
+            self.live = None;
+        }
+        self.sync_tail();
     }
 }
 
@@ -292,7 +374,7 @@ impl ReplayState {
 fn replay_body(replay: &ReplayState) -> Option<&'static str> {
     if replay.missing {
         Some("this step is not on this box")
-    } else if replay.transcript.is_empty() {
+    } else if replay.transcript.is_empty() && replay.live.is_none() {
         Some("this step recorded nothing")
     } else {
         None
@@ -1119,6 +1201,17 @@ impl Tab for ChatTab {
                     .filter(|replay| replay.step_id == *step_id)
                 {
                     replay.merge(events, *live);
+                }
+            }
+            // MOD-47 M4 T6b: text the live relay heard for the followed step's open row, for the
+            // replay of that step only. Droppable; nothing is read or sent (D40).
+            StoreReply::StepLive { step_id, delta } => {
+                if let Some(replay) = self
+                    .replay
+                    .as_mut()
+                    .filter(|replay| replay.step_id == *step_id)
+                {
+                    replay.apply_live(delta);
                 }
             }
             StoreReply::Chat(ChatFrame::Event(envelope)) => {
